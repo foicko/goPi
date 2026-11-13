@@ -1,12 +1,180 @@
 // Command gopi 启动 goPi。各阶段完成后在这里把 ai、agent、tools、session、server 组装起来。
+//
+// 目前（阶段 1）只有打印模式：发一条消息，流式打印回复，不执行工具。
+//
+//	export ANTHROPIC_API_KEY=...
+//	go run ./cmd/gopi -p "你好"
+//
+// 用兼容端点（例如 DeepSeek）：
+//
+//	export ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic
+//	go run ./cmd/gopi -model deepseek-flash -p "现在几点"
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"flag"
 	"fmt"
+	"net/url"
 	"os"
+	"os/signal"
+	"strings"
+
+	"gopi/ai"
+	"gopi/ai/providers/anthropic"
 )
 
 func main() {
-	fmt.Fprintln(os.Stderr, "gopi: 尚未实现，见 docs/roadmap.md")
-	os.Exit(1)
+	os.Exit(run())
+}
+
+func run() int {
+	var (
+		prompt    = flag.String("p", "", "打印模式：发送这条消息并流式打印回复")
+		model     = flag.String("model", envOr("GOPI_MODEL", "claude-opus-5-5"), "模型名（环境变量 GOPI_MODEL）")
+		baseURL   = flag.String("base-url", envOr("ANTHROPIC_BASE_URL", anthropic.DefaultBaseURL), "Anthropic Messages 端点（环境变量 ANTHROPIC_BASE_URL）")
+		effort    = flag.String("effort", "low", "思考强度：off / low / medium / high / xhigh")
+		maxTokens = flag.Int("max-tokens", 4096, "最大输出 token 数")
+		noColor   = flag.Bool("no-color", os.Getenv("NO_COLOR") != "", "不用 ANSI 颜色")
+		showRaw   = flag.Bool("raw", false, "把实际发出的请求体打印到 stderr")
+	)
+	flag.Parse()
+
+	if *prompt == "" {
+		fmt.Fprintln(os.Stderr, "gopi: 目前只有打印模式，用法：gopi -p \"你好\"（Web 服务在阶段 3 实现，见 docs/roadmap.md）")
+		flag.PrintDefaults()
+		return 2
+	}
+	apiKey := os.Getenv("ANTHROPIC_API_KEY")
+	if apiKey == "" {
+		fmt.Fprintln(os.Stderr, "gopi: 请先设置环境变量 ANTHROPIC_API_KEY")
+		return 2
+	}
+
+	// Ctrl+C 取消 ctx：provider 会以 aborted 结束，并保留已经收到的内容。
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	m := ai.Model{
+		ID:        *model,
+		API:       ai.APIAnthropicMessages,
+		Provider:  providerName(*baseURL),
+		BaseURL:   *baseURL,
+		Reasoning: true,
+		MaxTokens: *maxTokens,
+	}
+	conv := ai.Context{
+		SystemPrompt: "You are goPi, a helpful assistant. Answer in the user's language.",
+		Messages:     []ai.Message{&ai.UserMessage{Content: []ai.Content{ai.TextContent{Text: *prompt}}}},
+		Tools: []ai.Tool{{
+			// 假工具：阶段 1 只展示模型怎么调用工具，不执行（执行是阶段 2 的事）。
+			Name:        "get_time",
+			Description: "Get the current local time in the given IANA time zone.",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"timezone":{"type":"string","description":"IANA time zone, e.g. Asia/Shanghai"}},"required":["timezone"]}`),
+		}},
+	}
+	opts := ai.StreamOptions{Reasoning: ai.ThinkingLevel(*effort)}
+	if *showRaw {
+		opts.OnRequest = func(body []byte) {
+			fmt.Fprintf(os.Stderr, "→ POST %s/v1/messages\n%s\n\n", strings.TrimRight(*baseURL, "/"), body)
+		}
+	}
+
+	p := newPrinter(!*noColor)
+	client := &anthropic.Client{APIKey: apiKey}
+	s := client.Stream(ctx, m, conv, opts)
+	for ev := range s.All() {
+		p.handle(ev)
+	}
+	final := s.Result()
+	p.summary(final)
+	if final.StopReason == ai.StopReasonError || final.StopReason == ai.StopReasonAborted {
+		return 1
+	}
+	return 0
+}
+
+// printer 把事件打印到终端：思考是灰色（或带 "[thinking]" 前缀），文本照常输出，工具调用单独一行。
+type printer struct {
+	color  bool
+	inLine bool // 当前行是否还没换行
+}
+
+func newPrinter(color bool) *printer { return &printer{color: color} }
+
+func (p *printer) style(code, s string) string {
+	if !p.color {
+		return s
+	}
+	return "\x1b[" + code + "m" + s + "\x1b[0m"
+}
+
+func (p *printer) newline() {
+	if p.inLine {
+		fmt.Println()
+		p.inLine = false
+	}
+}
+
+func (p *printer) handle(ev ai.Event) {
+	switch ev.Type {
+	case ai.EventThinkingStart:
+		p.newline()
+		if !p.color {
+			fmt.Print("[thinking] ")
+			p.inLine = true
+		}
+	case ai.EventThinkingDelta:
+		fmt.Print(p.style("2", ev.Delta)) // 2 = 暗淡
+		p.inLine = true
+	case ai.EventThinkingEnd, ai.EventTextEnd:
+		p.newline()
+	case ai.EventTextStart:
+		p.newline()
+	case ai.EventTextDelta:
+		fmt.Print(ev.Delta)
+		p.inLine = true
+	case ai.EventToolCallStart:
+		p.newline()
+	case ai.EventToolCallEnd:
+		tc := ev.ToolCall
+		line := fmt.Sprintf("→ 工具调用 %s(%s)  id=%s", tc.Name, tc.Arguments, tc.ID)
+		if tc.ArgumentsError != "" {
+			line += "  参数错误: " + tc.ArgumentsError
+		}
+		fmt.Println(p.style("36", line)) // 36 = 青色
+	}
+}
+
+func (p *printer) summary(m *ai.AssistantMessage) {
+	p.newline()
+	u := m.Usage
+	line := fmt.Sprintf("[%s] stopReason=%s  input=%d output=%d (reasoning=%d) cacheRead=%d cacheWrite=%d",
+		m.Model, m.StopReason, u.Input, u.Output, u.Reasoning, u.CacheRead, u.CacheWrite)
+	fmt.Fprintln(os.Stderr, p.style("2", line))
+	if m.ErrorMessage != "" {
+		fmt.Fprintln(os.Stderr, p.style("31", "错误: "+m.ErrorMessage))
+	}
+}
+
+// providerName 用端点的主机名当 provider 名（例如 api.deepseek.com → deepseek），
+// 用来判断历史消息是不是同一个模型产生的。
+func providerName(baseURL string) string {
+	u, err := url.Parse(baseURL)
+	if err != nil || u.Hostname() == "" {
+		return "anthropic"
+	}
+	parts := strings.Split(u.Hostname(), ".")
+	if len(parts) >= 2 {
+		return parts[len(parts)-2]
+	}
+	return u.Hostname()
+}
+
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
 }

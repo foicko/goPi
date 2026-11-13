@@ -65,6 +65,11 @@ pi 的档位：`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`�
 
 用 `net/http` 加自己解析 SSE 来调用 Anthropic，能真正理解 `content_block_delta`、`input_json_delta`、`stop_reason` 这些概念。**统一的抽象要等第二个 provider 写出来以后再提炼**，只有一个实现的时候是设计不出好抽象的。
 
+**用官方 SDK 会不会更好？**（2026-11-13 补充，来源：用户问"我也用官方 sdk 会不会更好"）
+- SDK 能省的只是"线路层"：HTTP、重试、SSE 解析、线上格式的结构体，每种协议大约 400–600 行。省不掉的是"翻译层"：统一消息 → 协议格式（`convertMessages`）、协议事件 → 统一事件（`stream` 里的翻译循环）、跨模型清洗（`transformMessages`），这些用不用 SDK 都得自己写，而且是 provider 代码的大头。pi 用了 SDK，Anthropic 文件照样近 2000 行。
+- 对 goPi 的代价：①要学的东西（`content_block_delta`、签名、`input_json_delta` 的拼接）被 SDK 的累加器藏起来了；②Inspector 要原始请求体和原始 SSE，得另外包一层 `http.Client` 的 Transport 去抓；③两个 SDK（anthropic-sdk-go、openai-go）各有一套类型系统，统一层要对接两套；④兼容端点的非标准字段（DeepSeek 的 `thinking_tokens`、`reasoning_text`）在强类型结构体里要额外取原始 JSON。
+- 结论：做产品时官方 SDK 是正常选择；goPi 以学习为目的，继续手写。折中做法：手写之后，可以拿 SDK 的源码或行为当参照，核对自己的解析和请求体。
+
 ## Anthropic 和 OpenAI Chat Completions 的流式差异
 
 > 2026-11-13 · 来源：给 study/07-openai-provider 加注释时对比两个 provider
@@ -149,6 +154,7 @@ goPi 的统一抽象要能同时容纳两边：事件层用 `*_start / *_delta /
 - 一次回复里可以有**多个并行工具调用**，两种协议都录到了。
 - **Responses 回放验证通过**：第二轮按 pi 的 `convertResponsesMessages` 拼 input：user → reasoning item（原样）→ function_call ×2（item id 不是 `fc_` 开头，按 pi 的规则不带，只带 `call_id`）→ function_call_output ×2。服务端接受，并根据工具结果作答。
 - **Chat Completions 也录了并验证了回放**（2026-11-13 补充，来源：用户说"也录一下" Chat Completions）：pi 对 DeepSeek 用 `max_tokens` 而不是 `max_completion_tokens`，用 `thinking: {type: "enabled"}` 加 `reasoning_effort` 开启思考，思考在 `delta.reasoning_content` 里。**usage 和 `finish_reason` 在同一个 chunk**（官方 OpenAI 是单独一个 `choices: []` 的 chunk），解析器不能假设 usage chunk 里没有 choices。pi 要求回放的 assistant 消息带 `reasoning_content`，但实测 `deepseek-flash` 不带也不报错。只带 `stream_options` 不带 `stream: true` 会 400。
+- **用 goPi 自己的客户端实测**（2026-11-13，来源：阶段 1 的 `TestLiveTwoTurnToolUse`）：Anthropic 端点接受回放的 thinking 签名、tool_use 和 tool_result；第二轮 `cache_read_input_tokens=256`，说明 `cache_control` 生效了；`output_config.effort: "medium"` 也被接受，虽然 `/models` 只列了 low/high/max。
 - 错误体不同：Anthropic 是 `{type: "error", error: {type, message}}`，Responses 是 `{error: {message, type, param, code}}`。
 
 相关：[ai/providers/anthropic/testdata/README.md](../ai/providers/anthropic/testdata/README.md)、[ai/providers/openai/testdata/README.md](../ai/providers/openai/testdata/README.md)、[docs/notes/00-overview.md](../docs/notes/00-overview.md) 的 T0.4

@@ -6,7 +6,8 @@
 - 按顺序做，做完一项就把 `[ ]` 改成 `[x]`。
 - 每完成一项（或卡住了），告诉 Claude 任务编号，可以让它 review 代码、补测试、解释概念。
 - 每个阶段结束时，在 `docs/notes/` 写一份阶段笔记（格式见 [notes/README.md](notes/README.md)）。
-- 目前只展开到阶段 1，做完一个阶段再展开下一个。
+- 目前展开到阶段 2，做完一个阶段再展开下一个。
+- 阶段 0、1 已完成（2026-11-13，用户要求后由 Claude 实现），实现说明见 [notes/01-anthropic-provider.md](notes/01-anthropic-provider.md)。
 
 ---
 
@@ -82,58 +83,112 @@
 
 总目标见 [roadmap.md](roadmap.md) 阶段 1：写一个小 CLI，能流式打印模型的回复，也能解析出工具调用。每个任务都以 `go test ./ai/...` 通过为完成标准。
 
-### [ ] T1.1 消息与内容块类型（`ai/`）
+### [x] T1.1 消息与内容块类型（`ai/`）
 
 - **读**：`study/01-ai-types/types.ts` 里消息、内容块、`Usage`、`StopReason`、`Tool` 这几部分（导读里标了范围）。
 - **做**：按 T0.2 的决定定义 `UserMessage`、`AssistantMessage`、`ToolResultMessage`，`TextContent`、`ThinkingContent`（含 signature）、`ImageContent`、`ToolCall`，以及 `Usage`、`StopReason`、`Tool`（name、description、JSON Schema 形式的 parameters）。system 消息可以先不做。
 - **完成标准**：一个 JSON 往返测试——拿 `message-types.md` 里的结构手写几条消息，`Marshal` 再 `Unmarshal` 回来后完全相等；未知的 `type` 要报错，不能静默丢掉。
 - **思考题**：为什么 `ThinkingContent` 的签名必须原样保存？（见 `awesome-learning/llm-provider-pitfalls.md`）
 
-### [ ] T1.2 流式事件与事件流（`ai/`）
+### [x] T1.2 流式事件与事件流（`ai/`）
 
 - **读**：`types.ts` 里的 `AssistantMessageEvent`；`event-stream.ts`。
 - **做**：定义事件类型（start、text_start/delta/end、thinking_*、toolcall_*、done、error），按 T0.3 的决定实现事件流。
 - **完成标准**：一个测试——起一个 goroutine 推入一串事件后结束，消费方能按顺序读到全部事件，并拿到最终的 `AssistantMessage`；`ctx` 取消后生产方能退出（可以用 `-race` 跑一遍）。
 
-### [ ] T1.3 SSE 解析器（`ai/providers/anthropic` 或公共的 `ai/sse`）
+### [x] T1.3 SSE 解析器（`ai/providers/anthropic` 或公共的 `ai/sse`）
 
 - **读**：`anthropic-messages.ts` 里的 `decodeSseLine`、`flushSseEvent`、`consumeLine`（看它怎么处理 `event:`、`data:` 和空行）。
 - **做**：写一个只依赖 `io.Reader` 的解析函数，产出 `{Event, Data}`。要处理：多行 `data:`、`\r\n` 换行、以 `:` 开头的注释行、最后一个事件后面没有空行。
 - **完成标准**：用 T0.4 的 `text.sse` 做测试，事件数量和类型序列都对；另写几个手工构造的小用例覆盖上面的边界情况。
 - **提示**：这一层保持"愚蠢"——只切分事件，不解析 JSON、不认识 Anthropic。阶段 7 的 Responses 协议也会复用它。
 
-### [ ] T1.4 构造请求体（`ai/providers/anthropic`）
+### [x] T1.4 构造请求体（`ai/providers/anthropic`）
 
 - **读**：`anthropic-messages.ts` 里的 `convertMessages`、`convertTools`、`buildParams`（只看主流程）。
 - **做**：把统一的上下文（system prompt + 消息 + 工具）转换成 Anthropic 的请求体：`model`、`max_tokens`、`system`、`messages`、`tools`、`stream: true`，以及 thinking 和 effort。
 - **完成标准**：一个 golden 测试——上下文为"user → assistant（带 thinking + toolCall）→ 两条 toolResult"时，生成的 JSON 要满足：两条 tool_result 合并在同一条 user 消息里；thinking 块和签名原样回传；工具的 `input` 是对象而不是字符串。
 - **思考题**：如果 assistant 消息是被中断的（`stopReason: "aborted"`），回放时该怎么处理？（提示：`study/07-openai-provider/transform-messages.ts`，以及 `awesome-learning/llm-provider-pitfalls.md` 第一条）
 
-### [ ] T1.5 把 SSE 事件翻译成统一事件（`ai/providers/anthropic`）
+### [x] T1.5 把 SSE 事件翻译成统一事件（`ai/providers/anthropic`）
 
 - **读**：`anthropic-messages.ts` 里 `stream` 函数中处理 `message_start`、`content_block_start`、`content_block_delta`、`content_block_stop`、`message_delta` 的部分；`mapStopReason`。
 - **做**：维护一个正在构建的 `AssistantMessage`，每收到一个 SSE 事件就更新它，并发出对应的统一事件。工具参数先**累积成原始字符串，到 `content_block_stop` 时再整体 `json.Unmarshal`**；边流边解析残缺 JSON（`streaming-json.ts`）以后再补。
 - **完成标准**：分别用 `text.sse` 和 `tool.sse` 驱动，断言：①事件类型序列；②最终消息的 content（文本、thinking 文本和签名、工具调用的 name 和解析后的参数）；③usage（input 来自 `message_start`，output 来自 `message_delta`）；④stopReason（`tool_use` → `toolUse`）。
 - **思考题**：`message_delta` 里的 output token 数是增量还是累计值？如果用错了，Inspector 会显示什么？
 
-### [ ] T1.6 发起 HTTP 请求（`ai/providers/anthropic`）
+### [x] T1.6 发起 HTTP 请求（`ai/providers/anthropic`）
 
 - **读**：`anthropic-messages.ts` 的 `stream` 函数整体结构（同步返回流、后台干活、错误进流）；`awesome-learning/llm-provider-pitfalls.md` 的"provider 的统一结构"。
 - **做**：`POST {baseUrl}/v1/messages`，带 `x-api-key`、`anthropic-version`、`content-type` 三个请求头。所有错误都变成流里的 error 事件，不向调用方返回 error。同时把**原始请求体和原始 SSE 文本**保留下来（阶段 5 的 Inspector 要用）。
 - **完成标准**：用 `httptest.Server` 回放 testdata 写三个测试——①正常流；②返回 401 + `error-401.json` 时，得到 `stopReason: error`，错误信息里带上服务端的 message；③流到一半取消 `ctx`，得到 `stopReason: aborted`，并保留已经收到的部分内容。
 
-### [ ] T1.7 打印模式 CLI（`cmd/gopi`）
+### [x] T1.7 打印模式 CLI（`cmd/gopi`）
 
 - **做**：`go run ./cmd/gopi -p "你好"`，从环境变量读 key，流式打印文本，把 thinking 打印成灰色或带前缀；给模型一个假工具（例如 `get_time`），打印出解析到的工具名和参数。这一步还不执行工具，那是阶段 2 的事。
 - **完成标准**：真实调用一次，能看到流式输出、一次工具调用，以及最后的 usage 和 stopReason。
 
-### [ ] T1.8 阶段 1 笔记
+### [x] T1.8 阶段 1 笔记
 
 - **做**：写 `docs/notes/01-anthropic-provider.md`，内容包括：pi 是怎么做的（写函数名）、你在 Go 里怎么做的以及为什么、踩过的坑、还没想明白的问题。
 - **完成标准**：把 [roadmap.md](roadmap.md) 阶段 1 的方框打勾。
 
 ---
 
-## 阶段 2 及以后
+## 阶段 2：agent 循环 + read/write/edit/bash
 
-做完阶段 1 再展开。先预告阶段 2 的第一个任务：**移植 `study/03-agent-loop/faux.ts`（假 provider）**，有了它，agent 循环的测试就不需要联网了。
+总目标见 [roadmap.md](roadmap.md) 阶段 2：打印模式下 agent 能连续调用多次工具完成一个小改动；用假 provider 写的单元测试能通过。先只做**顺序执行**工具，并行执行、插话、中断、审批都留到阶段 6。
+
+### [ ] T2.1 假 provider
+
+- **读**：`study/03-agent-loop/faux.ts`。
+- **做**：一个按脚本回放的 provider：给它一串预先写好的 `AssistantMessage`（文本、工具调用），每次 Stream 按顺序吐出一条，并把文本拆成几个 delta 发事件。方法签名和 `anthropic.Client.Stream` 一样。
+- **完成标准**：测试里能用它模拟"先调用工具、再根据结果回答"的两轮对话，不联网。
+- **思考题**：agent 应该依赖具体的 `*anthropic.Client`，还是一个接口？这是第一次需要在 ai 层之外抽出一个 `StreamFunc` / `Provider` 接口的地方，它最少需要哪些方法？
+
+### [ ] T2.2 agent 的类型和事件（`agent/`）
+
+- **读**：`study/03-agent-loop/types.ts`（`AgentTool`、`AgentEvent`、`AgentContext`）；`study/05-event-protocol/json.md` 里事件的样子。
+- **做**：定义工具接口（定义 + `Execute(ctx, args)`）、工具结果（给模型的 content + 给 UI 的 details）、`AgentEvent`（agent_start/end、turn_start/end、message_start/update/end、tool_execution_start/update/end）。
+- **完成标准**：类型能编译，事件能序列化成和 pi 相近的 JSON。
+
+### [ ] T2.3 runLoop（顺序执行）
+
+- **读**：`agent-loop.ts` 的 `runLoop`、`streamAssistantResponse`、`executeToolCallsSequential`、`prepareToolCall`、`failToolCallsFromTruncatedMessage`。
+- **做**：流式拿 assistant 消息 → 有工具调用就逐个执行 → 追加 toolResult → 再来一轮，直到没有工具调用。找不到工具、参数不合法（`ArgumentsError`）、工具返回错误，都变成 `IsError` 的 toolResult 交还给模型，而不是让循环失败。`stopReason: length` 时所有调用都不执行，直接返回错误结果。
+- **完成标准**：用 T2.1 的假 provider 测四种情况：两轮工具调用后正常结束、未知工具、参数错误、provider 返回 error 时循环结束。
+
+### [ ] T2.4 执行环境接口 + read / write（`tools/`）
+
+- **读**：`study/04-tools/read.ts`、`write.ts`、`path-utils.ts`；awesome-learning/agent-architecture.md 的"pi 没有内置沙盒"。
+- **做**：一个小接口（读文件、写文件、执行命令……），本地实现 + 测试用的内存实现；read（支持行号范围，读图片可以先不做）、write（自动创建目录）。
+- **完成标准**：工具测试全部跑在内存实现上。
+
+### [ ] T2.5 edit（精确字符串替换）
+
+- **读**：`edit.ts`、`edit-diff.ts`；awesome-learning/windows-go-pitfalls.md 的"edit 工具要处理 CRLF"。
+- **做**：oldText 必须唯一匹配；CRLF 文件改完还是 CRLF；details 里给出 diff。
+- **完成标准**：唯一匹配、不存在、多处匹配、CRLF、BOM 五种情况的测试。
+
+### [ ] T2.6 输出截断
+
+- **读**：`truncate.ts`。
+- **做**：按行数和字节数截断（保留头部或尾部），完整输出写进临时文件，并在结果里告诉模型路径。
+- **完成标准**：边界测试（恰好等于上限、多字节字符不会被截在中间）。
+
+### [ ] T2.7 bash
+
+- **读**：`bash.ts`、`bash-executor.ts`、`powershell.ts`；windows-go-pitfalls.md 的前三条。
+- **做**：优先 Git Bash，找不到退回 PowerShell；超时和 ctx 取消时杀掉整棵进程树（Windows 用 Job Object）；GBK 输出转 UTF-8；输出走 T2.6 的截断。
+- **完成标准**：`echo`、退出码非 0、超时、取消后子进程确实被杀掉（例如 `sleep 100`）、中文输出，五种情况的测试。
+
+### [ ] T2.8 打印模式接上 agent + 阶段 2 笔记
+
+- **做**：`gopi -p "把 README 的标题改成 goPi"` 真的调用工具去改文件，每个工具调用和结果都打印出来。写 `docs/notes/02-agent-loop.md`，在路线图上打勾。
+- **完成标准**：真实跑通一次多步改动。
+
+---
+
+## 阶段 3 及以后
+
+做完阶段 2 再展开。

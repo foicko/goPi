@@ -2,9 +2,10 @@
 
 每个阶段的流程都一样：先读 `study/` 里对应的材料，再动手实现，最后把心得写进 `docs/notes/`。拆成具体小任务的版本见 [learning-tasks.md](learning-tasks.md)。
 
-- [ ] **阶段 1：ai 类型 + Anthropic provider**（`ai/`、`ai/providers/anthropic`）
+- [x] **阶段 1：ai 类型 + Anthropic provider**（`ai/`、`ai/providers/anthropic`）
   读：`study/00-overview`、`study/01-ai-types`、`study/02-anthropic-provider`。
   做完的标准：写一个小的 CLI 程序，能流式打印模型回复，也能解析出工具调用。
+  完成情况（2026-11-13）：`go run ./cmd/gopi -p "..."`，笔记见 [notes/01-anthropic-provider.md](notes/01-anthropic-provider.md)。
 - [ ] **阶段 2：agent 循环 + read/write/edit/bash**（`agent/`、`tools/`）
   读：`study/03-agent-loop`、`study/04-tools`。
   做完的标准：在 CLI 的打印模式下，agent 能连续调用多次工具，完成一个小改动；用假 provider 写的单元测试能通过。

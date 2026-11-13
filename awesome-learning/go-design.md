@@ -25,3 +25,16 @@ TypeScript 写法到 Go 惯用法的对应：做了哪些选择，踩了哪些�
 实验：[docs/notes/_experiments/stream](../docs/notes/_experiments/stream/stream_test.go)
 
 相关：`study/01-ai-types/event-stream.ts` 开头的导读；[llm-provider-pitfalls.md](llm-provider-pitfalls.md) 的"provider 的统一结构"
+
+## 阶段 1 实现里的几个决定：事件不带 partial、参数存原文、增量先进 Builder
+
+> 2026-11-13 · 来源：实现 T1.1–T1.7（用户要求 Claude 完成阶段 1）
+
+- **事件不带 `partial`。** pi 每个事件都带着"到目前为止的完整消息"。在 Go 里那是生产者 goroutine 正在修改的对象，交给消费者读就是数据竞争。所以 `ai.Event` 只带增量、块结束时的完整内容，以及 done/error 时的最终消息（此后不再修改）。需要实时完整状态的一方自己按事件累积，这和"UI = reduce(events)"是同一个思路。
+- **事件用扁平结构体，内容块和消息用封闭接口。** 取决于怎么用：事件总是 `switch ev.Type` 消费，并原样序列化给浏览器，带 `omitempty` 的扁平结构体最省事；内容块各类型的字段差别很大，适合分成不同的类型。
+- **`ToolCall.Arguments` 用 `json.RawMessage`。** 保留模型给出的原文：Inspector 显示的就是它，回放时原样嵌进 `input`，工具可以直接解码进参数结构体。不是合法 JSON 对象时变成 `{}` 加 `ArgumentsError`，和 pi 一样。
+- **流式增量先累积在 `strings.Builder` 里。** 内容块是值类型，每个 delta 都写 `Content[i] = TextContent{Text: old+delta}` 的话，长回复是 O(n²) 的复制。块结束时才写回；流中途断开时，`flushOpen` 把没结束的块写回，部分内容不会丢。
+- **`EventStream` 加了两道保险。** 生产者 panic 或返回 nil 时，变成一条 StopReason 为 error 的消息，而不是让进程崩溃或让 `Result()` 返回 nil。
+- **SSE 解析器的细节。** `bufio.Scanner` 默认单行上限 64KB，Responses 的 `response.completed` 可能超过，所以上限调到 16MB。行以单独的 `\r` 结尾时，要多读一个字节才能判断后面是不是 `\n`；`iotest.OneByteReader` 能暴露这类缓冲区边界上的问题。
+
+相关：[docs/notes/01-anthropic-provider.md](../docs/notes/01-anthropic-provider.md)、`ai/event.go`、`ai/stream.go`、`ai/providers/anthropic/stream.go`、`ai/sse/sse.go`

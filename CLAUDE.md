@@ -4,9 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project status
 
-goPi is a Go reimplementation of the Pi coding agent (badlogic/pi-mono). Its primary purpose is **learning agent architecture**, so prefer clear, hand-written code over convenience libraries. The repository is just getting started: the sections below describe the agreed design, and they should be updated as code lands. Communicate with the user in Chinese.
+goPi is a Go reimplementation of the Pi coding agent (badlogic/pi-mono). Its primary purpose is **learning agent architecture**, so prefer clear, hand-written code over convenience libraries. Stage 1 is implemented (`ai/`, `ai/sse`, `ai/providers/anthropic`, print mode in `cmd/gopi`); later stages are still design only. Keep the sections below in sync as code lands. Communicate with the user in Chinese.
 
-**The user writes the learning code themselves.** Packages marked `TODO(学习)` in their `doc.go` are the user's to implement, so do not implement them unless explicitly asked. Explain, review, point to the relevant `study/` file, or write tests and scaffolding instead.
+**The user writes the learning code themselves.** Packages marked `TODO(学习)` in their `doc.go` are the user's to implement, so do not implement them unless explicitly asked (the user asked Claude to implement stages 0–1; that does not extend to later stages). Explain, review, point to the relevant `study/` file, or write tests and scaffolding instead.
 
 **Save what is worth learning to `awesome-learning/`.** Knowledge from any conversation (concept explanations, the user's questions and their answers, design decisions with their reasons, pitfalls, comparisons with pi, still-open questions) goes into Markdown files there, in the same turn it comes up, without waiting to be asked. Follow the format in `awesome-learning/README.md`:
 - One file per topic. Append to an existing topic file before creating a new one, and add any new file to the README index.
@@ -49,14 +49,18 @@ go build ./...
 go vet ./...
 go test ./...
 go test ./agent -run TestLoopName -v     # single test
-go run ./cmd/gopi                        # run the server / CLI
+go run ./cmd/gopi -p "hi"                # print mode (needs ANTHROPIC_API_KEY; ANTHROPIC_BASE_URL/GOPI_MODEL for compatible endpoints)
+GOPI_LIVE_TEST=1 go test ./ai/providers/anthropic -run Live -v   # real two-turn call, skipped by default
+go test ./ai/providers/anthropic -run Golden -update             # rewrite the request golden file
 ```
+
+Offline tests replay recorded SSE in `ai/providers/*/testdata/` (recorded from DeepSeek's compatible endpoints; see the READMEs there). Never write API keys into the repository.
 
 ## Architecture (agreed design)
 
 Layering mirrors pi-mono, with a **Web UI instead of a TUI**:
 
-- `ai/`: unified LLM layer (messages, content blocks, streaming events, usage). Providers live in `ai/providers/*` and are **hand-written over `net/http` + SSE, not vendor SDKs**, on purpose. Two wire APIs are supported: Anthropic Messages (first), then OpenAI Responses (`ai/providers/openai`). OpenAI Chat Completions is deferred (decided 2026-11-13): it has no block boundaries and needs many per-vendor quirks (pi's `detectCompat`), so do not add it unless the user asks; its study file and recorded fixtures are kept for later. There is no per-vendor provider catalog: any compatible endpoint is reached by configuring base URL, key and API type, and it must speak one of the two APIs. The shared abstraction is extracted only once a second API exists.
+- `ai/`: unified LLM layer (messages, content blocks, streaming events, usage). Content blocks and messages are sealed interfaces with `type`/`role`-dispatched JSON; `ai.Event` is a flat struct carrying only deltas (no shared `partial`, which would race); `ai.EventStream` wraps a channel, exposes `All() iter.Seq[Event]` (break cancels the producer) and `Result()`, and hands the final message over via a field set before `close`. `ai.TransformMessages` cleans history before every request; `ai/sse` is the protocol-agnostic SSE splitter. Providers live in `ai/providers/*` and are **hand-written over `net/http` + SSE, not vendor SDKs**, on purpose. Two wire APIs are supported: Anthropic Messages (first), then OpenAI Responses (`ai/providers/openai`). OpenAI Chat Completions is deferred (decided 2026-11-13): it has no block boundaries and needs many per-vendor quirks (pi's `detectCompat`), so do not add it unless the user asks; its study file and recorded fixtures are kept for later. There is no per-vendor provider catalog: any compatible endpoint is reached by configuring base URL, key and API type, and it must speak one of the two APIs. The shared abstraction is extracted only once a second API exists.
 - `agent/`: the agent loop (stream assistant message → run tool calls → append results → repeat), its event types, steering/abort, and the tool-approval hook. **It must not import anything HTTP or UI-related**: it only emits events and accepts commands. All UIs (the CLI print mode and the web server) are adapters over it.
 - `tools/`: read, write, edit (exact-string replacement), bash, plus output truncation.
 - `session/`: append-only JSONL where each entry has `id`/`parentId`, forming a tree (branching, compaction entries).

@@ -115,3 +115,34 @@
 另外：测试大约和源码一样多（5000–8000 行，加上 testdata）；前端按 `web/prototype/` 的规模约 2500 行 JS/CSS/HTML，接真实事件后可能到 3000 行。全部加起来 1.5 万–2 万行。Go 写同样的逻辑通常比 TS 长 1.2–1.5 倍（错误处理、类型定义），但 goPi 砍掉了厂商目录、OAuth、TUI、扩展系统，所以总量只有 pi 的二十分之一左右。按阶段看，阶段 1（类型 + Anthropic）大约 1500–2000 行，就占了 Go 部分的五分之一。
 
 相关：[docs/roadmap.md](../docs/roadmap.md)、本文件"值得精读的文件和大小"
+
+## study/01-ai-types 三个文件的分工：词汇表、管道、调度台
+
+> 2026-11-13 · 来源：用户问"types.ts、compat.ts、event-stream.ts 中做的主要工作是什么"
+
+| 文件 | 角色 | goPi 要的部分 | 可以跳过 |
+|---|---|---|---|
+| `types.ts`（925 行） | **词汇表和约定**：只有类型，几乎没有逻辑 | 内容块、`Usage`/`StopReason`、四种消息、`AssistantMessageEvent`、`Tool`/`Context`、`Model` 的几个字段、`StreamFunction` 的 Contract 注释 | 几十个 provider 名、各家 Options、图像生成、分类器、Deferred、类型体操 |
+| `event-stream.ts`（135 行） | **管道**：provider push 事件，调用方 `for await` 消费或 `await result()` | 整个文件的思路（goPi 用 channel + `iter.Seq` 实现，见 [go-design.md](go-design.md)） | 双栈队列、`durationMs` 计时 |
+| `compat.ts`（约 300 行） | **调度台**：Api 名 → 实现的注册表，加上 `stream`/`complete`/`streamSimple` 入口（规范化 Context → 查表 → 补环境变量里的 key → 调用） | 注册表就是 `map[string]Provider`；`complete` = `stream` + 等结果，所以只需实现流式 | 它本身是"旧 API 的临时兼容入口"，新代码用 `createModels()`；cloudflare、内置 provider 实例、图像都跳过 |
+
+三者的关系：`compat.ts` 的 `stream()` 按 `model.api` 查到实现 → 实现按 `types.ts` 的 `StreamFunction` 约定返回一个 `event-stream.ts` 的流 → 流里的事件和最终消息都是 `types.ts` 定义的类型。
+
+相关：`study/01-ai-types/` 三个文件开头的【学习导读】
+
+## anthropic-messages.ts：近 2000 行里只有约 1/3 是主流程
+
+> 2026-11-13 · 来源：用户问"介绍一下 anthropic-messages.ts 的主要工作"
+
+按"数据从哪来、到哪去"分成四段，正好对应阶段 1 的任务：
+
+| 段 | 函数 | 做什么 | 对应任务 |
+|---|---|---|---|
+| 出站：消息 | `convertMessages`（+ `convertContentBlocks`、`convertToolResult`、`normalizeToolCallId`） | 统一消息 → Anthropic `messages`：连续的 toolResult 合并成一条 user 消息；thinking 带签名原样回传（无签名降级为 text）；最后一个 user 块打 `cache_control` | T1.4 |
+| 出站：请求体 | `buildParams`（+ `convertTools`、`streamSimple`、`mapThinkingLevelToEffort`） | system 放顶层字段并打缓存标记；tools；thinking 三种配置（disabled / adaptive+effort / 旧式 budget）；开 thinking 时不能设 temperature | T1.4 |
+| 线路：SSE | `consumeLine`、`decodeSseLine`、`flushSseEvent`、`iterateSseMessages`、`iterateAnthropicEvents` | 字节流 → `{event, data}` → 只保留 Anthropic 的 6 种事件（`ping` 忽略） | T1.3 |
+| 入站：翻译 | `stream`（主 if/else 链）、`mapStopReason` | 维护一个就地修改的 `output`；每个原始事件更新它并 push 统一事件；`openBlocks` 把 Anthropic 的块 index 映射到 content 下标；工具参数在 `content_block_stop` 时严格解析；所有异常进同一个 catch → `error` 事件 | T1.5、T1.6 |
+
+goPi 不要的部分（约 2/3）：OAuth 与 Claude Code 伪装（`toClaudeCodeName`）、GitHub Copilot、workload identity federation（`getAnthropicFederation`）、message threads（`sendThreadRequest` 等服务端续接）、strict tools 被拒后降级重试的 `for(;;)`、beta 头选择（`getBetaFeatures`）、对话中途改 effort（`insertThinkingLevelMessages`）、诊断信息。另外 pi 用官方 SDK 发请求，但 SSE 是自己解析的；goPi 两者都手写。
+
+相关：`study/02-anthropic-provider/anthropic-messages.ts` 开头的【学习导读】、[llm-provider-pitfalls.md](llm-provider-pitfalls.md) 的"provider 的统一结构"

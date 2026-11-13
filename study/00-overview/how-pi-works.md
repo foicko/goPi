@@ -1,49 +1,52 @@
-# How Pi Works
+# Pi 是怎么工作的
 
-Pi coordinates model requests, tool execution, context assembly, and session storage. A session is Pi's record of a conversation, including messages, tool calls and results, model changes, compactions, and other events.
+> 【中文译本】这是 pi 的 `packages/coding-agent/docs/how-pi-works.md` 的中文翻译。英文原文见 `../../reference/pi-mono/packages/coding-agent/docs/how-pi-works.md`。
+> 术语对照：steering = 插话，follow-up = 追加，turn = 轮，run = 一次运行，entry = 条目，branch = 分支，compaction = 压缩。
 
-Messages and events in a session form a tree. Each path through that tree is a branch. The branch ending at the current entry is the active branch and supplies the history for the next model request.
+Pi 负责协调模型请求、工具执行、上下文组装和会话存储。会话（session）是 Pi 对一次对话的记录，包括消息、工具调用和结果、模型切换、压缩以及其他事件。
 
-## Agent loop
+会话里的消息和事件构成一棵树。树上的每条路径是一个分支。以当前条目结尾的那个分支是活动分支，它为下一次模型请求提供历史。
 
-A submitted message is added to the active branch. Pi builds a model request from the system prompt, active branch, available tools, and model settings, then sends it through the selected provider.
+## Agent 循环
 
-The provider streams an assistant response, which can contain text and tool calls. Pi records the response, executes each tool call, and records the results. That completes one turn. If tool results or queued messages require another model request, Pi starts another turn. Otherwise, the run ends.
+提交的消息会加入活动分支。Pi 用 system prompt、活动分支、可用的工具和模型设置构建一次模型请求，然后通过选定的 provider 发送出去。
 
-Steering messages enter after the current assistant turn. Follow-up messages enter after the agent has finished its pending work. Aborting stops the current run and returns queued messages to the editor.
+provider 以流的形式返回 assistant 的回复，其中可以包含文本和工具调用。Pi 记录回复，执行每个工具调用，并记录结果。这样就完成了一轮。如果工具结果或排队的消息需要再发一次模型请求，Pi 就开始下一轮；否则这次运行结束。
 
-## Context
+插话消息在当前 assistant 轮次之后进入。追加消息在 agent 完成手头所有工作之后进入。中断会停止当前的运行，并把排队的消息退回到编辑器里。
 
-The active branch supplies conversation history. Pi converts its session entries into model-compatible user, assistant, and tool-result messages.
+## 上下文
 
-Pi builds the system prompt from its base instructions and discovered context files. The request also carries tool definitions and skill descriptions.
+活动分支提供对话历史。Pi 把它的会话条目转换成模型能接受的 user、assistant 和 tool-result 消息。
 
-Full skill instructions are loaded on demand. Extensions can add instructions or transform context.
+Pi 用自己的基础指令和发现到的上下文文件构建 system prompt。请求里还会带上工具定义和技能（skill）的描述。
 
-Prompt templates expand editor input before it becomes a user message. Selected files, images, pasted text, and shell output can become message content.
+技能的完整指令按需加载。扩展可以添加指令，或者变换上下文。
 
-## Sessions
+提示词模板会在编辑器的输入变成 user 消息之前展开它。选中的文件、图片、粘贴的文本和 shell 输出都可以成为消息内容。
 
-Persistent sessions are JSONL files. Each tree entry has an ID and refers to its parent. The current entry identifies the active branch.
+## 会话
 
-Continuing from an earlier entry creates another branch in the same file. Forking and cloning copy selected history into a new session file.
+持久化的会话是 JSONL 文件。树上的每个条目都有一个 ID，并指向它的父条目。当前条目确定了哪个是活动分支。
 
-Model context is reconstructed from the active branch. Compaction inserts a summary entry that replaces older messages in subsequent model requests. The original entries remain in the session tree.
+从更早的某个条目继续，会在同一个文件里产生另一个分支。分叉（fork）和克隆（clone）会把选中的历史复制到一个新的会话文件里。
 
-## Interfaces
+模型上下文从活动分支重建出来。压缩会插入一个摘要条目，在之后的模型请求里代替较早的消息。原始条目仍然留在会话树里。
 
-Interactive mode renders session and agent events in the terminal. Print mode runs a prompt and writes the final response. JSON mode writes agent events as JSONL.
+## 界面
 
-RPC mode accepts JSONL commands on stdin and writes responses and events to stdout. The TypeScript SDK creates and controls agent sessions in process.
+交互模式在终端里渲染会话和 agent 事件。打印模式运行一条提示词，然后输出最终回复。JSON 模式把 agent 事件以 JSONL 形式输出。
 
-All interfaces use the same agent and session mechanisms.
+RPC 模式从 stdin 接收 JSONL 命令，把响应和事件写到 stdout。TypeScript SDK 在进程内创建和控制 agent 会话。
 
-## Extensions and resources
+所有界面使用的是同一套 agent 和会话机制。
 
-Extensions are TypeScript modules loaded into the Pi process. Their factory functions register tools, commands, shortcuts, providers, event handlers, renderers, and terminal UI.
+## 扩展与资源
 
-Skills provide on-demand instructions and supporting files. Prompt templates provide reusable message text. Themes provide terminal colors. Pi packages distribute these resources through npm or git.
+扩展是加载进 Pi 进程的 TypeScript 模块。它们的工厂函数可以注册工具、命令、快捷键、provider、事件处理器、渲染器和终端 UI。
 
-## Trust and permissions
+技能提供按需加载的指令和配套文件。提示词模板提供可复用的消息文本。主题提供终端配色。Pi 包通过 npm 或 git 分发这些资源。
 
-Pi resolves project trust before loading project settings and resources. After the trust decision and project-resource loading, Pi loads context files. Enabled tools use the operating-system permissions of the Pi process. Extensions execute inside that process.
+## 信任与权限
+
+Pi 在加载项目设置和资源之前，先确定是否信任这个项目。在做出信任决定、加载完项目资源之后，Pi 再加载上下文文件。启用的工具使用 Pi 进程的操作系统权限。扩展在这个进程内执行。

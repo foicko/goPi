@@ -1,16 +1,18 @@
-# Message Types
+# 消息类型
 
-Pi uses `AgentMessage` values in SDK state, lifecycle events, RPC responses, and persisted session message entries. This page defines those shared messages and their content blocks.
+> 【中文译本】这是 pi 的 `packages/coding-agent/docs/message-types.md` 的中文翻译。代码块未改动。英文原文见 `../../reference/pi-mono/packages/coding-agent/docs/message-types.md`。
 
-Message timestamps are Unix timestamps in milliseconds. They are different from the ISO 8601 timestamps on [session entries](session-format.md#entry-base).
+Pi 在 SDK 状态、生命周期事件、RPC 响应和持久化的会话消息条目里使用的都是 `AgentMessage` 值。本页定义这些共用的消息及其内容块。
 
-Source definitions:
+消息的时间戳是以毫秒为单位的 Unix 时间戳。它们和[会话条目](../06-session/session-format.md#条目基类)上的 ISO 8601 时间戳不同。
 
-- [`packages/ai/src/types.ts`](https://github.com/earendil-works/pi/blob/main/packages/ai/src/types.ts) defines provider-facing messages and content blocks.
-- [`packages/agent/src/types.ts`](https://github.com/earendil-works/pi/blob/main/packages/agent/src/types.ts) defines the extensible `AgentMessage` union.
-- [`packages/coding-agent/src/core/messages.ts`](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/src/core/messages.ts) adds coding-agent message roles.
+源码定义：
 
-## Content blocks
+- [`packages/ai/src/types.ts`](https://github.com/earendil-works/pi/blob/main/packages/ai/src/types.ts) 定义面向 provider 的消息和内容块。
+- [`packages/agent/src/types.ts`](https://github.com/earendil-works/pi/blob/main/packages/agent/src/types.ts) 定义可扩展的 `AgentMessage` 联合类型。
+- [`packages/coding-agent/src/core/messages.ts`](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/src/core/messages.ts) 添加 coding-agent 的消息角色。
+
+## 内容块
 
 ### TextContent
 
@@ -22,7 +24,7 @@ interface TextContent {
 }
 ```
 
-`textSignature` contains provider-specific message metadata. Treat it as opaque.
+`textSignature` 存放 provider 特有的消息元数据。把它当作不透明的值。
 
 ### ImageContent
 
@@ -34,7 +36,7 @@ interface ImageContent {
 }
 ```
 
-`data` is base64-encoded image data. `mimeType` identifies its media type, such as `image/png` or `image/jpeg`.
+`data` 是 base64 编码的图像数据。`mimeType` 标明它的媒体类型，比如 `image/png` 或 `image/jpeg`。
 
 ### ThinkingContent
 
@@ -47,7 +49,7 @@ interface ThinkingContent {
 }
 ```
 
-Thinking signatures contain provider-specific replay data. Treat them as opaque. A redacted block can have no visible thinking text while retaining an encrypted payload in `thinkingSignature`.
+thinking 签名存放 provider 特有的回放数据。把它当作不透明的值。被隐去（redacted）的块可以没有可见的思考文本，但仍在 `thinkingSignature` 里保留一份加密的数据。
 
 ### ToolCall
 
@@ -62,11 +64,11 @@ interface ToolCall {
 }
 ```
 
-`thoughtSignature` is provider-specific. `namespace` identifies an OpenAI Responses namespace for dynamically loaded or namespaced tools.
+`thoughtSignature` 因 provider 而异。`namespace` 标明 OpenAI Responses 的命名空间，用于动态加载的或带命名空间的工具。
 
 ## Usage
 
-Assistant messages always contain usage. Tool results can contain usage when the tool performed nested model work.
+assistant 消息总是带有用量。当工具内部做了嵌套的模型调用时，工具结果也可以带用量。
 
 ```typescript
 interface Usage {
@@ -87,9 +89,9 @@ interface Usage {
 }
 ```
 
-When present, `reasoning` is already included in `output`; do not add it again. `cacheWrite1h` is the subset of `cacheWrite` written with one-hour retention.
+`reasoning` 如果存在，已经包含在 `output` 里了，不要再加一次。`cacheWrite1h` 是 `cacheWrite` 中以一小时保留期写入的那一部分。
 
-## Base messages
+## 基础消息
 
 ### SystemMessage
 
@@ -104,7 +106,7 @@ interface SystemMessage {
 }
 ```
 
-The leading system message declares the initial prompt and tools. Later system messages can append instructions, replace or remove named prompt sections, and add or remove tools. Replaying them in order yields the current state.
+开头的 system 消息声明初始的提示词和工具。后面的 system 消息可以追加指令、替换或删除具名的提示词段落，以及添加或移除工具。按顺序回放它们，就得到当前的状态。
 
 ### UserMessage
 
@@ -140,11 +142,11 @@ interface AssistantMessage {
 }
 ```
 
-`responseModel` records the concrete model reported by the provider, when the provider reports one. It may equal the requested model. `responseId`, `providerThinkingLevel`, `thinkingLevel`, `diagnostics`, and `rawStopReason` preserve provider or runtime details.
+`responseModel` 记录 provider 报告的具体模型（如果 provider 报告了的话）。它可能和请求的模型相同。`responseId`、`providerThinkingLevel`、`thinkingLevel`、`diagnostics` 和 `rawStopReason` 保留 provider 或运行时的细节。
 
-`"pending"` is used for a partial assistant message while it streams. The completed message in `message_end` has a terminal stop reason, and Pi does not persist `"pending"` assistant messages in session JSONL.
+`"pending"` 用于正在流式输出、尚未完成的 assistant 消息。`message_end` 里完成的消息带有终止性的停止原因，Pi 也不会把 `"pending"` 的 assistant 消息持久化到会话 JSONL 里。
 
-A `"deferred"` response has a `DeferredHandle` with the provider data needed to retrieve it:
+`"deferred"`（延迟）的回复带有一个 `DeferredHandle`，里面是之后取回回复所需的 provider 数据：
 
 ```typescript
 interface DeferredHandle {
@@ -174,7 +176,7 @@ interface ToolResultMessage<TDetails = any> {
 }
 ```
 
-`details` is tool-specific. Optional `usage` reports nested model work performed by the tool and contributes to full-session statistics, but it is not part of the main model-call usage. `nestedCalls` records bounded metadata about calls this tool made to other tools:
+`details` 因工具而异。可选的 `usage` 报告工具做的嵌套模型调用，它计入整个会话的统计，但不属于主模型调用的用量。`nestedCalls` 记录这个工具调用其他工具时的元数据（数量有上限）：
 
 ```typescript
 interface NestedToolCalls {
@@ -193,13 +195,13 @@ interface NestedToolCallRecord {
 }
 ```
 
-## Coding-agent messages
+## Coding-agent 的消息
 
-The coding-agent package extends `AgentMessage` with four roles.
+coding-agent 包给 `AgentMessage` 扩展了四种角色。
 
 ### BashExecutionMessage
 
-Created by direct shell commands, including the RPC [`bash`](rpc-commands.md#bash) command. It is not an LLM tool result.
+由直接执行的 shell 命令创建，包括 RPC 的 [`bash`](rpc-commands.md#bash) 命令。它不是 LLM 的工具结果。
 
 ```typescript
 interface BashExecutionMessage {
@@ -215,11 +217,11 @@ interface BashExecutionMessage {
 }
 ```
 
-Unless `excludeFromContext` is true, Pi converts this message to user-role text before the next model request.
+除非 `excludeFromContext` 为 true，否则 Pi 会在下一次模型请求之前把这条消息转换成 user 角色的文本。
 
 ### CustomMessage
 
-Created when an extension sends a context message.
+在扩展发送一条上下文消息时创建。
 
 ```typescript
 interface CustomMessage<T = unknown> {
@@ -232,7 +234,7 @@ interface CustomMessage<T = unknown> {
 }
 ```
 
-Pi converts its content to a user message for model requests. `display` controls terminal rendering; `details` is not sent to the model.
+发送模型请求时，Pi 把它的内容转换成一条 user 消息。`display` 控制是否在终端里渲染；`details` 不会发给模型。
 
 ### BranchSummaryMessage
 
@@ -245,7 +247,7 @@ interface BranchSummaryMessage {
 }
 ```
 
-Pi creates this context message from a persisted `branch_summary` entry.
+Pi 根据持久化的 `branch_summary` 条目创建这条上下文消息。
 
 ### CompactionSummaryMessage
 
@@ -258,11 +260,11 @@ interface CompactionSummaryMessage {
 }
 ```
 
-Pi creates this context message from a persisted `compaction` entry.
+Pi 根据持久化的 `compaction` 条目创建这条上下文消息。
 
-## AgentMessage union
+## AgentMessage 联合类型
 
-In the coding agent, the union is equivalent to:
+在 coding agent 里，这个联合类型等价于：
 
 ```typescript
 type AgentMessage =
@@ -276,4 +278,4 @@ type AgentMessage =
   | CompactionSummaryMessage;
 ```
 
-At the lower-level agent package, `AgentMessage` is `Message | CustomAgentMessages[keyof CustomAgentMessages]`. Applications can add roles through TypeScript declaration merging, so consumers should tolerate unknown custom roles when they accept messages from an augmented host.
+在更底层的 agent 包里，`AgentMessage` 是 `Message | CustomAgentMessages[keyof CustomAgentMessages]`。应用可以通过 TypeScript 的声明合并添加角色，所以如果消费方接收的消息来自一个做过扩展的宿主，就应该容忍未知的自定义角色。

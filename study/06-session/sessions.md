@@ -1,80 +1,82 @@
-# Sessions and Context
+# 会话与上下文
 
-Pi saves a conversation as a session. The active branch of that session supplies conversation history for the next model request. Use session commands to continue work, explore another branch, or reduce the amount of history sent to the model.
+> 【中文译本】这是 pi 的 `packages/coding-agent/docs/sessions.md` 的中文翻译。代码块未改动。英文原文见 `../../reference/pi-mono/packages/coding-agent/docs/sessions.md`。文中链接到的 `keybindings.md`、`settings.md` 没有复制进 study/，去原文目录里找。
 
-## Continue or switch sessions
+Pi 把一次对话保存为一个会话。会话的活动分支为下一次模型请求提供对话历史。用会话命令可以继续之前的工作、探索另一个分支，或者减少发给模型的历史量。
 
-Pi saves sessions automatically unless you start it with `--no-session`.
+## 继续或切换会话
+
+除非用 `--no-session` 启动，否则 Pi 会自动保存会话。
 
 ```bash
 pi --continue
 pi --resume
 ```
 
-`--continue` opens the most recent session for the current directory. `--resume` opens the session picker. In interactive mode, `/resume` opens the same picker and `/new` starts a new session.
+`--continue` 打开当前目录最近的会话。`--resume` 打开会话选择器。在交互模式下，`/resume` 打开同一个选择器，`/new` 开始一个新会话。
 
-Each session records the working directory it was created in and never changes it. Pi runs a session in its working directory, so tools, `@path` references, project configuration, and context files resolve from there.
+每个会话都记录创建它时的工作目录，并且永远不会改变。Pi 在会话的工作目录里运行这个会话，所以工具、`@path` 引用、项目配置和上下文文件都从那里解析。
 
-| Entry point | Working directory |
+| 入口 | 工作目录 |
 |---|---|
-| `--continue` | The current directory |
-| `--resume`, `/resume`, `--session`, `/import` | The session's working directory, which can differ from the current directory |
-| `--fork`, or a `--session` ID from another directory that you choose to fork | The current directory, in a new session |
+| `--continue` | 当前目录 |
+| `--resume`、`/resume`、`--session`、`/import` | 会话的工作目录，可能和当前目录不同 |
+| `--fork`，或者你选择分叉的、来自另一个目录的 `--session` ID | 当前目录，在一个新会话里 |
 
-If a session's working directory no longer exists, for example after the project folder was renamed, interactive mode asks how to open it:
+如果会话的工作目录已经不存在了（例如项目文件夹被改了名），交互模式会询问怎么打开它：
 
-- **Continue** runs the session in the current directory. Pi does not store that choice, so it asks again the next time you open the session.
-- **Fork** copies the session into the current directory as a new session with a new ID, like `--fork`. The original stays unchanged. At startup the copy is stored like other new sessions for the current directory; from `/resume` or `/import` it is stored next to the current session, like `/new`.
-- **Cancel** leaves the current session open, or exits at startup.
+- **Continue（继续）**：在当前目录里运行这个会话。Pi 不会记住这个选择，所以下次打开这个会话时还会再问。
+- **Fork（分叉）**：像 `--fork` 一样，把会话复制到当前目录，成为一个有新 ID 的新会话。原会话保持不变。如果是在启动时，副本会像当前目录的其他新会话一样存储；如果是从 `/resume` 或 `/import` 打开，副本会像 `/new` 那样存放在当前会话旁边。
+- **Cancel（取消）**：保持当前会话打开；如果是在启动时，则直接退出。
 
-Other modes exit with an error.
+其他模式会报错退出。
 
-Use `/name` or `--name` to assign a recognizable session name. Run `/session` to verify the current session file, ID, message count, token usage, and cost.
+用 `/name` 或 `--name` 给会话起一个好认的名字。运行 `/session` 可以核对当前的会话文件、ID、消息数、token 用量和费用。
 
-The session picker lets you search, rename, and delete sessions. It can also show paths, change sorting, and limit results to named sessions. See [Keybindings](keybindings.md#sessions) for its shortcuts.
+会话选择器可以搜索、重命名和删除会话。它还能显示路径、更改排序，以及只显示有名字的会话。它的快捷键见 [Keybindings](keybindings.md#sessions)。
 
-## Choose how to branch
+## 选择怎么分支
 
-Pi stores entries as a tree, so returning to an earlier point does not erase the branch you leave.
+Pi 把条目存成一棵树，所以回到更早的某个位置，并不会抹掉你离开的那个分支。
 
-| Action | Result | Use it when |
+| 操作 | 结果 | 适用场景 |
 |---|---|---|
-| `/tree` | Moves within the current session file | Related alternatives should stay together |
-| `/fork` | Creates a new session from an earlier user message | The alternative should become separate work |
-| `/clone` | Copies the active branch into a new session | You want a separate copy of the current state |
+| `/tree` | 在当前会话文件内移动 | 相关的几种方案应该放在一起 |
+| `/fork` | 从更早的某条 user 消息创建一个新会话 | 另一种方案应该成为独立的工作 |
+| `/clone` | 把活动分支复制到一个新会话 | 你想要当前状态的一份独立副本 |
 
-In `/tree`, select a user message to put its text back in the editor. Edit and submit it to create another branch. Selecting an assistant response or another entry continues after that entry with an empty editor.
+在 `/tree` 里选中一条 user 消息，它的文本会被放回编辑器。修改后提交，就产生另一个分支。选中一条 assistant 回复或其他条目，则会以空编辑器的状态从那个条目之后继续。
 
-When you leave a branch, Pi can summarize it and attach that summary to the branch you enter. This preserves relevant work from the abandoned path without including every message from it.
+离开一个分支时，Pi 可以为它生成摘要，并把摘要附加到你进入的分支上。这样既保留了被放弃路径上的相关工作，又不用把那条路径上的每条消息都带上。
 
-For the persisted tree and entry types, see [Session Format](session-format.md).
+持久化的树和条目类型见 [Session Format](session-format.md)。
 
-## Manage conversation context
+## 管理对话上下文
 
-The model receives the active branch, not every branch in the session file. Pi combines that history with the system prompt, discovered context files, available tools, and loaded skill descriptions. [How Pi Works](how-pi-works.md#context) describes how those inputs are assembled.
+模型收到的是活动分支，而不是会话文件里的所有分支。Pi 把这段历史和 system prompt、发现到的上下文文件、可用的工具以及已加载的技能描述组合在一起。[How Pi Works](../00-overview/how-pi-works.md#上下文) 描述了这些输入是怎么组装的。
 
-The footer shows current context usage. When the active context approaches the model's limit, Pi normally compacts older history automatically. Compaction adds a summary and keeps recent messages. It does not delete the original session entries.
+页脚显示当前的上下文用量。当活动上下文接近模型的上限时，Pi 通常会自动压缩较早的历史。压缩会加入一份摘要，并保留最近的消息。它不会删除原始的会话条目。
 
-Run `/compact` to compact manually. You can add instructions when the summary should preserve a particular topic or decision. Configure automatic compaction and retained history through [Settings](settings.md#compaction).
+运行 `/compact` 可以手动压缩。如果希望摘要保留某个特定的话题或决定，可以附上说明。自动压缩和保留多少历史可以在 [Settings](settings.md#compaction) 里配置。
 
-Compaction can fail if the provider is unavailable or cannot accept the summarization request. Correct the provider problem and run `/compact` again. Disabling automatic compaction does not disable the manual command.
+如果 provider 不可用，或者无法接受摘要请求，压缩可能会失败。修好 provider 的问题后再运行一次 `/compact`。关闭自动压缩并不会禁用手动命令。
 
-See [Compaction Reference](compaction.md) for thresholds, retained boundaries, branch-summary behavior, and extension hooks.
+阈值、保留的边界、分支摘要的行为和扩展钩子，见 [Compaction Reference](../08-context-management/compaction.md)。
 
-## Control session storage
+## 控制会话的存储
 
-By default, Pi stores sessions under `~/.pi/agent/sessions/`, grouped by working directory. Use `--session-dir`, `PI_CODING_AGENT_SESSION_DIR`, or the `sessionDir` setting to choose another location. The CLI option has highest precedence.
+默认情况下，Pi 把会话存在 `~/.pi/agent/sessions/` 下，按工作目录分组。用 `--session-dir`、`PI_CODING_AGENT_SESSION_DIR` 或 `sessionDir` 设置可以选择别的位置。命令行选项的优先级最高。
 
-Use `--no-session` for an ephemeral run. An ephemeral session cannot be resumed after Pi exits.
+用 `--no-session` 进行一次临时运行。临时会话在 Pi 退出后无法恢复。
 
-## Export or share a session
+## 导出或分享会话
 
-Use `/export` to write the current session as HTML or JSONL. Use `/share` to upload it and get a viewer link. By default, Pi uses a Radius artifact when Radius authentication is configured; otherwise, it uses a private GitHub gist. Set [`sessionShareDestination`](settings.md#sessions-and-context) to `gist` or `radius` to force one destination.
+用 `/export` 把当前会话写成 HTML 或 JSONL。用 `/share` 上传会话并得到一个查看链接。默认情况下，如果配置了 Radius 鉴权，Pi 使用 Radius artifact；否则使用私有的 GitHub gist。把 [`sessionShareDestination`](settings.md#sessions-and-context) 设为 `gist` 或 `radius` 可以强制使用某一个目的地。
 
-Review exported or shared sessions first. They can contain prompts, model responses, tool arguments, command output, file contents, and extension messages.
+导出或分享之前先检查会话内容。它们可能包含提示词、模型回复、工具参数、命令输出、文件内容和扩展消息。
 
-## Report a bug
+## 报告 bug
 
-Run `/bug [description]` to prepare a private report for the Pi developers. You can include the session transcript, omit it, or ask the current model to summarize the problem. Review any transcript or generated summary because it can contain sensitive conversation data.
+运行 `/bug [description]` 为 Pi 的开发者准备一份私密的报告。你可以附上会话记录、不附，或者让当前模型总结问题。请检查附上的会话记录或生成的摘要，因为其中可能有敏感的对话数据。
 
-The report includes environment and provider configuration without credential values, plus recorded error diagnostics. Upload it through `radius.pi.dev` or export the same report as a zip to inspect and share yourself. Uploads do not require a login; Radius authentication attributes the report to your account so the developers can follow up. If an upload fails, Pi offers to export the zip.
+报告包含环境和 provider 配置（不含凭据的值），以及记录下来的错误诊断信息。可以通过 `radius.pi.dev` 上传，也可以把同样的报告导出成 zip，自己检查后再分享。上传不需要登录；用 Radius 鉴权的话，报告会关联到你的账号，方便开发者跟进。如果上传失败，Pi 会提议导出 zip。

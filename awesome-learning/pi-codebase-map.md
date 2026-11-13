@@ -51,6 +51,7 @@
 - 代码本身没有任何改动（用 TypeScript scanner 比对过去掉注释后的 token 序列）。英文注释都是 pi 原文。
 - 加注释后行号和原仓库不一致，所以笔记里引用代码时**写函数名，不写行号**。
 - （2026-11-13 补充，来源：用户要求"将 README.md 中的内容也翻译成中文"）`study/01-ai-types/README.md`（pi-ai 包说明）和 `study/03-agent-loop/README.md`（agent 包说明）已整篇译成中文。代码块里只译了注释，用脚本核对过代码行与原文一致；文件开头有术语对照（steering = 插话、follow-up = 追加、provider 不译等）。pi-ai 的 README 很长，开头标出了 goPi 需要读的章节：快速开始、工具、思考、停止原因、错误处理与中断、Faux Provider、跨 provider 交接、System 消息、上下文序列化。英文原文在 `reference/pi-mono/packages/{ai,agent}/README.md`。
+- （同日补充，来源：用户要求"把 study 里其他英文 md 文档也翻译成中文"）其余 7 篇文档（`how-pi-works.md`、`message-types.md`、`json.md`、`rpc.md`、`session-format.md`、`sessions.md`、`compaction.md`）也译完了，现在 `study/` 下没有英文 `.md`。ASCII 示意图、JSON 示例和压缩摘要模板（这是发给模型的提示词）保持英文，图下附了中文图解。这些文档原本互相链接，复制进 study/ 后分散在不同阶段目录，链接已改成 `../06-session/session-format.md#条目基类` 这样的正确相对路径。
 
 相关：[study/README.md](../study/README.md)
 

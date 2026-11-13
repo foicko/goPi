@@ -1,104 +1,106 @@
-# RPC Mode
+# RPC 模式
 
-RPC mode runs Pi as a long-lived subprocess controlled through JSON records on stdin and stdout. Use it for language-independent integrations, process isolation, IDEs, and custom user interfaces.
+> 【中文译本】这是 pi 的 `packages/coding-agent/docs/rpc.md` 的中文翻译。代码块未改动。英文原文见 `../../reference/pi-mono/packages/coding-agent/docs/rpc.md`。文中链接到的 `rpc-commands.md`、`rpc-extension-ui.md`、`sdk.md`、`cli.md` 没有复制进 study/，去原文目录里找。
 
-For an in-process Node.js or Bun integration, prefer the [SDK](sdk.md). For a subprocess-based TypeScript integration, prefer the exported `RpcClient`, which starts Pi, correlates responses, exposes typed command methods, and delivers events to listeners.
+RPC 模式把 Pi 作为一个长期运行的子进程，通过 stdin 和 stdout 上的 JSON 记录来控制。它适用于与语言无关的集成、进程隔离、IDE 和自定义用户界面。
 
-| Interface | Process boundary | Control model | Best fit |
+如果是进程内的 Node.js 或 Bun 集成，优先使用 [SDK](sdk.md)。如果是基于子进程的 TypeScript 集成，优先使用导出的 `RpcClient`：它负责启动 Pi、对应响应、提供带类型的命令方法，并把事件派发给监听器。
+
+| 接口 | 进程边界 | 控制方式 | 最适合 |
 |---|---|---|---|
-| [SDK](sdk.md) | In process | Direct TypeScript methods and events | Node.js or Bun hosts that want complete API access |
-| RPC | Child process | JSONL commands, responses, and events | Other languages, isolated processes, IDEs, or custom clients |
+| [SDK](sdk.md) | 进程内 | 直接调用 TypeScript 方法、订阅事件 | 想要完整 API 访问能力的 Node.js 或 Bun 宿主 |
+| RPC | 子进程 | JSONL 命令、响应和事件 | 其他语言、隔离的进程、IDE 或自定义客户端 |
 
-## Start RPC mode
+## 启动 RPC 模式
 
 ```bash
 pi --mode rpc --no-session
 ```
 
-Normal CLI options still select the working folder, model, tools, resources, and session behavior. Common choices include `--provider`, `--model`, `--name`, `--no-session`, and `--session-dir`. See [Command Line](cli.md) for the complete, version-specific interface; `pi --help` is authoritative for the installed version.
+常规的命令行选项仍然用来选择工作目录、模型、工具、资源和会话行为。常用的有 `--provider`、`--model`、`--name`、`--no-session` 和 `--session-dir`。完整的、与版本相关的接口见 [Command Line](cli.md)；以已安装版本的 `pi --help` 为准。
 
-RPC mode rejects `@file` prompt arguments. Send prompts through the [`prompt`](rpc-commands.md#prompt) command instead.
+RPC 模式不接受 `@file` 形式的提示词参数。请改用 [`prompt`](rpc-commands.md#prompt) 命令发送提示词。
 
-## Protocol records
+## 协议记录
 
-The protocol has four record families:
+协议有四类记录：
 
-| Direction | Record | Purpose |
+| 方向 | 记录 | 用途 |
 |---|---|---|
-| stdin | Command | Ask Pi to prompt, inspect state, change configuration, or manage the session |
-| stdout | `response` | Report whether one command succeeded and return any command data |
-| stdout | Session event | Stream run, message, tool, queue, compaction, and retry activity |
-| Both | Extension UI record | Forward supported extension interactions between Pi and the client |
+| stdin | 命令 | 让 Pi 处理提示词、查看状态、修改配置或管理会话 |
+| stdout | `response` | 报告某条命令是否成功，并返回命令的数据 |
+| stdout | 会话事件 | 流式输出运行、消息、工具、队列、压缩和重试的活动 |
+| 双向 | 扩展 UI 记录 | 在 Pi 和客户端之间转发受支持的扩展交互 |
 
-See [RPC Commands](rpc-commands.md), [JSON Event Stream](json.md), and [RPC Extension UI](rpc-extension-ui.md) for the canonical record definitions.
+各类记录的权威定义见 [RPC Commands](rpc-commands.md)、[JSON Event Stream](json.md) 和 [RPC Extension UI](rpc-extension-ui.md)。
 
-### Correlate commands and responses
+### 对应命令和响应
 
-Every command accepts an optional string `id`. A matching response repeats it:
+每条命令都接受一个可选的字符串 `id`。对应的响应会重复这个 id：
 
 ```json
 {"id":"req-1","type":"get_state"}
 {"id":"req-1","type":"response","command":"get_state","success":true,"data":{"...":"..."}}
 ```
 
-Use unique IDs whenever more than one command can be outstanding. Command handling is asynchronous, so clients should correlate by ID rather than response order.
+只要可能同时有多条命令未完成，就使用唯一的 ID。命令的处理是异步的，所以客户端应该按 ID 对应，而不是按响应的顺序。
 
-Session events generally have no command ID because they describe session activity. `bash_execution_update` is the exception: when the originating [`bash`](rpc-commands.md#bash) command has an ID, its output events repeat that ID.
+会话事件一般没有命令 ID，因为它们描述的是会话的活动。`bash_execution_update` 是例外：如果发起的 [`bash`](rpc-commands.md#bash) 命令带有 ID，它的输出事件会重复这个 ID。
 
-An `extension_ui_response` uses the ID supplied by its `extension_ui_request`. It does not produce a normal command response.
+`extension_ui_response` 使用它所对应的 `extension_ui_request` 提供的 ID。它不会产生普通的命令响应。
 
-## Framing
+## 分帧
 
-RPC uses strict JSONL framing. Write one complete JSON object per record and terminate it with LF (`\n`). Read stdout as a byte or UTF-8 stream and split records only on LF. Strip an optional preceding carriage return to accept CRLF input.
+RPC 使用严格的 JSONL 分帧。每条记录写一个完整的 JSON 对象，并以 LF（`\n`）结尾。把 stdout 当作字节流或 UTF-8 流读取，只在 LF 处切分记录。去掉 LF 前面可能有的回车符，以接受 CRLF 输入。
 
-Do not use a generic line reader that treats Unicode line or paragraph separators as record boundaries. In particular, Node.js `readline` also splits on `U+2028` and `U+2029`, which are valid inside JSON strings.
+不要使用会把 Unicode 行分隔符或段落分隔符当作记录边界的通用按行读取器。特别是 Node.js 的 `readline`，它也会在 `U+2028` 和 `U+2029` 处切分，而这两个字符在 JSON 字符串内是合法的。
 
-Read stdout continuously. Pi honors stdout backpressure, but a client that stops reading can stall the process. Honor stdin backpressure when writing commands. Stdout is reserved for protocol records; diagnostics and application logging go to stderr.
+要持续读取 stdout。Pi 会遵守 stdout 的背压，但停止读取的客户端可能让进程卡住。写入命令时也要遵守 stdin 的背压。stdout 专用于协议记录；诊断信息和应用日志都写到 stderr。
 
-## Run lifecycle
+## 运行的生命周期
 
-A successful `prompt` response means the prompt was accepted, queued, or handled. It does not mean model work completed:
+`prompt` 返回成功响应，表示提示词已被接受、排队或处理。它并不表示模型的工作已经完成：
 
 ```json
 {"id":"req-2","type":"prompt","message":"Review this repository"}
 {"id":"req-2","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}
 ```
 
-`data.disposition` reports what happened to the prompt. If it is `"handled"`, no run started for this prompt, so don't wait for `agent_settled`. See [RPC Commands](rpc-commands.md#prompt) for all values.
+`data.disposition` 报告提示词被如何处理了。如果是 `"handled"`，说明这条提示词没有启动运行，所以不要等 `agent_settled`。所有取值见 [RPC Commands](rpc-commands.md#prompt)。
 
-Continue consuming [events](json.md) after that response. `agent_end` marks the end of one low-level agent run, but retries, overflow recovery, compaction, steering, or follow-up work can still follow. Wait for `agent_settled` when the client needs to know Pi will not continue automatically.
+收到这个响应后要继续消费[事件](json.md)。`agent_end` 标志一次底层 agent 运行的结束，但后面仍可能有重试、溢出恢复、压缩、插话或追加的工作。当客户端需要知道 Pi 不会再自动继续时，请等待 `agent_settled`。
 
-Subscribe before sending a prompt to avoid missing a fast completion. `RpcClient.promptAndWait()` does this internally. If using separate `RpcClient` calls, install the event listener before `prompt()` and call `waitForIdle()` only while a run is active.
+在发送提示词之前先订阅事件，以免错过很快就完成的运行。`RpcClient.promptAndWait()` 内部就是这样做的。如果分开调用 `RpcClient` 的方法，请在 `prompt()` 之前装好事件监听器，并且只在有运行进行中时才调用 `waitForIdle()`。
 
-## Errors
+## 错误
 
-A failed command returns one response with `success: false`:
+失败的命令返回一个 `success: false` 的响应：
 
 ```json
 {"id":"req-3","type":"response","command":"set_model","success":false,"error":"Model not found: invalid/model"}
 ```
 
-Malformed JSON produces a parse response without a request ID:
+格式错误的 JSON 会产生一个 parse 响应，不带请求 ID：
 
 ```json
 {"type":"response","command":"parse","success":false,"error":"Failed to parse command: Unexpected token..."}
 ```
 
-A success response only covers command handling. Provider failures and aborts after a prompt is accepted appear in the message and event stream.
+成功响应只说明命令被处理了。提示词被接受之后发生的 provider 失败和中断，会出现在消息和事件流里。
 
-Clients must also handle child-process startup failures, unexpected exits, stderr diagnostics, cancellation, and their own deadlines. Do not parse stderr as protocol data.
+客户端还必须处理子进程启动失败、意外退出、stderr 里的诊断信息、取消，以及自己的超时。不要把 stderr 当作协议数据来解析。
 
-## Shutdown
+## 关闭
 
-Close the child's stdin to request an orderly shutdown. Pi disposes the active runtime and waits for pending work to finish before exiting, so give it time to exit before killing it. Clients should still handle process signals and unexpected exits.
+关闭子进程的 stdin，即可请求有序关闭。Pi 会释放当前的运行时，等待未完成的工作结束后再退出，所以在强行杀掉它之前，给它一些退出的时间。客户端仍然应该处理进程信号和意外退出。
 
-SIGTERM and SIGHUP also start an orderly shutdown. Once a shutdown has started, from either stdin EOF or a signal, a stdin EOF or a single signal does not interrupt it; a second signal exits at once. Closing stdin and sending SIGTERM together is safe.
+SIGTERM 和 SIGHUP 也会启动有序关闭。一旦关闭已经开始（无论是因为 stdin 读到 EOF 还是收到信号），再来一个 stdin EOF 或单个信号都不会打断它；第二个信号会让它立即退出。同时关闭 stdin 并发送 SIGTERM 是安全的。
 
-An extension can also request shutdown with `ctx.shutdown()`. If the session is idle and no command is being handled, Pi shuts down right away. Otherwise it shuts down once the current command finishes (for `prompt`, once the prompt settles) or the active run emits `agent_settled`. (A request made while an extension-started compaction is running waits for the next command or run to finish.)
+扩展也可以通过 `ctx.shutdown()` 请求关闭。如果会话空闲、也没有正在处理的命令，Pi 会立即关闭。否则它会在当前命令完成后（对于 `prompt`，是在提示词处理完毕后）或当前运行发出 `agent_settled` 时关闭。（如果请求发生在扩展启动的压缩正在运行期间，会等到下一条命令或下一次运行结束。）
 
-## Minimal client
+## 最小客户端
 
-This Python example uses a binary pipe reader, which splits on LF without treating Unicode separators as protocol boundaries:
+这个 Python 示例使用二进制管道读取器，它只在 LF 处切分，不会把 Unicode 分隔符当作协议边界：
 
 ```python
 import json
@@ -131,21 +133,21 @@ process.stdin.close()
 process.wait()
 ```
 
-For maintained TypeScript clients, use the checked [RPC client example](../examples/rpc-client.ts). It requires a built Pi CLI because the repository example points to `dist/cli.js`.
+想要一个持续维护的 TypeScript 客户端，请使用经过检查的 [RPC 客户端示例](../examples/rpc-client.ts)。它需要先构建好 Pi CLI，因为仓库里的示例指向 `dist/cli.js`。
 
-## Reference
+## 参考
 
-- [RPC Commands](rpc-commands.md): every stdin command and response
-- [JSON Event Stream](json.md): shared stdout session events and streaming reconstruction
-- [RPC Extension UI](rpc-extension-ui.md): dialogs, notifications, responses, and limitations
-- [Message Types](message-types.md): messages and content blocks used by responses and events
-- [Session File Format](session-format.md): entries returned by session commands
-- [`rpc-types.ts`](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/src/modes/rpc/rpc-types.ts): exported TypeScript protocol definitions
-- [`RpcClient`](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/src/modes/rpc/rpc-client.ts): subprocess client implementation
+- [RPC Commands](rpc-commands.md)：所有 stdin 命令及其响应
+- [JSON Event Stream](json.md)：共用的 stdout 会话事件，以及流式消息的重建
+- [RPC Extension UI](rpc-extension-ui.md)：对话框、通知、响应和限制
+- [Message Types](../00-overview/message-types.md)：响应和事件里用到的消息和内容块
+- [Session File Format](../06-session/session-format.md)：会话类命令返回的条目
+- [`rpc-types.ts`](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/src/modes/rpc/rpc-types.ts)：导出的 TypeScript 协议定义
+- [`RpcClient`](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/src/modes/rpc/rpc-client.ts)：子进程客户端的实现
 
-## Moved reference anchors
+## 已迁移的参考锚点
 
-The detailed references formerly on this page now have dedicated pages. These anchors preserve existing links.
+这一页以前的详细参考内容现在都有了专门的页面。下面这些锚点用于保持已有链接可用。
 
 <a id="prompt"></a>
 <a id="steer"></a>
@@ -181,15 +183,15 @@ The detailed references formerly on this page now have dedicated pages. These an
 <a id="set_session_name"></a>
 <a id="get_commands"></a>
 
-Command details moved to [RPC Commands](rpc-commands.md).
+命令的详细说明已迁移到 [RPC Commands](rpc-commands.md)。
 
 <a id="message_update-streaming"></a>
 <a id="bash_execution_update"></a>
 <a id="compaction_start--compaction_end"></a>
 <a id="summarization_retry_scheduled--summarization_retry_attempt_start--summarization_retry_finished"></a>
 
-Event details moved to [JSON Event Stream](json.md).
+事件的详细说明已迁移到 [JSON Event Stream](json.md)。
 
 <a id="extension-ui-protocol"></a>
 
-Extension interaction details moved to [RPC Extension UI](rpc-extension-ui.md).
+扩展交互的详细说明已迁移到 [RPC Extension UI](rpc-extension-ui.md)。

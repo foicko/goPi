@@ -4,9 +4,47 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>goPi 原型</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23181818'/%3E%3Ctext x='16' y='22' font-family='monospace' font-size='18' font-weight='700' fill='white' text-anchor='middle'%3E%CF%80%3C/text%3E%3C/svg%3E">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
+<!-- 图标集：线性图标，统一 24 网格、currentColor 描边。用 <svg class="ic"><use href="#i-名字"/></svg> 引用 -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H9l2 2h7.5A2.5 2.5 0 0 1 21 9.5v8a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></symbol>
+  <symbol id="i-file-text" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h4"/></symbol>
+  <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+  <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="i-chevrons" viewBox="0 0 24 24"><path d="m7 15 5 5 5-5M7 9l5-5 5 5"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/></symbol>
+  <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></symbol>
+  <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M15 4v16"/></symbol>
+  <symbol id="i-replay" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4.5A1.5 1.5 0 0 1 3 13.5v-9A1.5 1.5 0 0 1 4.5 3h9A1.5 1.5 0 0 1 15 4.5V5"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+  <symbol id="i-history" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/></symbol>
+  <symbol id="i-branch" viewBox="0 0 24 24"><circle cx="6" cy="5.5" r="2.5"/><circle cx="6" cy="18.5" r="2.5"/><circle cx="18" cy="7.5" r="2.5"/><path d="M6 8v8M18 10a6 6 0 0 1-6 6H8.5"/></symbol>
+  <symbol id="i-arrow-up" viewBox="0 0 24 24"><path d="M12 19V5M5.5 11.5 12 5l6.5 6.5"/></symbol>
+  <symbol id="i-arrow-down" viewBox="0 0 24 24"><path d="M12 5v14M5.5 12.5 12 19l6.5-6.5"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6.5" y="6.5" width="11" height="11" rx="2" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5z"/><path d="m3 13 9 5 9-5"/></symbol>
+  <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="m7 9 3 3-3 3M12.5 15H17"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></symbol>
+  <symbol id="i-pencil" viewBox="0 0 24 24"><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7.5 18.5 3 20l1.5-4.5z"/></symbol>
+  <symbol id="i-file-plus" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M12 11v6M9 14h6"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 4.5 6v5.5c0 4.7 3.2 7.9 7.5 9.5 4.3-1.6 7.5-4.8 7.5-9.5V6z"/><path d="m9 12 2.2 2.2L15.5 10"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><path d="M10.3 4 2.6 17.5A2 2 0 0 0 4.3 20.5h15.4a2 2 0 0 0 1.7-3L13.7 4a2 2 0 0 0-3.4 0z"/><path d="M12 9.5v4M12 17h.01"/></symbol>
+  <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9.5 10h5v4h-5zM9 2.5V6M15 2.5V6M9 18v3.5M15 18v3.5M2.5 9H6M2.5 15H6M18 9h3.5M18 15h3.5"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M7.5 5.5v13l10.5-6.5z"/></symbol>
+  <symbol id="i-book" viewBox="0 0 24 24"><path d="M2.5 5.5H8a4 4 0 0 1 4 4v10a3 3 0 0 0-3-3H2.5zM21.5 5.5H16a4 4 0 0 0-4 4v10a3 3 0 0 1 3-3h6.5z"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
+  <symbol id="i-message" viewBox="0 0 24 24"><path d="M21 12a8 8 0 0 1-11.8 7L4 20.5l1.5-4.8A8 8 0 1 1 21 12z"/></symbol>
+</svg>
+
 <div class="app" id="app" data-inspector="open" data-sidebar="closed">
 
   <!-- 工作区侧栏（借鉴 beui:ai-sidebar：工作区切换 + 会话 + 文件） -->
@@ -14,23 +52,21 @@
     <div class="brand">
       <span class="brand-mark" aria-hidden="true">π</span> goPi
       <span class="spacer"></span>
-      <button class="icon-btn" id="themeToggle" type="button" aria-label="切换主题：跟随系统" title="主题：跟随系统">◐</button>
-      <button class="icon-btn only-narrow" id="closeSidebar" type="button" aria-label="关闭侧栏">✕</button>
+      <button class="icon-btn" id="themeToggle" type="button" aria-label="切换主题"><svg class="ic"><use href="#i-monitor"/></svg></button>
+      <button class="icon-btn only-narrow" id="closeSidebar" type="button" aria-label="关闭侧栏"><svg class="ic"><use href="#i-x"/></svg></button>
     </div>
 
     <button class="ws-switch" id="wsButton" type="button" aria-haspopup="dialog" aria-expanded="false">
-      <span class="ws-icon" aria-hidden="true">
-        <svg viewBox="0 0 16 16"><path d="M1.75 4.25c0-.69.56-1.25 1.25-1.25h3.1l1.4 1.5H13c.69 0 1.25.56 1.25 1.25v6.5c0 .69-.56 1.25-1.25 1.25H3c-.69 0-1.25-.56-1.25-1.25z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>
-      </span>
+      <span class="ws-icon" aria-hidden="true"><svg class="ic"><use href="#i-folder"/></svg></span>
       <span class="ws-text">
         <span class="ws-name" id="wsName">goPi</span>
         <span class="ws-path" id="wsPath"></span>
       </span>
-      <span class="ws-branch" id="wsBranch"></span>
-      <span class="chev-down" aria-hidden="true">⌄</span>
+      <span class="ws-branch" id="wsBranch" hidden><svg class="ic"><use href="#i-branch"/></svg><span id="wsBranchName"></span></span>
+      <svg class="ic chev-ud" aria-hidden="true"><use href="#i-chevrons"/></svg>
     </button>
 
-    <button class="new-session" id="newSession" type="button"><span aria-hidden="true">＋</span> 新会话 <kbd>Alt+N</kbd></button>
+    <button class="new-session" id="newSession" type="button"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg> 新会话 <kbd>Alt+N</kbd></button>
 
     <div class="side-tabs" role="tablist" aria-label="侧栏视图">
       <button class="side-tab" role="tab" id="stab-sessions" aria-controls="spanel-sessions" aria-selected="true">会话</button>
@@ -41,18 +77,19 @@
     </div>
     <div class="side-panel" id="spanel-files" role="tabpanel" aria-labelledby="stab-files" hidden>
       <div class="ctx-files" id="ctxFiles"></div>
+      <div class="side-label">文件</div>
       <ul class="tree" id="fileTree" role="tree" aria-label="工作区文件"></ul>
     </div>
 
     <div class="sidebar-foot">
-      <span class="dot live" aria-hidden="true"></span><span>SSE 已连接 · 127.0.0.1:5190</span>
+      <span class="dot live" aria-hidden="true"></span><span>SSE 已连接</span><span class="foot-addr">127.0.0.1:5190</span>
     </div>
   </aside>
   <div class="scrim" id="scrim" hidden></div>
 
   <main class="main">
     <header class="topbar">
-      <button class="icon-btn only-narrow" id="toggleSidebar" type="button" aria-label="打开侧栏">☰</button>
+      <button class="icon-btn only-narrow" id="toggleSidebar" type="button" aria-label="打开侧栏"><svg class="ic"><use href="#i-menu"/></svg></button>
       <div class="title-wrap">
         <h1 id="sessionTitle">goPi 项目维护</h1>
         <span class="crumb" id="sessionCrumb"></span>
@@ -65,41 +102,42 @@
         <span class="elapsed" id="progressElapsed">0:00</span>
       </div>
       <span class="spacer"></span>
-      <button class="icon-btn" id="replay" type="button" title="重新加载演示会话并运行">↻ <span class="label-long">重放演示</span></button>
-      <button class="icon-btn" id="toggleInspector" type="button" aria-pressed="true" aria-controls="inspector" title="Inspector（Alt+I）">⌗ <span class="label-long">Inspector</span></button>
+      <button class="icon-btn" id="replay" type="button" title="重新加载演示会话并运行"><svg class="ic" aria-hidden="true"><use href="#i-replay"/></svg><span class="label-long">重放演示</span></button>
+      <button class="icon-btn" id="toggleInspector" type="button" aria-pressed="true" aria-controls="inspector" aria-label="Inspector" title="Inspector（Alt+I）"><svg class="ic" aria-hidden="true"><use href="#i-panel"/></svg><span class="label-long">Inspector</span></button>
     </header>
 
     <!-- 对话视口：跟随实时输出，读者向上滚动时释放跟随（借鉴 beui:message-scroller） -->
     <div class="thread" id="thread" tabindex="-1" aria-label="对话">
       <div class="thread-inner" id="threadInner"></div>
     </div>
-    <button class="jump" id="jump" type="button" hidden>↓ 跳到最新</button>
+    <button class="jump" id="jump" type="button" hidden><svg class="ic" aria-hidden="true"><use href="#i-arrow-down"/></svg>跳到最新</button>
 
     <div class="composer-wrap">
       <div class="queue" id="queue" aria-label="排队消息"></div>
       <!-- 输入区（借鉴 beui:prompt-input） -->
       <form class="composer" id="composer">
         <label class="sr-only" for="prompt">消息</label>
-        <textarea id="prompt" rows="1" placeholder="让 goPi 做点什么…"></textarea>
+        <textarea id="prompt" rows="1" placeholder="让 goPi 做点什么…" aria-describedby="hint"></textarea>
         <div class="composer-bar">
-          <label class="sr-only" for="model">模型</label>
-          <select id="model" class="pill-select"></select>
-          <button class="pill" id="thinkingBtn" type="button" aria-haspopup="dialog" aria-expanded="false" title="思考强度（Shift+Tab 循环切换）">
-            <span class="level-bars" id="thinkingBars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></span>
-            <span id="thinkingLabel">思考 · 中</span>
+          <button class="pill" id="modelBtn" type="button" aria-haspopup="dialog" aria-expanded="false">
+            <svg class="ic" aria-hidden="true"><use href="#i-cpu"/></svg><span id="modelLabel">Claude Sonnet 5.5</span><svg class="ic chev" aria-hidden="true"><use href="#i-chevron-down"/></svg>
           </button>
-          <span class="hint" id="hint"></span>
+          <button class="pill" id="thinkingBtn" type="button" aria-haspopup="dialog" aria-expanded="false" title="思考强度（Shift+Tab 循环切换）">
+            <span id="thinkingLabel">思考 中</span><svg class="ic chev" aria-hidden="true"><use href="#i-chevron-down"/></svg>
+          </button>
+          <span class="spacer"></span>
           <button class="ctx-meter" id="ctxBtn" type="button" aria-haspopup="dialog" aria-expanded="false">
             <svg class="ring" viewBox="0 0 20 20" aria-hidden="true">
               <circle class="ring-track" cx="10" cy="10" r="8"/>
               <circle class="ring-fill" id="ringFill" cx="10" cy="10" r="8" pathLength="100" stroke-dasharray="0 100"/>
-              <circle class="ring-mark" id="ringMark" cx="10" cy="10" r="8" pathLength="100" stroke-dasharray="0.8 99.2"/>
+              <circle class="ring-mark" id="ringMark" cx="10" cy="10" r="8" pathLength="100" stroke-dasharray="0.9 99.1"/>
             </svg>
             <span id="ctxLabel">–</span>
           </button>
           <button class="send" id="send" type="submit" data-mode="send" aria-label="发送"></button>
         </div>
       </form>
+      <div class="composer-foot" id="hint"></div>
     </div>
   </main>
 
@@ -110,27 +148,27 @@
       <button class="tab" role="tab" id="tab-request" aria-controls="panel-request" aria-selected="false" tabindex="-1">请求</button>
       <button class="tab" role="tab" id="tab-usage" aria-controls="panel-usage" aria-selected="false" tabindex="-1">用量</button>
       <span class="spacer"></span>
-      <button class="icon-btn" id="closeInspector" type="button" aria-label="关闭 Inspector">✕</button>
+      <button class="icon-btn" id="closeInspector" type="button" aria-label="关闭 Inspector"><svg class="ic"><use href="#i-x"/></svg></button>
     </div>
     <section class="panel" id="panel-events" role="tabpanel" aria-labelledby="tab-events">
-      <div class="ev-filter" id="evFilter">
-        <label><input type="checkbox" value="agent" checked> agent</label>
-        <label><input type="checkbox" value="turn" checked> turn</label>
-        <label><input type="checkbox" value="message" checked> message</label>
-        <label><input type="checkbox" value="delta"> delta</label>
-        <label><input type="checkbox" value="tool" checked> tool</label>
-        <label><input type="checkbox" value="session" checked> 会话</label>
-        <label><input type="checkbox" value="gopi" checked> goPi</label>
+      <div class="ev-filter" id="evFilter" role="group" aria-label="按类型筛选事件">
+        <button type="button" class="fchip" data-kind="agent" aria-pressed="true"><i style="--c:var(--k-agent)"></i>agent</button>
+        <button type="button" class="fchip" data-kind="turn" aria-pressed="true"><i style="--c:var(--k-turn)"></i>turn</button>
+        <button type="button" class="fchip" data-kind="message" aria-pressed="true"><i style="--c:var(--k-message)"></i>message</button>
+        <button type="button" class="fchip" data-kind="delta" aria-pressed="false"><i style="--c:var(--k-delta)"></i>delta</button>
+        <button type="button" class="fchip" data-kind="tool" aria-pressed="true"><i style="--c:var(--k-tool)"></i>tool</button>
+        <button type="button" class="fchip" data-kind="session" aria-pressed="true"><i style="--c:var(--k-session)"></i>会话</button>
+        <button type="button" class="fchip" data-kind="gopi" aria-pressed="true"><i style="--c:var(--k-gopi)"></i>goPi</button>
       </div>
       <ol class="ev-list" id="evList"></ol>
     </section>
     <section class="panel" id="panel-request" role="tabpanel" aria-labelledby="tab-request" hidden>
       <div class="panel-note">每一轮 <code>convertToLlm</code> 之后真正发给 provider 的内容。</div>
       <div class="req-turns" id="reqTurns"></div>
-      <pre class="req" id="reqBody">还没有请求。</pre>
+      <pre class="req" id="reqBody"></pre>
     </section>
     <section class="panel" id="panel-usage" role="tabpanel" aria-labelledby="tab-usage" hidden>
-      <div class="panel-note">每一轮请求的 token 与费用（按示意单价计算）。上下文占用见输入框右侧的圆环。</div>
+      <div class="kpis" id="usageKpis"></div>
       <div class="bar" id="usageBar"></div>
       <div class="legend">
         <span style="--c: var(--c-input)">input</span>
@@ -145,6 +183,7 @@
           <tfoot id="usageFoot"></tfoot>
         </table>
       </div>
+      <p class="panel-foot">按示意单价计算。上下文占用见输入框右侧的圆环。</p>
     </section>
   </aside>
 </div>
@@ -154,10 +193,10 @@
   <form method="dialog" class="fd" id="folderForm">
     <header class="fd-head">
       <h2 id="folderTitle">打开文件夹</h2>
-      <button class="icon-btn" value="cancel" formnovalidate aria-label="关闭">✕</button>
+      <button class="icon-btn" value="cancel" formnovalidate aria-label="关闭"><svg class="ic"><use href="#i-x"/></svg></button>
     </header>
     <div class="fd-path">
-      <button class="icon-btn" type="button" id="fdUp" aria-label="上一级（Backspace）">↑</button>
+      <button class="icon-btn" type="button" id="fdUp" aria-label="上一级（Backspace）" title="上一级"><svg class="ic"><use href="#i-arrow-up"/></svg></button>
       <label class="sr-only" for="fdInput">路径</label>
       <input id="fdInput" spellcheck="false" autocomplete="off">
     </div>
@@ -165,7 +204,7 @@
     <ul class="fd-list" id="fdList" role="listbox" aria-label="子文件夹" tabindex="0"></ul>
     <div class="fd-info" id="fdInfo"></div>
     <footer class="fd-foot">
-      <span class="fd-keys"><kbd>↑↓</kbd> 选择 <kbd>Enter</kbd> 进入 <kbd>Backspace</kbd> 上一级</span>
+      <span class="fd-keys"><kbd>↑</kbd><kbd>↓</kbd> 选择 <kbd>Enter</kbd> 进入 <kbd>Backspace</kbd> 上一级</span>
       <button class="btn ghost" value="cancel" formnovalidate>取消</button>
       <button class="btn primary" type="button" id="fdOpen">打开</button>
     </footer>

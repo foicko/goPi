@@ -16,16 +16,17 @@ export const MODELS = [
   { provider: "openai-compat", id: "qwen3-coder", label: "Qwen3 Coder", contextWindow: 262_144, reasoning: false },
 ];
 
-// pi 的 7 档思考强度；budget 是示意值（token 预算型 provider 才用得到）
+// 思考强度：pi 有 7 档（off/minimal/low/medium/high/xhigh/max），goPi 只开放其中 4 档，id 沿用 pi 的命名。
+// budget 是示意值（token 预算型 provider 才用得到）
 export const THINKING_LEVELS = [
-  { id: "off", label: "关闭", budget: 0 },
-  { id: "minimal", label: "最少", budget: 1024 },
   { id: "low", label: "低", budget: 4096 },
   { id: "medium", label: "中", budget: 10_240 },
   { id: "high", label: "高", budget: 32_768 },
-  { id: "xhigh", label: "很高", budget: 65_536 },
-  { id: "max", label: "最高", budget: 120_000 },
+  { id: "xhigh", label: "超高", budget: 65_536 },
 ];
+// 不支持推理的模型被强制设为 off；它不是可选档位，只用来表示“没有思考”
+export const THINKING_OFF = { id: "off", label: "关闭", budget: 0 };
+export const normalizeThinking = (id) => (THINKING_LEVELS.some((l) => l.id === id) ? id : "medium");
 
 export const COMPACTION = { reserveTokens: 16_384, keepRecentTokens: 20_000 }; // pi 的默认值
 
@@ -184,7 +185,7 @@ export class MockAgent {
     this.onEvent = onEvent; // 相当于 EventSource.onmessage
     this.seq = 0; // 相当于 SSE 的 id: 字段，用于 Last-Event-ID 重放
     this.model = MODELS.find((m) => m.id === modelId) ?? MODELS[0];
-    this.thinkingLevel = thinkingLevel;
+    this.thinkingLevel = normalizeThinking(thinkingLevel);
     this.alwaysAllow = new Set();
     this.running = false;
     this.workspace = workspaceInfo(GOPI);
@@ -249,6 +250,7 @@ export class MockAgent {
   }
 
   setThinkingLevel(level) {
+    level = normalizeThinking(level);
     if (!this.model.reasoning || level === this.thinkingLevel) return;
     const previous = this.thinkingLevel;
     this.thinkingLevel = level;

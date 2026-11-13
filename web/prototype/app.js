@@ -2,13 +2,13 @@
 // 每个 SSE 事件进来 → handle(event) → 只追加或就地更新 DOM，绝不改写已经发生过的记录
 // （借鉴 ui-hub 反例 activity-must-be-append-only）。
 import {
-  MockAgent, DEMO_PROMPT, MODELS, THINKING_LEVELS, COMPACTION, RECENT_WORKSPACES, SESSIONS_BY_WORKSPACE,
+  MockAgent, DEMO_PROMPT, MODELS, THINKING_LEVELS, THINKING_OFF, normalizeThinking, COMPACTION, RECENT_WORKSPACES, SESSIONS_BY_WORKSPACE,
   listDirectory, workspaceInfo, parentPath,
 } from "./mock-agent.js";
 
 const $ = (id) => document.getElementById(id);
 const app = $("app"), thread = $("thread"), inner = $("threadInner"), jump = $("jump");
-const promptEl = $("prompt"), sendBtn = $("send"), hint = $("hint"), queueEl = $("queue"), modelEl = $("model");
+const promptEl = $("prompt"), sendBtn = $("send"), hint = $("hint"), queueEl = $("queue");
 const progress = $("progress"), progressVerb = $("progressVerb"), progressTurn = $("progressTurn"), progressElapsed = $("progressElapsed");
 
 const TOOL_VERB = { read: "读取文件", write: "写入文件", edit: "编辑文件", bash: "运行命令" };
@@ -20,7 +20,7 @@ const prefs = (() => {
   try { saved = JSON.parse(localStorage.getItem("gopi.prefs") ?? "{}"); } catch {}
   return {
     modelId: saved.modelId ?? MODELS[0].id,
-    thinkingLevel: saved.thinkingLevel ?? "medium",
+    thinkingLevel: normalizeThinking(saved.thinkingLevel), // 旧版本存过 minimal / max 等档位，统一回落到“中”
     theme: saved.theme ?? "auto",
     save() { try { localStorage.setItem("gopi.prefs", JSON.stringify({ modelId: this.modelId, thinkingLevel: this.thinkingLevel, theme: this.theme })); } catch {} },
   };
@@ -40,6 +40,17 @@ function el(tag, attrs = {}, ...children) {
   for (const c of children) if (c != null && c !== false) node.append(c);
   return node;
 }
+// 图标：引用 index.html 里的 <symbol>
+function icon(name, cls = "") {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("class", `ic ${cls}`.trim());
+  svg.setAttribute("aria-hidden", "true");
+  const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+  use.setAttribute("href", `#i-${name}`);
+  svg.append(use);
+  return svg;
+}
+const TOOL_ICON = { read: "eye", edit: "pencil", write: "file-plus", bash: "terminal" };
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 const inline = (s) => esc(s).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
 // 极简 Markdown：标题、段落、无序列表、行内代码。真实实现可以换成 marked。
@@ -57,7 +68,7 @@ const fmtMs = (ms) => (ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`);
 const fmtTok = (n) => n.toLocaleString("en-US");
 const fmtK = (n) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1)}k` : String(n));
 const modelById = (id) => MODELS.find((m) => m.id === id) ?? MODELS[0];
-const levelById = (id) => THINKING_LEVELS.find((l) => l.id === id) ?? THINKING_LEVELS[0];
+const levelById = (id) => (id === "off" ? THINKING_OFF : THINKING_LEVELS.find((l) => l.id === id) ?? THINKING_LEVELS[1]);
 const summarizeArgs = (name, args = {}) => (name === "bash" ? args.command ?? "" : args.path ?? Object.values(args)[0] ?? "");
 let toastTimer = 0;
 function toast(text) {
@@ -105,27 +116,33 @@ function renderWelcome(ev) {
   const model = modelById(S.modelId);
   if (ev.resumed) {
     inner.append(el("div", { class: "history-card" },
-      el("span", { "aria-hidden": "true" }, "⟲"),
+      icon("history"),
       el("span", {}, "已恢复会话 · ", el("strong", { text: `更早的 ${ev.earlierMessages} 条消息` }), ` · 约 ${fmtK(ev.earlierTokens)} tokens`),
       el("span", { class: "spacer" }),
-      el("span", { text: "原型中不展开" })));
+      el("span", { class: "muted-s", text: "原型中不展开" })));
   }
   const suggestions = [
-    { k: "演示", text: DEMO_PROMPT, primary: true },
-    { k: "阅读", text: "解释一下这个仓库的目录结构" },
-    { k: "查找", text: "列出所有标记了 TODO(学习) 的包" },
+    { icon: "play", k: "演示场景", text: DEMO_PROMPT, primary: true },
+    { icon: "book", k: "阅读", text: "解释一下这个仓库的目录结构" },
+    { icon: "search", k: "查找", text: "列出所有标记了 TODO(学习) 的包" },
+  ];
+  const facts = [
+    ["folder", "目录", ws.cwd],
+    ["branch", "分支", ws.branch ?? "不是 git 仓库"],
+    ["file-text", "上下文文件", ws.contextFiles.map((f) => f.path.split("\\").slice(-2).join("\\")).join("、") || "无"],
+    ["cpu", "模型", `${model.label} · 思考 ${levelById(effectiveThinking()).label}`],
   ];
   inner.append(el("section", { class: "welcome", id: "welcome", "aria-label": "开始" },
-    ev.resumed ? null : el("h2", { text: `在 ${ws.name} 中开始` }),
-    ev.resumed ? null : el("p", { text: "goPi 会以这个目录作为工作区：工具在这里读写文件、执行命令，并把下面的上下文文件加进 system prompt。" }),
-    ev.resumed ? null : el("dl", { class: "ws-card" },
-      el("dt", { text: "目录" }), el("dd", { text: ws.cwd }),
-      el("dt", { text: "分支" }), el("dd", { text: ws.branch ?? "（不是 git 仓库）" }),
-      el("dt", { text: "上下文文件" }), el("dd", { text: ws.contextFiles.map((f) => f.path.split("\\").slice(-2).join("\\")).join("、") || "无" }),
-      el("dt", { text: "模型" }), el("dd", { text: `${model.label} · 思考 ${levelById(effectiveThinking()).label}` })),
+    el("h2", { text: ev.resumed ? "继续这个会话" : `在 ${ws.name} 中开始` }),
+    el("p", { text: ev.resumed
+      ? "更早的消息仍然在上下文里，可以直接接着聊，也可以运行下面的演示场景。"
+      : "goPi 会以这个目录作为工作区：工具在这里读写文件、执行命令，并把上下文文件加进 system prompt。" }),
+    ev.resumed ? null : el("dl", { class: "ws-card" }, ...facts.flatMap(([ic, k, v]) => [el("dt", {}, icon(ic), k), el("dd", { text: v })])),
     el("div", { class: "suggestions" }, ...suggestions.map((s) =>
       el("button", { class: `suggestion ${s.primary ? "primary-s" : ""}`, type: "button", onclick: () => { promptEl.value = s.text; submit(); } },
-        el("span", { class: "k", text: s.k }), el("span", { text: s.text }))))));
+        el("span", { class: "s-ic" }, icon(s.icon)),
+        el("span", { class: "s-txt" }, el("span", { class: "k", text: s.k }), el("span", { text: s.text })),
+        icon("arrow-up", "s-go"))))));
 }
 function divider(content) {
   if (!S.hasConversation) return;
@@ -159,7 +176,7 @@ function onAssistantEvent(ev) {
   const i = ev.contentIndex;
   switch (ev.type) {
     case "thinking_start": {
-      const summary = el("summary", {}, el("span", { class: "shimmer", text: "思考中…" }));
+      const summary = el("summary", {}, icon("chevron-right", "tw"), el("span", { class: "shimmer", text: "思考中…" }));
       const body = el("div", { class: "body" });
       const node = el("details", { class: "thinking", open: true }, summary, body);
       g.append(node);
@@ -170,7 +187,7 @@ function onAssistantEvent(ev) {
     case "thinking_delta": { const b = current.blocks.get(i); b.text += ev.delta; b.body.textContent = b.text; break; }
     case "thinking_end": {
       const b = current.blocks.get(i);
-      b.summary.replaceChildren(`思考了 ${Math.max(1, Math.round((performance.now() - b.t0) / 1000))} 秒`, el("span", { class: "lvl", text: levelById(current.message.thinkingLevel).label }));
+      b.summary.replaceChildren(icon("chevron-right", "tw"), `思考了 ${Math.max(1, Math.round((performance.now() - b.t0) / 1000))} 秒`, el("span", { class: "lvl", text: `档位 ${levelById(current.message.thinkingLevel).label}` }));
       b.node.open = false; // 推理是次要信息：结束后收起，答案保持稳定
       break;
     }
@@ -212,7 +229,7 @@ function endAssistant(message) {
   }
   if (message.stopReason === "stop") {
     const text = message.content.filter((c) => c.type === "text").map((c) => c.text).join("\n\n");
-    const copy = el("button", { class: "icon-btn", type: "button", "aria-label": "复制回复" }, "⧉ 复制");
+    const copy = el("button", { class: "icon-btn", type: "button", "aria-label": "复制回复" }, icon("copy"), "复制");
     copy.addEventListener("click", async () => { try { await navigator.clipboard.writeText(text); toast("已复制回复"); } catch { toast("浏览器不允许复制"); } });
     const secs = S.startedAt ? Math.round((performance.now() - S.startedAt) / 1000) : 0;
     ensureGroup().append(el("div", { class: "turn-foot" }, copy,
@@ -225,18 +242,21 @@ function endAssistant(message) {
 }
 
 // ---------- 工具卡片（借鉴 beui:tool-result：运行时展开，成功后收起，失败保持展开） ----------
+const iconSvg = icon;
 function createToolCard(id, name) {
   const icon = el("span", { class: "status-icon running", "aria-hidden": "true" });
   const target = el("span", { class: "tool-target" });
   const meta = el("span", { class: "tool-meta" });
+  const appr = el("span", { class: "appr-chip", hidden: true });
   const status = el("span", { class: "sr-only", text: "准备中" });
-  const head = el("button", { class: "tool-head", type: "button", "aria-expanded": "true" }, icon, el("span", { class: "tool-name", text: name }), target, meta, status, el("span", { class: "chev", "aria-hidden": "true" }, "▶"));
+  const head = el("button", { class: "tool-head", type: "button", "aria-expanded": "true" }, icon,
+    el("span", { class: "tool-name" }, iconSvg(TOOL_ICON[name] ?? "terminal"), name), target, appr, meta, status, iconSvg("chevron-right", "chev"));
   const args = el("pre", { class: "args" });
   const output = el("div", { class: "tool-output" });
   const body = el("div", { class: "tool-body" }, args, output);
   const node = el("section", { class: "tool", "data-open": "true", "data-status": "running", "aria-label": `工具 ${name}` }, head, body);
   head.addEventListener("click", () => setOpen(card, node.dataset.open !== "true"));
-  const card = { id, name, node, head, icon, target, meta, status, args, output };
+  const card = { id, name, node, head, icon, target, meta, appr, status, args, output };
   toolCards.set(id, card);
   return card;
 }
@@ -246,7 +266,8 @@ function setToolStatus(id, s) {
   const map = { queued: ["running", "排队中"], waiting: ["waiting", "等待审批"], running: ["running", "运行中"], success: ["success", "完成"], error: ["error", "失败"], cancelled: ["cancelled", "已取消"] };
   const [cls, label] = map[s];
   card.icon.className = `status-icon ${cls}`;
-  card.icon.textContent = { success: "✓", error: "✕", waiting: "!", cancelled: "–" }[cls] ?? "";
+  const glyph = { success: "check", error: "x", waiting: "alert" }[cls];
+  card.icon.replaceChildren(...(glyph ? [iconSvg(glyph)] : cls === "cancelled" ? [el("i")] : []));
   card.status.textContent = label;
   card.node.dataset.status = cls;
 }
@@ -296,13 +317,19 @@ function showApproval(ev) {
   approvals.set(ev.toolCallId, { node, badge, title: node.querySelector(".approval-title span") });
   once.focus({ preventScroll: true });
 }
+// 决定之后，审批面板收起，结果折进卡片标题行的一个小标记里（时间线保持紧凑，记录仍在事件流中）
 function resolveApproval(ev) {
   const a = approvals.get(ev.toolCallId); if (!a) return;
-  a.node.dataset.state = "resolved";
-  a.title.textContent = "审批";
-  a.badge.textContent = { once: "已允许一次", always: "本会话总是允许", deny: "已拒绝", aborted: "已中断" }[ev.decision];
-  a.badge.className = `badge ${ev.decision === "deny" || ev.decision === "aborted" ? "no" : "ok"}`;
-  if (a.node.contains(document.activeElement)) promptEl.focus({ preventScroll: true });
+  const card = toolCards.get(ev.toolCallId);
+  const hadFocus = a.node.contains(document.activeElement);
+  a.node.remove();
+  approvals.delete(ev.toolCallId);
+  if (card && (ev.decision === "once" || ev.decision === "always")) {
+    card.appr.hidden = false;
+    card.appr.replaceChildren(iconSvg("shield"), ev.decision === "always" ? "总是允许" : "已允许");
+    card.appr.title = ev.decision === "always" ? `审批：本会话总是允许 ${card.name}` : "审批：已允许一次";
+  }
+  if (hadFocus) promptEl.focus({ preventScroll: true });
   if (S.running) setProgress("继续执行");
 }
 
@@ -340,7 +367,7 @@ function handle({ id, at, event }) {
       break;
     }
     case "model_change":
-      S.modelId = event.modelId; modelEl.value = event.modelId;
+      S.modelId = event.modelId; renderModelButton();
       divider([el("span", {}, "切换模型 ", el("b", { text: modelById(event.modelId).label }))]);
       renderThinkingButton();
       break;
@@ -353,9 +380,9 @@ function handle({ id, at, event }) {
       S.compacting = false; stopTimer(); updateComposer();
       S.hasConversation = true; $("welcome")?.remove();
       inner.append(el("details", { class: "compaction" },
-        el("summary", {}, el("span", { "aria-hidden": "true" }, "⇣"), el("strong", { text: "已压缩上下文" }),
-          el("span", { text: `${fmtK(event.tokensBefore)} → 约 ${fmtK(event.estimatedAfter)} tokens · ${event.reason === "threshold" ? "自动" : "手动"}` }),
-          el("span", { class: "spacer" }), el("span", { style: "color:var(--muted)", text: "查看摘要" })),
+        el("summary", {}, icon("layers"), el("strong", { text: "已压缩上下文" }),
+          el("span", { class: "muted-s", text: `${fmtK(event.tokensBefore)} → 约 ${fmtK(event.estimatedAfter)} tokens · ${event.reason === "threshold" ? "自动" : "手动"}` }),
+          el("span", { class: "spacer" }), el("span", { class: "muted-s", text: "摘要" }), icon("chevron-right", "tw")),
         el("div", { class: "body", html: markdown(event.summary) })));
       group = null;
       break;
@@ -376,29 +403,26 @@ function handle({ id, at, event }) {
 }
 
 // ---------- 输入区（借鉴 beui:prompt-input：发送/停止同位切换） ----------
-const ICON_SEND = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-const ICON_STOP = '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1.5" fill="currentColor"/></svg>';
+const keys = (...parts) => parts.flatMap(([k, t], i) => [i ? el("span", { class: "dot-sep", text: "·" }) : null, el("kbd", { text: k }), ` ${t}`]).filter(Boolean);
 function updateComposer() {
   const hasText = promptEl.value.trim().length > 0;
-  if (S.running && !hasText) {
-    sendBtn.dataset.mode = "stop"; sendBtn.innerHTML = ICON_STOP; sendBtn.setAttribute("aria-label", "停止（Esc）"); sendBtn.disabled = false;
-  } else {
-    sendBtn.dataset.mode = "send"; sendBtn.innerHTML = ICON_SEND;
-    sendBtn.setAttribute("aria-label", S.running ? "插话" : "发送"); sendBtn.disabled = !hasText || S.compacting;
-  }
-  hint.textContent = S.compacting ? "正在压缩上下文…"
-    : S.running ? "Enter 插话 · Alt+Enter 完成后追加 · Esc 停止"
-    : "Enter 发送 · Shift+Enter 换行 · Shift+Tab 切换思考强度";
+  const mode = S.running && !hasText ? "stop" : "send";
+  if (sendBtn.dataset.mode !== mode || !sendBtn.firstChild) { sendBtn.dataset.mode = mode; sendBtn.replaceChildren(icon(mode === "stop" ? "stop" : "arrow-up")); }
+  if (mode === "stop") { sendBtn.setAttribute("aria-label", "停止（Esc）"); sendBtn.disabled = false; }
+  else { sendBtn.setAttribute("aria-label", S.running ? "插话" : "发送"); sendBtn.disabled = !hasText || S.compacting; }
+  hint.replaceChildren(...(S.compacting ? ["正在压缩上下文…"]
+    : S.running ? keys(["Enter", "插话"], ["Alt+Enter", "完成后追加"], ["Esc", "停止"])
+    : keys(["Enter", "发送"], ["Shift+Enter", "换行"], ["Shift+Tab", "思考强度"])));
   promptEl.placeholder = S.running ? "运行中也可以继续输入…" : `让 goPi 在 ${S.workspace?.name ?? "工作区"} 里做点什么…`;
 }
 function autosize() { promptEl.style.height = "auto"; promptEl.style.height = `${Math.min(promptEl.scrollHeight, 220)}px`; updateComposer(); }
 function renderQueue() {
   queueEl.replaceChildren(...pendingQueue.map((q, i) =>
     el("span", { class: "chip" }, el("b", { text: q.kind === "steer" ? "插话" : "追加" }), el("span", { text: q.text }),
-      el("button", { type: "button", "aria-label": `撤回：${q.text}`, onclick: () => {
+      el("button", { type: "button", "aria-label": `撤回：${q.text}`, title: "撤回", onclick: () => {
         agent.removeQueued(q.kind, pendingQueue.filter((x, j) => x.kind === q.kind && j < i).length);
         pendingQueue.splice(i, 1); renderQueue();
-      } }, "✕"))));
+      } }, icon("x")))));
 }
 function submit(kind = "steer") {
   const text = promptEl.value.trim();
@@ -423,19 +447,34 @@ promptEl.addEventListener("keydown", (e) => {
   else if (e.key === "Tab" && e.shiftKey) { e.preventDefault(); cycleThinking(); } // pi 的 app.thinking.cycle
 });
 
-// ---------- 模型 ----------
-modelEl.replaceChildren(...MODELS.map((m) => el("option", { value: m.id, text: `${m.label}${m.reasoning ? "" : "（无推理）"}` })));
-modelEl.value = S.modelId;
-modelEl.addEventListener("change", () => { prefs.modelId = modelEl.value; prefs.save(); agent.setModel(modelEl.value); });
+// ---------- 模型（自绘按钮 + 浮层，和思考强度、上下文保持同一种交互） ----------
+function renderModelButton() {
+  const m = modelById(S.modelId);
+  $("modelLabel").textContent = m.label;
+  $("modelBtn").setAttribute("aria-label", `模型：${m.label}，切换模型`);
+}
+function selectModel(id) { prefs.modelId = id; prefs.save(); agent.setModel(id); }
+$("modelBtn").addEventListener("click", (e) => openPopover(e.currentTarget, "model", buildModelPop));
+function buildModelPop() {
+  return el("div", {},
+    el("div", { class: "pop-head" }, el("h3", { text: "模型" }), el("span", { class: "sub", text: "从下一次请求开始生效" })),
+    el("div", { class: "menu", role: "menu", "aria-label": "模型" }, ...MODELS.map((m) =>
+      el("button", { class: "menu-item", type: "button", role: "menuitemradio", "aria-checked": String(m.id === S.modelId), onclick: () => { selectModel(m.id); closePopover(true); } },
+        el("span", { class: "check" }, m.id === S.modelId ? icon("check") : null),
+        el("span", { class: "main-t" }, el("span", { text: m.label }), el("span", { text: `${m.provider} · ${m.id}` })),
+        el("span", { class: "tags" },
+          el("span", { class: "tag", text: `${fmtK(m.contextWindow)} 窗口` }),
+          m.reasoning ? el("span", { class: "tag ok", text: "推理" }) : el("span", { class: "tag", text: "无推理" }))))),
+    el("div", { class: "pop-foot", text: "切换会作为 model_change 记进会话。上下文百分比按新模型的窗口重新计算。" }));
+}
 
-// ---------- 思考强度（pi 的 7 档；不支持推理的模型固定为关闭） ----------
+// ---------- 思考强度（低 / 中 / 高 / 超高；不支持推理的模型固定为关闭） ----------
 const effectiveThinking = () => (modelById(S.modelId).reasoning ? S.thinking : "off");
 function renderThinkingButton(level) {
-  if (level && modelById(S.modelId).reasoning) S.thinking = level;
+  if (level && level !== "off" && modelById(S.modelId).reasoning) S.thinking = level;
   const eff = effectiveThinking();
-  const idx = THINKING_LEVELS.findIndex((l) => l.id === eff);
-  [...$("thinkingBars").children].forEach((b, i) => b.classList.toggle("on", i < idx));
-  $("thinkingLabel").textContent = `思考 · ${levelById(eff).label}`;
+  $("thinkingLabel").textContent = `思考 ${levelById(eff).label}`;
+  $("thinkingBtn").classList.toggle("off", eff === "off");
   $("thinkingBtn").setAttribute("aria-label", `思考强度：${levelById(eff).label}`);
 }
 function setThinking(level) {
@@ -456,15 +495,14 @@ function buildThinkingPop() {
   const eff = effectiveThinking();
   return el("div", {},
     el("div", { class: "pop-head" }, el("h3", { text: "思考强度" }), el("span", { class: "sub", text: "Shift+Tab 循环切换" })),
-    el("div", { class: "menu", role: "menu", "aria-label": "思考强度" }, ...THINKING_LEVELS.map((l, i) =>
+    el("div", { class: "menu", role: "menu", "aria-label": "思考强度" }, ...THINKING_LEVELS.map((l) =>
       el("button", {
         class: "menu-item", type: "button", role: "menuitemradio", "aria-checked": String(l.id === eff),
-        disabled: !model.reasoning && l.id !== "off",
+        disabled: !model.reasoning,
         onclick: () => { setThinking(l.id); closePopover(true); },
       },
-        el("span", { class: "check", "aria-hidden": "true", text: l.id === eff ? "✓" : "" }),
-        el("span", { class: "level-bars", "aria-hidden": "true" }, ...Array.from({ length: 6 }, (_, j) => el("i", { class: j < i ? "on" : "" }))),
-        el("span", { class: "main-t" }, el("span", { text: l.label }), el("span", { text: l.budget ? `预算约 ${fmtK(l.budget)} tokens` : "不发送 thinking 参数" }))))),
+        el("span", { class: "check" }, l.id === eff ? icon("check") : null),
+        el("span", { class: "main-t" }, el("span", { text: l.label }), el("span", { text: `预算约 ${fmtK(l.budget)} tokens` }))))),
     el("div", { class: "pop-foot", text: model.reasoning
       ? "修改会作为 thinking_level_change 记进会话，从下一次请求开始生效。档位越高，回复越慢、越贵。"
       : `${model.label} 不支持推理，思考强度固定为关闭（pi 会把档位限制在模型能力范围内）。` }));
@@ -571,7 +609,8 @@ function renderWorkspace(ws) {
   S.workspace = ws; S.cwd = ws.cwd;
   $("wsName").textContent = ws.name;
   $("wsPath").textContent = ws.cwd;
-  $("wsBranch").textContent = ws.branch ? `⑂ ${ws.branch}` : "";
+  $("wsBranch").hidden = !ws.branch;
+  $("wsBranchName").textContent = ws.branch ?? "";
   $("wsButton").setAttribute("aria-label", `工作区：${ws.name}（${ws.cwd}），切换工作区`);
   $("sessionCrumb").textContent = ws.cwd;
   document.title = `${ws.name} · goPi 原型`;
@@ -587,12 +626,14 @@ function buildWorkspacePop() {
     el("div", { class: "menu", role: "menu" }, ...RECENT_WORKSPACES.map((p) => {
       const info = workspaceInfo(p);
       return el("button", { class: "menu-item", type: "button", role: "menuitemradio", "aria-checked": String(p === S.cwd), onclick: () => { closePopover(true); switchWorkspace(p); } },
-        el("span", { class: "check", "aria-hidden": "true", text: p === S.cwd ? "✓" : "" }),
-        el("span", { class: "main-t" }, el("span", { text: info.name + (info.branch ? `  ⑂ ${info.branch}` : "") }), el("span", { class: "mono", text: p })));
+        el("span", { class: "check" }, p === S.cwd ? icon("check") : null),
+        el("span", { class: "ws-mini" }, icon("folder")),
+        el("span", { class: "main-t" }, el("span", { text: info.name }), el("span", { class: "mono", text: p })),
+        info.branch ? el("span", { class: "tags" }, el("span", { class: "tag" }, icon("branch"), info.branch)) : null);
     })),
     el("div", { class: "pop-sep" }),
     el("div", { class: "menu" }, el("button", { class: "menu-item", type: "button", onclick: () => { closePopover(false); openFolderDialog(); } },
-      el("span", { class: "check", "aria-hidden": "true", text: "＋" }), el("span", { class: "main-t" }, el("span", { text: "打开文件夹…" })), el("kbd", { text: "Alt+O" }))),
+      el("span", { class: "check" }), el("span", { class: "ws-mini" }, icon("plus")), el("span", { class: "main-t" }, el("span", { text: "打开文件夹…" })), el("kbd", { text: "Alt+O" }))),
     el("div", { class: "menu-note", text: "切换工作区会开始一个新会话。会话按工作目录分组保存，切回来时可以继续。" }));
 }
 function switchWorkspace(cwd) {
@@ -616,7 +657,7 @@ async function fdLoad(path) {
   $("fdInput").value = path;
   const parts = path.split("\\").filter(Boolean);
   $("fdCrumbs").replaceChildren(...parts.flatMap((p, i) => [
-    i ? el("span", { class: "sep", "aria-hidden": "true", text: "›" }) : null,
+    i ? el("span", { class: "sep", "aria-hidden": "true" }, icon("chevron-right")) : null,
     el("button", { type: "button", "aria-current": i === parts.length - 1 ? "page" : null, onclick: () => fdLoad(parts.slice(0, i + 1).join("\\")) }, p),
   ].filter(Boolean)));
   fdRenderList();
@@ -636,7 +677,7 @@ function fdRenderList() {
     class: "fd-item", role: "option", id: `fd-opt-${i}`, "aria-selected": String(i === fd.sel),
     onclick: () => { fd.sel = i; fdRenderList(); },
     ondblclick: () => fdLoad(`${fd.path}\\${e.name}`),
-  }, el("span", { class: "ico", "aria-hidden": "true", text: "▸" }), el("span", { class: "nm", text: e.name }),
+  }, el("span", { class: "ico" }, icon("folder")), el("span", { class: "nm", text: e.name }),
     e.git ? el("span", { class: "tag", text: "git" }) : null,
     e.contextFile ? el("span", { class: "tag ctx", text: e.contextFile }) : null)));
   if (fd.sel >= 0) { list.setAttribute("aria-activedescendant", `fd-opt-${fd.sel}`); $(`fd-opt-${fd.sel}`)?.scrollIntoView({ block: "nearest" }); }
@@ -679,8 +720,13 @@ function openSession(s) {
 function renderContextFiles() {
   const box = $("ctxFiles");
   const files = S.workspace.contextFiles;
-  box.replaceChildren(...(files.length ? [el("div", { class: "ctx-title", text: "已加载的上下文文件" }),
-    ...files.map((f) => el("div", { class: "ctx-file", title: f.path }, el("span", { class: "mark c", text: "上下文" }), el("span", { class: "p", text: f.path }), el("span", { class: "t", text: `${f.tokens} tok` })))] : []));
+  box.replaceChildren(...(files.length ? [el("div", { class: "side-label", text: "已加载的上下文文件" }),
+    ...files.map((f) => {
+      const parts = f.path.split("\\");
+      return el("div", { class: "ctx-file", title: f.path }, icon("file-text"),
+        el("span", { class: "p" }, el("b", { text: parts.at(-1) }), el("span", { text: parts.slice(0, -1).join("\\") })),
+        el("span", { class: "t", text: `${f.tokens}` }));
+    })] : []));
 }
 
 // 文件树（借鉴 beui:file-tree：role=tree，方向键导航，文件夹按需加载）。R = agent 读过，M = agent 改过
@@ -700,7 +746,8 @@ async function buildTreeItems(dir, depth) {
     const isDir = e.type === "dir";
     const mark = el("span", { class: "mark-slot" });
     const row = el("div", { class: "tree-row", style: `--depth:${depth}` },
-      el("span", { class: "twist", "aria-hidden": "true", text: isDir ? "▶" : "" }),
+      el("span", { class: "twist" }, isDir ? icon("chevron-right") : null),
+      icon(isDir ? "folder" : "file", isDir ? "fi dir" : "fi"),
       el("span", { class: `fname ${isDir ? "dirname" : ""}`, text: e.name }), mark);
     const li = el("li", { role: "treeitem", tabindex: "-1", "aria-selected": "false", "data-path": rel, "data-dir": isDir ? "1" : null, "aria-expanded": isDir ? "false" : null, "aria-level": String(depth + 1) }, row);
     if (isDir) li.append(el("ul", { role: "group", hidden: true }));
@@ -768,7 +815,7 @@ function onSessionLoaded(ev) {
   S.resumed = ev.resumed;
   renderWorkspace(workspaceInfo(ev.cwd));
   $("sessionTitle").textContent = ev.resumed ? "goPi 项目维护" : "新会话";
-  S.modelId = ev.modelId; modelEl.value = ev.modelId;
+  S.modelId = ev.modelId; renderModelButton();
   renderThinkingButton();
   renderWelcome(ev);
 }
@@ -783,7 +830,7 @@ function startSession({ cwd = S.cwd ?? undefined, resumed = false, open = false 
   stopTimer(); closePopover(false);
   inner.replaceChildren(); evList.replaceChildren(); toolCards.clear(); approvals.clear();
   requests.length = 0; usages.length = 0; selectedReq = -1; renderRequests(); renderUsage();
-  evTotal = 0; evCount.textContent = "0"; t0 = 0; group = null; current = null;
+  evTotal = 0; evCount.textContent = "0"; t0 = 0; group = null; current = null; deltaRun = null;
   pendingQueue.length = 0; renderQueue();
   $("touchedCount").hidden = true;
   following = true; jump.hidden = true;
@@ -823,13 +870,31 @@ function logEvent(id, at, event) {
     if (pre.hidden && !pre.textContent) pre.textContent = JSON.stringify(event, null, 2);
     pre.hidden = !pre.hidden; btn.setAttribute("aria-expanded", String(!pre.hidden));
   });
+  // 连续的 delta 事件在隐藏时折叠成一行“…N 个 delta”，让序号跳跃有交代
+  if (kind === "delta") {
+    if (!deltaRun) {
+      const label = el("span", { class: "etype" });
+      const row = el("li", { class: "ev ev-fold", "data-fold": "1", hidden: visibleKinds.has("delta") },
+        el("button", { type: "button", title: "显示 delta 事件", onclick: () => setKind("delta", true) }, el("span", { class: "seq", text: `#${id}` }), label, el("span", { class: "etime", text: "显示" })));
+      evList.append(row);
+      deltaRun = { label, count: 0 };
+    }
+    deltaRun.count += 1;
+    deltaRun.label.textContent = `… ${deltaRun.count} 个 message_update（delta）`;
+  } else deltaRun = null;
   evList.append(el("li", { class: "ev", "data-kind": kind, hidden: !visibleKinds.has(kind) }, btn, pre));
   const panel = $("panel-events");
   if (panel.scrollHeight - panel.scrollTop - panel.clientHeight < 80) panel.scrollTop = panel.scrollHeight;
 }
-$("evFilter").addEventListener("change", (e) => {
-  e.target.checked ? visibleKinds.add(e.target.value) : visibleKinds.delete(e.target.value);
-  for (const li of evList.children) li.hidden = !visibleKinds.has(li.dataset.kind);
+let deltaRun = null;
+function setKind(kind, on) {
+  on ? visibleKinds.add(kind) : visibleKinds.delete(kind);
+  $("evFilter").querySelector(`[data-kind="${kind}"]`).setAttribute("aria-pressed", String(on));
+  for (const li of evList.children) li.hidden = li.dataset.fold ? visibleKinds.has("delta") : !visibleKinds.has(li.dataset.kind);
+}
+$("evFilter").addEventListener("click", (e) => {
+  const chip = e.target.closest(".fchip"); if (!chip) return;
+  setKind(chip.dataset.kind, chip.getAttribute("aria-pressed") !== "true");
 });
 
 // ---------- Inspector：请求 ----------
@@ -839,7 +904,8 @@ function addRequest(ev) { requests.push(ev); selectedReq = requests.length - 1; 
 function renderRequests() {
   $("reqTurns").replaceChildren(...requests.map((r, i) => el("button", { type: "button", "aria-pressed": String(i === selectedReq), onclick: () => { selectedReq = i; renderRequests(); } }, `第 ${r.turn} 轮`)));
   const r = requests[selectedReq];
-  $("reqBody").textContent = r ? `POST ${r.provider} /v1/messages\n\n${JSON.stringify(r.body, null, 2)}` : "还没有请求。";
+  $("reqBody").textContent = r ? `POST ${r.provider} /v1/messages\n\n${JSON.stringify(r.body, null, 2)}` : "";
+  $("reqBody").dataset.empty = r ? "" : "还没有请求。发送一条消息后，这里会显示每一轮实际发给模型的请求体。";
 }
 
 // ---------- Inspector：用量 ----------
@@ -847,8 +913,18 @@ const usages = [];
 function addUsage(message) { if (message.usage && message.stopReason !== "aborted") { usages.push(message.usage); renderUsage(); } }
 function renderUsage() {
   $("usageBody").replaceChildren(...usages.map((u, i) => el("tr", {}, el("td", { text: `第 ${i + 1} 轮` }), el("td", { text: fmtTok(u.input) }), el("td", { text: fmtTok(u.cacheRead) }), el("td", { text: fmtTok(u.cacheWrite) }), el("td", { text: fmtTok(u.output) }), el("td", { text: u.cost.total.toFixed(4) }))));
-  if (!usages.length) { $("usageFoot").replaceChildren(); $("usageBar").replaceChildren(); return; }
+  if (!usages.length) {
+    $("usageFoot").replaceChildren(); $("usageBar").replaceChildren();
+    $("usageKpis").replaceChildren(el("p", { class: "kpi-empty", text: "还没有回复。每次回复结束后，这里会累计 token 和费用。" }));
+    return;
+  }
   const sum = usages.reduce((a, u) => ({ input: a.input + u.input, cacheRead: a.cacheRead + u.cacheRead, cacheWrite: a.cacheWrite + u.cacheWrite, output: a.output + u.output, cost: a.cost + u.cost.total }), { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, cost: 0 });
+  const prompt = sum.input + sum.cacheRead + sum.cacheWrite;
+  const kpi = (label, value, sub) => el("div", { class: "kpi" }, el("span", { class: "kpi-l", text: label }), el("b", { text: value }), el("span", { class: "kpi-s", text: sub }));
+  $("usageKpis").replaceChildren(
+    kpi("费用", `$${sum.cost.toFixed(4)}`, `${usages.length} 轮请求`),
+    kpi("缓存命中", `${prompt ? ((sum.cacheRead / prompt) * 100).toFixed(1) : 0}%`, "输入中读缓存的比例"),
+    kpi("输出", fmtK(sum.output), `输入 ${fmtK(prompt)}`));
   $("usageFoot").replaceChildren(el("tr", {}, el("td", { text: "合计" }), el("td", { text: fmtTok(sum.input) }), el("td", { text: fmtTok(sum.cacheRead) }), el("td", { text: fmtTok(sum.cacheWrite) }), el("td", { text: fmtTok(sum.output) }), el("td", { text: sum.cost.toFixed(4) })));
   const total = sum.input + sum.cacheRead + sum.cacheWrite + sum.output || 1;
   $("usageBar").replaceChildren(...[["input", "--c-input"], ["cacheRead", "--c-cache-read"], ["cacheWrite", "--c-cache-write"], ["output", "--c-output"]]
@@ -869,11 +945,11 @@ $("toggleSidebar").addEventListener("click", () => setSidebar(true));
 $("closeSidebar").addEventListener("click", () => setSidebar(false));
 $("scrim").addEventListener("click", () => setSidebar(false));
 
-const THEMES = { auto: ["跟随系统", "◐"], light: ["浅色", "☀"], dark: ["深色", "☾"] };
+const THEMES = { auto: ["跟随系统", "monitor"], light: ["浅色", "sun"], dark: ["深色", "moon"] };
 function applyTheme() {
   if (prefs.theme === "auto") delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = prefs.theme;
-  const [name, icon] = THEMES[prefs.theme];
-  $("themeToggle").textContent = icon; $("themeToggle").setAttribute("aria-label", `切换主题：当前${name}`); $("themeToggle").title = `主题：${name}`;
+  const [name, ic] = THEMES[prefs.theme];
+  $("themeToggle").replaceChildren(icon(ic)); $("themeToggle").setAttribute("aria-label", `切换主题：当前${name}`); $("themeToggle").title = `主题：${name}（点击切换）`;
 }
 $("themeToggle").addEventListener("click", () => { const order = ["auto", "light", "dark"]; prefs.theme = order[(order.indexOf(prefs.theme) + 1) % 3]; prefs.save(); applyTheme(); });
 

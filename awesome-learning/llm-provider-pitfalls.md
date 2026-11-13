@@ -47,6 +47,7 @@ pi 的档位：`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`�
 - 对按 token 预算计费的 provider（比如 Anthropic），档位会映射成 `thinking.budget_tokens`，`max_tokens` 也要跟着加大，否则预算放不下。
 - 修改会作为 `thinking_level_change` 记进会话，恢复会话时一并恢复；它不会改变新会话的默认值。
 - 快捷键：pi 用 Shift+Tab 循环切换（`app.thinking.cycle`），Ctrl+T 折叠或展开 thinking 块。
+- **goPi 的取舍**（2026-11-13，用户决定）：界面只开放 低 / 中 / 高 / 超高 4 档（`low` / `medium` / `high` / `xhigh`），不放图标。`off` 不作为可选档位，只用来表示"模型不支持推理"。档位少一些，用户更容易判断该选哪个；id 沿用 pi 的命名，以后要扩展也不用迁移数据。
 
 相关：`reference/pi-mono/packages/coding-agent/docs/settings.md`（`defaultThinkingLevel`），`study/06-session/session-format.md`（`ThinkingLevelChangeEntry`）
 

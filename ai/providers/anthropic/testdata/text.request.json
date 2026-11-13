@@ -1,0 +1,4 @@
+{"model":"deepseek-flash","max_tokens":2048,"stream":true,
+ "thinking":{"type":"adaptive","display":"summarized"},
+ "output_config":{"effort":"low"},
+ "messages":[{"role":"user","content":"用一句话介绍 Go 语言"}]}

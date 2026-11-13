@@ -124,3 +124,25 @@ goPi 的统一抽象要能同时容纳两边：事件层用 `*_start / *_delta /
 - **usage 口径**和 Chat Completions 一样：`input_tokens` 含缓存命中，要减去 `cached_tokens`。
 
 相关：`study/07-openai-provider/openai-responses-shared.ts` 的 `convertResponsesMessages`、`processResponsesStream`、`mapStopReason`；`openai-responses.ts` 的 `buildParams`
+
+## DeepSeek 一个 key 能测三种协议；但它的怪癖不要当成通用规律
+
+> 2026-11-13 · 来源：用户提供 DeepSeek 的 key，要求完成阶段 0（T0.4），随后又要求"也做一下 Response 协议的"
+
+| 协议 | 端点 | 鉴权头 |
+|---|---|---|
+| Anthropic Messages | `https://api.deepseek.com/anthropic/v1/messages`（baseUrl 要带 `/anthropic`） | `x-api-key` |
+| OpenAI Chat Completions | `https://api.deepseek.com/chat/completions` | `Authorization: Bearer` |
+| OpenAI Responses | `https://api.deepseek.com/responses`（`/v1/responses` 也行） | `Authorization: Bearer` |
+
+所以阶段 7 不用另外申请 OpenAI 的 key。录制时观察到：
+- Anthropic 端点接受 `anthropic-version: 2026-10-21`、`thinking: adaptive`、`output_config.effort`，事件序列和官方一致（中间夹着 `ping`）。
+- **"签名"都是假的**：Anthropic 端点的 thinking 签名就是消息 id；Responses 端点的 `encrypted_content` 是 `"<response id>-0"`。处理方式不变：原样保存、原样回传。
+- **id 格式不同**：工具调用 id 是 `call_00_…`；Responses 的 item id 是 UUID，不是 `fc_` / `rs_` 开头。代码不能假设 id 格式。
+- **Responses 返回推理原文**（`reasoning_text.delta`），`summary` 永远为空；官方 OpenAI 反过来只给摘要（`reasoning_summary_text.delta`）。两种事件都要处理（pi 的 `processResponsesStream` 就是这样）。
+- 一次回复里可以有**多个并行工具调用**，两种协议都录到了。
+- **Responses 回放验证通过**：第二轮按 pi 的 `convertResponsesMessages` 拼 input：user → reasoning item（原样）→ function_call ×2（item id 不是 `fc_` 开头，按 pi 的规则不带，只带 `call_id`）→ function_call_output ×2。服务端接受，并根据工具结果作答。
+- **Chat Completions 也录了并验证了回放**（2026-11-13 补充，来源：用户说"也录一下" Chat Completions）：pi 对 DeepSeek 用 `max_tokens` 而不是 `max_completion_tokens`，用 `thinking: {type: "enabled"}` 加 `reasoning_effort` 开启思考，思考在 `delta.reasoning_content` 里。**usage 和 `finish_reason` 在同一个 chunk**（官方 OpenAI 是单独一个 `choices: []` 的 chunk），解析器不能假设 usage chunk 里没有 choices。pi 要求回放的 assistant 消息带 `reasoning_content`，但实测 `deepseek-flash` 不带也不报错。只带 `stream_options` 不带 `stream: true` 会 400。
+- 错误体不同：Anthropic 是 `{type: "error", error: {type, message}}`，Responses 是 `{error: {message, type, param, code}}`。
+
+相关：[ai/providers/anthropic/testdata/README.md](../ai/providers/anthropic/testdata/README.md)、[ai/providers/openai/testdata/README.md](../ai/providers/openai/testdata/README.md)、[docs/notes/00-overview.md](../docs/notes/00-overview.md) 的 T0.4

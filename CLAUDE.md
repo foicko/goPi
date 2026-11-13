@@ -17,7 +17,7 @@ goPi is a Go reimplementation of the Pi coding agent (badlogic/pi-mono). Its pri
 
 Repository layout beyond the Go packages:
 - `study/`: tracked copies of the pi-mono files worth studying, grouped by stage (`00-overview` … `08-context-management`). `study/README.md` is the reading guide. The `.ts` files carry Chinese learning comments (a `/** 【学习导读】 */` header plus `// 【注】` lines), and their code is byte-for-byte pi's. When adding comments there, never change code, and refer to locations by function name, not line number. All `.md` files there are full Chinese translations of pi's docs (only comments inside code blocks are translated; code, JSON and ASCII diagrams stay verbatim). The clean originals are in `reference/pi-mono/`.
-- `docs/roadmap.md`: the 8 implementation stages, each with its study material and a definition of done. `docs/notes/` holds the user's per-stage notes.
+- `docs/roadmap.md`: the 8 implementation stages, each with its study material and a definition of done. `docs/learning-tasks.md` breaks the current stage into numbered tasks (T0.x, T1.x, …) with read/do/done-when/questions; expand the next stage there when the user finishes one, and when the user names a task number, review against that task's done-when. `docs/notes/` holds the user's per-stage notes.
 - The Go module path is `gopi`.
 - `web/prototype/`: a static Web UI prototype driven by a mock event stream (`mock-agent.js` emits pi-shaped `AgentEvent`s plus the goPi extensions `request_sent` / `tool_approval_*`). Run it with the `webui-prototype` launch config. Its design rationale and event contract draft are in `docs/webui-prototype.md`. The real frontend should keep its "UI = reduce(events)" structure.
 

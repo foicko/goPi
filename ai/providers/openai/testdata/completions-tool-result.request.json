@@ -1,0 +1,72 @@
+{
+ "model": "deepseek-flash",
+ "stream": true,
+ "stream_options": {
+  "include_usage": true
+ },
+ "max_tokens": 2048,
+ "thinking": {
+  "type": "enabled"
+ },
+ "reasoning_effort": "low",
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "read_file",
+    "description": "Read a text file",
+    "strict": false,
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "path"
+     ]
+    }
+   }
+  }
+ ],
+ "messages": [
+  {
+   "role": "user",
+   "content": "读一下 go.mod 和 README.md 这两个文件"
+  },
+  {
+   "role": "assistant",
+   "content": null,
+   "reasoning_content": "The user wants me to read two files: go.mod and README.md. I need to read both files. These are independent calls so I can make them in the same block. But I don't know the paths — presumably in the current directory. Let me try \"go.mod\" and \"README.md\".",
+   "tool_calls": [
+    {
+     "id": "call_00_GRXa2zNcJZGfDktr2rpn4469",
+     "type": "function",
+     "function": {
+      "name": "read_file",
+      "arguments": "{\"path\":\"go.mod\"}"
+     }
+    },
+    {
+     "id": "call_01_LkWsuSf9TzkdQsZhQvXO1145",
+     "type": "function",
+     "function": {
+      "name": "read_file",
+      "arguments": "{\"path\":\"README.md\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_00_GRXa2zNcJZGfDktr2rpn4469",
+   "content": "module gopi\n\ngo 1.27.3\n"
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_01_LkWsuSf9TzkdQsZhQvXO1145",
+   "content": "# goPi\n\n用 Go 重新实现 pi coding agent，用于学习 agent 架构。\n"
+  }
+ ]
+}

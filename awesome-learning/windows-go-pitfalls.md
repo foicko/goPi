@@ -35,3 +35,17 @@ cmd 和部分程序在中文系统上按 CP936（GBK）输出，直接当 UTF-8 
 > 2026-11-13 · 来源：初始提交时
 
 这是全局设置了 `core.autocrlf=true` 的缘故，仓库里存的仍然是 LF，提交本身没问题。如果想让本地文件也保持 LF（gofmt 默认输出 LF），可以加一个 `.gitattributes`：`* text=auto eol=lf`。
+
+## testdata 要逐字节保留：在 `.gitattributes` 里标成 `-text`
+
+> 2026-11-13 · 来源：T0.4 录制 SSE 测试数据时
+
+`core.autocrlf=true` 会在检出时把 testdata 里 `.sse` 的换行改成 CRLF，测试数据就和服务端实际发的不一样了（SSE 的换行是协议的一部分）。仓库根目录的 `.gitattributes` 加了 `**/testdata/** -text`，这些文件按字节原样存取。SSE 解析器仍然要能处理 `\r\n`，用手工构造的用例覆盖。
+
+## Git Bash 里 curl -d 带中文会被转成本地代码页
+
+> 2026-11-13 · 来源：T0.4 录制 SSE 测试数据时
+
+在 Git Bash 里执行 `curl -d '{"content":"用一句话介绍 Go 语言"}'`，参数里的中文传给 curl.exe 时变成了本地代码页，服务端报 `invalid unicode code point`。办法：把请求体写成 UTF-8 文件，用 `curl --data-binary @body.json` 发送（`-d @file` 会去掉换行，`--data-binary` 原样发送）。Go 程序自己发 HTTP 没有这个问题，因为 Go 的字符串始终是 UTF-8。
+
+相关：`ai/providers/*/testdata/*.request.json`

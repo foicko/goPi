@@ -6,17 +6,17 @@
 
 > 2026-11-13 · 来源：阅读 study/00-overview
 
-- [ ] 用户在 agent 执行工具时发了一条消息，插话和追加的处理有什么区别？
-- [ ] 为什么 `convertToLlm` 每一轮都要调用一次，而不是在保存消息时就转换好？（提示见 [agent-architecture.md](agent-architecture.md)）
-- [ ] 网络在流式输出到一半时断了，最后会得到一条什么样的 AssistantMessage？
-- [ ] 如果 ToolResultMessage 没有 `details` 字段，Web UI 要显示 diff 会遇到什么麻烦？
+- [x] ✅（答案见 [阶段 0 笔记 T0.1](../docs/notes/00-overview.md#t01-自测题)）用户在 agent 执行工具时发了一条消息，插话和追加的处理有什么区别？
+- [x] ✅ 为什么 `convertToLlm` 每一轮都要调用一次，而不是在保存消息时就转换好？（提示见 [agent-architecture.md](agent-architecture.md)）
+- [x] ✅ 网络在流式输出到一半时断了，最后会得到一条什么样的 AssistantMessage？
+- [x] ✅ 如果 ToolResultMessage 没有 `details` 字段，Web UI 要显示 diff 会遇到什么麻烦？
 
 ## Go 实现时要做的设计决定
 
 > 2026-11-13 · 来源：阅读 study/00-overview
 
-- [ ] 消息的联合类型在 Go 里怎么表示？用 sealed interface 加按 `type` 字段分发的 `UnmarshalJSON`，还是别的方式？怎么让应用加入自定义角色？
-- [ ] 流式接口用 channel 还是 `iter.Seq2`？什么情况下返回 `error`，什么情况下把错误写进消息？
+- [x] ✅（答案见 [go-design.md](go-design.md)）消息的联合类型在 Go 里怎么表示？用 sealed interface 加按 `type` 字段分发的 `UnmarshalJSON`，还是别的方式？怎么让应用加入自定义角色？
+- [x] ✅（答案见 [go-design.md](go-design.md)）流式接口用 channel 还是 `iter.Seq2`？什么情况下返回 `error`，什么情况下把错误写进消息？
 
 ## Web 层
 
@@ -29,3 +29,4 @@
 > 2026-11-13 · 来源：决定只适配三种协议、不移植 pi 的模型目录时
 
 - [ ] 不做模型目录后，`contextWindow`、`maxTokens`、单价、是否支持推理/图像输入这些元数据从哪里来？用户在配置文件里写？内置几个常用模型的默认值？还是启动时调用各端点的 `/models` 接口（大多不返回窗口大小和价格）？压缩阈值（阶段 8）和费用统计（阶段 5 的 Inspector）都依赖它。
+  - （2026-11-13 补充，来源：T0.4 调用 DeepSeek 时）一条线索：DeepSeek 的 `GET /models` 除了 id，还返回 `context_window`（1048576）、`max_output_tokens`、`input_modalities`、`effort.supported_levels`（low/high/max）和 `default_level`，但**没有单价**。OpenAI 官方的 `/models` 只有 id。所以可以考虑：启动时尝试读 `/models` 里的这些扩展字段，配置文件可以覆盖，读不到再用保守的默认值。仍未决定。

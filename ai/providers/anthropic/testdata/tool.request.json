@@ -1,0 +1,6 @@
+{"model":"deepseek-flash","max_tokens":2048,"stream":true,
+ "thinking":{"type":"adaptive","display":"summarized"},
+ "output_config":{"effort":"low"},
+ "tools":[{"name":"read_file","description":"Read a text file","eager_input_streaming":true,
+           "input_schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}],
+ "messages":[{"role":"user","content":"读一下 go.mod 和 README.md 这两个文件"}]}

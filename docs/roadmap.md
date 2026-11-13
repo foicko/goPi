@@ -1,6 +1,6 @@
 # goPi 路线图
 
-每个阶段的流程都一样：先读 `study/` 里对应的材料，再动手实现，最后把心得写进 `docs/notes/`。
+每个阶段的流程都一样：先读 `study/` 里对应的材料，再动手实现，最后把心得写进 `docs/notes/`。拆成具体小任务的版本见 [learning-tasks.md](learning-tasks.md)。
 
 - [ ] **阶段 1：ai 类型 + Anthropic provider**（`ai/`、`ai/providers/anthropic`）
   读：`study/00-overview`、`study/01-ai-types`、`study/02-anthropic-provider`。

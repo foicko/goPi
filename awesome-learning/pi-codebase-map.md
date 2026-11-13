@@ -67,6 +67,7 @@
 - **两件事要提前做**，不要等到它们所在的阶段：`context.Context` 从阶段 1 就贯穿到底（阶段 6 的中断依赖它）；provider 从阶段 1 就保留原始请求和原始 SSE（阶段 5 的 Inspector 依赖它，平时调试也最有用）。
 - **Provider 接口等阶段 7 再提炼**（见 [llm-provider-pitfalls.md](llm-provider-pitfalls.md) 的"Provider 要手写"）。
 - **Web 层复用原型**：阶段 3 的事件契约和 reducer 直接参考 `web/prototype/` 与 [docs/webui-prototype.md](../docs/webui-prototype.md)；安全措施（127.0.0.1、启动 token、Origin 校验）在第一个接口就加上。
+- （同日补充，来源：用户说"以给我一些任务的形式，让我开始学习"）这套顺序已经拆成带编号的任务清单 [docs/learning-tasks.md](../docs/learning-tasks.md)，目前展开到阶段 1（T0.1–T0.4、T1.1–T1.8）。录制 SSE 测试数据时注意：当前 API 版本头是 `anthropic-version: 2026-10-21`；Claude Opus 5.5 总是会思考（`thinking` 只能是 adaptive 或不写，深度用 `output_config.effort` 控制），思考文本默认为空，要设 `display: "summarized"` 才看得到摘要；工具定义加 `eager_input_streaming: true` 能看到参数一小段一小段地流式到达。
 
 相关：[study/README.md](../study/README.md)（每个文件夹的阅读路线）
 

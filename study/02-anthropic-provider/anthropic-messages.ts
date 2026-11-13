@@ -1,3 +1,25 @@
+/**
+ * 【学习导读】packages/ai/src/api/anthropic-messages.ts —— Anthropic Messages API 的实现 → goPi `ai/providers/anthropic`
+ *
+ * 将近 2000 行，但主流程只有三段，建议按这个顺序读：
+ *   1. stream() 发请求、读 SSE、把原始事件翻译成统一的 AssistantMessageEvent。
+ *   2. buildParams() 统一的 Context → Anthropic 请求体（system、tools、thinking、max_tokens）。
+ *   3. convertMessages() 统一的 Message[] → Anthropic 的 messages 数组。
+ * 再加上几个小函数：SSE 解码（iterateSseMessages）、mapStopReason（文件末尾）、convertTools、
+ * streamSimple（思考档位 → budget/effort）。
+ *
+ * 可以跳过的部分（边角功能）：Claude Code 伪装/OAuth、GitHub Copilot、workload identity federation、
+ * message threads（服务端续接）、strict tools 降级重试、mid-conversation effort、诊断信息。
+ *
+ * pi 用了官方 SDK（@anthropic-ai/sdk）发请求，但 SSE 是自己解析的（iterateSseMessages）。
+ * goPi 约定**完全手写**：net/http 发 POST，bufio 逐行读 SSE。需要的请求头只有
+ *   x-api-key、anthropic-version: 2023-06-01、content-type: application/json
+ *
+ * 一次完整的 Anthropic 流大致长这样（event: 行 + data: 行，空行分隔）：
+ *   message_start → (content_block_start → content_block_delta* → content_block_stop)* → message_delta → message_stop
+ *
+ * 带【注】的中文注释是 goPi 加的学习注释，其余英文注释是 pi 原文。
+ */
 import Anthropic, { type ClientOptions } from "@anthropic-ai/sdk";
 import type {
 	BetaInputTransformation,
@@ -79,6 +101,10 @@ import { splitErrorToolResultImages, transformMessages } from "./transform-messa
  * Resolve cache retention preference.
  * Defaults to "short" and uses PI_CACHE_RETENTION for backward compatibility.
  */
+// 【注】—— Prompt caching ——
+// cache_control: {type: "ephemeral"} 标在某个块上，表示"到这里为止的前缀可以缓存"。
+// 默认 5 分钟；"long" 是 1 小时（ttl: "1h"）。pi 在三个地方打标记：system、最后一个工具定义、
+// 最后一条 user 消息（见 buildParams / convertTools / convertMessages 的末尾）。
 function resolveCacheRetention(cacheRetention?: CacheRetention, env?: ProviderEnv): CacheRetention {
 	if (cacheRetention) {
 		return cacheRetention;
@@ -105,6 +131,7 @@ function getCacheControl(
 	};
 }
 
+// 【注】下面一段是 OAuth（Claude 订阅）专用的工具名映射，goPi 用 API key，跳过。
 // Stealth mode: Mimic Claude Code's tool naming exactly
 const claudeCodeVersion = "2.1.322";
 
@@ -469,6 +496,8 @@ function recordThreadReply(
 	});
 }
 
+// 【注】Anthropic 专用选项。goPi 关心：thinkingEnabled、thinkingBudgetTokens（旧式预算思考）、
+// effort（新式自适应思考）、toolChoice。
 export interface AnthropicOptions extends StreamOptions {
 	/**
 	 * Enable extended thinking.
@@ -613,6 +642,9 @@ function getAnthropicFederation(
  */
 let federationClient: { key: string; fetch: typeof globalThis.fetch | undefined; client: Anthropic } | undefined;
 
+// 【注】—— SSE 解码（goPi 要手写的部分）——
+// SSE 协议：按行读；`event: xxx` 设置事件名，`data: ...` 追加数据（可多行），以 `:` 开头是注释，
+// **空行**表示一个事件结束。Go 里用 bufio.Scanner 按行读即可（注意调大 Buffer，一行 data 可能很长）。
 interface ServerSentEvent {
 	event: string | null;
 	data: string;
@@ -650,6 +682,7 @@ function flushSseEvent(state: SseDecoderState): ServerSentEvent | null {
 	return event;
 }
 
+// 【注】解析一行：空行 → 吐出累积的事件；否则按第一个冒号拆成字段名和值（值开头的一个空格要去掉）。
 function decodeSseLine(line: string, state: SseDecoderState): ServerSentEvent | null {
 	if (line === "") {
 		return flushSseEvent(state);
@@ -676,6 +709,7 @@ function decodeSseLine(line: string, state: SseDecoderState): ServerSentEvent | 
 	return null;
 }
 
+// 【注】行结束符可能是 \n、\r\n 或单独的 \r，三种都要支持。
 function nextLineBreakIndex(text: string): number {
 	const carriageReturnIndex = text.indexOf("\r");
 	const newlineIndex = text.indexOf("\n");
@@ -705,6 +739,8 @@ function consumeLine(text: string): { line: string; rest: string } | null {
 	};
 }
 
+// 【注】把字节流切成行、再组装成 SSE 事件。注意 decoder.decode(..., {stream: true})：
+// 一个 UTF-8 中文字符可能被拆在两个网络包里，必须按流解码。Go 的 bufio 按字节切行，不存在这个问题。
 async function* iterateSseMessages(
 	body: ReadableStream<Uint8Array>,
 	signal?: AbortSignal,
@@ -764,6 +800,8 @@ async function* iterateSseMessages(
 	}
 }
 
+// 【注】在 SSE 之上再过滤一层：只要 Anthropic 的 6 种消息事件（ping 之类忽略），
+// event: error 直接转成异常；收到了 message_start 却没有 message_stop，说明连接中途断了，也算错误。
 async function* iterateAnthropicEvents(
 	response: Response,
 	signal?: AbortSignal,
@@ -805,6 +843,9 @@ async function* iterateAnthropicEvents(
 	}
 }
 
+// 【注】—— 主流程 ——
+// 注意结构：函数**同步**返回 stream，真正的工作在下面的 async IIFE 里进行。
+// 对应到 Go：创建 channel，起一个 goroutine 去干活，立即返回 channel。
 export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 	model: Model<"anthropic-messages">,
 	context: TranscriptContext,
@@ -816,6 +857,8 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 	const currentTools = getCurrentTools(normalizedContext.messages);
 
 	(async () => {
+		// 【注】output 就是"正在构建中的 AssistantMessage"。每收到一个 delta 就原地修改它，
+		// 并把它作为 partial 附在事件里。最终 done 事件带的也是同一个对象。
 		const output: AssistantMessage = {
 			role: "assistant",
 			content: [],
@@ -876,6 +919,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 				client = created.client;
 				isOAuth = created.isOAuthToken;
 			}
+			// 【注】maxRetries: 0 —— 关掉 SDK 自带的重试，改用 pi 自己的 retryProviderRequest（遵守 maxRetryDelayMs）。
 			const requestOptions = {
 				...(options?.signal ? { signal: options.signal } : {}),
 				...(options?.timeoutMs !== undefined ? { timeout: options.timeoutMs } : {}),
@@ -892,6 +936,8 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 			let params: MessageCreateParamsStreaming;
 			// The thread request that produced the response; undefined when no `thread` was sent.
 			let thread: PreparedThreadRequest | undefined;
+			// 【注】构建请求体并发送。这个 for(;;) 只是为了"strict tools 被拒绝时降级重试一次"，主流程只走一遍。
+			// onPayload 钩子可以在发送前查看/替换请求体 —— goPi 的 Inspector"请求"页就是在这个位置拿数据。
 			for (;;) {
 				options?.signal?.throwIfAborted();
 				const built = buildParams(model, normalizedContext, isOAuth, options, {
@@ -939,8 +985,11 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 				}
 			}
 			await options?.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model);
+			// 【注】HTTP 响应已到达，发出 start 事件。从这里开始，任何错误都会走下面的 catch，变成 error 事件。
 			stream.push({ type: "start", partial: output });
 
+			// 【注】Anthropic 的 event.index 是它自己的块序号；pi 的 contentIndex 是 output.content 的下标。
+			// 两者通常一致，但 fallback 块等情况会让它们错开，所以用一张表做映射。
 			// Stream state per Anthropic block index, kept off the content blocks so it never reaches partials.
 			const openBlocks = new Map<number, { contentIndex: number; arguments?: ToolCallArgumentsStream }>();
 			const openBlock = (anthropicIndex: number) => {
@@ -948,6 +997,15 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 				return open === undefined ? undefined : { ...open, block: output.content[open.contentIndex]! };
 			};
 
+			// 【注】核心翻译循环：Anthropic 原始事件 → 统一事件。对照表：
+			//   message_start                       → 记录 responseId 和初始 usage（input、cache 读写）
+			//   content_block_start(text/thinking/tool_use) → text_start / thinking_start / toolcall_start
+			//   content_block_delta(text_delta)     → text_delta
+			//   content_block_delta(thinking_delta) → thinking_delta
+			//   content_block_delta(input_json_delta) → toolcall_delta（参数 JSON 片段）
+			//   content_block_delta(signature_delta)→ 只累积签名，不发事件
+			//   content_block_stop                  → text_end / thinking_end / toolcall_end（此时解析完整参数）
+			//   message_delta                       → stop_reason 和最终 usage（output tokens 在这里才有）
 			for await (const event of iterateAnthropicEvents(response, options?.signal)) {
 				await options?.onProviderStreamEvent?.(event, model);
 				if (event.type === "message_start") {
@@ -963,6 +1021,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 									(fallback) => fallback.provider === model.provider && fallback.model === responseModel,
 								)?.cost;
 					usageModel = fallbackCost ? { ...model, id: responseModel, cost: fallbackCost } : model;
+					// 【注】input tokens 在 message_start 里就有了；所以即使中途中断，也能知道这次请求花了多少输入。
 					// Capture initial token usage from message_start event
 					// This ensures we have input token counts even if the stream is aborted early
 					output.usage.input = event.message.usage.input_tokens || 0;
@@ -993,6 +1052,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 						});
 						openBlocks.set(event.index, { contentIndex: output.content.length - 1 });
 						stream.push({ type: "thinking_start", contentIndex: output.content.length - 1, partial: output });
+					// 【注】redacted_thinking：安全过滤后的思考，内容是加密的，必须原样回传（存在 thinkingSignature 里）。
 					} else if (event.content_block.type === "redacted_thinking") {
 						output.content.push({
 							type: "thinking",
@@ -1049,6 +1109,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 								partial: output,
 							});
 						}
+					// 【注】签名在 thinking 块结束前通过 signature_delta 送来。下一轮必须把 thinking + signature 原样发回。
 					} else if (event.delta.type === "signature_delta") {
 						if (open?.block.type === "thinking") {
 							open.block.thinkingSignature = open.block.thinkingSignature || "";
@@ -1074,6 +1135,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 								content: block.thinking,
 								partial: output,
 							});
+						// 【注】工具调用结束：对累积的完整参数文本做一次严格解析（失败则写入 argumentsError）。
 						} else if (block.type === "toolCall" && open.arguments !== undefined) {
 							Object.assign(block, open.arguments.finish());
 							stream.push({
@@ -1084,6 +1146,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 							});
 						}
 					}
+				// 【注】message_delta 带着 stop_reason 和累计 usage（注意是累计值，不是增量，所以直接赋值）。
 				} else if (event.type === "message_delta") {
 					const transformations = event.input_transformations;
 					if (Array.isArray(transformations)) inputTransformations = transformations;
@@ -1138,6 +1201,8 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 				}
 			}
 
+			// 【注】流正常读完后的收尾检查：被中断、没有 stop_reason、或者 stop_reason 映射成了 error（如 refusal）
+			// 都抛异常，交给下面的 catch 统一处理。
 			if (options?.signal?.aborted) {
 				throw new Error("Request was aborted");
 			}
@@ -1165,6 +1230,9 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 
 			stream.push({ type: "done", reason: output.stopReason, message: output });
 			stream.end();
+		// 【注】**所有错误的统一出口**：不向调用方抛异常，而是把 stopReason 设成 aborted/error，
+		// 带着已经收到的部分内容发出 error 事件。agent 循环把这条消息照常记入历史。
+		// 怎么区分中断和错误？看 signal 是否已经 aborted —— Go 里对应 ctx.Err() != nil。
 		} catch (error) {
 			output.stopReason = options?.signal?.aborted ? "aborted" : "error";
 			output.errorMessage = error instanceof Error ? withCauseDetail(error) : JSON.stringify(error);
@@ -1181,6 +1249,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
  * Note: effort "max" is available on all adaptive-thinking Claude models, while native
  * "xhigh" is only available on Opus 4.7/4.8, Sonnet 5, and Fable 5.
  */
+// 【注】新模型用"自适应思考 + effort"，pi 的档位直接映射到 low/medium/high/xhigh/max。
 function mapThinkingLevelToEffort(
 	model: Model<"anthropic-messages">,
 	level: SimpleStreamOptions["reasoning"],
@@ -1201,6 +1270,10 @@ function mapThinkingLevelToEffort(
 	}
 }
 
+// 【注】agent 调用的入口。把 provider 无关的 reasoning 档位换算成 Anthropic 参数：
+//   - 没有 reasoning → thinking disabled；
+//   - 新模型（forceAdaptiveThinking）→ adaptive + effort；
+//   - 旧模型 → budget_tokens，并且 max_tokens 要加上思考预算（adjustMaxTokensForThinking），否则放不下。
 export const streamSimple: StreamFunction<"anthropic-messages", SimpleStreamOptions> = (
 	model: Model<"anthropic-messages">,
 	context: TranscriptContext,
@@ -1251,6 +1324,7 @@ export const streamSimple: StreamFunction<"anthropic-messages", SimpleStreamOpti
 	} satisfies AnthropicOptions);
 };
 
+// 【注】createClient 主要在处理各种认证方式（Copilot、OAuth、API key、federation），goPi 只需要 API key。
 function isOAuthToken(apiKey: string): boolean {
 	return apiKey.includes("sk-ant-oat");
 }
@@ -1356,6 +1430,8 @@ function createClient(
 	return { client, isOAuthToken: false };
 }
 
+// 【注】anthropic-beta 请求头：按需开启的实验功能。goPi 起步一个都不需要；
+// interleaved-thinking（工具调用之间也能思考）以后可以试试。
 interface BetaFeatureFlags {
 	isOAuthToken: boolean;
 	/** Tool changes are sent as native `tool_addition` / `tool_removal` blocks. */
@@ -1415,6 +1491,8 @@ interface BuildParamsFlags {
 	messageThreads: boolean;
 }
 
+// 【注】—— 构建请求体 ——
+// 最终形状：{ model, max_tokens, stream: true, system: [...], messages: [...], tools: [...], thinking: {...} }
 function buildParams(
 	model: Model<"anthropic-messages">,
 	context: TranscriptContext,
@@ -1431,6 +1509,8 @@ function buildParams(
 	const compat = getAnthropicCompat(model);
 	const initialSystemMessage = getInitialSystemMessage(context.messages);
 	const initialSystemText = initialSystemMessage ? getSystemMessageText(initialSystemMessage) : "";
+	// 【注】transformMessages（见 07-openai-provider/transform-messages.ts）先做跨 provider 的清洗：
+	// 别家模型的 thinking 降级成文本、规范化 toolCall id、给孤立的 toolCall 补结果等。
 	const transformedMessages = transformMessages(context.messages, model, normalizeToolCallId);
 	const conversationMessages = initialSystemMessage ? transformedMessages.slice(1) : transformedMessages;
 	// Native tool changes keep the request-level tool list fixed and define every later tool
@@ -1485,6 +1565,7 @@ function buildParams(
 		...(betaFeatures.length > 0 ? { betas: betaFeatures } : {}),
 	};
 
+	// 【注】system prompt 不是消息，而是顶层的 system 字段（文本块数组），并打上 cache_control。
 	// For OAuth tokens, we MUST include Claude Code identity
 	if (isOAuthToken) {
 		params.system = [
@@ -1512,6 +1593,7 @@ function buildParams(
 		];
 	}
 
+	// 【注】开了 thinking 就不能设 temperature，Anthropic 会报错。
 	// Temperature is incompatible with extended thinking and unsupported on Claude Opus 4.7+.
 	if (
 		options?.temperature !== undefined &&
@@ -1536,6 +1618,7 @@ function buildParams(
 		}
 	}
 
+	// 【注】三种思考配置：disabled / adaptive（模型自己决定想多久，配合 effort）/ enabled + budget_tokens（旧式）。
 	if (thinkingDisabled) {
 		// No effort is sent, so the model default applies. Anthropic rejects `block_binding`
 		// with disabled thinking.
@@ -1595,11 +1678,13 @@ function buildParams(
 	return { params, hasPreferredStrictTools, providerThinkingLevel: effortMessages ? activeEffort : undefined };
 }
 
+// 【注】别家模型生成的 toolCall id 可能含有 Anthropic 不接受的字符，这里规范化成 [a-zA-Z0-9_-]{1,64}。
 // Normalize tool call IDs to match Anthropic's required pattern and length
 function normalizeToolCallId(id: string): string {
 	return id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
 }
 
+// 【注】统一的 ToolResultMessage → Anthropic 的 tool_result 块（注意它是一个"块"，要放进 user 消息里）。
 function convertToolResult(msg: ToolResultMessage, content = msg.content): ContentBlockParam {
 	return {
 		type: "tool_result",
@@ -1614,6 +1699,12 @@ interface ConvertedAnthropicMessages {
 	assistantLevels: Map<number, AnthropicEffort>;
 }
 
+// 【注】—— 消息转换 ——
+// 统一格式和 Anthropic 格式的主要差异：
+//   - Anthropic 只有 user / assistant 两种角色；
+//   - toolResult 消息 → user 消息里的 tool_result 块，**连续的多个工具结果要合并进同一条 user 消息**；
+//   - 空文本块会被 API 拒绝，要过滤掉；
+//   - thinking 块要带 signature 原样回传，没有签名的（比如中断时）降级为普通文本。
 function convertMessages(
 	transformedMessages: Message[],
 	isOAuthToken: boolean,
@@ -1663,6 +1754,7 @@ function convertMessages(
 				}
 			}
 			if (blocks.length > 0) pendingSystemMessages.push({ role: "system", content: blocks });
+		// 【注】user 消息：字符串直接发，块数组则转换 text/image 并过滤掉空文本。
 		} else if (msg.role === "user") {
 			if (typeof msg.content === "string") {
 				if (msg.content.trim().length > 0) {
@@ -1694,6 +1786,7 @@ function convertMessages(
 					content: filteredBlocks,
 				});
 			}
+		// 【注】assistant 消息：text → text，thinking → thinking(+signature)，toolCall → tool_use。
 		} else if (msg.role === "assistant") {
 			const blocks: ContentBlockParam[] = [];
 
@@ -1763,6 +1856,7 @@ function convertMessages(
 			) {
 				assistantLevels.set(messageIndex, msg.providerThinkingLevel);
 			}
+		// 【注】把连续的 toolResult 消息合并成一条 user 消息。Anthropic 要求 tool_result 紧跟在对应 tool_use 之后的那条 user 消息里。
 		} else if (msg.role === "toolResult") {
 			// Collect all consecutive toolResult messages, needed for z.ai Anthropic endpoint.
 			const toolResults: ContentBlockParam[] = [];
@@ -1792,6 +1886,8 @@ function convertMessages(
 
 	flushPendingSystemMessages();
 
+	// 【注】给最后一条 user 消息的最后一个块打 cache_control：下一轮请求时，到这里为止的整段历史都能命中缓存。
+	// 这就是为什么从第 2 轮开始，大部分输入都变成了 cacheRead。
 	// Add cache_control to the last user or system message to cache conversation history
 	if (cacheControl && params.length > 0) {
 		const lastMessage = params[params.length - 1];
@@ -1885,6 +1981,8 @@ const isAnthropicStrictUnsupportedKeyword: UnsupportedStrictSchemaKeywordCheck =
 	return false;
 };
 
+// 【注】工具定义转换：Tool{name, description, parameters} → {name, description, input_schema}。
+// 最后一个工具打 cache_control（工具定义在 system 之前，属于缓存前缀的一部分）。
 function convertTools(
 	tools: Tool[],
 	isOAuthToken: boolean,
@@ -1938,6 +2036,8 @@ function convertTools(
 	});
 }
 
+// 【注】Anthropic stop_reason → 统一 StopReason。end_turn → stop，tool_use → toolUse，max_tokens → length，
+// refusal → error。未知值抛异常（会变成 error 消息），而不是静默当成 stop。
 function mapStopReason(
 	reason: BetaStopReason | string,
 	stopDetails?: RefusalStopDetails | null,

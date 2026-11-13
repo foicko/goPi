@@ -1,3 +1,25 @@
+/**
+ * 【学习导读】packages/coding-agent/src/core/session-manager.ts —— 会话树（JSONL）→ goPi `session/`
+ *
+ * 建议先读 session-format.md 了解文件格式，再按这个顺序读代码：
+ *   1. 条目类型（SessionHeader、SessionEntryBase、SessionMessageEntry、ThinkingLevelChangeEntry、
+ *      ModelChangeEntry、CompactionEntry……）：文件里每一行就是其中一种。
+ *   2. buildSessionPath：从某个叶子沿 parentId 走回根，得到"当前分支"。
+ *   3. buildContextEntries / buildSessionContext：在当前分支上应用压缩，得到发给模型的消息。
+ *   4. SessionManager 类：_appendEntry / _persist（只追加写）、appendMessage 等、branch（分叉）。
+ * 可以跳过：版本迁移、会话列表/发现（listSessions、并发加载）、context_edit、label、forkFrom 等。
+ *
+ * 核心思想：**只追加，不修改**。每个条目有 id 和 parentId，所以一个文件里可以存一整棵树。
+ *   - 正常对话：每条新条目的 parentId = 当前叶子，然后叶子前移；
+ *   - 分叉（回到之前某条消息重新编辑）：把叶子指针移回那个条目，之后的新条目就长成一个新分支；
+ *   - 压缩：追加一个 compaction 条目，记住"从哪条开始保留"（firstKeptEntryId），旧条目不删除。
+ * 这样任何历史都不会丢，崩溃时最多丢最后一行。
+ *
+ * Go 对应：每条 json.Marshal 后加 \n，以 O_APPEND 打开文件写入；读取时 bufio.Scanner（记得调大 Buffer）。
+ * 内存里维护 map[id]Entry 和 leafID 即可。
+ *
+ * 带【注】的中文注释是 goPi 加的学习注释，其余英文注释是 pi 原文。
+ */
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
 	type AssistantMessage,
@@ -40,6 +62,7 @@ import {
 } from "./messages.ts";
 export const CURRENT_SESSION_VERSION = 3;
 
+// 【注】文件第一行：会话头（id、创建时间、工作目录）。会话按 cwd 分目录存放。
 export interface SessionHeader {
 	type: "session";
 	version?: number; // v1 sessions don't have this
@@ -54,6 +77,7 @@ export interface NewSessionOptions {
 	parentSession?: string;
 }
 
+// 【注】所有条目的公共字段。id 是 8 位短 id；parentId 为 null 表示树根。
 export interface SessionEntryBase {
 	type: string;
 	id: string;
@@ -61,11 +85,13 @@ export interface SessionEntryBase {
 	timestamp: string;
 }
 
+// 【注】最常见的条目：一条消息（user / assistant / toolResult / 自定义消息）。
 export interface SessionMessageEntry extends SessionEntryBase {
 	type: "message";
 	message: AgentMessage;
 }
 
+// 【注】思考档位和模型的切换也是条目 —— 恢复会话时沿路径回放，就能知道当时用的是什么模型和档位。
 export interface ThinkingLevelChangeEntry extends SessionEntryBase {
 	type: "thinking_level_change";
 	thinkingLevel: string;
@@ -88,6 +114,7 @@ export interface UsageEntry extends SessionEntryBase {
 	note?: string;
 }
 
+// 【注】压缩条目：summary 是摘要文本；firstKeptEntryId 指向第一个保留下来的条目；tokensBefore 是压缩前的上下文大小。
 export interface CompactionEntry<T = unknown> extends SessionEntryBase {
 	type: "compaction";
 	summary: string;
@@ -180,6 +207,7 @@ export interface ContextEditEntry extends SessionEntryBase {
 }
 
 /** Session entry - has id/parentId for tree structure (returned by "read" methods in SessionManager) */
+// 【注】所有条目类型的联合。Go 里可以用一个带 Type 字段的 struct，加上 json.RawMessage 延迟解析具体字段。
 export type SessionEntry =
 	| SessionMessageEntry
 	| ThinkingLevelChangeEntry
@@ -261,6 +289,7 @@ export type ReadonlySessionManager = Pick<
 	| "getSessionName"
 >;
 
+// 【注】会话 id 用 UUIDv7（按时间排序），条目 id 用 8 位随机十六进制（够短，冲突了就重试）。
 function createSessionId(): string {
 	return uuidv7();
 }
@@ -352,6 +381,7 @@ export function migrateSessionEntries(entries: FileEntry[]): void {
 }
 
 /** Exported for compaction.test.ts */
+// 【注】解析 JSONL：逐行 JSON.parse，坏行直接跳过（文件可能在写到一半时崩溃）。
 export function parseSessionEntries(content: string): FileEntry[] {
 	const entries: FileEntry[] = [];
 	const lines = content.trim().split("\n");
@@ -387,6 +417,8 @@ function buildEntryIndex(entries: SessionEntry[], byId?: Map<string, SessionEntr
 	return index;
 }
 
+// 【注】—— 从叶子走回根 ——
+// 沿 parentId 一路往上，再反转，就得到"根 → 叶子"的线性路径。这就是当前分支的完整历史。
 function buildSessionPath(
 	entries: SessionEntry[],
 	leafId?: string | null,
@@ -415,6 +447,7 @@ function buildSessionPath(
 	return path;
 }
 
+// 【注】沿路径回放 model_change / thinking_level_change，得到当前生效的模型和思考档位。
 function getSessionContextSettings(path: SessionEntry[]): Pick<SessionContext, "thinkingLevel" | "model"> {
 	let thinkingLevel = "off";
 	let model: { provider: string; modelId: string } | null = null;
@@ -432,6 +465,7 @@ function getSessionContextSettings(path: SessionEntry[]): Pick<SessionContext, "
 	return { thinkingLevel, model };
 }
 
+// 【注】一个条目 → 若干条消息：普通消息原样返回；压缩条目变成"压缩摘要消息"；纯状态条目（模型切换等）不产生消息。
 /**
  * Project one selected session entry into LLM/runtime messages.
  * Plain custom entries are display/state entries and do not participate in context.
@@ -465,6 +499,9 @@ export function sessionEntryToContextMessages(entry: SessionEntry): AgentMessage
 	return [];
 }
 
+// 【注】—— 应用压缩 ——
+// 如果路径上有压缩条目，上下文 = [压缩条目（摘要）] + [从 firstKeptEntryId 到压缩条目之前保留的条目] + [压缩条目之后的所有条目]。
+// 被摘要覆盖的更早条目不会发给模型，但仍然留在文件里。
 /**
  * Build the active, compaction-aware session entry list.
  *
@@ -573,6 +610,7 @@ export function buildSessionProjection(
 	};
 }
 
+// 【注】最终给 agent 的：消息列表 + 当前思考档位 + 当前模型。恢复会话就是调用它。
 /** Build the finalized model context from the canonical session projection. */
 export function buildSessionContext(
 	entries: SessionEntry[],
@@ -583,6 +621,7 @@ export function buildSessionContext(
 	return { messages, thinkingLevel, model };
 }
 
+// 【注】会话目录：把 cwd 编码成目录名（/ \ : 换成 -），所以同一个项目的会话都在一起。
 /**
  * Compute the default session directory for a cwd.
  * Encodes cwd into a safe directory name under ~/.pi/agent/sessions/.
@@ -624,6 +663,8 @@ function parseSessionEntryLine(line: string): FileEntry | null {
 	}
 }
 
+// 【注】读取会话文件：按 1MB 块读、按 \n 切行（同样要处理跨块的多字节字符）。最后一行不完整时补一个换行，
+// 保证之后追加的条目从新的一行开始。
 /** Exported for testing */
 export function loadEntriesFromFile(filePath: string): FileEntry[] {
 	const resolvedFilePath = normalizePath(filePath);
@@ -981,6 +1022,8 @@ async function listSessionsFromDir(
 	}
 }
 
+// 【注】—— SessionManager：一个会话文件的读写者 ——
+// 内存里保存：全部条目（fileEntries）、id 索引（byId）、当前叶子（leafId）。
 /**
  * Manages conversation sessions as append-only trees stored in JSONL files.
  *
@@ -1165,6 +1208,7 @@ export class SessionManager {
 		return this.sessionFile;
 	}
 
+	// 【注】延迟落盘：只有出现第一条 user/assistant 消息时才创建文件，打开又关掉 pi 不会留下空会话。
 	/**
 	 * A new session file is created only once the session contains a user or assistant message.
 	 * Setup entries alone (model, thinking level, system prompt) stay in memory so opening and
@@ -1196,6 +1240,7 @@ export class SessionManager {
 		}
 	}
 
+	// 【注】追加条目的唯一路径：先更新内存（叶子前移），再写盘；写盘失败就回滚内存，保证内存和文件一致。
 	private _appendEntry(entry: SessionEntry): void {
 		const previousLeafId = this.leafId;
 		this.fileEntries.push(entry);
@@ -1213,6 +1258,8 @@ export class SessionManager {
 		}
 	}
 
+	// 【注】appendXxx 系列方法都是同一个模式：构造条目（parentId = 当前叶子）→ _appendEntry。
+	// goPi 在 agent 的 message_end 事件里调用 appendMessage，就实现了会话的自动持久化。
 	/** Append a message as child of current leaf, then advance leaf. Returns entry id.
 	 * Does not allow writing CompactionSummaryMessage and BranchSummaryMessage directly.
 	 * Reason: we want these to be top-level entries in the session, not message session entries,
@@ -1588,6 +1635,7 @@ export class SessionManager {
 	// Branching
 	// =========================================================================
 
+	// 【注】分叉只是移动叶子指针，不修改任何已有条目。下一次 append 就会长出一个新分支。
 	/**
 	 * Start a new branch from an earlier entry.
 	 * Moves the leaf pointer to the specified entry. The next appendXXX() call

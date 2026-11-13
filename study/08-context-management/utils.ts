@@ -1,4 +1,16 @@
 /**
+ * 【学习导读】packages/coding-agent/src/core/compaction/utils.ts —— 压缩和分支摘要共用的工具函数 → goPi（阶段 8）
+ *
+ * 三样东西：
+ *   1. 文件操作追踪：从工具调用里收集读过、写过、改过的文件，附在摘要末尾（<read-files> / <modified-files>）。
+ *      压缩后模型虽然忘了细节，但知道自己碰过哪些文件，需要时可以重新读。
+ *   2. serializeConversation：把消息列表**序列化成一段纯文本**（[User]: … [Assistant]: …）再交给模型总结。
+ *      如果直接把消息原样发过去，模型会以为要接着对话，而不是做总结。
+ *   3. 总结用的 system prompt：明确"不要继续对话，只输出摘要"。
+ *
+ * 带【注】的中文注释是 goPi 加的学习注释，其余英文注释是 pi 原文。
+ */
+/**
  * Shared utilities for compaction and branch summarization.
  */
 
@@ -28,6 +40,7 @@ export function createFileOps(): FileOperations {
  * Extract file operations from tool calls in an assistant message, or from the nested calls
  * recorded on a tool result.
  */
+// 【注】只看 read / write / edit 三个工具的 path 参数。bash 里的文件操作追踪不到，这是有意的简化。
 export function extractFileOpsFromMessage(message: AgentMessage, fileOps: FileOperations): void {
 	if (message.role === "toolResult") {
 		// Calls made from codemode scripts are recorded on the script's result.
@@ -91,6 +104,7 @@ export function formatFileOperations(readFiles: string[], modifiedFiles: string[
 // Message Serialization
 // ============================================================================
 
+// 【注】工具结果在摘要输入里截断到 2000 字符：总结只需要知道"发生了什么"，不需要完整输出。
 /** Maximum characters for a tool result in serialized summaries. */
 const TOOL_RESULT_MAX_CHARS = 2000;
 
@@ -118,6 +132,7 @@ function truncateForSummary(text: string, maxChars: number): string {
  * summarization request larger than the context it summarizes. Visible text,
  * tool calls, and tool results record what happened.
  */
+// 【注】thinking 不放进摘要输入（原因见上方英文注释）；工具调用写成 name(k=v, …) 的一行。
 export function serializeConversation(messages: Message[]): string {
 	const parts: string[] = [];
 

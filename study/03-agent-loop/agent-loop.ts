@@ -1,4 +1,26 @@
 /**
+ * 【学习导读】packages/agent/src/agent-loop.ts —— Agent 循环（核心中的核心）→ goPi `agent/`
+ *
+ * 一句话：调用 LLM → 如果回复里有工具调用就执行它们、把结果追加进上下文 → 再调用 LLM → …
+ *         直到模型不再调用工具。全程通过 emit 发出 AgentEvent。
+ *
+ * 阅读路线：
+ *   1. agentLoop / runAgentLoop：入口，发出 agent_start、turn_start 和用户消息的事件。
+ *   2. runLoop：双层 while 循环，决定"继续还是退出"，以及 steering / follow-up 在哪里注入。
+ *   3. streamAssistantResponse：convertToLlm 在这里调用；ai 层的流式事件变成 message_start/update/end。
+ *   4. executeToolCalls → Sequential / Parallel → prepareToolCall（参数校验 + beforeToolCall 审批钩子）
+ *      → executePreparedToolCall（真正执行）→ finalizeExecutedToolCall（afterToolCall）。
+ *   5. failToolCallsFromTruncatedMessage：输出被截断时，不执行任何工具，而是给每个调用补一条错误结果。
+ * declareToolChanges / withToolChanges 处理"运行中增删工具"，goPi 起步可以跳过。
+ *
+ * 这是一个**无状态**的循环：所有状态都在参数里（context、config、signal）。有状态的部分
+ * （消息队列、订阅者、中断控制器）在 agent.ts 的 Agent 类里。goPi 也建议这样分：
+ *   func RunLoop(ctx context.Context, c *Context, cfg Config, emit func(Event)) []Message
+ * Go 里的 signal 就是 ctx；emit 可以是函数，也可以是 channel。
+ *
+ * 带【注】的中文注释是 goPi 加的学习注释，其余英文注释是 pi 原文。
+ */
+/**
  * Agent loop that works with AgentMessage throughout.
  * Transforms to Message[] only at the LLM call boundary.
  */
@@ -32,6 +54,7 @@ import type {
 	StreamFn,
 } from "./types.ts";
 
+// 【注】事件出口。注意它可以是 async 的：循环会 await 每个 emit，所以订阅者处理得慢会反压循环。
 export type AgentEventSink = (event: AgentEvent) => Promise<void> | void;
 
 /**
@@ -40,6 +63,8 @@ export type AgentEventSink = (event: AgentEvent) => Promise<void> | void;
  */
 export const DEFAULT_AGENT_IDENTITY: ClientIdentity = { attribution: PI_ATTRIBUTION };
 
+// 【注】入口一：带着新的用户消息开始一次运行。返回 EventStream，调用方 for-await 读事件即可。
+// 实际工作在 runAgentLoop 里异步进行（又是"同步返回流、后台干活"的模式）。
 /**
  * Start an agent loop with a new prompt message.
  * The prompt is added to the context and events are emitted for it.
@@ -69,6 +94,8 @@ export function agentLoop(
 	return stream;
 }
 
+// 【注】入口二：不加新消息，从现有上下文继续（例如出错后重试）。最后一条消息不能是 assistant，
+// 否则相当于让模型接着自己的话说，API 会拒绝。
 /**
  * Continue an agent loop from the current context without adding a new message.
  * Used for retries - context already has user message or tool results.
@@ -108,6 +135,8 @@ export function agentLoopContinue(
 	return stream;
 }
 
+// 【注】先把用户消息（prompts）追加到上下文并发出事件，再进入主循环。
+// 注意事件顺序：agent_start → turn_start → 用户消息的 message_start/end → （runLoop 里）assistant 消息……
 export async function runAgentLoop(
 	prompts: AgentMessage[],
 	context: AgentContext,
@@ -169,6 +198,9 @@ function createAgentStream(): EventStream<AgentEvent, AgentMessage[]> {
 /**
  * Main loop logic shared by agentLoop and agentLoopContinue.
  */
+// 【注】—— 主循环 ——
+// 外层 while：处理 follow-up（agent 本来要停时又来了新消息）。
+// 内层 while：只要"还有工具调用"或"还有待注入的消息（steering）"，就再调用一次 LLM。
 async function runLoop(
 	initialContext: AgentContext,
 	newMessages: AgentMessage[],
@@ -181,6 +213,7 @@ async function runLoop(
 	let config = initialConfig;
 	let lastCompletedTurn: PrepareNextTurnContext | undefined;
 	let explicitContinuation = false;
+	// 【注】用户可能在等待期间就输入了 steering 消息，开始前先取一次。
 	// Check for steering messages at start (user may have typed while waiting)
 	let pendingMessages: AgentMessage[] = (await config.getSteeringMessages?.()) || [];
 
@@ -191,6 +224,8 @@ async function runLoop(
 		// Inner loop: process tool calls and steering messages
 		while (hasMoreToolCalls || pendingMessages.length > 0) {
 			let preparedMessages: AgentMessage[] = [];
+			// 【注】lastCompletedTurn 存在说明这不是第一轮：给 prepareNextTurn 钩子一次机会（例如在这里做压缩），
+			// 然后发出新一轮的 turn_start。
 			if (lastCompletedTurn) {
 				const nextTurnSnapshot = await config.prepareNextTurn?.(lastCompletedTurn);
 				if (nextTurnSnapshot) {
@@ -216,6 +251,7 @@ async function runLoop(
 				await emit({ type: "turn_start" });
 			}
 
+			// 【注】注入排队的消息（steering / follow-up），它们和用户消息一样发出 message_start/end。
 			// Process prepared and queued messages before the next assistant response.
 			for (const message of declareToolChanges(currentContext, [...preparedMessages, ...pendingMessages])) {
 				await emit({ type: "message_start", message });
@@ -247,10 +283,14 @@ async function runLoop(
 				};
 			}
 
+			// 【注】调用 LLM 并流式接收回复（见下面 streamAssistantResponse）。
 			// Stream assistant response
 			const message = await streamAssistantResponse(currentContext, config, signal, emit, streamFunction);
 			newMessages.push(message);
 
+			// 【注】出错或被中断：直接结束整个运行。这条失败的 assistant 消息已经在上下文里了。
+			// 注意：如果被中断的回复里有 toolCall 但没有执行，历史里就留下了没有结果的 tool_use；
+			// 下次请求时由 ai 层的 transformMessages 给它们补上合成的错误结果（见 07-openai-provider/transform-messages.ts）。
 			if (message.stopReason === "error" || message.stopReason === "aborted") {
 				lastCompletedTurn = {
 					message,
@@ -264,6 +304,7 @@ async function runLoop(
 				return;
 			}
 
+			// 【注】从回复里取出工具调用。没有工具调用 → hasMoreToolCalls = false → 内层循环（大概率）结束。
 			// Check for tool calls
 			const toolCalls = message.content.filter((c) => c.type === "toolCall");
 
@@ -280,12 +321,14 @@ async function runLoop(
 				toolResults.push(...executedToolBatch.messages);
 				hasMoreToolCalls = !executedToolBatch.terminate;
 
+				// 【注】工具结果追加进上下文 —— 下一次 LLM 调用就能看到它们。
 				for (const result of toolResults) {
 					currentContext.messages.push(result);
 					newMessages.push(result);
 				}
 			}
 
+			// 【注】一轮结束：assistant 消息 + 它的工具结果都已发出，发 turn_end。
 			lastCompletedTurn = {
 				message,
 				toolResults,
@@ -300,6 +343,7 @@ async function runLoop(
 				return;
 			}
 
+			// 【注】轮次之间检查 steering：用户在工具执行期间输入的消息，会在下一次调用 LLM 前注入。
 			explicitContinuation = decision?.action === "continue";
 			pendingMessages = (await config.getSteeringMessages?.()) || [];
 			if (hasMoreToolCalls || pendingMessages.length > 0) {
@@ -307,6 +351,7 @@ async function runLoop(
 			}
 		}
 
+		// 【注】内层循环结束 = 模型不再调用工具、也没有 steering。此时才检查 follow-up 队列。
 		// Agent would stop here. Check for follow-up messages.
 		const followUpMessages = (await config.getFollowUpMessages?.()) || [];
 		if (followUpMessages.length > 0) {
@@ -329,6 +374,7 @@ async function runLoop(
 	await emit({ type: "agent_end", messages: newMessages });
 }
 
+// 【注】（可跳过）运行中工具集变化时，插入一条 system 消息告诉模型工具增删。goPi 工具集固定，不需要。
 /**
  * Declare tool loadout changes to the model.
  *
@@ -383,6 +429,9 @@ function withToolChanges(message: SystemMessage, { toolsAdded, toolsRemoved }: T
 	};
 }
 
+// 【注】—— 调用 LLM ——
+// 这里是 AgentMessage[] → Message[] 的唯一转换点（transformContext → convertToLlm → normalizeContext）。
+// 每一轮都重新转换整个历史，而不是增量维护 —— 简单可靠，代价可以忽略。
 /**
  * Stream an assistant response from the LLM.
  * This is where AgentMessage[] gets transformed to Message[] for the LLM.
@@ -405,6 +454,7 @@ async function streamAssistantResponse(
 
 	const llmContext = normalizeContext({ messages: llmMessages });
 
+	// 【注】每次调用前重新取 API key：OAuth token 可能在长时间的工具执行期间过期。
 	// Resolve API key (important for expiring tokens)
 	const resolvedApiKey =
 		(config.getApiKey ? await config.getApiKey(config.model.provider) : undefined) || config.apiKey;
@@ -418,6 +468,11 @@ async function streamAssistantResponse(
 	// Record the requested level, whichever stream function answered.
 	const result = async () => Object.assign(await response.result(), { thinkingLevel: config.reasoning ?? "off" });
 
+	// 【注】把 ai 层事件转换成 agent 事件：
+	//   start             → 把 partial 消息压入上下文，发 message_start
+	//   *_start/delta/end → 用最新的 partial 替换上下文最后一条，发 message_update（带原始 assistantMessageEvent）
+	//   done / error      → 用最终消息替换，发 message_end，返回
+	// 注意 error 也走正常路径：失败的回复照样成为一条消息。
 	let partialMessage: AssistantMessage | null = null;
 	let addedPartial = false;
 
@@ -478,6 +533,9 @@ async function streamAssistantResponse(
 	return finalMessage;
 }
 
+// 【注】stopReason 为 length（输出被 max_tokens 截断）时调用：参数 JSON 可能是半截的，
+// 即使能解析也可能缺内容，执行它们很危险。所以每个调用都"执行失败"，让模型重新发。
+// 关键不变量：**每个 tool_use 都必须有对应的 tool_result**，否则下一次请求会 400。
 /**
  * Fail all tool calls from an assistant message that was truncated by the
  * output token limit. Streamed tool-call arguments are finalized with a
@@ -512,6 +570,7 @@ async function failToolCallsFromTruncatedMessage(
 	return { messages, terminate: false };
 }
 
+// 【注】有任何一个工具要求串行（executionMode: "sequential"），整批就串行执行。
 /**
  * Execute tool calls from an assistant message.
  */
@@ -537,6 +596,7 @@ type ExecutedToolCallBatch = {
 	terminate: boolean;
 };
 
+// 【注】串行：逐个 准备 → 执行 → 发 end 事件 → 发 toolResult 消息。被中断就停止后面的调用。
 async function executeToolCallsSequential(
 	currentContext: AgentContext,
 	assistantMessage: AssistantMessage,
@@ -593,6 +653,10 @@ async function executeToolCallsSequential(
 	};
 }
 
+// 【注】并行：**准备（含审批）是串行的**，执行是并发的。
+// 审批必须串行：不能同时弹出三个审批框。准备好的调用包成闭包，最后用 Promise.all 一起跑。
+// tool_execution_end 按完成顺序发出；toolResult 消息按模型给出的顺序发出（保证历史确定）。
+// Go 版本：errgroup 或 WaitGroup + 按下标写结果切片。
 async function executeToolCallsParallel(
 	currentContext: AgentContext,
 	assistantMessage: AssistantMessage,
@@ -653,6 +717,7 @@ async function executeToolCallsParallel(
 		}
 	}
 
+	// 【注】Promise.all 保持数组顺序，所以 orderedFinalizedCalls 和 toolCalls 一一对应。
 	const orderedFinalizedCalls = await Promise.all(
 		finalizedCalls.map((entry) => (typeof entry === "function" ? entry() : Promise.resolve(entry))),
 	);
@@ -715,6 +780,9 @@ function prepareToolCallArguments(tool: AgentTool<any>, toolCall: AgentToolCall)
 	};
 }
 
+// 【注】—— 准备工具调用 ——
+// 依次检查：工具是否存在 → 参数是否符合 JSON Schema → beforeToolCall 钩子（审批）→ 是否已中断。
+// 任何一步失败都返回 "immediate" 的错误结果（不执行，但照样产生一条 toolResult 回给模型）。
 async function prepareToolCall(
 	currentContext: AgentContext,
 	assistantMessage: AssistantMessage,
@@ -735,6 +803,8 @@ async function prepareToolCall(
 	try {
 		const preparedToolCall = prepareToolCallArguments(tool, toolCall);
 		const validatedArgs = validateToolArguments(tool, preparedToolCall);
+		// 【注】goPi 的工具审批在这里接入：钩子内部发出 tool_approval_request 事件，然后阻塞等待用户决定。
+		// 拒绝 → {block: true, reason: "用户拒绝了…"}。等待时要同时监听 signal，用户按"停止"要能立刻返回。
 		if (config.beforeToolCall) {
 			const beforeResult = await config.beforeToolCall(
 				{
@@ -797,6 +867,7 @@ function emitToolExecutionUpdate(toolCall: AgentToolCall, emit: AgentEventSink):
 		});
 }
 
+// 【注】（可跳过）给"工具调用其他工具"的场景用的，例如 codemode。
 /** Options for {@link runToolCall}. */
 export interface RunToolCallOptions extends ToolCallHooks {
 	/** Tools the call resolves against. */
@@ -828,6 +899,9 @@ export async function runToolCall(toolCall: AgentToolCall, options: RunToolCallO
 	return finalizeExecutedToolCall(context, assistantMessage, preparation, executed, options, signal);
 }
 
+// 【注】—— 执行 ——
+// 工具抛出的异常被捕获，转成错误结果。工具失败不是程序错误，而是给模型看的信息。
+// onUpdate 用于流式更新（bash 实时输出）；工具返回后就不再接受更新。
 async function executePreparedToolCall(
 	prepared: PreparedToolCall,
 	signal: AbortSignal | undefined,
@@ -866,6 +940,7 @@ async function executePreparedToolCall(
 	}
 }
 
+// 【注】afterToolCall 钩子可以改写结果，字段级覆盖。
 async function finalizeExecutedToolCall(
 	currentContext: AgentContext,
 	assistantMessage: AssistantMessage,
@@ -937,6 +1012,7 @@ async function emitToolExecutionEnd(finalized: FinalizedToolCallOutcome, emit: A
 	});
 }
 
+// 【注】AgentToolResult → ToolResultMessage（会话里存的、下一轮发给模型的那条消息）。
 function createToolResultMessage(finalized: FinalizedToolCallOutcome): ToolResultMessage {
 	return {
 		role: "toolResult",

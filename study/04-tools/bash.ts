@@ -1,3 +1,21 @@
+/**
+ * 【学习导读】packages/coding-agent/src/core/tools/bash.ts —— bash 工具 → goPi `tools/`
+ *
+ * 最复杂也最危险的工具。分两层：
+ *   1. createLocalShellOperations：**怎么跑进程**（spawn、超时、中断时杀进程树、收集 stdout/stderr）；
+ *   2. createShellToolDefinition：**怎么当工具用**（节流的流式更新、截断、拼接给模型的提示、退出码处理）。
+ * powershell.ts 复用第 2 层，只换第 1 层的 shell 配置。
+ *
+ * goPi 要点（Go 版本）：
+ *   - exec.CommandContext 的 cancel 只杀直接子进程，`bash -c "npm test"` 起的孙进程会残留。
+ *     要杀整棵进程树：Unix 用 Setpgid + kill(-pgid)；Windows 用 Job Object（或 taskkill /T /F）。
+ *   - stdout 和 stderr 合并成一个流，按到达顺序交给模型（模型需要看到错误出现在哪一步之后）。
+ *   - 非 0 退出码不是异常：输出照常返回，末尾加一句 "Command exited with code N"，并标记 isError。
+ *   - 超时、中断也要把已经产生的输出一起返回，模型才知道卡在了哪里。
+ *   - 中文 Windows 上命令输出可能是 GBK，需要转码（golang.org/x/text/encoding/simplifiedchinese）。
+ *
+ * 带【注】的中文注释是 goPi 加的学习注释，其余英文注释是 pi 原文。
+ */
 import { constants } from "node:fs";
 import { access as fsAccess } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
@@ -36,6 +54,7 @@ function resolveTimeoutMs(timeout: number | undefined): number | undefined {
 	return timeoutMs;
 }
 
+// 【注】参数只有 command 和可选的 timeout（秒），没有默认超时 —— 长时间运行的命令（构建、测试）很常见。
 const bashSchema = Type.Object({
 	command: Type.String({ description: "Shell command to execute" }),
 	timeout: Type.Optional(Type.Number({ description: "Timeout in seconds (optional, no default timeout)" })),
@@ -71,6 +90,8 @@ export interface BashToolDetails {
  * Pluggable operations for the bash tool.
  * Override these to delegate command execution to remote systems (for example SSH).
  */
+// 【注】执行环境接口：只有一个 exec。替换它就能把命令发到 SSH、容器里执行（CLAUDE.md 里提到的"执行环境接口"）。
+// Go：type Exec func(ctx context.Context, command, cwd string, onData func([]byte)) (exitCode int, err error)
 export interface BashOperations {
 	/**
 	 * Execute a command and stream output.
@@ -106,6 +127,7 @@ class ShellTimeoutError extends Error {
 	}
 }
 
+// 【注】—— 第 1 层：本地进程执行 ——
 /** Shared process execution used by the built-in shell tools. */
 export function createLocalShellOperations(shellName: string, resolveShellConfig: () => ShellConfig): BashOperations {
 	return {
@@ -122,6 +144,7 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
 			}
 
 			const commandFromStdin = shellConfig.commandTransport === "stdin";
+			// 【注】detached（Unix 上的新进程组）是为了之后能 kill 整个进程组。windowsHide 避免弹出黑窗口。
 			const child = spawn(shellConfig.shell, commandFromStdin ? shellConfig.args : [...shellConfig.args, command], {
 				cwd,
 				detached: process.platform !== "win32",
@@ -142,6 +165,7 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
 			let timedOut = false;
 			let exitedBeforeDeadlineAfterMs: number | undefined;
 			let timeoutHandle: NodeJS.Timeout | undefined;
+			// 【注】中断 = 杀掉整棵进程树。只杀 shell 本身的话，它启动的子进程会变成孤儿继续运行。
 			const onAbort = () => {
 				if (child.pid) killProcessTree(child.pid);
 			};
@@ -149,6 +173,7 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
 			try {
 				// Set timeout if provided.
 				if (timeoutMs !== undefined) {
+					// 【注】超时也是杀进程树，然后抛出 "timeout:N" 错误，由上层拼成给模型的提示。
 					timeoutHandle = setTimeout(() => {
 						timedOut = true;
 						exitedBeforeDeadlineAfterMs = shellExitedAfterMs;
@@ -167,6 +192,7 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
 				}
 				// Handle shell spawn errors and wait for the process to terminate without hanging
 				// on inherited stdio handles held by detached descendants.
+				// 【注】等待进程结束。注意不能只等 stdout 关闭：后台进程继承了管道，会让管道一直不关闭（见上方英文注释）。
 				const exitCode = await waitForChildProcess(child);
 				if (signal?.aborted) {
 					throw new Error("aborted");
@@ -211,6 +237,7 @@ export interface BashSpawnContext {
 
 export type BashSpawnHook = (context: BashSpawnContext) => BashSpawnContext;
 
+// 【注】（可跳过）spawnHook / 会话环境变量：给子进程注入 PI_* 环境变量，让命令能知道当前模型和会话。
 function resolveSpawnContext(
 	command: string,
 	cwd: string,
@@ -268,6 +295,7 @@ export interface ShellToolConfig {
 	tempFilePrefix: string;
 }
 
+// 【注】—— 第 2 层：作为工具 ——
 export function createShellToolDefinition(
 	cwd: string,
 	config: ShellToolConfig,
@@ -293,6 +321,7 @@ export function createShellToolDefinition(
 			onUpdate?,
 			ctx?: ExtensionContext,
 		) {
+			// 【注】OutputAccumulator 负责：累积输出、超过阈值后写临时文件、随时给出截断后的快照。
 			const resolvedCommand = commandPrefix ? `${commandPrefix}\n${command}` : command;
 			const spawnContext = resolveSpawnContext(
 				resolvedCommand,
@@ -307,6 +336,8 @@ export function createShellToolDefinition(
 			let updateDirty = false;
 			let lastUpdateAt = 0;
 
+			// 【注】流式更新（tool_execution_update）要节流：命令每毫秒都可能输出，不能每次都推给 UI。
+			// goPi 的 SSE 推送也要做同样的节流（例如每 100ms 合并一次）。
 			const emitOutputUpdate = () => {
 				if (!onUpdate || !updateDirty) return;
 				updateDirty = false;
@@ -363,6 +394,7 @@ export function createShellToolDefinition(
 				return snapshot;
 			};
 
+			// 【注】截断后的提示：显示了第几到第几行，**完整输出保存在哪个临时文件** —— 模型可以用 read 或 grep 去查。
 			const formatOutput = (snapshot: Awaited<ReturnType<typeof finishOutput>>, emptyText = "(no output)") => {
 				const truncation = snapshot.truncation;
 				let text = snapshot.content || emptyText;
@@ -389,6 +421,7 @@ export function createShellToolDefinition(
 			try {
 				let exitCode: number | null;
 				try {
+					// 【注】中断和超时都转成带输出的错误（throw → isError 的 toolResult），模型能看到已经输出的内容和失败原因。
 					const result = await ops.exec(spawnContext.command, spawnContext.cwd, {
 						onData: handleData,
 						signal,
@@ -431,6 +464,7 @@ export function createShellToolDefinition(
 					exit_code: exitCode,
 					wall_time_seconds: wallTimeSeconds,
 				};
+				// 【注】非 0 退出码：正常返回输出 + "Command exited with code N"，isError: true。
 				if (exitCode !== 0) {
 					return {
 						content: [{ type: "text", text: appendStatus(outputText, `Command exited with code ${exitCode}`) }],

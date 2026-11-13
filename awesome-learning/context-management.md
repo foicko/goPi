@@ -35,7 +35,7 @@ contextTokens = 最近一条有效 assistant 消息的 usage（input + output + 
 
 `reserveTokens` 只决定什么时候开始压缩；生成摘要的那次请求，会根据模型的输出上限另外调整。
 
-相关：`study/08-context-management/compaction.ts:122`、`:267`（`shouldCompact`）
+相关：`study/08-context-management/compaction.ts` 的 `DEFAULT_COMPACTION_SETTINGS`、`shouldCompact`
 
 ## 上下文由哪些部分组成
 

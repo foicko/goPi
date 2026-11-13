@@ -1,3 +1,18 @@
+/**
+ * 【学习导读】packages/agent/src/types.ts —— Agent 层的全部类型 → goPi `agent/`
+ *
+ * 建议阅读顺序（和"由外到内"一致）：
+ *   1. 文件末尾的 AgentEvent：agent 对外的全部"语言"。Web UI 收到的 SSE 事件就是它（加上 goPi 的扩展）。
+ *   2. AgentMessage / AgentContext：agent 内部维护的对话记录，比 LLM 的 Message 多了"自定义消息"。
+ *   3. AgentTool / AgentToolResult：工具 = LLM 看到的 Tool 定义 + execute 函数。
+ *   4. AgentLoopConfig：循环的全部可配置点（钩子）。工具审批、steering、压缩都是通过这些钩子接进来的。
+ *
+ * 一个重要的分层思想：ai 层的 Message 是"发给 LLM 的"，agent 层的 AgentMessage 是"会话里存的"。
+ * 每次请求前用 convertToLlm 把后者转换成前者（过滤 UI 专用消息、把自定义消息转成 user 消息……）。
+ * goPi 的 agent 包不能 import 任何 HTTP / UI 代码，它只发事件、收命令 —— 这个文件就是那份"接口"。
+ *
+ * 带【注】的中文注释是 goPi 加的学习注释，其余英文注释是 pi 原文。
+ */
 import type {
 	Api,
 	AssistantMessage,
@@ -16,6 +31,8 @@ import type {
 } from "@earendil-works/pi-ai";
 import type { Static } from "@earendil-works/pi-schema";
 
+// 【注】agent 循环依赖的唯一 LLM 接口。测试时可以换成 faux provider（见 faux.ts）。
+// 契约同 ai 层：不许抛异常，错误必须编码进流里。
 /**
  * Stream function used by the agent loop. `Models.streamSimple` satisfies
  * this shape.
@@ -36,6 +53,8 @@ export type StreamFn = (
 	options?: SimpleStreamOptions,
 ) => AssistantMessageEventStream | Promise<AssistantMessageEventStream>;
 
+// 【注】一条 assistant 消息里可能有多个工具调用。parallel 模式下它们并发执行，
+// 但最终的 toolResult 消息仍按模型给出的顺序追加 —— 这样历史记录是确定的。
 /**
  * Configuration for how tool calls from a single assistant message are executed.
  *
@@ -46,6 +65,7 @@ export type StreamFn = (
  */
 export type ToolExecutionMode = "sequential" | "parallel";
 
+// 【注】排队消息（steering / follow-up）每次注入几条。
 /**
  * Controls how many queued user messages are injected when the agent loop reaches a queue drain point.
  *
@@ -57,6 +77,8 @@ export type QueueMode = "all" | "one-at-a-time";
 /** A single tool call content block emitted by an assistant message. */
 export type AgentToolCall = Extract<AssistantMessage["content"][number], { type: "toolCall" }>;
 
+// 【注】beforeToolCall 钩子的返回值。{block: true} = 不执行，返回一条错误结果给模型。
+// goPi 的工具审批就是用这个钩子实现的：钩子里阻塞等待用户点"允许/拒绝"，拒绝就 block。
 /**
  * Result returned from `beforeToolCall`.
  *
@@ -73,6 +95,7 @@ export interface BeforeToolCallResult {
 	terminate?: boolean;
 }
 
+// 【注】afterToolCall 可以改写工具结果（比如追加提示、脱敏）。goPi 起步不需要。
 /**
  * Partial override returned from `afterToolCall`.
  *
@@ -143,6 +166,8 @@ export interface AgentTurnContext {
 	newMessages: AgentMessage[];
 }
 
+// 【注】finishTurn / prepareRequest / prepareNextTurn 是比较新的扩展钩子，用来在轮次之间
+// 换模型、换上下文、插消息。goPi 起步可以不实现，等需要时再加。
 /** Decision returned by {@link FinishTurn}. Returning undefined preserves normal scheduling. */
 export type AgentTurnDecision = { action: "continue" } | { action: "end" };
 
@@ -190,9 +215,14 @@ export type PrepareRequest = (
 
 export interface PrepareNextTurnContext extends AgentTurnContext {}
 
+// 【注】—— 循环配置 ——
+// 继承 SimpleStreamOptions，所以 apiKey、reasoning、signal 等都在这里。下面每个字段都是一个"插口"。
 export interface AgentLoopConfig extends SimpleStreamOptions {
 	model: Model<any>;
 
+	// 【注】**最重要的钩子**：每次调用 LLM 前，把 AgentMessage[] 转换成 Message[]。
+	// 会话里可以存各种消息（压缩摘要、bash 执行记录、UI 通知），但 LLM 只认识四种角色。
+	// 实现见 06-session/messages.ts 的 convertToLlm。
 	/**
 	 * Converts AgentMessage[] to LLM-compatible Message[] before each LLM call.
 	 *
@@ -221,6 +251,7 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 */
 	convertToLlm: (messages: AgentMessage[]) => Message[] | Promise<Message[]>;
 
+	// 【注】在 convertToLlm 之前对上下文做变换，例如裁剪过旧的消息。
 	/**
 	 * Optional transform applied to the context before `convertToLlm`.
 	 *
@@ -279,6 +310,8 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 		context: PrepareNextTurnContext,
 	) => AgentLoopTurnUpdate | undefined | Promise<AgentLoopTurnUpdate | undefined>;
 
+	// 【注】steering（插话）：在当前这一轮的工具执行完之后、下一次调用 LLM 之前注入。
+	// 已经发出的工具调用不会被跳过 —— 否则 tool_use 没有对应的 tool_result，下一次请求会 400。
 	/**
 	 * Returns steering messages to inject into the conversation mid-run.
 	 *
@@ -292,6 +325,8 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 */
 	getSteeringMessages?: () => Promise<AgentMessage[]>;
 
+	// 【注】follow-up（追加）：agent 本来要停了（没有工具调用、没有 steering）时才注入，然后再跑一轮。
+	// Web 原型里：Enter = steer，Alt+Enter = followUp。
 	/**
 	 * Returns follow-up messages to process after the agent would otherwise stop.
 	 *
@@ -316,6 +351,7 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 */
 	toolExecution?: ToolExecutionMode;
 
+	// 【注】参数校验通过之后、执行之前调用。这里可以阻塞（等待用户审批），注意要尊重 signal（用户中断时立即返回）。
 	/**
 	 * Called before a tool is executed, after arguments have been validated.
 	 *
@@ -341,6 +377,7 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	afterToolCall?: (context: AfterToolCallContext, signal?: AbortSignal) => Promise<AfterToolCallResult | undefined>;
 }
 
+// 【注】思考档位的完整集合。goPi 只开放 low/medium/high/xhigh，off 仅表示模型不支持推理。
 /**
  * Thinking/reasoning level for models that support it.
  * Note: "xhigh" and "max" are only supported by selected model families. Use model
@@ -348,6 +385,8 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
  */
 export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
+// 【注】扩展点：应用可以往 AgentMessage 里加自定义消息类型（TS 的声明合并）。
+// Go 没有这种机制，可以用"带 Role 字段的接口 + 自定义实现"来表达，例如 BashExecutionMessage、CompactionSummaryMessage。
 /**
  * Extensible interface for custom app messages.
  * Apps can extend via declaration merging:
@@ -373,6 +412,7 @@ export interface CustomAgentMessages {
  */
 export type AgentMessage = Message | CustomAgentMessages[keyof CustomAgentMessages];
 
+// 【注】Agent 类（agent.ts）对外暴露的状态。UI 可以随时读取，但 goPi 的 Web UI 只通过事件同步状态。
 /**
  * Public agent state.
  *
@@ -420,6 +460,8 @@ export interface AgentState {
 	readonly errorMessage?: string;
 }
 
+// 【注】工具执行结果：content 给模型看，details 给 UI 看（例如 edit 工具的 diff、bash 的退出码）。
+// 这两者分开，是"模型上下文"和"界面展示"解耦的关键。
 /** Final or partial result produced by a tool. */
 export interface AgentToolResult<T = JsonValue | undefined> {
 	/** Text or image content returned to the model. */
@@ -454,6 +496,7 @@ export interface AgentToolCallOutcome {
 	durationMs?: number;
 }
 
+// 【注】工具执行过程中的增量更新（比如 bash 的实时输出），会变成 tool_execution_update 事件。
 /**
  * Callback used by tools to stream partial execution updates.
  *
@@ -471,6 +514,11 @@ export type AgentToolParams<TParameters> = IsAny<TParameters> extends true ? any
 // `0 extends 1 & T` is resolved too early for a `T` constrained to `object`; this form waits for the argument.
 type IsAny<T> = boolean extends (T extends never ? true : false) ? true : false;
 
+// 【注】—— 工具 ——
+// AgentTool = ai 层的 Tool（name/description/parameters，给模型看）+ label（给 UI 看）+ execute（真正干活）。
+// Go 里可以写成：
+//   type Tool struct { Name, Description, Label string; Parameters json.RawMessage;
+//                      Execute func(ctx context.Context, id string, args json.RawMessage, onUpdate func(Result)) (Result, error) }
 /**
  * Tool definition used by the agent runtime. `parameters` is any JSON Schema object; see {@link AgentToolParams} for
  * the type `execute` receives.
@@ -492,6 +540,7 @@ export interface AgentTool<TParameters extends object = object, TDetails = any> 
 	 * Execute the tool call. Throw on failure, or return a result with `isError: true`; do not only
 	 * describe the failure in `content`.
 	 */
+	// 【注】execute 失败可以直接抛异常，循环会捕获并转成 isError 的结果 —— 工具出错是给模型看的信息，不是程序崩溃。
 	execute: (
 		toolCallId: string,
 		params: AgentToolParams<TParameters>,
@@ -510,6 +559,7 @@ export interface AgentTool<TParameters extends object = object, TDetails = any> 
 	executionMode?: ToolExecutionMode;
 }
 
+// 【注】传给底层循环的上下文快照：消息 + 工具。system prompt 已经作为 system 消息放在 messages 开头。
 /** Context snapshot passed into the low-level agent loop. */
 export interface AgentContext {
 	/** Transcript visible to the model. */
@@ -518,6 +568,20 @@ export interface AgentContext {
 	tools?: AgentTool<any>[];
 }
 
+// 【注】—— AgentEvent：agent 对外的全部事件（核心中的核心）——
+// 三层嵌套的生命周期：
+//   agent_start
+//     turn_start                       一轮 = 一次 LLM 回复 + 它触发的工具调用
+//       message_start / message_end    用户消息、steering 消息也会发（没有 update）
+//       message_start                  assistant 消息开始
+//       message_update × N             流式 delta（携带 ai 层的 AssistantMessageEvent）
+//       message_end
+//       tool_execution_start/update/end   每个工具调用一组
+//       message_start / message_end    每个 toolResult 消息
+//     turn_end
+//     turn_start …                     有工具调用就继续下一轮
+//   agent_end
+// Web UI = reduce(这些事件)。goPi 在此基础上扩展了 context_usage、tool_approval_* 等事件（见 docs/webui-prototype.md）。
 /**
  * Events emitted by the Agent for UI updates.
  *

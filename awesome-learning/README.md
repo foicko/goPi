@@ -31,7 +31,7 @@
 
 正文：先给结论，再讲原因；能用对比表或代码片段的就用。
 
-相关：`study/03-agent-loop/agent-loop.ts:404`、[docs/roadmap.md](../docs/roadmap.md)
+相关：`study/03-agent-loop/agent-loop.ts` 的 `runLoop`、[docs/roadmap.md](../docs/roadmap.md)
 ```
 
 规则：

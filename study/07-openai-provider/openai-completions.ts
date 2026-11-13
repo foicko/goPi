@@ -1,3 +1,25 @@
+/**
+ * 【学习导读】packages/ai/src/api/openai-completions.ts —— OpenAI Chat Completions（及兼容接口）→ goPi 第二个 provider
+ *
+ * 读完 Anthropic 再读这个文件，重点是**对比两者的差异**，从而提炼出 goPi `ai/` 的统一抽象：
+ *
+ *   方面          Anthropic Messages                       OpenAI Chat Completions
+ *   system        顶层 system 字段                          messages 里的 system / developer 角色消息
+ *   工具结果      user 消息里的 tool_result 块（可合并）     每个结果一条 role: "tool" 消息，带 tool_call_id
+ *   流式块边界    有 content_block_start / stop             **没有**：只有 delta，块是隐式开始的，流结束时统一收尾
+ *   工具调用流    按 index 区分，input_json_delta           按 delta.tool_calls[i].index 区分，function.arguments 片段
+ *   思考          thinking 块 + 签名                        各家不统一：reasoning_content / reasoning / reasoning_details
+ *   usage         message_start + message_delta            最后一个 chunk（需要 stream_options.include_usage）
+ *   结束原因      stop_reason: end_turn / tool_use…        finish_reason: stop / tool_calls / length…
+ *   缓存          显式 cache_control                        自动前缀缓存，usage 里的 cached_tokens 表示命中
+ *
+ * 主流程：stream()（发请求 + 翻译 chunk）、buildParams()（请求体）、convertMessages()（消息转换）、
+ * parseChunkUsage、mapStopReason。
+ * 可以跳过：detectCompat 里几十个厂商的兼容开关、grammar tools、reasoning_details、OpenRouter 计费、z.ai/Baseten 参数。
+ * "OpenAI 兼容"其实各家都有细微差别，所以才有 compat 这一大套 —— goPi 先只对接一家（比如 DeepSeek 或本地 Ollama）。
+ *
+ * 带【注】的中文注释是 goPi 加的学习注释，其余英文注释是 pi 原文。
+ */
 import OpenAI from "openai";
 import type {
 	ChatCompletionAssistantMessageParam,
@@ -309,6 +331,7 @@ function resolveCacheRetention(cacheRetention?: CacheRetention, env?: ProviderEn
 	return "short";
 }
 
+// 【注】—— 主流程 ——（结构和 anthropic-messages.ts 的 stream 完全一样：同步返回流，后台 async 干活，错误进流）
 export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptions> = (
 	model: Model<"openai-completions">,
 	context: TranscriptContext,
@@ -364,6 +387,7 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 				cacheSessionId,
 				compat,
 			);
+			// 【注】onPayload：发送前查看/替换请求体（Inspector 的数据来源）。
 			let params = buildParams(
 				model,
 				normalizedContext,
@@ -390,6 +414,7 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 				},
 			);
 			await options?.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model);
+			// 【注】响应到达 → start 事件。之后的错误都走 catch，变成 error 事件。
 			stream.push({ type: "start", partial: output });
 
 			// Stream state of a tool call, kept off the content block so it never reaches partials: JSON arguments, or
@@ -407,6 +432,8 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 				custom?: { name?: string; input?: string };
 			};
 
+			// 【注】OpenAI 的 delta 不告诉你"块开始/结束"，所以用 ensureXxxBlock 惰性创建块（首次出现时发 *_start），
+			// 流结束时 finishBlock 统一发 *_end。同一时刻只有一个 text 块和一个 thinking 块。
 			let textBlock: TextContent | null = null;
 			let thinkingBlock: ThinkingContent | null = null;
 			let hasFinishReason = false;
@@ -484,6 +511,8 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 				}
 				return thinkingBlock;
 			};
+			// 【注】工具调用按 delta.tool_calls[i].index 归并：第一次出现某个 index 时创建块（带 id 和 name），
+			// 之后同 index 的 delta 只带 arguments 片段。有的兼容实现不给 index，只好再按 id 匹配。
 			const ensureToolCallBlock = (toolCall: StreamingToolCallDelta) => {
 				const streamIndex = typeof toolCall.index === "number" ? toolCall.index : undefined;
 				const name = toolCall.function?.name ?? toolCall.custom?.name ?? "";
@@ -541,6 +570,7 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 				return { block, state };
 			};
 
+			// 【注】逐个处理 chunk。每个 chunk 形如 { id, model, choices: [{ delta, finish_reason }], usage? }。
 			for await (const chunk of openaiStream) {
 				await options?.onProviderStreamEvent?.(chunk, model);
 				if (!chunk || typeof chunk !== "object") continue;
@@ -551,6 +581,7 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 				if (typeof chunk.model === "string" && chunk.model.length > 0 && chunk.model !== model.id) {
 					output.responseModel ||= chunk.model;
 				}
+				// 【注】usage 通常只在最后一个 chunk 里（choices 为空），所以要先处理 usage 再判断 choice。
 				if (chunk.usage) {
 					output.usage = parseChunkUsage(chunk.usage, model);
 				}
@@ -564,6 +595,7 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 					output.usage = parseChunkUsage((choice as any).usage, model);
 				}
 
+				// 【注】finish_reason 出现在最后一个有 choice 的 chunk 里。
 				if (choice.finish_reason) {
 					output.rawStopReason = choice.finish_reason;
 					const finishReasonResult = mapStopReason(choice.finish_reason);
@@ -574,6 +606,7 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 					hasFinishReason = true;
 				}
 
+				// 【注】delta 里依次可能有：思考文本（字段名各家不同）、正文 content、工具调用 tool_calls。
 				if (choice.delta) {
 					// Handle reasoning before content: some proxies (e.g. LiteLLM) aggregate reasoning and
 					// answer into one delta, and the thinking block must precede the text block.
@@ -638,6 +671,7 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 						});
 					}
 
+					// 【注】工具参数片段 → toolcall_delta，和 Anthropic 一样用增量解析器得到部分参数。
 					if (choice?.delta?.tool_calls) {
 						for (const toolCall of choice.delta.tool_calls as StreamingToolCallDelta[]) {
 							const { block, state } = ensureToolCallBlock(toolCall);
@@ -671,6 +705,7 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 				}
 			}
 
+			// 【注】流结束：给所有打开的块发 *_end（OpenAI 没有显式的块结束事件）。
 			for (const block of blocks) {
 				finishBlock(block);
 			}
@@ -681,6 +716,7 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 			if (output.stopReason === "aborted") {
 				throw new Error("Request was aborted");
 			}
+			// 【注】有的兼容服务不发 finish_reason，只能根据"有没有工具调用"推断 stopReason。
 			if (!hasFinishReason && !compat.supportsFinishReason) {
 				output.stopReason = output.content.some((block) => block.type === "toolCall") ? "toolUse" : "stop";
 			}
@@ -693,6 +729,7 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 
 			stream.push({ type: "done", reason: output.stopReason, message: output });
 			stream.end();
+		// 【注】统一的错误出口，和 Anthropic 一样：设置 stopReason（aborted/error）和 errorMessage，发 error 事件。
 		} catch (error) {
 			for (const block of output.content) {
 				if (block.type === "thinking") {
@@ -717,6 +754,7 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 	return stream;
 };
 
+// 【注】思考档位 → reasoning_effort（OpenAI 风格的 low/medium/high），不像 Anthropic 那样用 token 预算。
 export const streamSimple: StreamFunction<"openai-completions", SimpleStreamOptions> = (
 	model: Model<"openai-completions">,
 	context: TranscriptContext,
@@ -784,6 +822,9 @@ function createClient(
 	});
 }
 
+// 【注】—— 请求体 ——
+// { model, messages, stream: true, stream_options: {include_usage: true}, tools, max_completion_tokens, reasoning_effort }
+// 注意 include_usage：不设置的话流式响应里根本没有 usage。
 function buildParams(
 	model: Model<"openai-completions">,
 	context: TranscriptContext,
@@ -1181,6 +1222,10 @@ function addCacheControlToTextContent(
 	return false;
 }
 
+// 【注】—— 消息转换 ——
+// system → system/developer 消息（推理模型用 developer）；toolCall → assistant.tool_calls[{id, type: "function",
+// function: {name, arguments: JSON 字符串}}]；toolResult → role: "tool" 消息。
+// 同样先经过 transformMessages 做跨 provider 清洗。
 export function convertMessages(
 	model: Model<"openai-completions">,
 	context: TranscriptContext,
@@ -1399,6 +1444,8 @@ export function convertMessages(
 			}
 			params.push(assistantMsg);
 		} else if (msg.role === "toolResult") {
+			// 【注】每个工具结果单独一条 role: "tool" 消息（不像 Anthropic 那样合并）。工具结果只能是文本，
+			// 图片要另外放进一条 user 消息里。
 			const imageBlocks: Array<{ type: "image_url"; image_url: { url: string } }> = [];
 			let j = i;
 
@@ -1511,6 +1558,8 @@ function convertTools(
 	});
 }
 
+// 【注】usage 换算：prompt_tokens 包含了缓存命中的部分，所以 input = prompt_tokens − cached_tokens，
+// 和 Anthropic"input 不含缓存"的口径对齐。各家放 cached_tokens 的位置还不一样。
 function parseChunkUsage(
 	// OpenRouter adds billing fields to streamed usage at runtime,
 	// although the OpenAI SDK does not type those fields.
@@ -1559,6 +1608,7 @@ function parseChunkUsage(
 	return usage;
 }
 
+// 【注】finish_reason → StopReason。未知值当作错误（Anthropic 那边是抛异常，结果相同）。
 function mapStopReason(reason: ChatCompletionChunk.Choice["finish_reason"] | string): {
 	stopReason: StopReason;
 	errorMessage?: string;
@@ -1585,6 +1635,7 @@ function mapStopReason(reason: ChatCompletionChunk.Choice["finish_reason"] | str
 	}
 }
 
+// 【注】（可跳过）按 provider 名和 baseUrl 猜测兼容性开关，几十家厂商的差异都在这里。
 /**
  * Auto-detect compatibility settings from provider name and baseUrl.
  * Used as the base when model.compat is not set; explicit model.compat

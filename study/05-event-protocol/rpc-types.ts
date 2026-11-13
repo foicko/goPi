@@ -1,4 +1,21 @@
 /**
+ * 【学习导读】packages/coding-agent/src/modes/rpc/rpc-types.ts —— RPC 协议的全部消息类型 → goPi HTTP API
+ *
+ * pi 的 RPC 模式：前端（任意语言）启动 pi 子进程，stdin 写命令（JSON 行），stdout 读响应和事件（JSON 行）。
+ * 三类消息：
+ *   1. RpcCommand（stdin）：前端发给 agent 的命令；
+ *   2. RpcResponse（stdout）：每条命令的应答，用 id 对应；
+ *   3. 事件（stdout）：agent 运行时持续推送的 AgentSessionEvent（经 json-event.ts 瘦身）。
+ *
+ * goPi 的 Web 层几乎是一一对应地翻译这套协议：
+ *   命令 + 应答 → HTTP POST 请求/响应（POST /api/sessions/{id}/prompt 等），天然一问一答，不需要 id；
+ *   事件流     → SSE（GET /api/sessions/{id}/events）。
+ * 所以这个文件可以当作 goPi API 设计的"需求清单"：先实现 prompt / steer / follow_up / abort / get_state /
+ * set_model / set_thinking_level / compact / get_messages，其余按需添加。
+ *
+ * 带【注】的中文注释是 goPi 加的学习注释，其余英文注释是 pi 原文。
+ */
+/**
  * RPC protocol types for headless operation.
  *
  * Commands are sent as JSON lines on stdin.
@@ -17,6 +34,7 @@ import type { SourceInfo } from "../../core/source-info.ts";
 // RPC Commands (stdin)
 // ============================================================================
 
+// 【注】streamingBehavior：agent 正在运行时收到 prompt，作为 steer 还是 followUp 处理。
 export type RpcCommand =
 	// Prompting
 	| { id?: string; type: "prompt"; message: string; images?: ImageContent[]; streamingBehavior?: "steer" | "followUp" }
@@ -89,6 +107,7 @@ export interface RpcSlashCommand {
 	sourceInfo: SourceInfo;
 }
 
+// 【注】get_state 的返回：UI 初始化（或断线重连）时需要的全部状态。goPi 的 GET /api/sessions/{id} 可以返回类似结构。
 // ============================================================================
 // RPC State
 // ============================================================================
@@ -112,6 +131,7 @@ export interface RpcSessionState {
 // RPC Responses (stdout)
 // ============================================================================
 
+// 【注】应答统一形状：{type: "response", command, success, data} 或 {success: false, error}。
 // Success responses with data
 export type RpcResponse =
 	// Prompting
@@ -244,6 +264,8 @@ export type RpcResponse =
 	// Error response (any command can fail)
 	| { id?: string; type: "response"; command: string; success: false; error: string };
 
+// 【注】扩展需要用户交互时（选择、确认、输入）发出的请求，前端回复 extension_ui_response。
+// goPi 的工具审批是同一种模式：服务端发 tool_approval_request 事件，前端 POST 决定。
 // ============================================================================
 // Extension UI Events (stdout)
 // ============================================================================

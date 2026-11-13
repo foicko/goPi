@@ -1,4 +1,27 @@
 /**
+ * 【学习导读】packages/coding-agent/src/core/compaction/compaction.ts —— 上下文压缩 → goPi（阶段 8）
+ *
+ * 问题：对话越来越长，迟早超过模型的上下文窗口。压缩 = 把较早的历史交给模型总结成一段摘要，
+ * 之后的请求只发"摘要 + 最近的若干消息"。建议先读 compaction.md，再按这个顺序读代码：
+ *
+ *   1. 何时压缩：estimateContextTokens + shouldCompact。
+ *      上下文大小 = 最近一次回复的 usage（精确值）+ 之后新增消息的估算（字符数 ÷ 4）。
+ *      超过 contextWindow − reserveTokens（默认 16384，给输出留的空间）就触发自动压缩。
+ *   2. 从哪里切：findCutPoint。从最新的消息往回累加估算 token，攒够 keepRecentTokens（默认 20000）
+ *      就在那里切。**绝不在 toolResult 处切**（它必须跟在对应的 toolCall 后面）。
+ *      如果切在一轮的中间（isSplitTurn），这一轮的前半段单独做一个"轮次前缀摘要"。
+ *   3. 怎么总结：generateSummaryWithUsage。把要压缩的消息序列化成纯文本，套上结构化的提示词
+ *      （SUMMARIZATION_PROMPT：目标 / 约束 / 进展 / 关键决策 / 下一步 / 关键上下文），让模型输出摘要。
+ *      已经压缩过的会话再次压缩时，用 UPDATE_SUMMARIZATION_PROMPT 在旧摘要基础上更新，而不是从头总结。
+ *   4. 结果：compact() 返回 { summary, firstKeptEntryId, tokensBefore }，由 SessionManager 追加为
+ *      compaction 条目（见 06-session/session-manager.ts 的 buildContextEntries）。
+ *
+ * 本文件是纯函数，不做 I/O。goPi 的 Web 原型里上下文圆环、"立即压缩"按钮、压缩后显示"未知"，
+ * 对应的就是这里的算法（见 awesome-learning/context-management.md）。
+ *
+ * 带【注】的中文注释是 goPi 加的学习注释，其余英文注释是 pi 原文。
+ */
+/**
  * Context compaction for long sessions.
  *
  * Pure functions for compaction logic. The session manager handles I/O,
@@ -117,6 +140,7 @@ export interface CompactionResult<T = unknown> {
 // Types
 // ============================================================================
 
+// 【注】三个参数：是否启用自动压缩；reserveTokens（给输出和系统开销预留）；keepRecentTokens（压缩后保留多少最近的上下文）。
 export interface CompactionSettings {
 	enabled: boolean;
 	reserveTokens: number;
@@ -133,6 +157,7 @@ export const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = {
 // Token calculation
 // ============================================================================
 
+// 【注】usage 换算成上下文大小：input + output + cacheRead + cacheWrite（下一轮请求时，这次的输出也成了输入）。
 /**
  * Calculate total context tokens from usage.
  * Uses the native totalTokens field when available, falls back to computing from components.
@@ -189,6 +214,9 @@ function getLastAssistantUsageInfo(messages: AgentMessage[]): { usage: Usage; in
 	return undefined;
 }
 
+// 【注】—— 上下文大小估算 ——
+// 有 usage 的部分用精确值，之后新增的部分用估算。没有任何回复时全部用估算。
+// 刚压缩完时最近的 usage 已经失效（它统计的是压缩前的上下文），所以要重新估算或显示为未知。
 /**
  * Estimate context tokens from messages, using the last assistant usage when available.
  * If there are messages after the last usage, estimate their tokens with estimateTokens.
@@ -261,6 +289,7 @@ export function estimateProjectedContextTokens(
 	return { tokens, usageTokens: 0, trailingTokens: tokens, lastUsageIndex: null };
 }
 
+// 【注】触发条件：上下文 > 窗口 − 预留。例如 200k 窗口，超过 183616 token 时压缩。
 /**
  * Check if compaction should trigger based on context usage.
  */
@@ -291,6 +320,7 @@ function estimateTextAndImageContentChars(content: string | Array<{ type: string
 	return chars;
 }
 
+// 【注】粗略估算：字符数 ÷ 4。不需要精确，因为每次回复都会用真实 usage 校正；图片按固定值估算。
 /**
  * Estimate token count for a message using chars/4 heuristic.
  * This is conservative (overestimates tokens).
@@ -348,6 +378,7 @@ export function estimateTokens(message: AgentMessage): number {
 	return 0;
 }
 
+// 【注】合法的切点：user / assistant 等消息都可以，toolResult 不行。
 function isCutPointMessage(message: AgentMessage): boolean {
 	switch (message.role) {
 		case "user":
@@ -427,6 +458,7 @@ export interface CutPointResult {
 	isSplitTurn: boolean;
 }
 
+// 【注】—— 选择切点 ——（算法见下方英文注释）
 /**
  * Find the cut point in session entries that keeps approximately `keepRecentTokens`.
  *
@@ -504,6 +536,9 @@ export function findCutPoint(
 // Summarization
 // ============================================================================
 
+// 【注】—— 摘要提示词 ——
+// 结构化的格式让摘要对"接着干活"最有用：目标、约束、已完成/进行中/阻塞、关键决策、下一步、关键上下文。
+// 最后一句很关键："保留确切的文件路径、函数名和错误信息"。
 const SUMMARIZATION_PROMPT = `The messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.
 
 Use this EXACT format:
@@ -637,6 +672,7 @@ export async function completeSummarization(
 	return retryAssistantCall(produce, retry, requestOptions.signal, callbacks);
 }
 
+// 【注】生成摘要。注意摘要请求本身也是一次普通的 LLM 调用（复用 stream / complete），没有任何特殊 API。
 /**
  * Generate a summary of the conversation using the LLM.
  * If previousSummary is provided, uses the update prompt to merge.
@@ -710,12 +746,14 @@ export async function generateSummaryWithUsage(
 	callbacks?: RetryCallbacks,
 	sessionId?: string,
 ): Promise<{ text: string; usage: Usage }> {
+	// 【注】有旧摘要时用"更新"提示词，把新消息合并进旧摘要（滚动摘要），而不是每次都从头总结全部历史。
 	// Use update prompt if we have a previous summary, otherwise initial prompt
 	let basePrompt = previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
 	if (customInstructions) {
 		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
 	}
 
+	// 【注】先 convertToLlm 再序列化成纯文本，包在 <conversation> 里 —— 防止模型把它当成要继续的对话。
 	// Serialize conversation to text so model doesn't try to continue it
 	// Convert to LLM messages first (handles custom types like bashExecution, custom, etc.)
 	const llmMessages = convertToLlm(currentMessages);
@@ -739,6 +777,7 @@ export async function generateSummaryWithUsage(
 		callbacks,
 	);
 
+	// 【注】摘要失败（出错、被中断）或模型居然想调用工具，都视为失败。
 	const failure = getSummarizationFailure(response, "Summarization");
 	if (failure) {
 		throw new Error(failure);
@@ -856,6 +895,7 @@ function findProjectedCutPoint(
 	};
 }
 
+// 【注】准备阶段：算出要总结哪些消息、从哪个条目开始保留、压缩前有多少 token、上一次的摘要是什么、碰过哪些文件。
 export function prepareCompaction(
 	pathEntries: SessionEntry[],
 	settings: CompactionSettings,
@@ -941,6 +981,7 @@ Create a concise checkpoint of the user's request and the progress shown above. 
 
 Only summarize information explicitly present above. Do not infer or recreate later messages.`;
 
+// 【注】执行压缩：生成摘要（切在轮次中间时额外生成"轮次前缀摘要"并拼接）→ 附上文件列表 → 返回结果。
 /**
  * Generate summaries for compaction using prepared data.
  * Returns CompactionResult - SessionManager adds uuid/parentUuid when saving.

@@ -1,3 +1,18 @@
+/**
+ * 【学习导读】packages/coding-agent/src/core/tools/edit.ts —— edit 工具（精确字符串替换）→ goPi `tools/`
+ *
+ * pi 的编辑方式：模型给出 oldText 和 newText，oldText 必须在文件里**精确且唯一**地出现。
+ * 为什么不用行号或 unified diff？
+ *   - 行号：模型数行号很不可靠，文件一改行号就变；
+ *   - diff：模型很难生成格式完全正确的 patch；
+ *   - 精确替换：模型只需"复制一段原文 + 写出新内容"，唯一性检查保证改的是想改的地方。
+ * 一次调用可以包含多个不重叠的 edits，都是相对**原始文件**匹配的（不是依次叠加）。
+ *
+ * 这个文件只是外壳（读文件 → 调 edit-diff.ts 的核心算法 → 写回 → 返回 diff）。
+ * 匹配、唯一性检查、CRLF/BOM 处理、diff 生成都在 edit-diff.ts。
+ *
+ * 带【注】的中文注释是 goPi 加的学习注释，其余英文注释是 pi 原文。
+ */
 import { constants } from "fs";
 import { access as fsAccess, readFile as fsReadFile, writeFile as fsWriteFile } from "fs/promises";
 import { type Static, Type } from "typebox";
@@ -15,6 +30,7 @@ import { resolveToCwd } from "./path-utils.ts";
 import { type EditRenderState, editRenderers } from "./renderers/edit.ts";
 import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
+// 【注】参数描述里反复强调"唯一""不重叠""相对原文件"——这些规则写进 schema 描述，模型才会遵守。
 const replaceEditSchema = Type.Object(
 	{
 		oldText: Type.String({
@@ -62,6 +78,7 @@ function isSingleEditInput(value: unknown): value is SingleEditInput {
 	return typeof edit.oldText === "string" && typeof edit.newText === "string";
 }
 
+// 【注】给 UI 的 details：diff（显示用）和标准 unified patch。给模型的只有一句"替换了 N 处"。
 export interface EditToolDetails {
 	/** Display-oriented diff of the changes made */
 	diff: string;
@@ -95,6 +112,8 @@ export interface EditToolOptions {
 	operations?: EditOperations;
 }
 
+// 【注】容错：不同模型发参数的方式不一样（edits 是 JSON 字符串、是单个对象、用旧的 oldText/newText 顶层字段）。
+// 在 schema 校验之前先把它们规整成标准形状 —— 对模型宽容，对内部严格。
 function prepareEditArguments(input: unknown): EditToolInput {
 	if (!input || typeof input !== "object") {
 		return input as EditToolInput;
@@ -177,6 +196,8 @@ export function createEditToolDefinition(
 				}
 				throwIfAborted();
 
+				// 【注】读文件 → 去掉 BOM → 统一成 LF → 在 LF 版本上匹配和替换 → 生成 diff。
+				// 模型给的 oldText 永远是 LF 的，而 Windows 文件可能是 CRLF，所以必须先规范化再匹配。
 				// Read the file.
 				const buffer = await ops.readFile(absolutePath);
 				const rawContent = buffer.toString("utf-8");
@@ -194,6 +215,7 @@ export function createEditToolDefinition(
 				const editDiff = generateEditDiff(path, baseContent, newContent, replacements);
 				throwIfAborted();
 
+				// 【注】写回时只替换改动的片段，未改动的行保留原来的换行符（CRLF 文件改完还是 CRLF）。
 				// Splice into the original text, so untouched lines keep their line endings. Without any CR
 				// the original is the normalized text, and the normalized result is already final.
 				const finalContent =

@@ -1,3 +1,15 @@
+/**
+ * 【学习导读】packages/ai/src/utils/overflow.ts —— 识别"上下文溢出"错误 → goPi `ai/`（阶段 8）
+ *
+ * 为什么需要：自动压缩是按估算的 token 数提前触发的，但估算可能不准，请求仍可能因上下文太长而失败。
+ * 这时 agent 应该：识别出这是溢出错误 → 压缩 → 自动重试，而不是把错误丢给用户。
+ * 难点是各家的错误信息五花八门，只能用一组正则匹配（下面的列表本身就是一份很有价值的"各家报错大全"）。
+ * 还有"静默溢出"：有的服务不报错，而是悄悄截断输入，只能通过 usage.input 超过上下文窗口来推断。
+ *
+ * goPi：起步只需要 Anthropic（"prompt is too long"）和你接入的那一家 OpenAI 兼容服务的模式。
+ *
+ * 带【注】的中文注释是 goPi 加的学习注释，其余英文注释是 pi 原文。
+ */
 import type { AssistantMessage } from "../types.ts";
 
 /**
@@ -70,6 +82,7 @@ const OVERFLOW_PATTERNS = [
 
 const CEREBRAS_BODYLESS_OVERFLOW_PATTERN = /^4(?:00|13)\s*(?:status code)?\s*\(no body\)/i;
 
+// 【注】排除项：限流错误里也可能出现"too many tokens"之类的字样，要先排除，避免误判为溢出而触发压缩。
 /**
  * Patterns that indicate non-overflow errors (e.g. rate limiting, server errors).
  * Error messages matching any of these are excluded from overflow detection
@@ -141,6 +154,7 @@ const NON_OVERFLOW_PATTERNS = [
  * @param contextWindow - Optional context window size for detecting silent overflow (z.ai)
  * @returns true if the message indicates a context overflow
  */
+// 【注】三种判定：错误信息匹配；成功返回但 input 超过窗口（静默溢出）；length 停止且输出为 0、输入占满窗口。
 export function isContextOverflow(message: AssistantMessage, contextWindow?: number): boolean {
 	// Case 1: Check error message patterns
 	if (message.stopReason === "error" && message.errorMessage) {
@@ -183,6 +197,7 @@ export function isContextOverflow(message: AssistantMessage, contextWindow?: num
  * can make one bounded compact-and-retry attempt. `desiredMaxOutput` must be the original
  * limit before any context-based clamping.
  */
+// 【注】length 停止但输出远没到上限，说明可能是上下文压力导致的，调用方可以压缩后重试一次。
 export function isRecoverableLength(message: AssistantMessage, desiredMaxOutput: number): boolean {
 	return message.stopReason === "length" && desiredMaxOutput > 0 && message.usage.output < desiredMaxOutput;
 }

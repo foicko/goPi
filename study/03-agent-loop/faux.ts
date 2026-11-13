@@ -1,3 +1,22 @@
+/**
+ * 【学习导读】packages/ai/src/providers/faux.ts —— 测试用的假 provider → goPi `ai/` 或 `agent/` 的测试辅助
+ *
+ * 用途：不联网、不花钱、结果确定地测试 agent 循环。测试代码预先排好"剧本"（一串 AssistantMessage），
+ * 每次 stream() 调用就从队列里取下一条，把它切成小块，按真实 provider 的事件顺序发出
+ * （start → text_start → text_delta… → toolcall_start → toolcall_delta… → done）。
+ *
+ * 值得学的：
+ *   - fauxText / fauxThinking / fauxToolCall / fauxAssistantMessage：构造剧本的小工具函数。
+ *   - streamWithDeltas：怎样"正确地"产生事件序列，包括每一步都检查 signal、中断时发 error(aborted)。
+ *     这几乎就是 goPi 需要满足的 provider 事件协议的参考实现。
+ *   - 剧本用完时返回 error 消息，而不是抛异常（还是那条契约）。
+ * 可以跳过：deferred（异步请求）、prompt cache 模拟、usage 估算的细节。
+ *
+ * goPi 建议：在 Go 里写一个同样的 FakeProvider（[]Message 剧本 + 按块发事件），
+ * 用它给 agent 循环写表驱动测试：工具调用、steering、中断、length 截断……
+ *
+ * 带【注】的中文注释是 goPi 加的学习注释，其余英文注释是 pi 原文。
+ */
 import { createProvider, type Provider } from "../models.ts";
 import type {
 	AssistantMessage,
@@ -52,6 +71,8 @@ export interface FauxModelDefinition {
 
 export type FauxContentBlock = TextContent | ThinkingContent | ToolCall;
 
+// 【注】下面四个函数用来构造剧本，例如：
+//   fauxAssistantMessage([fauxText("我来读一下"), fauxToolCall("read", {path: "a.go"})], {stopReason: "toolUse"})
 export function fauxText(text: string): TextContent {
 	return { type: "text", text };
 }
@@ -107,6 +128,7 @@ export interface FauxProviderState {
 	cancelledDeferred: DeferredHandle[];
 }
 
+// 【注】剧本的一步可以是固定消息，也可以是函数（根据收到的上下文动态决定回复，例如断言请求内容）。
 export type FauxResponseFactory = (
 	context: TranscriptContext,
 	options: SimpleStreamOptions | undefined,
@@ -156,6 +178,7 @@ export interface FauxProviderHandle {
 	getPendingResponseCount: () => number;
 }
 
+// 【注】粗略估算 token：字符数 / 4。pi 在上下文统计里也用同样的估算（见 08-context-management/compaction.ts）。
 function estimateTokens(text: string): number {
 	return Math.ceil(text.length / 4);
 }
@@ -338,6 +361,7 @@ function createErrorMessage(error: unknown, api: string, provider: string, model
 	};
 }
 
+// 【注】中断时返回的消息：保留已经流出的部分内容，stopReason = aborted。
 function createAbortedMessage(partial: AssistantMessage): AssistantMessage {
 	return {
 		...partial,
@@ -355,6 +379,9 @@ function scheduleChunk(chunk: string, tokensPerSecond: number | undefined): Prom
 	return new Promise((resolve) => setTimeout(resolve, delayMs));
 }
 
+// 【注】—— 按真实协议发事件 ——
+// 对每个内容块：*_start → 若干 *_delta（每块之前都检查 signal）→ *_end。最后 done 或 error。
+// 工具参数也是先序列化成 JSON 文本再切块，用和真实 provider 相同的增量解析器还原 —— 消费方看到的和真实情况一致。
 async function streamWithDeltas(
 	stream: AssistantMessageEventStream,
 	message: AssistantMessage,
@@ -524,6 +551,8 @@ export function createFauxCore(options: RegisterFauxProviderOptions) {
 		);
 	};
 
+	// 【注】stream 实现：取剧本下一步 → 解析 → streamWithDeltas。queueMicrotask 相当于"异步开始"，
+	// 保证调用方先拿到 stream 再收到事件（Go 里就是先返回 channel，再在 goroutine 里写）。
 	const stream: StreamFunction<string, SimpleStreamOptions> = (requestModel, context, streamOptions) => {
 		const outer = createAssistantMessageEventStream();
 		const step = pendingResponses.shift();

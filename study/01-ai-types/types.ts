@@ -1,3 +1,23 @@
+/**
+ * 【学习导读】packages/ai/src/types.ts —— 统一 LLM 层的全部类型 → goPi `ai/`
+ *
+ * 本文件 900 多行，但 goPi 真正需要的只有这几块（按阅读顺序）：
+ *   1. 内容块：TextContent / ThinkingContent / ImageContent / ToolCall
+ *   2. 用量：Usage、StopReason
+ *   3. 消息：SystemMessage / UserMessage / AssistantMessage / ToolResultMessage
+ *   4. 流式事件：AssistantMessageEvent
+ *   5. 工具定义 Tool、请求上下文 Context、模型 Model
+ * 其余（几十个 provider 名、图像生成、分类器、Deferred、类型体操）可以先跳过。
+ *
+ * 在 Go 里怎么表达：
+ *   - TS 的联合类型（A | B | C）+ `type`/`role` 判别字段，在 Go 里通常写成
+ *     「一个带 Type 字段的 struct」或「一个接口 + 若干实现」。JSON 序列化时要能按
+ *     判别字段还原，自定义 UnmarshalJSON 是常见做法。
+ *   - `?:` 可选字段 → Go 指针或 `omitempty`。
+ *
+ * 带【注】的中文注释是 goPi 加的学习注释，其余英文注释是 pi 原文。原始文件见
+ * reference/pi-mono/packages/ai/src/types.ts。
+ */
 import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
 import type { AnthropicOptions } from "./api/anthropic-messages.ts";
 import type { AzureOpenAIResponsesOptions } from "./api/azure-openai-responses.ts";
@@ -61,6 +81,10 @@ export type {
 } from "./providers/model-schema.ts";
 export type { AssistantMessageEventStream } from "./utils/event-stream.ts";
 
+// 【注】Api 是"线协议"（请求/响应格式），Provider 是"厂商"。两者是多对多的：
+// 很多厂商（deepseek、groq、openrouter…）都讲 openai-completions 这一种协议。
+// goPi 只实现 anthropic-messages 和 openai-completions 两种 Api。
+// `(string & {})` 是 TS 技巧：允许任意字符串，同时保留已知值的自动补全。
 export type KnownApi =
 	| "openai-completions"
 	| "mistral-conversations"
@@ -136,6 +160,7 @@ export type ProviderId = KnownProvider | string;
 export type ToolChoice = "auto" | "none";
 export type SamplingParams = Record<string, unknown>;
 export type SamplingParamsByThinkingLevel = Partial<Record<ModelThinkingLevel, SamplingParams>>;
+// 【注】思考预算：Anthropic 这类"按 token 预算"的 provider 把思考档位换算成 budget_tokens。
 /** Token budgets for each thinking level (token-based providers only) */
 export interface ThinkingBudgets {
 	minimal?: number;
@@ -157,6 +182,9 @@ export interface ProviderResponse {
 	headers: Record<string, string>;
 }
 
+// 【注】所有 provider 请求共享的选项。goPi 里最重要的是 signal（取消）和 apiKey；
+// Go 用 context.Context 取代 AbortSignal，取消会一路传到 HTTP 请求和 SSE 读取。
+// onPayload 很适合做 Inspector：在发送前拿到最终请求体。
 /** Authentication, HTTP transport, and lifecycle callbacks shared by provider requests. */
 export interface ProviderRequestOptions<TModel = Model<Api>> {
 	signal?: AbortSignal;
@@ -218,6 +246,8 @@ export interface ProviderRequestOptions<TModel = Model<Api>> {
 	maxRetryDelayMs?: number;
 }
 
+// 【注】StreamOptions = 一次流式调用的参数。maxTokens / temperature 直接进请求体；
+// cacheRetention、sessionId 和 prompt caching 有关。
 export interface StreamOptions extends ProviderRequestOptions<Model<Api>> {
 	/**
 	 * Optional callback invoked after an HTTP response is received and before
@@ -316,6 +346,9 @@ export type ApiStreamOptions<TApi extends Api> = TApi extends keyof ApiOptionsMa
 	? ApiOptionsMap[TApi]
 	: StreamOptions & Record<string, unknown>;
 
+// 【注】每个协议实现都只需导出 stream / streamSimple 两个函数，这就是"provider 接口"。
+// goPi 可以先写成 `func Stream(ctx, model, context, opts) <-chan Event` 之类的签名，
+// 等写完第二个 provider 再提炼成 interface（见 awesome-learning/llm-provider-pitfalls.md）。
 /**
  * The uniform stream contract of an API implementation module: every module
  * under `src/api/` exports `stream` and `streamSimple`; capable modules may also
@@ -381,6 +414,8 @@ export interface ImagesOptions extends ProviderRequestOptions<ImageModel<ImageAp
 
 export type ProviderImagesOptions = ImagesOptions & Record<string, unknown>;
 
+// 【注】streamSimple 比 stream 多了一个 provider 无关的 reasoning（思考档位）参数，
+// agent 循环调用的是这个。goPi 的 ThinkingLevel 只开放 low/medium/high/xhigh。
 // Unified options with reasoning passed to streamSimple() and completeSimple()
 export interface SimpleStreamOptions extends StreamOptions {
 	/** Provider-neutral tool selection for simple requests. When omitted, adapters use provider-specific behavior. */
@@ -392,6 +427,9 @@ export interface SimpleStreamOptions extends StreamOptions {
 	thinkingBudgets?: ThinkingBudgets;
 }
 
+// 【注】下面这段 Contract 非常重要，是 goPi provider 必须遵守的约定：
+//   - 一旦返回了流，**所有错误都编码进流里**（stopReason = "error"/"aborted"），而不是抛异常。
+//   - 这样 agent 循环只需要处理"一条消息"，错误和中断天然就是对话记录的一部分。
 // Generic StreamFunction with typed options.
 //
 // Contract:
@@ -427,12 +465,17 @@ export interface TextSignatureV1 {
 	phase?: "commentary" | "final_answer";
 }
 
+// 【注】—— 内容块（content block）从这里开始 ——
+// 一条消息的 content 是若干块的数组。块的种类：text、thinking、image、toolCall。
+// 注意 toolCall 是 assistant 消息里的一个块，而不是单独的消息；工具结果才是单独的消息。
 export interface TextContent {
 	type: "text";
 	text: string;
 	textSignature?: string; // e.g., for OpenAI responses, message metadata (legacy id string or TextSignatureV1 JSON)
 }
 
+// 【注】thinkingSignature：Anthropic 返回的签名，下一轮必须原样发回，否则 400。
+// 跨 provider 时对方验证不了签名，要降级成普通文本（见 07-openai-provider/transform-messages.ts）。
 export interface ThinkingContent {
 	type: "thinking";
 	thinking: string;
@@ -449,6 +492,8 @@ export interface ImageContent {
 	mimeType: string; // e.g., "image/jpeg", "image/png"
 }
 
+// 【注】arguments 在流式过程中是逐步拼出来的 JSON，toolcall_end 时才是完整对象。
+// 解析失败不会直接报错，而是记到 argumentsError，让工具参数校验失败，把错误告诉模型。
 export interface ToolCall {
 	type: "toolCall";
 	id: string;
@@ -464,6 +509,9 @@ export interface ToolCall {
 	argumentsError?: string;
 }
 
+// 【注】Usage：input 不含缓存部分；cacheRead 是命中缓存的输入（约 1/10 价格），
+// cacheWrite 是写入缓存的输入（略贵于 input）。totalTokens 通常 = 四者之和，
+// pi 用最近一次 usage 估算上下文大小（见 08-context-management/compaction.ts）。
 export interface Usage {
 	input: number;
 	output: number;
@@ -494,11 +542,15 @@ export interface Usage {
 	};
 }
 
+// 【注】StopReason 决定 agent 循环下一步：
+//   stop = 模型说完了；toolUse = 要执行工具然后继续循环；length = 输出被 max_tokens 截断；
+//   error / aborted = 出错或被用户中断（消息照样记入历史）；pending/deferred 是异步请求用的，goPi 不需要。
 export type StopReason = "pending" | "stop" | "length" | "toolUse" | "error" | "aborted" | "deferred";
 
 export type JsonValue = null | boolean | number | string | readonly JsonValue[] | JsonObject;
 export type JsonObject = { [key: string]: JsonValue };
 
+// 【注】以下是编译期检查"details 能否序列化成 JSON"的类型体操，Go 不需要，跳过即可。
 type IsAny<T> = 0 extends 1 & T ? true : false;
 type IsExactlyJsonValue<T> = [T] extends [JsonValue] ? ([JsonValue] extends [T] ? true : false) : false;
 type IsJsonProperty<T> = IsAny<T> extends true
@@ -556,6 +608,10 @@ export interface DeferredHandle {
 	data?: JsonValue;
 }
 
+// 【注】—— 消息（Message）从这里开始 ——
+// 这个版本的 pi 把 system prompt 和工具声明也做成了消息（SystemMessage），而且允许在对话中途
+// 再插入 system 消息来改 prompt / 增删工具。goPi 起步可以简化成 Context{SystemPrompt, Tools, Messages}，
+// 也就是下面 Context 接口的形状。
 /**
  * System instructions and tool declarations at one point in the transcript.
  *
@@ -584,12 +640,15 @@ export interface SystemMessage {
 	timestamp: number; // Unix timestamp in milliseconds
 }
 
+// 【注】用户消息：content 可以是纯字符串，也可以是 text/image 块数组。
 export interface UserMessage {
 	role: "user";
 	content: string | (TextContent | ImageContent)[];
 	timestamp: number; // Unix timestamp in milliseconds
 }
 
+// 【注】助手消息除了 content，还带着"它是怎么来的"：api / provider / model、usage、stopReason、
+// errorMessage。所以一条失败的回复也是一条完整的 AssistantMessage，可以存进会话、显示在 UI 上。
 export interface AssistantMessage {
 	role: "assistant";
 	content: (TextContent | ThinkingContent | ToolCall)[];
@@ -645,6 +704,9 @@ export interface NestedToolCalls {
 	complete: boolean;
 }
 
+// 【注】工具结果消息。content 是发给模型看的；details 是给 UI 看的结构化数据（比如 diff），
+// 不发给模型。isError 告诉模型工具执行失败了。toolCallId 必须和 assistant 消息里的 ToolCall.id 对应。
+// （外层的条件类型只是在编译期限制 details 必须可 JSON 化。）
 export type ToolResultMessage<TDetails = JsonValue> = IsJsonCompatible<TDetails> extends true
 	? {
 			role: "toolResult";
@@ -664,8 +726,11 @@ export type ToolResultMessage<TDetails = JsonValue> = IsJsonCompatible<TDetails>
 		}
 	: never;
 
+// 【注】统一的 Message 联合类型，用 role 区分。Anthropic 只有 user/assistant 两种角色，
+// 所以 provider 要做转换：toolResult → user 消息里的 tool_result 块，system → 顶层 system 字段。
 export type Message = SystemMessage | UserMessage | AssistantMessage | ToolResultMessage;
 
+// 【注】从这里到 ClassifierResult 都是图像生成和分类器的类型，goPi 用不到，可以跳过。
 export type ImagesInputContent = TextContent | ImageContent;
 export type ImagesOutputContent = TextContent | ImageContent;
 
@@ -772,6 +837,8 @@ export type ConstrainedSamplingConfig =
 			variants: GrammarVariants;
 	  };
 
+// 【注】工具定义：name + description + parameters（JSON Schema）。
+// 模型只看到这三样；工具的实际执行逻辑在 agent 层（AgentTool.execute），不在 ai 层。
 /**
  * A tool the model may call. `parameters` is the JSON Schema of its arguments: pi-schema's builders (which also type
  * the arguments, see `Static` in `@earendil-works/pi-schema`), TypeBox schemas, or any JSON Schema object.
@@ -787,6 +854,7 @@ export interface ToolReference {
 	name: string;
 }
 
+// 【注】一次请求的输入：system prompt + 消息历史 + 可用工具。这就是 goPi `ai.Context` 的形状。
 /**
  * Request input accepted by the public stream entry points (`Models.stream()`,
  * `streamSimple()`, ...). `systemPrompt` and `tools` are shorthand for a leading
@@ -812,6 +880,11 @@ export type TranscriptContext = {
 	readonly [transcriptContextBrand]: true;
 };
 
+// 【注】—— 流式事件（核心）——
+// 每种块都有 start / delta / end 三个事件，contentIndex 指出是 content 数组里的第几个块。
+// 整个流以 start 开始，以 done 或 error 结束。done.reason 和 error.reason 就是 StopReason。
+// partial 是"到目前为止的完整消息"，pi 每个事件都带着它；goPi 通过 SSE 推给浏览器时只发 delta，
+// 浏览器自己拼（见 docs/webui-prototype.md 的"事件契约"）。
 /**
  * Event protocol for AssistantMessageEventStream.
  *
@@ -846,6 +919,8 @@ export type AssistantMessageEvent =
 	  }
 	| { type: "error"; reason: Extract<StopReason, "aborted" | "error">; error: AssistantMessage };
 
+// 【注】模型目录条目。goPi 关心：id、api、provider、baseUrl、reasoning（是否支持思考）、
+// contextWindow（上下文窗口，用于计算压缩阈值）、maxTokens、cost（按百万 token 计价，用于算费用）。
 /** Fields shared by every catalog entry, regardless of what you can do with it. */
 export interface BaseModel<TApi extends string> {
 	id: string;

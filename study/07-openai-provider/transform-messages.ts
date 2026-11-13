@@ -1,3 +1,21 @@
+/**
+ * 【学习导读】packages/ai/src/api/transform-messages.ts —— 发请求前的跨 provider 清洗 → goPi `ai/`
+ *
+ * 每个 provider 在转换成自己的请求格式之前，都先调用 transformMessages 做通用清洗。两遍处理：
+ *
+ * 第一遍（逐条变换）：
+ *   - 模型不支持图片：图片换成占位文字；
+ *   - **thinking 块**：只有"同一个模型"生成的才保留（签名只对生成它的模型有效）；
+ *     别的模型生成的 thinking 直接丢弃（注意：不是转成文本，转成文本会让新模型以为那是可见回复的一部分）；
+ *   - 工具调用 id：别家生成的 id 可能不符合当前 provider 的格式，按需规范化，并同步改写对应 toolResult 的 id。
+ *
+ * 第二遍（保证 tool_use / tool_result 配对）：
+ *   - **出错或被中断的 assistant 消息整条跳过**，不回放给模型（内容可能残缺，模型从上一个有效状态重试即可）；
+ *   - 有 toolCall 却没有对应 toolResult 的（"孤儿"调用），补一条 "No result provided" 的错误结果。
+ * 这就是 CLAUDE.md 里"中断后每个 tool_use 都必须有 tool_result"这条不变量在 pi 里的落实位置。
+ *
+ * 带【注】的中文注释是 goPi 加的学习注释，其余英文注释是 pi 原文。
+ */
 import type {
 	Api,
 	AssistantMessage,
@@ -13,6 +31,7 @@ const NON_VISION_USER_IMAGE_PLACEHOLDER = "(image omitted: model does not suppor
 const NON_VISION_TOOL_IMAGE_PLACEHOLDER = "(tool image omitted: model does not support images)";
 const ERROR_TOOL_IMAGE_PLACEHOLDER = "(image attached after the tool results)";
 
+// 【注】Anthropic 不接受"错误的工具结果里带图片"，所以把图片挪到所有工具结果之后单独发送。
 /** An error tool result split into a text-only result and the images to send after the tool results. */
 export interface SplitErrorToolResult {
 	/** The result content with each run of images replaced by a note. */
@@ -59,6 +78,7 @@ function replaceImagesWithPlaceholder(content: (TextContent | ImageContent)[], p
 	return result;
 }
 
+// 【注】当前模型不支持图片：user 消息和工具结果里的图片都换成一句占位说明，而不是让请求失败。
 function downgradeUnsupportedImages<TApi extends Api>(messages: Message[], model: Model<TApi>): Message[] {
 	if (model.input.includes("image")) {
 		return messages;
@@ -100,6 +120,7 @@ export function transformMessages<TApi extends Api>(
 	const normalizedMessages = messages.map((msg) => (msg.content == null ? { ...msg, content: [] } : msg));
 	const imageAwareMessages = downgradeUnsupportedImages(normalizedMessages, model);
 
+	// 【注】—— 第一遍：逐条变换 ——
 	// First pass: transform messages (unsupported image downgrade, thinking blocks, tool call ID normalization)
 	const transformed = imageAwareMessages.map((msg) => {
 		// System and user messages pass through unchanged
@@ -117,6 +138,7 @@ export function transformMessages<TApi extends Api>(
 		}
 
 		// Assistant messages need transformation check
+		// 【注】判断"是不是同一个模型"：provider、api、model id 三者都相同。
 		if (msg.role === "assistant") {
 			const assistantMsg = msg as AssistantMessage;
 			const isSameModel =
@@ -125,6 +147,7 @@ export function transformMessages<TApi extends Api>(
 				assistantMsg.model === model.id;
 
 			const transformedContent = assistantMsg.content.flatMap((block) => {
+				// 【注】thinking 的处理规则（见文件开头导读）。同模型时，带签名或 redacted 的块即使文本为空也要保留（回放需要）。
 				if (block.type === "thinking") {
 					// Thinking from another model is dropped. Signatures and encrypted reasoning are
 					// only valid for the model that produced them, and sending readable thinking as
@@ -145,6 +168,7 @@ export function transformMessages<TApi extends Api>(
 					};
 				}
 
+				// 【注】跨模型时：去掉 Google 专有的 thoughtSignature，并规范化 id（记录映射，后面改写 toolResult）。
 				if (block.type === "toolCall") {
 					const toolCall = block as ToolCall;
 					let normalizedToolCall: ToolCall = toolCall;
@@ -176,6 +200,9 @@ export function transformMessages<TApi extends Api>(
 		return msg;
 	});
 
+	// 【注】—— 第二遍：补齐孤儿工具调用的结果 ——
+	// pendingToolCalls 记录上一条 assistant 消息的工具调用；遇到下一条 assistant 或 user 消息时，
+	// 检查哪些调用还没有结果，补上合成的错误结果。
 	// Second pass: insert synthetic empty tool results for orphaned tool calls
 	// This preserves thinking signatures and satisfies API requirements
 	const result: Message[] = [];
@@ -213,6 +240,7 @@ export function transformMessages<TApi extends Api>(
 			// If we have pending orphaned tool calls from a previous assistant, insert synthetic results now
 			closePendingToolCalls();
 
+			// 【注】被中断（aborted）或出错（error）的回复直接丢弃，它里面的工具调用也随之消失，自然不需要补结果。
 			// Skip errored/aborted assistant messages entirely.
 			// These are incomplete turns that shouldn't be replayed:
 			// - May have partial content (reasoning without message, incomplete tool calls)

@@ -1,6 +1,14 @@
 # pi-mono 学习材料
 
-这些文件摘自 [badlogic/pi-mono](https://github.com/badlogic/pi-mono)，版本是提交 `275dde4`（2026-11-12），按 MIT 协议使用，协议原文见 `LICENSE-pi-mono`。每个文件都是原样复制，没有改动，所以 import 路径指向的是原仓库的位置。如果需要看被引用的文件，去 `../reference/pi-mono/` 里找。
+这些文件摘自 [badlogic/pi-mono](https://github.com/badlogic/pi-mono)，版本是提交 `275dde4`（2026-11-12），按 MIT 协议使用，协议原文见 `LICENSE-pi-mono`。import 路径指向的是原仓库的位置，如果需要看被引用的文件，去 `../reference/pi-mono/` 里找。
+
+## 中文学习注释
+
+`.ts` 文件里加了中文学习注释，**代码本身一个字符都没改**。改动前后去掉注释的 token 序列完全一致，用 TypeScript scanner 校验过。注释有两种：
+- **文件开头的 `/** 【学习导读】… */`**：说明这个文件在 goPi 里对应哪一层、建议的阅读顺序、哪些部分可以跳过，以及在 Go 里怎么实现。**每个文件先读这一段。**
+- **代码中的 `// 【注】…`**：放在关键函数和关键分支前面，解释设计意图、容易踩的坑，以及和 goPi 的对应关系。
+
+其余英文注释都是 pi 的原文。想看干净的原文件，去 `../reference/pi-mono/` 里找对应路径。`.md` 文档没有加注释，保持原样。引用代码位置时，请写函数名而不是行号（加注释后行号和原仓库不一致）。
 
 文件夹编号就是推荐的阅读顺序，和 goPi 的实现顺序对应：读完一个文件夹，就在 goPi 里实现对应的那一层。
 
@@ -18,7 +26,7 @@
 | 文件 | 原路径 |
 |---|---|
 | types.ts | packages/ai/src/types.ts |
-| compat.ts | packages/ai/src/compat.ts（`stream` / `streamSimple` 入口，约第 252 行） |
+| compat.ts | packages/ai/src/compat.ts（`stream` / `streamSimple` 入口，在文件末尾） |
 | event-stream.ts | packages/ai/src/utils/event-stream.ts |
 | README.md | packages/ai/README.md |
 
@@ -53,9 +61,9 @@
 | faux.ts | packages/ai/src/providers/faux.ts（用来测试的假 provider） |
 
 建议的阅读路线：
-1. 先读 `types.ts` 第 530 行附近的 `AgentEvent`。这是 agent 对外的全部"语言"，后面 Web UI 收到的就是这些事件。
-2. 读 `agent-loop.ts` 里的 `runLoop`（约第 172 行），重点看它什么时候继续循环、什么时候退出，以及 steering 和 follow-up 消息在哪里注入。
-3. 读 `streamAssistantResponse`（约第 390 行），看流式输出是怎么变成 `message_start`、`message_update`、`message_end` 这几个事件的。
+1. 先读 `types.ts` 末尾的 `AgentEvent`。这是 agent 对外的全部"语言"，后面 Web UI 收到的就是这些事件。
+2. 读 `agent-loop.ts` 里的 `runLoop`，重点看它什么时候继续循环、什么时候退出，以及 steering 和 follow-up 消息在哪里注入。
+3. 读 `streamAssistantResponse`，看流式输出是怎么变成 `message_start`、`message_update`、`message_end` 这几个事件的。
 4. 读 `executeToolCallsSequential` 和 `executeToolCallsParallel`，再读 `prepareToolCall`，看参数校验和 `beforeToolCall` 钩子。工具审批就是基于这个钩子实现的。
 5. 读 `failToolCallsFromTruncatedMessage`，看中断或截断之后，是怎么保证每个 toolCall 都有对应结果的。
 6. 最后读 `agent.ts`，看有状态的 `Agent` 类是怎么把无状态的循环包装起来的，包括消息队列、中断、订阅。
@@ -108,7 +116,7 @@
 | 文件 | 原路径 |
 |---|---|
 | system-prompt.ts | packages/coding-agent/src/core/system-prompt.ts |
-| resource-loader.ts | packages/coding-agent/src/core/resource-loader.ts（加载 AGENTS.md，约第 213 行） |
+| resource-loader.ts | packages/coding-agent/src/core/resource-loader.ts（加载 AGENTS.md：`loadContextFileFromDir`、`loadProjectContextFiles`） |
 | compaction.ts / utils.ts / branch-summarization.ts | packages/coding-agent/src/core/compaction/ |
 | overflow.ts | packages/ai/src/utils/overflow.ts（识别各家的上下文溢出错误） |
 | compaction.md | packages/coding-agent/docs/compaction.md |

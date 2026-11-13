@@ -26,7 +26,7 @@ mock-agent.js  ──(id, at, event)──▶  handle(event)  ──▶  只追�
 
 ## 事件契约（草案）
 
-pi 原有的事件（定义见 `study/03-agent-loop/types.ts` 第 530 行附近）：
+pi 原有的事件（定义见 `study/03-agent-loop/types.ts` 末尾的 `AgentEvent`）：
 `agent_start/end`、`turn_start/end`、`message_start/update/end`、`tool_execution_start/update/end`。
 
 对应 pi 会话条目的事件。名字和 pi 的 session entry 类型一致，见 `study/06-session/session-format.md`：

@@ -57,7 +57,7 @@ TS 用"声明合并"让应用往联合类型里添加自定义角色，所以消
 
 > 2026-11-13 · 来源：阅读 study/00-overview/message-types.md
 
-因为会话中途可以换模型。下一次请求时，需要知道每条历史消息是哪个模型生成的，才能判断 thinking 签名能不能原样发回去，还是要降级成普通文本。
+因为会话中途可以换模型。下一次请求时，需要知道每条历史消息是哪个模型生成的，才能判断 thinking 签名能不能原样发回去（同一模型），还是要丢弃（换了模型，见 llm-provider-pitfalls.md）。
 
 相关：`study/07-openai-provider/transform-messages.ts`
 

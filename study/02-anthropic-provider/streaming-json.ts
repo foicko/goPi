@@ -1,4 +1,21 @@
 /**
+ * 【学习导读】packages/ai/src/utils/streaming-json.ts —— 增量解析流式到达的工具参数 → goPi `ai/`（可选）
+ *
+ * 背景：Anthropic 的 input_json_delta 每次只送来一小段 JSON 文本，例如
+ *   `{"pa` → `th": "src/ma` → `in.go"}`
+ * UI 想在参数还没收完时就显示"正在编辑 src/ma…"，就需要解析半截 JSON。
+ * 最简单的办法是每来一段就把全部文本重新解析一遍（O(n²)）；这个文件实现了一个 O(n) 的增量解析器。
+ *
+ * 学习建议：**goPi 第一版不需要实现它**。先在 toolcall_delta 时只累积原始文本，toolcall_end 时用
+ * encoding/json 解析一次（配合 json-parse.ts 的 repair）。读这个文件只需理解：
+ *   - 下面英文模块注释里列出的"残缺 JSON 的显示规则"（未结束的字符串显示已有部分，未开始的值省略……）；
+ *   - 文件末尾的 ToolCallArgumentsStream：provider 为每个工具调用保存一份原始文本 + 一个解析器，
+ *     结束时 finish() 做一次完整解析。
+ * 中间 #readString / #structural 等私有方法是解析器状态机的细节，有兴趣再看。
+ *
+ * 带【注】的中文注释是 goPi 加的学习注释，其余英文注释是 pi 原文。
+ */
+/**
  * Incremental, tolerant parsing of JSON text that arrives in pieces, such as streamed tool-call arguments.
  *
  * `StreamingJsonParser.append()` reads each piece once, so a stream costs time and memory linear in its length, and
@@ -106,6 +123,8 @@ const QUOTE = 0x22;
 const BACKSLASH = 0x5c;
 
 /** Incremental, tolerant JSON parser; see the module comment for its rules and costs. */
+// 【注】解析器状态：#stack 是尚未闭合的对象/数组（"打开路径"），#string 是尚未闭合的字符串，
+// #scalar 是尚未结束的数字或字面量。每读一个字符就推进状态机，从不回头重读。
 export class StreamingJsonParser {
 	#root: JsonValue | undefined = undefined;
 	#done = false;
@@ -124,6 +143,7 @@ export class StreamingJsonParser {
 	/**
 	 * Read the next piece of text; returns the changes it made, in order. Costs time linear in `text.length`.
 	 */
+	// 【注】核心入口：读入一段文本，按当前状态分派到"读字符串 / 读数字字面量 / 读结构字符"三种处理。
 	append(text: string): readonly JsonChange[] {
 		this.#credit += CREDIT_PER_APPEND + CREDIT_PER_CHARACTER * text.length;
 		this.#changes = [];
@@ -143,6 +163,7 @@ export class StreamingJsonParser {
 	 * changes afterwards. Returns the previous snapshot while the text read since did not change the value, or while a
 	 * fresh copy of the open path is not yet paid for (see the module comment).
 	 */
+	// 【注】返回到目前为止的值。已闭合的部分被共享，只复制仍然打开的路径，所以快照之间互不影响。
 	snapshot(): JsonValue | undefined {
 		if (!this.#dirty) return this.#snapshot;
 		const pending = this.#pendingScalar();
@@ -195,6 +216,7 @@ export class StreamingJsonParser {
 	}
 
 	/** Handle one character outside strings. */
+	// 【注】处理结构字符：{ } [ ] " , : 以及数字/字面量的开头。缺逗号、缺冒号都容忍。
 	#structural(char: string): void {
 		switch (char) {
 			case " ":
@@ -444,6 +466,9 @@ export class StreamingJsonParser {
 	}
 }
 
+// 【注】provider 真正使用的封装（anthropic-messages.ts 里每个 tool_use 块对应一个实例）：
+//   append(delta) → 返回部分参数，用于 toolcall_delta 事件的 partial；
+//   finish()      → 用 json-parse.ts 做一次严格解析，得到最终 arguments 或 argumentsError。
 /**
  * The arguments of one streaming tool call: the raw text, for the one full parse when the call ends, and a
  * `StreamingJsonParser` for the partial arguments in between. Providers keep one per call in their own stream state,

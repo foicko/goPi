@@ -1,3 +1,18 @@
+/**
+ * 【学习导读】packages/coding-agent/src/core/tools/read.ts —— read 工具 → goPi `tools/`
+ *
+ * 一个完整工具由这几部分组成（write / edit / bash 都是同样的结构）：
+ *   1. 参数 schema（readSchema）：给模型看的 JSON Schema，描述写得好坏直接影响模型怎么用它；
+ *   2. description：告诉模型能力边界（"超过 2000 行会截断，用 offset 继续"）；
+ *   3. execute：真正干活，返回 { content（给模型）, details（给 UI）}；
+ *   4. operations：文件系统操作做成可替换的接口（ReadOperations），以便换成远程执行（SSH 等）。
+ *      这就是 CLAUDE.md 里说的"小的执行环境接口"。
+ *
+ * 读的重点：execute 里文本文件的分支 —— 截断后**给模型一句可操作的提示**（"Use offset=N to continue."）。
+ * 可以跳过：图片处理、流式按行读取的优化（selectLinesFromStream）。goPi 第一版用 os.ReadFile 整体读即可。
+ *
+ * 带【注】的中文注释是 goPi 加的学习注释，其余英文注释是 pi 原文。
+ */
 import type { Api, ImageContent, Model, ModelImageResizeOptions, TextContent } from "@earendil-works/pi-ai";
 import { constants } from "fs";
 import { access as fsAccess, open as fsOpen, readFile as fsReadFile } from "fs/promises";
@@ -11,12 +26,14 @@ import { readRenderers } from "./renderers/read.ts";
 import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, type TruncationResult, truncateHead } from "./truncate.ts";
 
+// 【注】参数 schema。注意 offset 是从 1 开始的行号 —— 对模型更自然（和编辑器行号一致）。
 const readSchema = Type.Object({
 	path: Type.String({ description: "Path to the file to read (relative or absolute)" }),
 	offset: Type.Optional(Type.Number({ description: "Line number to start reading from (1-indexed)" })),
 	limit: Type.Optional(Type.Number({ description: "Maximum number of lines to read" })),
 });
 
+// 【注】工具可以向 system prompt 贡献一句简介和使用准则（"用 read 而不是 cat"），见 08-context-management/system-prompt.ts。
 export const readToolSystemPromptContribution = {
 	snippet: "Read file contents",
 	guidelines: ["Use read to examine files instead of cat or sed."],
@@ -41,6 +58,8 @@ export interface ReadToolDetails {
 	truncation?: TruncationResult;
 }
 
+// 【注】可插拔的文件操作。Go 里就是一个 interface：
+//   type FS interface { ReadFile(path string) ([]byte, error); Access(path string) error }
 /**
  * Pluggable operations for the read tool.
  * Override these to delegate file reading to remote systems (for example SSH).
@@ -102,6 +121,7 @@ function toReadOutput(content: (TextContent | ImageContent)[]): ReadToolOutput {
 	return image ? { type: "image", data: image.data, mimeType: image.mimeType, note: text } : text;
 }
 
+// 【注】当前模型不支持图片时，告诉模型图片会被省略，而不是让请求失败。
 function getNonVisionImageNote(model: Model<Api> | undefined): string | undefined {
 	if (!model || model.input.includes("image")) {
 		return undefined;
@@ -128,6 +148,7 @@ function isStreamableRange(offset: number | undefined, limit: number | undefined
 	);
 }
 
+// 【注】简单路径：整个文件读进内存，按行切分，取 [startLine, startLine+limit)，再按行数/字节截断。
 /** Select lines from a whole file in memory: for operations without createReadStream and unusual ranges. */
 function selectLinesFromBuffer(buffer: Buffer, startLine: number, limit: number | undefined): SelectedLines {
 	const allLines = buffer.toString("utf-8").split("\n");
@@ -137,6 +158,7 @@ function selectLinesFromBuffer(buffer: Buffer, startLine: number, limit: number 
 	return { totalFileLines: allLines.length, truncation, firstLineBytes };
 }
 
+// 【注】（可跳过）流式读取的优化版本：只在内存里保留会被显示的行，适合超大文件。
 /**
  * Select lines from a file read in chunks. Only lines truncateHead can show are stored; the rest are
  * counted, so memory does not grow with the file. Stops reading when the signal aborts.
@@ -244,6 +266,8 @@ export function createReadToolDefinition(
 		parameters: readSchema,
 		outputSchema: readOutputSchema,
 		constrainedSampling: { type: "json_schema", strict: "prefer" },
+		// 【注】execute 的签名：(toolCallId, 已校验的参数, signal, onUpdate, ctx)。
+		// 外面包一层 Promise + abort 监听，是为了在中断时立刻 reject，而不是等文件读完。
 		async execute(
 			_toolCallId,
 			{ path, offset, limit }: { path: string; offset?: number; limit?: number },
@@ -266,6 +290,7 @@ export function createReadToolDefinition(
 
 					(async () => {
 						try {
+							// 【注】路径解析：相对路径相对于工作目录（cwd），并处理 ~、Unicode 空格等（见 path-utils.ts）。
 							const absolutePath = await resolveReadPathAsync(path, ctx?.cwd || cwd);
 							if (aborted) return;
 							// Check if file exists and is readable.
@@ -295,6 +320,11 @@ export function createReadToolDefinition(
 										{ type: "image", data: processed.data, mimeType: processed.mimeType },
 									];
 								}
+							// 【注】文本文件分支：选行 → 截断 → 根据截断情况拼接给模型的提示。三种提示：
+							//   - 第一行就超限：建议用 bash 的 sed | head -c 读；
+							//   - 被截断：显示了第几到第几行，用 offset=N 继续；
+							//   - 用户指定的 limit 先到：还剩多少行，用 offset=N 继续。
+							// 这些提示让模型能自己"翻页"，是工具设计里很值得学的细节。
 							} else {
 								// Read text content. Convert offset from 1-indexed input to 0-indexed line access.
 								const startLine = offset ? Math.max(0, offset - 1) : 0;
@@ -348,6 +378,7 @@ export function createReadToolDefinition(
 							if (aborted) return;
 							signal?.removeEventListener("abort", onAbort);
 							resolve({ content, details });
+						// 【注】出错直接 reject（抛异常），agent 循环会把它变成 isError 的 toolResult，模型能看到错误信息（例如文件不存在）。
 						} catch (error: any) {
 							signal?.removeEventListener("abort", onAbort);
 							if (!aborted) reject(error);
@@ -360,6 +391,7 @@ export function createReadToolDefinition(
 	};
 }
 
+// 【注】wrapToolDefinition 把 ToolDefinition（带渲染器等 UI 信息）包装成 agent 层的 AgentTool。
 export function createReadTool(cwd: string, options?: ReadToolOptions): TypeBoxAgentTool<typeof readSchema> {
 	return wrapToolDefinition(createReadToolDefinition(cwd, options));
 }

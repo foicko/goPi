@@ -1,3 +1,14 @@
+/**
+ * 【学习导读】packages/coding-agent/src/core/tools/write.ts —— write 工具 → goPi `tools/`
+ *
+ * 最简单的工具，适合作为 goPi 的第一个工具来实现：创建父目录 → 写入 → 返回一句成功提示。
+ * 值得注意的两点：
+ *   1. 所有写操作都包在 withFileMutationQueue 里：并行执行工具时，对同一文件的写入要排队；
+ *   2. 中断检查放在每个 await 之后，而不是在 abort 回调里直接 reject（原因见下方英文注释）。
+ * 返回给模型的只有一句 "Successfully wrote to ..."，不回显内容 —— 回显只会浪费上下文。
+ *
+ * 带【注】的中文注释是 goPi 加的学习注释，其余英文注释是 pi 原文。
+ */
 import { mkdir as fsMkdir, writeFile as fsWriteFile } from "fs/promises";
 import { dirname } from "path";
 import { type Static, Type } from "typebox";
@@ -12,6 +23,7 @@ const writeSchema = Type.Object({
 	content: Type.String({ description: "Content to write to the file" }),
 });
 
+// 【注】给 system prompt 的使用准则："write 只用于新文件或整体重写"，小改动应该用 edit（省 token、不易出错）。
 export const writeToolSystemPromptContribution = {
 	snippet: "Create or overwrite files",
 	guidelines: ["Use write only for new files or complete rewrites."],
@@ -61,6 +73,7 @@ export function createWriteToolDefinition(
 			_onUpdate?,
 			ctx?: ExtensionContext,
 		) {
+			// 【注】相对路径基于工作目录解析。goPi 可以在这里加一道检查：路径必须在工作区内（配合审批使用）。
 			const absolutePath = resolveToCwd(path, ctx?.cwd || cwd);
 			const dir = dirname(absolutePath);
 			return withFileMutationQueue(absolutePath, async () => {
@@ -81,6 +94,7 @@ export function createWriteToolDefinition(
 				await ops.writeFile(absolutePath, content);
 				throwIfAborted();
 
+				// 【注】details 为空：write 没有需要给 UI 的结构化数据（UI 直接从参数里拿 content 显示）。
 				return {
 					content: [{ type: "text", text: `Successfully wrote to ${path}` }],
 					details: undefined,

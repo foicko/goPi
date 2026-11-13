@@ -1,4 +1,19 @@
 /**
+ * 【学习导读】packages/coding-agent/src/core/compaction/branch-summarization.ts —— 分支摘要 → goPi（可选，后期）
+ *
+ * 场景：会话是一棵树（见 06-session）。用户回到之前的某条消息、走了另一条路时，原来那条分支上做过的事
+ * 对新分支不可见。分支摘要把"离开的那条分支"总结一下，作为 branch_summary 条目挂到新位置，
+ * 模型就知道"之前试过什么、结果如何"。
+ *
+ * 流程和压缩几乎一样（复用 compaction.ts 的 completeSummarization、utils.ts 的序列化和文件追踪）：
+ *   collectEntriesForBranchSummary：找出旧叶子和目标位置的共同祖先，收集从祖先到旧叶子之间的条目；
+ *   prepareBranchEntries：在 token 预算内从新到旧挑选消息；
+ *   generateBranchSummary：序列化 + 提示词 → 摘要。
+ * goPi 如果不做"回到历史消息重新编辑"的功能，可以不实现这个文件。
+ *
+ * 带【注】的中文注释是 goPi 加的学习注释，其余英文注释是 pi 原文。
+ */
+/**
  * Branch summarization for tree navigation.
  *
  * When navigating to a different point in the session tree, this generates
@@ -100,6 +115,7 @@ export interface GenerateBranchSummaryOptions {
 // Entry Collection
 // ============================================================================
 
+// 【注】要总结的范围 = 从"新旧位置的共同祖先"到"旧叶子"之间的条目（两条分支的共同历史不需要总结）。
 /**
  * Collect entries that should be summarized when navigating from one position to another.
  *
@@ -187,6 +203,7 @@ function getMessageFromEntry(entry: SessionEntry, edit?: ContextEditEntry): Agen
 	}
 }
 
+// 【注】从最新往回挑消息，直到超出 token 预算 —— 优先保留离开前最近发生的事。
 /**
  * Prepare entries for summarization with token budget.
  *
@@ -264,6 +281,7 @@ export function prepareBranchEntries(entries: SessionEntry[], tokenBudget: numbe
 // Summary Generation
 // ============================================================================
 
+// 【注】分支摘要的提示词：说明"用户探索过另一条分支后回来了"，格式和压缩摘要类似。
 const BRANCH_SUMMARY_PREAMBLE = `The user explored a different conversation branch before returning here.
 Summary of that exploration:
 
@@ -298,6 +316,7 @@ Use this EXACT format:
 
 Keep each section concise. Preserve exact file paths, function names, and error messages.`;
 
+// 【注】生成摘要：同样是序列化成文本 + 一次普通的 LLM 调用。
 /**
  * Generate a summary of abandoned branch entries.
  *

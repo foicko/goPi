@@ -1,3 +1,20 @@
+/**
+ * 【学习导读】packages/coding-agent/src/core/resource-loader.ts —— 加载 AGENTS.md 等资源 → goPi（阶段 3 起）
+ *
+ * 这个文件很长，因为 pi 要加载很多种资源：扩展、技能（skills）、提示模板、主题、自定义 system prompt……
+ * **goPi 只需要读三个函数**：
+ *   - loadContextFileFromDir：在一个目录里按优先级找上下文文件
+ *     （AGENTS.override.md > AGENTS.md > CLAUDE.md，每个目录最多取一个）；
+ *   - loadProjectContextFiles：先加载全局的（~/.pi/agent/AGENTS.md），再从 cwd **一路向上**找到根目录，
+ *     祖先目录的文件排在前面、离 cwd 越近越靠后（越具体的规则越靠后，越"后说了算"）；
+ *   - findShadowedContextFile（可跳过）：git worktree 嵌套时避免同一份规则加载两次。
+ * 加载结果交给 system-prompt.ts 渲染成 <project_instructions path="…"> 段落。
+ *
+ * goPi 的 Web 原型里，打开工作区时显示"会加载哪些 AGENTS.md / CLAUDE.md"，就是这个算法。
+ * 其余部分（扩展、包安装、技能、主题、DefaultResourceLoader 的各种 override）可以跳过。
+ *
+ * 带【注】的中文注释是 goPi 加的学习注释，其余英文注释是 pi 原文。
+ */
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { detectCapabilities, getTerminalColorMode, type TerminalColorMode } from "@earendil-works/pi-tui";
@@ -209,6 +226,7 @@ function resolvePromptInput(input: string | undefined, description: string): str
 	return input;
 }
 
+// 【注】候选文件名按优先级排列，找到第一个存在的普通文件就返回。CLAUDE.md 也支持，方便直接复用已有项目的规则。
 function loadContextFileFromDir(dir: string): { path: string; content: string } | null {
 	const candidates = ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"];
 	for (const filename of candidates) {
@@ -257,6 +275,10 @@ function findShadowedContextFile(cwd: string): string | undefined {
 	return worktreeContextFile ? join(mainRepoRoot, basename(worktreeContextFile.path)) : undefined;
 }
 
+// 【注】—— 上下文文件的查找顺序 ——
+// 1. 全局：agentDir 下的 AGENTS.md（用户对所有项目的通用偏好）；
+// 2. 从 cwd 向上逐级查找，unshift 保证最终顺序是"根 → cwd"；seenPaths 去重。
+// goPi：filepath.Dir 循环直到 Dir(p) == p 即为根目录（Windows 上是 "C:\"）。
 export function loadProjectContextFiles(options: {
 	cwd: string;
 	agentDir: string;
@@ -340,6 +362,7 @@ export interface DefaultResourceLoaderOptions {
 	appendSystemPromptOverride?: (base: string[]) => string[];
 }
 
+// 【注】（可跳过）默认的资源加载器实现：组合上面的函数，加上扩展、技能、提示模板、主题等的加载和缓存。
 export class DefaultResourceLoader implements ResourceLoader {
 	private cwd: string;
 	private agentDir: string;

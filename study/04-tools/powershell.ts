@@ -1,3 +1,16 @@
+/**
+ * 【学习导读】packages/coding-agent/src/core/tools/powershell.ts —— powershell 工具 → goPi `tools/`（Windows）
+ *
+ * PowerShell 工具复用了 bash.ts 的全部框架（createShellToolDefinition），只换了"怎么启动 shell"。
+ * 这是一个很好的抽象示范：工具的通用部分（超时、截断、流式输出、杀进程树）和具体 shell 分离。
+ *
+ * 两个 Windows 专属的坑，goPi 在这台 Windows 机器上都会遇到：
+ *   1. 输出编码：在命令前加 [Console]::OutputEncoding=UTF8，否则中文 Windows 上输出是 GBK/CP936，读出来是乱码；
+ *   2. 退出码：Windows PowerShell 5.1 会把重定向的 stderr 变成错误记录并把 $? 设为 false，
+ *      导致 `git push 2>&1` 明明成功了也返回 1。所以在命令后追加一段脚本修正退出码。
+ *
+ * 带【注】的中文注释是 goPi 加的学习注释，其余英文注释是 pi 原文。
+ */
 import { win32 } from "node:path";
 import { getPowerShellConfig } from "../../utils/shell.ts";
 import {
@@ -38,6 +51,7 @@ export type PowerShellToolInput = BashToolInput;
 export interface PowerShellToolOptions
 	extends Pick<BashToolOptions, "operations" | "exposeSessionEnvironment" | "spawnHook"> {}
 
+// 【注】本地执行：给命令加上 UTF-8 前缀和（仅 5.1 需要的）退出码修正后缀，再交给通用的 shell 执行器。
 export function createLocalPowerShellOperations(): PowerShellOperations {
 	return {
 		exec: async (command, cwd, options) => {
@@ -56,6 +70,7 @@ export function createLocalPowerShellOperations(): PowerShellOperations {
 	};
 }
 
+// 【注】工具配置：名字、给 UI 的提示符、给 system prompt 的说明、超长输出临时文件的前缀。
 const powershellToolConfig: ShellToolConfig = {
 	name: "powershell",
 	label: "powershell",

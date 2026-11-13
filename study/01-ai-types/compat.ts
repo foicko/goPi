@@ -1,4 +1,18 @@
 /**
+ * 【学习导读】packages/ai/src/compat.ts —— 统一入口 stream / streamSimple 的分发逻辑 → goPi `ai/`
+ *
+ * 只需要看两件事：
+ *   1. 注册表（apiProviderRegistry 一带）：Api 名字 → 实现（stream/streamSimple 两个函数）。
+ *      这是一个最朴素的"插件注册"模式，Go 里就是 `map[string]Provider`。
+ *   2. 入口函数 stream / complete / streamSimple / completeSimple（文件末尾）：
+ *      规范化 Context → 找到实现 → 补上环境变量里的 API key → 调用。
+ * complete 只是"stream 然后等 result()"，说明流式是唯一的底层实现，非流式只是它的封装。
+ * goPi 也应该这样：只实现流式，非流式（例如生成压缩摘要）复用它。
+ *
+ * 中间关于 cloudflare、faux 注册、内置 provider 实例的部分是兼容层细节，可以跳过。
+ * 带【注】的中文注释是 goPi 加的学习注释，其余英文注释是 pi 原文。
+ */
+/**
  * Temporary compatibility entrypoint preserving the old global pi-ai API
  * surface: api-dispatch `stream()`/`complete()` with env API key injection,
  * the api-registry, generated catalog reads (`getModel`/`getModels`/
@@ -82,6 +96,9 @@ export type ApiStreamSimpleFunction = (
 	options?: SimpleStreamOptions,
 ) => AssistantMessageEventStream;
 
+// 【注】一个 Api 实现 = api 名 + 两个函数。goPi 可以写成：
+//   type Provider interface { Stream(ctx, model, c, opts) EventStream }
+// （先只有一个实现时不急着定义接口，见 llm-provider-pitfalls.md）
 export interface ApiProvider<TApi extends Api = Api, TOptions extends StreamOptions = StreamOptions> {
 	api: TApi;
 	stream: StreamFunction<TApi, TOptions>;
@@ -99,8 +116,10 @@ type RegisteredApiProvider = {
 	sourceId?: string;
 };
 
+// 【注】全局注册表。key 是 Api（协议名），不是 Provider（厂商名）。
 const apiProviderRegistry = new Map<string, RegisteredApiProvider>();
 
+// 【注】包一层运行时检查：防止把 openai 协议的模型交给 anthropic 的实现。
 function wrapStream<TApi extends Api, TOptions extends StreamOptions>(
 	api: TApi,
 	stream: StreamFunction<TApi, TOptions>,
@@ -159,6 +178,8 @@ function clearApiProviders(): void {
 	apiProviderRegistry.clear();
 }
 
+// 【注】测试用的假 provider（见 03-agent-loop/faux.ts），注册方式和真实 provider 完全一样，
+// 这就是"provider 是可替换的"带来的好处：agent 循环的测试不需要网络。
 export function registerFauxProvider(options: RegisterFauxProviderOptions = {}): FauxProviderRegistration {
 	const core = createFauxCore(options);
 	const sourceId = `faux-provider-${Math.random().toString(36).slice(2, 10)}`;
@@ -221,6 +242,7 @@ function hasExplicitApiKey(apiKey: string | undefined): apiKey is string {
 	return typeof apiKey === "string" && apiKey.trim().length > 0;
 }
 
+// 【注】调用方没给 apiKey 时，按 provider 名去读环境变量（ANTHROPIC_API_KEY 之类）。
 function withEnvApiKey<TOptions extends StreamOptions>(
 	model: Model<Api>,
 	options: TOptions | undefined,
@@ -249,6 +271,8 @@ function resolveApiProvider(api: Api) {
 	return provider;
 }
 
+// 【注】统一入口。normalizeContext 把 {systemPrompt, tools, messages} 折叠成以 system 消息开头的 transcript，
+// 然后按 model.api 分发给具体实现。
 export function stream<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
@@ -266,6 +290,7 @@ export function stream<TApi extends Api>(
 	return provider.stream(model, transcript, withEnvApiKey(model, options) as StreamOptions);
 }
 
+// 【注】非流式 = 流式 + 等最终结果。
 export async function complete<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
@@ -275,6 +300,7 @@ export async function complete<TApi extends Api>(
 	return s.result();
 }
 
+// 【注】agent 循环用的入口：多了 provider 无关的 reasoning（思考档位）选项，由各实现自己换算。
 export function streamSimple<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,

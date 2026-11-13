@@ -1,4 +1,21 @@
 /**
+ * 【学习导读】packages/coding-agent/src/modes/rpc/rpc-mode.ts —— RPC 模式的实现 → goPi Web 层（server/）
+ *
+ * 这就是"agent 核心 + 一个前端适配器"的完整示例。整个文件只做三件事：
+ *   1. 订阅会话事件，序列化后写到 stdout（rebindSession 里的 session.subscribe）；
+ *   2. 从 stdin 按行读命令，交给 handleCommand 分派到 session 的方法（prompt / steer / abort …）；
+ *   3. 扩展 UI 请求的往返（createDialogPromise + pendingExtensionRequests）。
+ * agent 本身对 stdin/stdout 一无所知 —— 这正是 goPi 要求 agent 包不 import HTTP 的原因。
+ *
+ * goPi 的翻译：
+ *   - stdout 写事件  → SSE handler 写 `id: N\ndata: {...}\n\n` 并 Flush；
+ *   - stdin 读命令   → POST handler 解析 JSON body，调用会话方法，直接把结果作为 HTTP 响应；
+ *   - 背压（waitForRawStdoutBackpressure）→ SSE 连接慢时不能阻塞 agent，用每会话的事件缓冲区解耦。
+ * 可以跳过：信号处理、shutdown 流程、扩展 UI 上下文的具体方法、会话切换/分叉等命令。
+ *
+ * 带【注】的中文注释是 goPi 加的学习注释，其余英文注释是 pi 原文。
+ */
+/**
  * RPC mode: Headless operation with JSON stdin/stdout protocol.
  *
  * Used for embedding the agent in other applications.
@@ -57,6 +74,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	let unsubscribe: (() => void) | undefined;
 	let unsubscribeBackpressure: (() => void) | undefined;
 
+	// 【注】所有输出（应答、事件、扩展 UI 请求）都走同一个出口：序列化成一行 JSON 写到 stdout。
 	const output = (obj: RpcResponse | RpcExtensionUIRequest | object) => {
 		writeRawStdout(serializeJsonLine(obj));
 	};
@@ -91,6 +109,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	// SIGTERM/SIGHUP received so far. Only a repeated signal forces exit during shutdown.
 	let signalCount = 0;
 
+	// 【注】（可跳过）扩展需要用户输入时：发出 extension_ui_request，挂起一个 Promise，等前端回复同 id 的 response。
+	// goPi 的工具审批等待用户决定，就是这个模式：map[id]chan Decision。
 	/** Helper for dialog methods with signal/timeout support */
 	function createDialogPromise<T>(
 		opts: ExtensionUIDialogOptions | undefined,
@@ -318,6 +338,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		await rebindSession();
 	});
 
+	// 【注】绑定会话：把会话事件转发到 stdout。toJsonEvent 在这里去掉 partial（见 json-event.ts）。
+	// 第二个订阅者在 agent 层等待 stdout 背压 —— 前端读得慢时让 agent 慢下来，而不是无限缓冲。
 	const rebindSession = async (): Promise<void> => {
 		session = runtimeHost.session;
 		await session.bindExtensions({
@@ -397,6 +419,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	await rebindSession();
 	registerSignalHandlers();
 
+	// 【注】—— 命令分派 ——
+	// 每个 case 基本都是"调用 session 的一个方法 + 返回 success"。goPi 的每个 POST 路由对应这里的一个 case。
 	// Handle a single command
 	const handleCommand = async (command: RpcCommand): Promise<RpcResponse | undefined> => {
 		const id = command.id;
@@ -406,6 +430,9 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			// Prompting
 			// =================================================================
 
+			// 【注】prompt 比较特殊：agent 运行可能持续很久，所以**不等运行结束**就返回。
+			// 只等"预检"通过（模型可用、命令合法）就发出成功应答，之后的进展全部通过事件流推送。
+			// goPi 的 POST /prompt 同理：立刻返回 202，结果看 SSE。
 			case "prompt": {
 				// Start prompt handling immediately, but emit the authoritative response only after
 				// prompt preflight succeeds. Queued and immediately handled prompts also count as success.
@@ -434,6 +461,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				return undefined;
 			}
 
+			// 【注】steer / follow_up 只是入队，立即返回；abort 等待中断完成。
 			case "steer": {
 				const disposition = await session.steer(command.message, command.images, { source: "rpc" });
 				return success(id, "steer", { disposition });
@@ -765,6 +793,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		void shutdown();
 	}
 
+	// 【注】读到一行：先解析 JSON；extension_ui_response 交给对应的等待者；其余当作命令处理。
+	// 命令出错不会让进程退出，而是返回 success: false 的应答。
 	const handleInputLine = async (line: string) => {
 		let parsed: unknown;
 		try {

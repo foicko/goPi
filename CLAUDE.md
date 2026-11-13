@@ -16,7 +16,7 @@ goPi is a Go reimplementation of the Pi coding agent (badlogic/pi-mono). Its pri
 - `docs/notes/` belongs to the user (their own stage notes). `awesome-learning/` is where Claude records knowledge from conversations.
 
 Repository layout beyond the Go packages:
-- `study/`: tracked, unmodified copies of the pi-mono files worth studying, grouped by stage (`00-overview` … `08-context-management`). `study/README.md` is the reading guide.
+- `study/`: tracked copies of the pi-mono files worth studying, grouped by stage (`00-overview` … `08-context-management`). `study/README.md` is the reading guide. The `.ts` files carry Chinese learning comments (a `/** 【学习导读】 */` header plus `// 【注】` lines), and their code is byte-for-byte pi's. When adding comments there, never change code, and refer to locations by function name, not line number. The clean originals are in `reference/pi-mono/`.
 - `docs/roadmap.md`: the 8 implementation stages, each with its study material and a definition of done. `docs/notes/` holds the user's per-stage notes.
 - The Go module path is `gopi`.
 - `web/prototype/`: a static Web UI prototype driven by a mock event stream (`mock-agent.js` emits pi-shaped `AgentEvent`s plus the goPi extensions `request_sent` / `tool_approval_*`). Run it with the `webui-prototype` launch config. Its design rationale and event contract draft are in `docs/webui-prototype.md`. The real frontend should keep its "UI = reduce(events)" structure.
@@ -71,6 +71,6 @@ Web layer conventions:
 ## Invariants that are easy to break
 
 - After an abort, every `tool_use` must still get a matching `tool_result` (synthesize one); otherwise the next API call fails with 400.
-- Preserve Anthropic thinking blocks and their signatures verbatim. When switching providers, convert thinking to plain text.
+- Preserve Anthropic thinking blocks and their signatures verbatim. Thinking from a different model is dropped when replaying the history (pi's `transformMessages`); an unsigned thinking block from the same model (e.g. after an abort) is sent as plain text.
 - Cancellation flows through `context.Context` end to end (HTTP abort → agent → provider stream → tool subprocess).
 - Windows specifics: the bash tool prefers Git Bash and falls back to PowerShell. Kill whole process trees (a Job Object on Windows, `Setpgid` on Unix). Command output may be GBK/CP936 on Chinese Windows. The edit tool must handle CRLF.

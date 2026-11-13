@@ -1,4 +1,23 @@
 /**
+ * 【学习导读】packages/coding-agent/src/core/system-prompt.ts —— 系统提示词的拼装 → goPi（阶段 3 起）
+ *
+ * pi 的 system prompt 出奇地短，几十行就够了。最终结构（每段用同名 XML 标签包裹，preamble 除外）：
+ *   preamble         一句话身份："You are a coding assistant running inside pi…"
+ *   <tools>          每个工具一行简介（来自工具自己的 promptSnippet）
+ *   <rules>          使用准则（来自各工具的 promptGuidelines + 两条通用规则）
+ *   <docs>           pi 自身文档的位置（goPi 不需要）
+ *   <project_context> AGENTS.md / CLAUDE.md 的内容（由 resource-loader.ts 加载）
+ *   <skills>         可用的技能列表（goPi 起步不需要）
+ *   <cwd>            当前工作目录
+ * 为什么能这么短：现代模型已经很会写代码，提示词只需要说清"有哪些工具、在哪个目录、项目有什么约定"。
+ * 工具怎么用，写在各自的 schema 和 description 里。
+ *
+ * 分段（sections）的设计是为了中途更新：之后只需要发"哪几段变了"（diffSystemPromptSections），
+ * 前缀缓存不至于整体失效。goPi 起步直接拼成一个字符串即可。
+ *
+ * 带【注】的中文注释是 goPi 加的学习注释，其余英文注释是 pi 原文。
+ */
+/**
  * System prompt construction and project context loading
  */
 
@@ -76,6 +95,7 @@ export function normalizeBuildSystemPromptOptions(input: BuildSystemPromptOption
 	};
 }
 
+// 【注】项目上下文文件：每个文件包在 <project_instructions path="…"> 里，模型能看出规则来自哪个文件。
 function renderProjectContext(contextFiles: Array<{ path: string; content: string }>): string {
 	return [
 		"Project-specific instructions and guidelines:",
@@ -85,6 +105,7 @@ function renderProjectContext(contextFiles: Array<{ path: string; content: strin
 	].join("\n\n");
 }
 
+// 【注】规则：没有专门的 grep/find/ls 工具时，提示用 bash 做文件查找；然后合并各工具贡献的准则并去重。
 function buildRules(
 	selectedTools: string[],
 	toolGuidelines: Record<string, string[]>,
@@ -124,6 +145,7 @@ function buildRules(
 	return rules.map((rule) => `- ${rule}`).join("\n");
 }
 
+// 【注】按顺序组装各段。goPi 的 Web UI 上下文统计里"系统提示词"那一项，就是这些段的总长度估算。
 /** Build the ordered, independently replaceable sections of the structured system prompt. */
 export function buildSystemPromptSections(input: BuildSystemPromptOptions): SystemPromptSections {
 	const options = normalizeBuildSystemPromptOptions(input);
@@ -208,6 +230,7 @@ export function buildSystemPrompt(input: BuildSystemPromptOptions): string {
 	return getSystemMessageText({ role: "system", ...buildSystemPromptState(input), timestamp: 0 });
 }
 
+// 【注】（可跳过）比较新旧两版分段，只把变化的段作为 system 消息的 sections 补丁发出去。
 /**
  * Diff the sections the model currently has (replayed from the transcript, so never null)
  * against the desired ones. Returns a `SystemMessage.sections` patch, or undefined when

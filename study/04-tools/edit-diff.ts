@@ -1,4 +1,23 @@
 /**
+ * 【学习导读】packages/coding-agent/src/core/tools/edit-diff.ts —— edit 工具的核心算法 → goPi `tools/`
+ *
+ * 核心函数 applyEditsToNormalizedContent 的步骤（建议先只读它）：
+ *   1. 把每个 oldText/newText 统一成 LF；空 oldText 直接报错；
+ *   2. 对每个 edit 在**原始内容**里查找：先精确匹配，找不到再做模糊匹配（fuzzyFindText）；
+ *   3. 唯一性检查：出现多次就报错，让模型"提供更多上下文"；
+ *   4. 按位置排序，检查 edits 之间不重叠；
+ *   5. 一次性应用所有替换（基于原始偏移量，所以 edits 之间互不影响）；
+ *   6. 结果和原文相同也报错（说明模型以为改了其实没改）。
+ * 所有错误信息都是写给模型看的，告诉它怎么修正 —— 这是工具设计的关键。
+ *
+ * 其他部分：
+ *   - CRLF 处理：normalizeToLF + applyReplacementsToOriginal（把替换映射回原始文本，保留原换行符）；
+ *   - 模糊匹配：normalizeForFuzzyMatch（去行尾空格、弯引号 → 直引号、各种破折号/空格统一）；
+ *   - diff 生成：generateEditDiff / formatDisplayDiff，给 UI 显示（goPi 可以先用一个简单的行 diff 库）。
+ *
+ * 带【注】的中文注释是 goPi 加的学习注释，其余英文注释是 pi 原文。
+ */
+/**
  * Shared diff computation utilities for the edit and similar tools.
  */
 
@@ -8,6 +27,7 @@ import { access, readFile } from "fs/promises";
 import { splitBom } from "../../utils/text.ts";
 import { resolveToCwd } from "./path-utils.ts";
 
+// 【注】CRLF 和单独的 CR 都转成 LF。匹配永远在 LF 版本上进行。
 export function normalizeToLF(text: string): string {
 	return text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
 }
@@ -18,6 +38,8 @@ export function normalizeToLF(text: string): string {
  * the new text get the line ending of the line where the replaced range starts. The result,
  * normalized to LF, equals the replacements applied to the normalized content.
  */
+// 【注】把"在 LF 版本上算出的替换位置"映射回原始文本：只有 CRLF 会改变长度，
+// 所以原始偏移 = LF 偏移 + 它之前的 CRLF 个数。新文本里的换行也换成该行原来的换行符。
 export function applyReplacementsToOriginal(originalContent: string, replacements: TextReplacement[]): string {
 	// Only CRLF changes length when normalizing: the LF of the n-th CRLF (at original offset p) is at
 	// p - n in the normalized text. Adding the number of CRLFs before a normalized offset gives the
@@ -74,6 +96,7 @@ function getLineEndingAt(content: string, offset: number): "\r\n" | "\n" | "\r" 
  * - Normalize Unicode dashes/hyphens to ASCII hyphen
  * - Normalize special Unicode spaces to regular space
  */
+// 【注】模糊匹配的规范化：模型经常把弯引号写成直引号、把行尾空格丢掉，这些差异不应该导致"找不到"。
 export function normalizeForFuzzyMatch(text: string): string {
 	return (
 		text
@@ -247,6 +270,7 @@ export interface AppliedEditsResult {
  * fuzzy-normalized version of the content (trailing whitespace stripped,
  * Unicode quotes/dashes normalized to ASCII).
  */
+// 【注】先精确匹配；失败了再在"规范化空间"里匹配。注意模糊匹配返回的偏移是规范化后内容的偏移。
 export function fuzzyFindText(content: string, oldText: string): FuzzyMatchResult {
 	// Try exact match first
 	const exactIndex = content.indexOf(oldText);
@@ -287,12 +311,14 @@ export function fuzzyFindText(content: string, oldText: string): FuzzyMatchResul
 	};
 }
 
+// 【注】唯一性检查用的是模糊规范化后的计数，保证精确和模糊两种匹配下的判断一致。
 function countOccurrences(content: string, oldText: string): number {
 	const fuzzyContent = normalizeForFuzzyMatch(content);
 	const fuzzyOldText = normalizeForFuzzyMatch(oldText);
 	return fuzzyContent.split(fuzzyOldText).length - 1;
 }
 
+// 【注】下面几个错误信息都是给模型看的"修正指引"：找不到 → 必须逐字匹配含空白；重复 → 多给点上下文。
 function getNotFoundError(path: string, editIndex: number, totalEdits: number): Error {
 	if (totalEdits === 1) {
 		return new Error(
@@ -340,6 +366,7 @@ function getNoChangeError(path: string, totalEdits: number): Error {
  * overlays those line-level changes onto the original content so unchanged line
  * blocks keep their original bytes.
  */
+// 【注】—— 核心算法 ——（步骤见文件开头的导读）
 export function applyEditsToNormalizedContent(
 	normalizedContent: string,
 	edits: Edit[],
@@ -368,6 +395,7 @@ export function applyEditsToNormalizedContent(
 			throw getNotFoundError(path, i, normalizedEdits.length);
 		}
 
+		// 【注】唯一性：同一段 oldText 出现多次时，不知道该改哪一处，必须拒绝。
 		const occurrences = countOccurrences(replacementBaseContent, edit.oldText);
 		if (occurrences > 1) {
 			throw getDuplicateError(path, i, normalizedEdits.length, occurrences);
@@ -381,6 +409,7 @@ export function applyEditsToNormalizedContent(
 		});
 	}
 
+	// 【注】检查 edits 之间是否重叠：排序后相邻两个比较即可。
 	matchedEdits.sort((a, b) => a.matchIndex - b.matchIndex);
 	for (let i = 1; i < matchedEdits.length; i++) {
 		const previous = matchedEdits[i - 1];
@@ -392,6 +421,7 @@ export function applyEditsToNormalizedContent(
 		}
 	}
 
+	// 【注】用了模糊匹配时，把替换范围扩大到整行，在原始内容上替换，保证未改动的行字节不变。
 	const baseContent = normalizedContent;
 	const replacements = usedFuzzyMatch
 		? widenReplacementsToLines(normalizedContent, replacementBaseContent, matchedEdits)
@@ -586,6 +616,7 @@ const DIFF_WINDOW_MARGIN_LINES = 32;
  * the file. The result matches generateDiffString and generateUnifiedPatch over the whole contents, except
  * that jsdiff may align runs of repeated lines differently within a window.
  */
+// 【注】生成给 UI 的 diff（details.diff / details.patch）。只对改动附近的窗口做 diff，大文件也很快。
 export function generateEditDiff(
 	path: string,
 	baseContent: string,

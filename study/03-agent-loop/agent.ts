@@ -1,3 +1,21 @@
+/**
+ * 【学习导读】packages/agent/src/agent.ts —— 有状态的 Agent 类 → goPi `agent/`
+ *
+ * agent-loop.ts 是无状态的"一次运行"；这个类把它包装成一个长期存在的对象，负责：
+ *   - 持有对话记录（state.messages）、模型、思考档位、工具；
+ *   - 两个消息队列：steering（插话）和 follow-up（追加）；
+ *   - 中断：每次运行一个 AbortController，abort() 就是 controller.abort()；
+ *   - 订阅：subscribe(listener)，把循环发出的事件转发给所有订阅者（UI、会话持久化……）。
+ *
+ * 最值得注意的是 processEvents：**Agent 自己的状态也是对事件的 reduce**
+ * （message_end 时把消息追加进 state.messages）。和 Web UI 是同一种思想。
+ *
+ * goPi 的对应设计：每个会话一个 Agent，运行在自己的 goroutine 里；HTTP 层的 POST /prompt|steer|abort
+ * 变成对 Agent 方法的调用，SSE 端点就是一个订阅者。Go 里队列要加锁（或用 channel），因为 HTTP
+ * handler 和 agent goroutine 会并发访问。
+ *
+ * 带【注】的中文注释是 goPi 加的学习注释，其余英文注释是 pi 原文。
+ */
 import {
 	type ClientIdentity,
 	createInitialSystemMessage,
@@ -36,6 +54,7 @@ import type {
 
 export type { QueueMode } from "./types.ts";
 
+// 【注】默认的 convertToLlm：只保留 LLM 认识的四种角色。coding-agent 会传入更完整的版本（06-session/messages.ts）。
 function defaultConvertToLlm(messages: AgentMessage[]): Message[] {
 	return messages.filter(
 		(message) =>
@@ -146,6 +165,8 @@ export interface AgentOptions {
 	identity?: ClientIdentity;
 }
 
+// 【注】消息队列。mode = "one-at-a-time" 时每个注入点只取一条，其余留到下一个注入点；"all" 时一次全取。
+// drain() 取出并移除；peek() 只看不取（UI 显示队列用）。
 class PendingMessageQueue {
 	private messages: AgentMessage[] = [];
 	public mode: QueueMode;
@@ -179,6 +200,7 @@ class PendingMessageQueue {
 	}
 }
 
+// 【注】一次正在进行的运行：一个 Promise（用来 waitForIdle）+ 一个 AbortController（用来 abort）。
 type ActiveRun = {
 	promise: Promise<void>;
 	resolve: () => void;
@@ -235,6 +257,7 @@ export class Agent {
 	/** Request identity forwarded to the stream function, over `DEFAULT_AGENT_IDENTITY`. */
 	public identity?: ClientIdentity;
 
+	// 【注】默认 steering / follow-up 都是一次一条，工具默认并行执行。
 	constructor(options: AgentOptions) {
 		// Older compiled consumers may omit options or streamFn even though the current API requires them.
 		const runtimeOptions: Partial<AgentOptions> = options ?? {};
@@ -262,6 +285,9 @@ export class Agent {
 		this.identity = runtimeOptions.identity;
 	}
 
+	// 【注】订阅事件。监听器是被 await 的：会话持久化之类的慢操作会自然地反压循环，不会丢事件。
+	// goPi 的 SSE 端点就是一个订阅者；为了不让慢的浏览器连接拖住 agent，Go 里可以先写入每个会话的
+	// 事件日志（带递增 id），SSE handler 再从日志读 —— 这样也天然支持 Last-Event-ID 重放。
 	/**
 	 * Subscribe to agent lifecycle events.
 	 *
@@ -304,6 +330,8 @@ export class Agent {
 		return this.followUpQueue.mode;
 	}
 
+	// 【注】steer / followUp 只是入队，不会打断当前运行。循环会在合适的时机通过
+	// getSteeringMessages / getFollowUpMessages 回调把它们取走（见 createLoopConfig）。
 	/** Queue a message to be injected after the current assistant turn finishes. */
 	steer(message: AgentMessage): void {
 		this.steeringQueue.enqueue(message);
@@ -346,6 +374,8 @@ export class Agent {
 		return this.activeRun?.abortController.signal;
 	}
 
+	// 【注】中断：取消当前运行的 signal。signal 一路传到 provider 的 HTTP 请求和工具的子进程。
+	// Go 里对应 context.WithCancel 返回的 cancel 函数。
 	/** Abort the current run, if one is active. */
 	abort(): void {
 		this.activeRun?.abortController.abort();
@@ -376,6 +406,7 @@ export class Agent {
 		this.clearSteeringQueue();
 	}
 
+	// 【注】开始一次新运行。已经在运行时不允许再 prompt —— 应该用 steer 或 followUp。
 	/** Start a new prompt from text, a single message, or a batch of messages. */
 	async prompt(message: AgentMessage | AgentMessage[]): Promise<void>;
 	async prompt(input: string, images?: ImageContent[]): Promise<void>;
@@ -389,6 +420,7 @@ export class Agent {
 		await this.runPromptMessages(messages);
 	}
 
+	// 【注】不加新消息，从现有记录继续。如果最后一条是 assistant（比如上次中断了），就先看队列里有没有消息。
 	/** Continue from the current transcript. The last message must be a user or tool-result message. */
 	async continue(): Promise<void> {
 		if (this.activeRun) {
@@ -466,6 +498,8 @@ export class Agent {
 		});
 	}
 
+	// 【注】给循环一份消息数组的**拷贝**：循环往里追加的东西不会直接改动 state，
+	// state 只通过 processEvents 里的 message_end 更新 —— 唯一的写入路径。
 	private createContextSnapshot(): AgentContext {
 		return {
 			messages: this._state.messages.slice(),
@@ -473,6 +507,7 @@ export class Agent {
 		};
 	}
 
+	// 【注】把 Agent 的字段和队列组装成循环需要的配置。注意队列是通过回调暴露给循环的，循环不知道队列的存在。
 	private createLoopConfig(options: { skipInitialSteeringPoll?: boolean } = {}): AgentLoopConfig {
 		let skipInitialSteeringPoll = options.skipInitialSteeringPoll === true;
 		return {
@@ -514,6 +549,7 @@ export class Agent {
 		};
 	}
 
+	// 【注】运行的生命周期：建 AbortController → 跑循环 → 无论成败都 finishRun。
 	private async runWithLifecycle(executor: (signal: AbortSignal) => Promise<void>): Promise<void> {
 		if (this.activeRun) {
 			throw new Error("Agent is already processing.");
@@ -539,6 +575,8 @@ export class Agent {
 		}
 	}
 
+	// 【注】循环本身抛异常（契约要求不该发生，但要兜底）时，合成一条失败的 assistant 消息并补齐事件序列，
+	// 保证订阅者总能看到完整的 message_end → turn_end → agent_end。
 	private async handleRunFailure(error: unknown, aborted: boolean): Promise<void> {
 		const failureMessage = {
 			role: "assistant",
@@ -565,6 +603,11 @@ export class Agent {
 		this.activeRun = undefined;
 	}
 
+	// 【注】**状态 = reduce(事件)**：
+	//   message_start/update → 记录正在流式输出的消息（UI 可以读 streamingMessage）
+	//   message_end          → 追加到 state.messages（这是对话记录唯一的写入点）
+	//   tool_execution_*     → 维护正在执行的工具集合
+	// 更新完自己的状态之后，再按顺序 await 每个订阅者。
 	/**
 	 * Reduce internal state for a loop event, then await listeners.
 	 *

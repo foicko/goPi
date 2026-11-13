@@ -32,7 +32,7 @@ CLI 打印模式、JSON 模式、RPC 模式和 Web UI，都只是套在核心外
   → 需要继续？ 是：下一轮　否：结束运行
 ```
 
-相关：`study/03-agent-loop/agent-loop.ts` 里的 `runLoop`（约第 172 行）
+相关：`study/03-agent-loop/agent-loop.ts` 里的 `runLoop`
 
 ## 插话（steering）、追加（follow-up）、中断（abort）的区别
 
@@ -46,7 +46,7 @@ CLI 打印模式、JSON 模式、RPC 模式和 Web UI，都只是套在核心外
 
 在 Web 原型里可以体验：运行中按 Enter 是插话，Alt+Enter 是追加，Esc 是中断。
 
-相关：`study/00-overview/how-pi-works.md` 第 13 行，`study/03-agent-loop/types.ts` 里关于 steering 的注释（约第 283 行）
+相关：`study/00-overview/how-pi-works.md` 第 13 行，`study/03-agent-loop/types.ts` 里 `getSteeringMessages` / `getFollowUpMessages` 的注释
 
 ## 存下来的 ≠ 发给模型的：每一轮都要调用 `convertToLlm`
 
@@ -58,7 +58,7 @@ CLI 打印模式、JSON 模式、RPC 模式和 Web UI，都只是套在核心外
 - 同一份历史在不同场景下要转成不同的样子：换了模型、压缩以后、`excludeFromContext` 的消息被排除时；
 - 原始记录要保留完整信息（比如 `details`），转换时才决定发什么。
 
-相关：`study/03-agent-loop/agent-loop.ts:404`，`study/00-overview/message-types.md` 第 218、235 行
+相关：`study/03-agent-loop/agent-loop.ts` 里 `streamAssistantResponse` 对 `convertToLlm` 的调用，`study/06-session/messages.ts` 的 `convertToLlm`，`study/00-overview/message-types.md` 第 218、235 行
 
 ## 会话是一棵树；压缩不删除数据
 
@@ -76,3 +76,30 @@ CLI 打印模式、JSON 模式、RPC 模式和 Web UI，都只是套在核心外
 pi 比较新的设计：system prompt 的增删改、工具的增减，都作为 `SystemMessage` 记录在历史里，按顺序回放就能得到当前状态。这就是事件溯源的思路。goPi 的第一版可以先把 system prompt 当成请求里的一个字段，到阶段 8 再考虑要不要改。
 
 相关：`study/00-overview/message-types.md` 第 94–107 行
+
+## Agent 自己的状态也是 reduce(事件)
+
+> 2026-11-13 · 来源：给 study/03-agent-loop/agent.ts 加注释时
+
+`Agent.processEvents` 先根据事件更新自己的状态，再把事件转发给订阅者：
+- `message_end` 时把消息追加进 `state.messages`。这是对话记录**唯一的写入点**；
+- `message_start` / `message_update` 时记录 `streamingMessage`；
+- `tool_execution_*` 时维护正在执行的工具集合。
+
+交给循环的是消息数组的拷贝，循环往里追加的东西不会直接改动 state。所以 Agent 的状态和 Web UI 的状态是用同一种方式得到的：都是对同一串事件做 reduce。会话持久化也一样，在 `message_end` 时调用 `appendMessage` 就行。
+
+相关：`study/03-agent-loop/agent.ts` 的 `processEvents`、`createContextSnapshot`
+
+## 并行执行工具：审批串行，执行并发，结果按原顺序
+
+> 2026-11-13 · 来源：给 study/03-agent-loop/agent-loop.ts 加注释时
+
+`executeToolCallsParallel` 的做法：
+1. **准备阶段串行**（查找工具、校验参数、`beforeToolCall` 审批）：不会同时弹出好几个审批框；
+2. 准备好的调用包成闭包，用 `Promise.all` 并发执行；
+3. `tool_execution_end` 按**完成顺序**发出（UI 能尽早显示结果）；toolResult 消息按**模型给出的顺序**追加（历史记录是确定的）；
+4. 对同一个文件的写操作，再由 `withFileMutationQueue` 串行化。
+
+Go 版本：准备阶段用普通 for 循环；执行阶段用 `errgroup` 或 `WaitGroup`，结果按下标写进切片。
+
+相关：`study/03-agent-loop/agent-loop.ts` 的 `executeToolCallsParallel`、`prepareToolCall`；`study/04-tools/file-mutation-queue.ts`

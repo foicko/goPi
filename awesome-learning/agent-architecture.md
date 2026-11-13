@@ -103,3 +103,30 @@ pi 比较新的设计：system prompt 的增删改、工具的增减，都作为
 Go 版本：准备阶段用普通 for 循环；执行阶段用 `errgroup` 或 `WaitGroup`，结果按下标写进切片。
 
 相关：`study/03-agent-loop/agent-loop.ts` 的 `executeToolCallsParallel`、`prepareToolCall`；`study/04-tools/file-mutation-queue.ts`
+
+## pi 没有内置沙盒：安全边界交给操作系统，工具留好"换执行环境"的口子
+
+> 2026-11-13 · 来源：用户问"Pi 有做沙盒吗"
+
+**结论：pi 本体故意不做沙盒，也没有内置的权限系统。** 工具以启动 pi 的那个用户的全部权限运行，默认也不会在每次调用工具前请求确认。`SECURITY.md` 把"没有沙盒"、提示注入、在不可信仓库里工作都列为不属于安全漏洞的情况。理由是提示注入防不住（`AGENTS.md`、代码注释都能注入），所以靠"看着它跑"或审查改动都不算安全边界，真正的边界只能来自操作系统或虚拟化。
+
+pi 提供的是**三层可选手段**，都不在核心里：
+
+| 层次 | 做法 | 出处 |
+|---|---|---|
+| 隔离整个进程 | 把整个 pi 放进 Docker、Docker Sandboxes 或 OpenShell 里跑 | `reference/pi-mono/packages/coding-agent/docs/containerization.md` |
+| 只隔离工具 | Gondolin 扩展把内置工具路由进本地 micro-VM（QEMU），pi 本身和凭据留在宿主机 | `examples/extensions/gondolin/index.ts` |
+| 拦截危险调用 | 扩展监听 `tool_call` 事件并返回 `{ block: true }`，比如按正则拦截 `rm -rf`/`sudo`，或禁止写 `.env`、`.git/` | `examples/extensions/permission-gate.ts`、`protected-paths.ts` |
+| 项目信任 | 只决定是否加载项目里的 `.pi/` 扩展和设置，**不限制工具能访问什么**；`AGENTS.md` 不管信不信任都会加载 | `docs/security.md` |
+
+（另外：`src/bun/restore-sandbox-env.ts` 只是 Bun 在沙盒里跑时 `process.env` 为空的兼容补丁，不是沙盒功能；codemode 的 QuickJS 沙盒属于可选扩展，goPi 不做。）
+
+**能实现"只隔离工具"，靠的是工具的 `*Operations` 接口**：`createBashTool`、`createReadTool` 等都接受 `operations` 参数（`BashOperations`、`ReadOperations`……），默认是本地实现。Gondolin 只是换了一套把操作转发进 VM 的实现，工具的参数校验、截断、返回格式都不用动。
+
+**对 goPi 的启示**：
+- 同样不做沙盒，但工具从一开始就通过一个小的执行环境接口（`Exec`、`ReadFile`、`WriteFile`……）去碰系统，以后要接容器或 VM 只需换实现。这就是 CLAUDE.md 里"execution-environment interface"的用意。
+- 拦截危险调用就是 agent 的 `beforeToolCall` 钩子；goPi 的 Web 审批弹窗（阶段 6）是同一个机制。
+- 不要把审批和项目信任当成安全边界，它们只是减少误操作。
+- Web 层的 127.0.0.1 + token + Origin 校验防的是"别的网页借你的浏览器调用 bash"，和沙盒是两回事（见 [webui-design.md](webui-design.md)）。
+
+相关：`study/04-tools/bash.ts` 的 `BashOperations`、`study/04-tools/read.ts` 的 `ReadOperations`、`study/03-agent-loop/agent-loop.ts` 的 `prepareToolCall`（`beforeToolCall`）

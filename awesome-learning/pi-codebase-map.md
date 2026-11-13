@@ -50,5 +50,21 @@
 - 关键位置有 `// 【注】`：设计意图、坑，以及和 goPi 的对应关系。全仓库可以用 `grep -rn "【注】" study` 浏览。
 - 代码本身没有任何改动（用 TypeScript scanner 比对过去掉注释后的 token 序列）。英文注释都是 pi 原文。
 - 加注释后行号和原仓库不一致，所以笔记里引用代码时**写函数名，不写行号**。
+- （2026-11-13 补充，来源：用户要求"将 README.md 中的内容也翻译成中文"）`study/01-ai-types/README.md`（pi-ai 包说明）和 `study/03-agent-loop/README.md`（agent 包说明）已整篇译成中文。代码块里只译了注释，用脚本核对过代码行与原文一致；文件开头有术语对照（steering = 插话、follow-up = 追加、provider 不译等）。pi-ai 的 README 很长，开头标出了 goPi 需要读的章节：快速开始、工具、思考、停止原因、错误处理与中断、Faux Provider、跨 provider 交接、System 消息、上下文序列化。英文原文在 `reference/pi-mono/packages/{ai,agent}/README.md`。
 
 相关：[study/README.md](../study/README.md)
+
+## 学习和实现的顺序：按路线图，每阶段"读 → 写 → 测 → 记"
+
+> 2026-11-13 · 来源：用户问"我该按照怎样的顺序学习 Pi 代码和实现 goPi"
+
+大顺序就是 [docs/roadmap.md](../docs/roadmap.md) 的 8 个阶段，`study/` 的文件夹编号和它一一对应。在路线图之外补充几条：
+- **开工前先做阶段 0**：读 `00-overview`，回答 [open-questions.md](open-questions.md) 里的自测题，并定下两个 Go 设计决定（消息联合类型怎么表示；流用 channel 还是 `iter.Seq2`）。阶段 1 的类型都依赖这两个决定。
+- **每个阶段的主线是"一条能跑通的竖切"**，不追求一次写全：阶段 1 先只做文本流，工具参数先累积原始字符串、`toolcall_end` 时再整体解析，`streaming-json` 以后再补；阶段 2 先只做顺序执行，并行执行以后再补。
+- **离线测试是前提**：阶段 1 录一份真实的 SSE 响应存成测试数据，SSE 解析写成 `io.Reader → 事件` 的纯函数；阶段 2 **先移植 `faux.ts`**，再写 `runLoop`，这样循环的测试不需要网络，也不花钱。
+- **工具按坑的多少排序**：read → write → edit（`edit-diff`，含 CRLF）→ truncate → bash（Git Bash/PowerShell、进程树、GBK 最多坑，放最后）。
+- **两件事要提前做**，不要等到它们所在的阶段：`context.Context` 从阶段 1 就贯穿到底（阶段 6 的中断依赖它）；provider 从阶段 1 就保留原始请求和原始 SSE（阶段 5 的 Inspector 依赖它，平时调试也最有用）。
+- **Provider 接口等阶段 7 再提炼**（见 [llm-provider-pitfalls.md](llm-provider-pitfalls.md) 的"Provider 要手写"）。
+- **Web 层复用原型**：阶段 3 的事件契约和 reducer 直接参考 `web/prototype/` 与 [docs/webui-prototype.md](../docs/webui-prototype.md)；安全措施（127.0.0.1、启动 token、Origin 校验）在第一个接口就加上。
+
+相关：[study/README.md](../study/README.md)（每个文件夹的阅读路线）

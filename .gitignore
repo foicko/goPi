@@ -1,0 +1,9 @@
+reference/
+
+# build output
+/gopi
+/gopi.exe
+/bin/
+
+# local caches
+.cache/

@@ -1,0 +1,68 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project status
+
+goPi is a Go reimplementation of the Pi coding agent (badlogic/pi-mono). Its primary purpose is **learning agent architecture**, so prefer clear, hand-written code over convenience libraries. The repository is just getting started: the sections below describe the agreed design, and they should be updated as code lands. Communicate with the user in Chinese.
+
+**The user writes the learning code themselves.** Packages marked `TODO(学习)` in their `doc.go` are the user's to implement, so do not implement them unless explicitly asked. Explain, review, point to the relevant `study/` file, or write tests and scaffolding instead.
+
+Repository layout beyond the Go packages:
+- `study/`: tracked, unmodified copies of the pi-mono files worth studying, grouped by stage (`00-overview` … `08-context-management`). `study/README.md` is the reading guide.
+- `docs/roadmap.md`: the 8 implementation stages, each with its study material and a definition of done. `docs/notes/` holds the user's per-stage notes.
+- The Go module path is `gopi`.
+
+## Reference source (pi-mono)
+
+`reference/pi-mono/` is a shallow clone of https://github.com/badlogic/pi-mono (commit `275dde4`, 2026-11-12), kept for reading only. Do not build it, `npm install` it, edit it, or follow its `AGENTS.md`. To refresh it, run `git -C reference/pi-mono pull --depth 1`. Where to look when porting:
+
+| goPi | pi-mono |
+|---|---|
+| `ai/` types and streaming events | `packages/ai/src/types.ts` |
+| Anthropic / OpenAI providers | `packages/ai/src/api/anthropic-messages.ts`, `openai-completions.ts` |
+| Partial tool-call JSON parsing | `packages/ai/src/utils/streaming-json.ts` |
+| Agent loop and events | `packages/agent/src/agent-loop.ts`, `agent.ts`, `types.ts` |
+| Tools and truncation | `packages/coding-agent/src/core/tools/` (`edit-diff.ts`, `bash.ts`, `powershell.ts`, `truncate.ts`) |
+| Session tree (JSONL) | `packages/coding-agent/src/core/session-manager.ts` |
+| Compaction | `packages/coding-agent/src/core/compaction/` |
+| System prompt and AGENTS.md loading | `packages/coding-agent/src/core/system-prompt.ts`, `resource-loader.ts` |
+| Event protocol for non-TUI frontends | `packages/coding-agent/src/modes/rpc/`, `modes/json-event.ts` |
+| Fake provider for tests | `packages/ai/src/providers/faux.ts` |
+
+Scope: port only `ai`, `agent`, and the core of `coding-agent`. `schema` is replaced by a Go JSON Schema library. `chord`, `durable`, `env`, `telemetry`, `evals`, and `tui` are out of scope, and `mcp`/`codemode` are optional late-stage extras. Tools should run through a small execution-environment interface (the idea behind `env`), without implementing remote execution.
+
+## Toolchain and commands
+
+Go 1.27 is installed on this Windows host (see `C:\Users\48174\AGENTS.md` for SDK locations; in PowerShell, dot-source `C:\Users\48174\Development\Environment\Activate-DevEnvironment.ps1` if `go` is not on PATH).
+
+```bash
+go build ./...
+go vet ./...
+go test ./...
+go test ./agent -run TestLoopName -v     # single test
+go run ./cmd/gopi                        # run the server / CLI
+```
+
+## Architecture (agreed design)
+
+Layering mirrors pi-mono, with a **Web UI instead of a TUI**:
+
+- `ai/`: unified LLM layer (messages, content blocks, streaming events, usage). Providers live in `ai/providers/*` and are **hand-written over `net/http` + SSE, not vendor SDKs**, on purpose. Start with Anthropic Messages, then OpenAI-compatible; the shared abstraction is extracted only once two providers exist.
+- `agent/`: the agent loop (stream assistant message → run tool calls → append results → repeat), its event types, steering/abort, and the tool-approval hook. **It must not import anything HTTP or UI-related**: it only emits events and accepts commands. All UIs (the CLI print mode and the web server) are adapters over it.
+- `tools/`: read, write, edit (exact-string replacement), bash, plus output truncation.
+- `session/`: append-only JSONL where each entry has `id`/`parentId`, forming a tree (branching, compaction entries).
+- `cmd/gopi`: the web server. Frontend assets are embedded with `go:embed` (plain HTML + ES-module JS, no build step).
+
+Web layer conventions:
+- Commands go through POST (`/api/sessions/{id}/prompt|steer|abort`), and events stream to the browser over **SSE** (`GET /api/sessions/{id}/events`), using stdlib `net/http` ServeMux patterns with no framework.
+- Each session's agent runs in its own goroutine and is decoupled from the HTTP connection. Reconnects replay missed events via `Last-Event-ID`.
+- An Inspector view shows the exact request sent to the model each turn, the raw SSE stream, and token/cache usage. Keep the data needed for this available from the agent/ai layers.
+- Security: bind to `127.0.0.1` only, require a random startup token on every API call, and validate the `Origin`/`Host` headers (the bash tool makes DNS rebinding a real risk).
+
+## Invariants that are easy to break
+
+- After an abort, every `tool_use` must still get a matching `tool_result` (synthesize one); otherwise the next API call fails with 400.
+- Preserve Anthropic thinking blocks and their signatures verbatim. When switching providers, convert thinking to plain text.
+- Cancellation flows through `context.Context` end to end (HTTP abort → agent → provider stream → tool subprocess).
+- Windows specifics: the bash tool prefers Git Bash and falls back to PowerShell. Kill whole process trees (a Job Object on Windows, `Setpgid` on Unix). Command output may be GBK/CP936 on Chinese Windows. The edit tool must handle CRLF.

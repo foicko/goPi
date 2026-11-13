@@ -83,7 +83,7 @@ export type { AssistantMessageEventStream } from "./utils/event-stream.ts";
 
 // 【注】Api 是"线协议"（请求/响应格式），Provider 是"厂商"。两者是多对多的：
 // 很多厂商（deepseek、groq、openrouter…）都讲 openai-completions 这一种协议。
-// goPi 只实现 anthropic-messages 和 openai-completions 两种 Api。
+// goPi 只实现 anthropic-messages 和 openai-responses 两种 Api（openai-completions 暂不做）。
 // `(string & {})` 是 TS 技巧：允许任意字符串，同时保留已知值的自动补全。
 export type KnownApi =
 	| "openai-completions"

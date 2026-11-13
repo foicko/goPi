@@ -73,7 +73,7 @@
     > ai/providers/anthropic/testdata/error-401.json
   ```
 - **完成标准**：打开 `text.sse` 和 `tool.sse`，能对照 `study/02-anthropic-provider/anthropic-messages.ts` 里 `stream` 函数的 switch，说出每种 `event:` 的作用。特别找出 `thinking_delta`、`signature_delta`、`input_json_delta`、`message_delta` 里的 `usage` 和 `stop_reason`。
-- **实际完成情况**（2026-11-13）：用的是 DeepSeek 的 Anthropic 兼容端点（`https://api.deepseek.com/anthropic`，模型 `deepseek-flash`），请求体存成了 `*.request.json`。和官方 API 的差异见 testdata 下的 README。另外用同一个 key 录了 Chat Completions 和 Responses 两种协议的数据（都含第二轮回放），放在 `ai/providers/openai/testdata/`，阶段 7 用。
+- **实际完成情况**（2026-11-13）：用的是 DeepSeek 的 Anthropic 兼容端点（`https://api.deepseek.com/anthropic`，模型 `deepseek-flash`），请求体存成了 `*.request.json`。和官方 API 的差异见 testdata 下的 README。另外用同一个 key 录了 Responses 协议的数据（含第二轮回放），放在 `ai/providers/openai/testdata/`，阶段 7 用；那里的 Chat Completions 数据暂时用不上（该协议暂不实现）。
 - **注意**：Claude Opus 5.5 总是会思考，所以纯文本回复里也会有 thinking 块和签名，这正好是要学的内容。`display: "summarized"` 让思考摘要可见，否则 thinking 的文本是空的。
 
 ---
@@ -100,7 +100,7 @@
 - **读**：`anthropic-messages.ts` 里的 `decodeSseLine`、`flushSseEvent`、`consumeLine`（看它怎么处理 `event:`、`data:` 和空行）。
 - **做**：写一个只依赖 `io.Reader` 的解析函数，产出 `{Event, Data}`。要处理：多行 `data:`、`\r\n` 换行、以 `:` 开头的注释行、最后一个事件后面没有空行。
 - **完成标准**：用 T0.4 的 `text.sse` 做测试，事件数量和类型序列都对；另写几个手工构造的小用例覆盖上面的边界情况。
-- **提示**：这一层保持"愚蠢"——只切分事件，不解析 JSON、不认识 Anthropic。OpenAI 的两种协议（阶段 7）也会复用它。
+- **提示**：这一层保持"愚蠢"——只切分事件，不解析 JSON、不认识 Anthropic。阶段 7 的 Responses 协议也会复用它。
 
 ### [ ] T1.4 构造请求体（`ai/providers/anthropic`）
 

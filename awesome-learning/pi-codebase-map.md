@@ -81,3 +81,37 @@
 - **goPi**：不移植图像生成和分类器。图像输入可以放在后期再做。
 
 相关：`study/01-ai-types/README.md` 的"图像生成""图像输入"两节
+
+## 代码量：pi 约 27 万行源码，goPi 预计 1 万行上下的 Go
+
+> 2026-11-13 · 来源：用户问"我要实现 goPi 的话，代码量大概有多少？Pi 的代码量有多少？"
+
+**pi**（commit `275dde4`，`.ts`/`.tsx` 行数，含注释和空行；测试指 `*.test.ts` 和 `test/` 目录）：整个仓库约 **27 万行源码 + 32 万行测试**。goPi 要移植的三个包：
+
+| 包 | 源码 | 测试 | 主要构成 |
+|---|---|---|---|
+| ai | 3.3 万 | 5.0 万 | `api/` 1.4 万（十几种协议）、`auth/` 0.4 万、厂商目录 `providers/` 0.4 万 |
+| agent | 0.28 万 | 0.42 万 | `agent-loop.ts` 959、`agent.ts` 623、`types.ts` 551 |
+| coding-agent | 9.5 万 | 8.0 万 | 终端交互界面 2.3 万、扩展系统 1.3 万、`agent-session.ts` 4579 |
+
+其余包里大的是 chord（6.1 万）、durable（3.6 万）、tui（2.0 万），goPi 都不做。
+
+**goPi 真正对应的 pi 源码只有约 1.8 万行**：ai 核心（types、event-stream、streaming-json、anthropic-messages、openai-responses + shared、transform-messages、faux）5920 行；agent 2133 行；工具约 2500 行；session-manager 2036 + 压缩 1673 + system-prompt/resource-loader 1547 行；RPC 事件协议约 1900 行。其中很多是 goPi 不要的分支（`anthropic-messages.ts` 一半是 OAuth、Copilot、诊断）。
+
+**goPi 估算**（不含测试）：
+
+| 模块 | 估计行数 |
+|---|---|
+| `ai/` 类型、事件流、SSE 解析、跨模型消息转换 | 1000–1300 |
+| Anthropic provider | 700–900 |
+| Responses provider | 700–900 |
+| 假 provider（测试用） | 200–300 |
+| `agent/` 循环、事件、插话/中断/审批 | 900–1200 |
+| `tools/` 四个工具 + 截断 + 执行环境 + Windows 进程树/编码 | 1500–2000 |
+| `session/` JSONL 树 + 压缩 + system prompt / AGENTS.md | 1400–1900 |
+| `server/` HTTP + SSE + 重连重放 + 安全 + CLI | 1000–1400 |
+| **Go 合计** | **约 7500–10000** |
+
+另外：测试大约和源码一样多（5000–8000 行，加上 testdata）；前端按 `web/prototype/` 的规模约 2500 行 JS/CSS/HTML，接真实事件后可能到 3000 行。全部加起来 1.5 万–2 万行。Go 写同样的逻辑通常比 TS 长 1.2–1.5 倍（错误处理、类型定义），但 goPi 砍掉了厂商目录、OAuth、TUI、扩展系统，所以总量只有 pi 的二十分之一左右。按阶段看，阶段 1（类型 + Anthropic）大约 1500–2000 行，就占了 Go 部分的五分之一。
+
+相关：[docs/roadmap.md](../docs/roadmap.md)、本文件"值得精读的文件和大小"

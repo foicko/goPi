@@ -4,6 +4,8 @@
 
 ## Chat Completions 协议（`completions-*`）
 
+> 2026-11-13 决定暂不实现 Chat Completions。这些数据先保留，以后要加这个协议时直接用。
+
 - 端点：`POST https://api.deepseek.com/chat/completions`，请求头 `Authorization: Bearer <key>`；模型 `deepseek-flash`
 - 请求体按 pi 的 `buildParams` 对 DeepSeek 的兼容规则（`detectCompat` 里 `isDeepSeek` 的分支）构造：`stream: true`、`stream_options: {include_usage: true}`、**`max_tokens`**（不是 `max_completion_tokens`）、`thinking: {type: "enabled"}`、`reasoning_effort`，工具写成 `{type: "function", function: {name, description, parameters, strict}}`。
 

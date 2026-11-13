@@ -95,7 +95,7 @@ goPi 的统一抽象要能同时容纳两边：事件层用 `*_start / *_delta /
 
 相关：`study/01-ai-types/types.ts` 中 `StreamFunction` 的 Contract 注释
 
-## goPi 只适配三种协议：Anthropic Messages、Chat Completions、Responses
+## goPi 只适配两种协议：Anthropic Messages、Responses（Chat Completions 暂缓）
 
 > 2026-11-13 · 来源：用户决定"不用适配更多的 Provider，只需要适配 Anthropic/Chat Completion/Response 这三种"
 
@@ -107,6 +107,12 @@ goPi 的统一抽象要能同时容纳两边：事件层用 `*_start / *_delta /
 **pi 里对应的概念**：pi 区分 provider（厂商，负责模型目录和鉴权）和 API（线上协议），三十多个 provider 共用不到十种 API，大部分走 `openai-completions`。goPi 相当于只保留了 API 这一层，provider 退化成一条配置。
 
 **为什么还要单独做 Responses**：它和 Chat Completions 是两套不同的协议。输入输出都以 item 为单位（message、function_call、function_call_output、reasoning）；推理内容以加密的 reasoning item 返回，回放时必须原样带回（类似 Anthropic 的 thinking 签名）；流式事件按 item 和 content part 划分边界（`response.output_item.added`、`response.output_text.delta` 等）。所以它更接近 Anthropic 的"有块边界"，而不像 Chat Completions 那样要惰性建块。三种协议放在一起，正好检验 goPi 的统一抽象设计得对不对。
+
+**更新（2026-11-13，来源：用户决定"Chat Completions 额外做的适配太多，先不实现了"）**：Chat Completions 暂缓，只做 Anthropic Messages 和 Responses。
+- 为什么它适配多：协议本身没有块边界，要惰性建块、靠换字段或换 index 推断块结束；而且各家的方言很多。pi 光是 `detectCompat` 就要区分思考字段名（`reasoning_content` / `reasoning` / `reasoning_text`）、思考开关的格式（`thinkingFormat` 有十来种）、`max_tokens` 还是 `max_completion_tokens`、是否支持 `store` 和 developer 角色、回放时是否必须带 `reasoning_content`。录制 DeepSeek 数据时还碰到了 usage 和 `finish_reason` 在同一个 chunk 里。
+- 两种协议都有块边界，统一抽象更干净；Responses 也足以检验"换模型时消息怎么转换"（两种 id、加密推理、item 化）。
+- 代价：**只支持 Chat Completions 的兼容端点暂时接不进来**，接入前要确认端点有 `/responses`（DeepSeek 有）。
+- 已保留的东西：`study/07-openai-provider/openai-completions.ts`（带注释）、`ai/providers/openai/testdata/completions-*`（含第二轮回放）、本文件里"Anthropic 和 OpenAI Chat Completions 的流式差异"这一条。以后要加，放在 `ai/providers/openai/completions.go`。
 
 **代价**：没有模型目录，就没有上下文窗口、最大输出、单价、是否支持推理这些元数据，但压缩和费用统计都要用到它们（见 [open-questions.md](open-questions.md)）。
 

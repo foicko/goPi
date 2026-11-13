@@ -106,15 +106,14 @@
 
 | 文件 | 原路径 |
 |---|---|
-| openai-completions.ts | packages/ai/src/api/openai-completions.ts（Chat Completions） |
+| openai-completions.ts | packages/ai/src/api/openai-completions.ts（Chat Completions，goPi 暂不实现，选读） |
 | openai-responses.ts | packages/ai/src/api/openai-responses.ts（Responses：发请求、构建请求体） |
 | openai-responses-shared.ts | packages/ai/src/api/openai-responses-shared.ts（Responses：消息转换、流解析） |
 | transform-messages.ts | packages/ai/src/api/transform-messages.ts |
 
-goPi 只支持三种线上协议：Anthropic Messages（02）、Chat Completions 和 Responses（本组）。建议先读 `openai-completions.ts`，再读 Responses 的两个文件（先 `openai-responses.ts` 的 `stream`、`buildParams`，再 shared 文件的 `convertResponsesMessages`、`processResponsesStream`），最后读 `transform-messages.ts`。
+goPi 只支持两种线上协议：Anthropic Messages（02）和 Responses（本组）。Chat Completions 暂不实现，`openai-completions.ts` 可以跳过，或者只读开头的导读，了解它为什么难做（没有块边界、各家兼容差异多）。建议先读 Responses 的两个文件（先 `openai-responses.ts` 的 `stream`、`buildParams`，再 shared 文件的 `convertResponsesMessages`、`processResponsesStream`），再读 `transform-messages.ts`。
 
 读这一组时要弄清楚：
-- 和 Anthropic 相比，Chat Completions 在消息格式、工具调用流式输出、usage 上有哪些不同。
 - Responses 为什么以 item 为单位：一条 assistant 消息怎么拆成 reasoning / message / function_call 几个 item，工具调用的 `call_id` 和 item id 各有什么用，加密的 reasoning 为什么要原样带回。
 - 中途切换模型时，消息需要做哪些转换（thinking 块、图像、工具调用 id）。
 

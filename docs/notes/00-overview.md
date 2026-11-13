@@ -150,7 +150,7 @@ if msg.StopReason == ai.StopError || msg.StopReason == ai.StopAborted {
 
 ### 补充：三种协议的测试数据对照（为阶段 7 准备）
 
-同一个 DeepSeek key 也能用 OpenAI 的两种协议。数据在 [ai/providers/openai/testdata/](../../ai/providers/openai/testdata/)：Chat Completions（`completions-*`）和 Responses（`responses-*`）各有纯文本、两个并行工具调用、**按 pi 的规则回放历史的第二轮**、401 错误。三种协议用的是同样的提问和工具，可以直接对照：
+同一个 DeepSeek key 也能用 OpenAI 的两种协议。数据在 [ai/providers/openai/testdata/](../../ai/providers/openai/testdata/)：Chat Completions（`completions-*`）和 Responses（`responses-*`）各有纯文本、两个并行工具调用、**按 pi 的规则回放历史的第二轮**、401 错误。三种协议用的是同样的提问和工具，可以直接对照（之后决定 Chat Completions 暂不实现，这一列只作对照）：
 
 | | Anthropic Messages | OpenAI Chat Completions | OpenAI Responses |
 |---|---|---|---|

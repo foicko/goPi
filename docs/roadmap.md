@@ -19,10 +19,10 @@
 - [ ] **阶段 6：中断、插话、工具审批**（`agent/`、`server/`）
   读：重读 `study/03-agent-loop` 里的 steering 部分和 `beforeToolCall`。
   做完的标准：中断后再发下一条消息不会报 400；审批弹窗会让 agent 暂停，用户确认后继续。
-- [ ] **阶段 7：OpenAI Chat Completions 与 Responses + 重构 ai 抽象**（`ai/providers/openai`）
-  goPi 只支持三种线上协议：Anthropic Messages（阶段 1）、OpenAI Chat Completions、OpenAI Responses。不做厂商目录，任何兼容端点都通过配置 baseUrl + key + 协议类型接入。
-  读：`study/07-openai-provider`（Chat Completions 是 `openai-completions.ts`，Responses 是 `openai-responses.ts` 和 `openai-responses-shared.ts`）。
-  做完的标准：同一个会话中途在三种协议的模型之间切换后，还能继续正常对话。
+- [ ] **阶段 7：OpenAI Responses + 重构 ai 抽象**（`ai/providers/openai`）
+  goPi 只支持两种线上协议：Anthropic Messages（阶段 1）和 OpenAI Responses。Chat Completions 暂不实现（没有块边界，各家兼容差异太多），以后需要再加。不做厂商目录，任何兼容端点都通过配置 baseUrl + key + 协议类型接入，但它必须支持这两种协议之一。
+  读：`study/07-openai-provider` 的 `openai-responses.ts`、`openai-responses-shared.ts` 和 `transform-messages.ts`（`openai-completions.ts` 选读）。
+  做完的标准：同一个会话中途在两种协议的模型之间来回切换后，还能继续正常对话。
 - [ ] **阶段 8：上下文管理**（system prompt、AGENTS.md、压缩、分支）
   读：`study/08-context-management`。
   做完的标准：上下文快满时会自动压缩，压缩后对话能继续进行。

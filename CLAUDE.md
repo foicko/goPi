@@ -28,7 +28,7 @@ Repository layout beyond the Go packages:
 | goPi | pi-mono |
 |---|---|
 | `ai/` types and streaming events | `packages/ai/src/types.ts` |
-| Anthropic / OpenAI providers | `packages/ai/src/api/anthropic-messages.ts`, `openai-completions.ts` |
+| Anthropic / OpenAI providers | `packages/ai/src/api/anthropic-messages.ts`, `openai-completions.ts`, `openai-responses.ts` + `openai-responses-shared.ts` |
 | Partial tool-call JSON parsing | `packages/ai/src/utils/streaming-json.ts` |
 | Agent loop and events | `packages/agent/src/agent-loop.ts`, `agent.ts`, `types.ts` |
 | Tools and truncation | `packages/coding-agent/src/core/tools/` (`edit-diff.ts`, `bash.ts`, `powershell.ts`, `truncate.ts`) |
@@ -56,7 +56,7 @@ go run ./cmd/gopi                        # run the server / CLI
 
 Layering mirrors pi-mono, with a **Web UI instead of a TUI**:
 
-- `ai/`: unified LLM layer (messages, content blocks, streaming events, usage). Providers live in `ai/providers/*` and are **hand-written over `net/http` + SSE, not vendor SDKs**, on purpose. Start with Anthropic Messages, then OpenAI-compatible; the shared abstraction is extracted only once two providers exist.
+- `ai/`: unified LLM layer (messages, content blocks, streaming events, usage). Providers live in `ai/providers/*` and are **hand-written over `net/http` + SSE, not vendor SDKs**, on purpose. Exactly three wire APIs are supported: Anthropic Messages (first), then OpenAI Chat Completions and OpenAI Responses (both in `ai/providers/openai`). There is no per-vendor provider catalog: any compatible endpoint (Ollama, vLLM, OpenRouter, …) is reached by configuring base URL, key and API type. The shared abstraction is extracted only once a second API exists.
 - `agent/`: the agent loop (stream assistant message → run tool calls → append results → repeat), its event types, steering/abort, and the tool-approval hook. **It must not import anything HTTP or UI-related**: it only emits events and accepts commands. All UIs (the CLI print mode and the web server) are adapters over it.
 - `tools/`: read, write, edit (exact-string replacement), bash, plus output truncation.
 - `session/`: append-only JSONL where each entry has `id`/`parentId`, forming a tree (branching, compaction entries).

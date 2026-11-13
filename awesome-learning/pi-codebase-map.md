@@ -69,3 +69,14 @@
 - **Web 层复用原型**：阶段 3 的事件契约和 reducer 直接参考 `web/prototype/` 与 [docs/webui-prototype.md](../docs/webui-prototype.md)；安全措施（127.0.0.1、启动 token、Origin 校验）在第一个接口就加上。
 
 相关：[study/README.md](../study/README.md)（每个文件夹的阅读路线）
+
+## pi 支持图像生成，但只在 pi-ai 层；goPi 不移植
+
+> 2026-11-13 · 来源：用户问"Pi 也支持图像生成模型吗？"
+
+- **pi-ai 支持。** 图像模型是 `type: "image"` 的 `ImageModel`，和聊天模型放在同一个 `Models` 集合、同一个 `Provider` 上，共用一份凭据。它们通过 `models.generateImages()` 调用：这是一次性的请求，不走流式，不参与工具调用，`stream()` 会拒绝图像模型。失败时不抛异常，返回 `stopReason: "error"` 的 `AssistantImages`。目前内置的只有 OpenRouter（比如 `google/gemini-2.5-flash-image`）。自定义 provider 通过 `createProvider({ images: { [api]: { generateImages } } })` 声明。
+- **coding agent 没有内置的"生成图片"工具。** 只有可选的 codemode 扩展把 `models.generateImages` 暴露给模型写的脚本。
+- 要区分：**图像输入**（`ImageContent` 块，`model.input` 含 `"image"`）是聊天模型的能力，用户消息和工具结果都能带图；**图像生成**是另一种模型类型。分类器（`type: "classifier"`、`classify()`）也是同样的"同一个 Provider、不同操作"的设计。
+- **goPi**：不移植图像生成和分类器。图像输入可以放在后期再做。
+
+相关：`study/01-ai-types/README.md` 的"图像生成""图像输入"两节

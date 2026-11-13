@@ -102,14 +102,21 @@
 
 读这一组时要弄清楚：JSONL 每一行的结构；`id` 和 `parentId` 是怎么组成一棵树的；从树里的某个叶子节点出发，是怎么还原出发给模型的上下文的。**建议先读 `session-format.md`**。
 
-## 07-openai-provider：第二个 provider 和跨 provider 转换 → 重构 goPi `ai/`
+## 07-openai-provider：OpenAI 的两种协议和跨 provider 转换 → goPi `ai/providers/openai`，并重构 `ai/`
 
 | 文件 | 原路径 |
 |---|---|
-| openai-completions.ts | packages/ai/src/api/openai-completions.ts |
+| openai-completions.ts | packages/ai/src/api/openai-completions.ts（Chat Completions） |
+| openai-responses.ts | packages/ai/src/api/openai-responses.ts（Responses：发请求、构建请求体） |
+| openai-responses-shared.ts | packages/ai/src/api/openai-responses-shared.ts（Responses：消息转换、流解析） |
 | transform-messages.ts | packages/ai/src/api/transform-messages.ts |
 
-读这一组时要弄清楚：和 Anthropic 相比，OpenAI 在消息格式、工具调用流式输出、usage 上有哪些不同；中途切换模型时，消息需要做哪些转换（thinking 块、图像、工具调用 id）。
+goPi 只支持三种线上协议：Anthropic Messages（02）、Chat Completions 和 Responses（本组）。建议先读 `openai-completions.ts`，再读 Responses 的两个文件（先 `openai-responses.ts` 的 `stream`、`buildParams`，再 shared 文件的 `convertResponsesMessages`、`processResponsesStream`），最后读 `transform-messages.ts`。
+
+读这一组时要弄清楚：
+- 和 Anthropic 相比，Chat Completions 在消息格式、工具调用流式输出、usage 上有哪些不同。
+- Responses 为什么以 item 为单位：一条 assistant 消息怎么拆成 reasoning / message / function_call 几个 item，工具调用的 `call_id` 和 item id 各有什么用，加密的 reasoning 为什么要原样带回。
+- 中途切换模型时，消息需要做哪些转换（thinking 块、图像、工具调用 id）。
 
 ## 08-context-management：上下文管理 → goPi 后期阶段
 

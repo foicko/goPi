@@ -94,3 +94,33 @@ goPi 的统一抽象要能同时容纳两边：事件层用 `*_start / *_delta /
 在 Go 里：函数创建 channel，起一个 goroutine 去干活，立刻返回 channel。用 `ctx.Err() != nil` 区分是中断还是错误。
 
 相关：`study/01-ai-types/types.ts` 中 `StreamFunction` 的 Contract 注释
+
+## goPi 只适配三种协议：Anthropic Messages、Chat Completions、Responses
+
+> 2026-11-13 · 来源：用户决定"不用适配更多的 Provider，只需要适配 Anthropic/Chat Completion/Response 这三种"
+
+**决定**：goPi 只实现三种线上协议（pi 里叫 API 实现），不移植 pi-ai 的厂商目录、自动鉴权解析、OAuth、按 baseUrl 自动检测 compat 等内容。
+- Anthropic Messages：阶段 1，`ai/providers/anthropic`。
+- OpenAI Chat Completions 和 OpenAI Responses：阶段 7，同在 `ai/providers/openai`，分两个文件，共用鉴权和 SSE 读取。
+- 其他厂商（Ollama、vLLM、OpenRouter、DeepSeek……）都按"协议类型 + baseUrl + key"配置接入，不为每家写代码。
+
+**pi 里对应的概念**：pi 区分 provider（厂商，负责模型目录和鉴权）和 API（线上协议），三十多个 provider 共用不到十种 API，大部分走 `openai-completions`。goPi 相当于只保留了 API 这一层，provider 退化成一条配置。
+
+**为什么还要单独做 Responses**：它和 Chat Completions 是两套不同的协议。输入输出都以 item 为单位（message、function_call、function_call_output、reasoning）；推理内容以加密的 reasoning item 返回，回放时必须原样带回（类似 Anthropic 的 thinking 签名）；流式事件按 item 和 content part 划分边界（`response.output_item.added`、`response.output_text.delta` 等）。所以它更接近 Anthropic 的"有块边界"，而不像 Chat Completions 那样要惰性建块。三种协议放在一起，正好检验 goPi 的统一抽象设计得对不对。
+
+**代价**：没有模型目录，就没有上下文窗口、最大输出、单价、是否支持推理这些元数据，但压缩和费用统计都要用到它们（见 [open-questions.md](open-questions.md)）。
+
+相关：[docs/roadmap.md](../docs/roadmap.md) 阶段 7；`study/07-openai-provider/openai-responses.ts`、`openai-responses-shared.ts`
+
+## Responses 协议要点：item、两个 id、加密推理、store:false
+
+> 2026-11-13 · 来源：把 openai-responses.ts / openai-responses-shared.ts 加入 study/07 并加注释时
+
+- **一条 assistant 消息拆成多个 item**：thinking → `reasoning` item，text → `message` item（`output_text`），toolCall → `function_call` item；工具结果是独立的 `function_call_output` item。按原顺序放进 `input`。
+- **工具调用有两个 id**：`call_id` 用来和 `function_call_output` 配对；item 的 `id` 是 function_call 这个 item 自己的 id（必须 `fc_` 开头、最长 64 字符）。pi 把两者拼成 `"call_id|item_id"` 存进 `ToolCall.id`；回放给不同模型时去掉 item id，来自别家的 id 哈希成 `fc_xxx`。goPi 也要决定怎么存这两个 id。
+- **推理**：`reasoning.summary: "auto"` 只能拿到可读的摘要；`include: ["reasoning.encrypted_content"]` 拿到加密的完整推理。pi 把整个 reasoning item 的 JSON 存进 `thinkingSignature`，下一轮原样放回 input；没有签名的 thinking 直接丢弃。这和 Anthropic 的 thinking 签名是同一种思路：不透明，原样回传。
+- **`store: false`**：不在服务端保存回复，所以不用 `previous_response_id`，每次都发完整历史。三种协议都按"无状态、每次发全量"使用，切换模型才简单。
+- **流事件带 `output_index`**：`output_item.added` 建块，各种 `*.delta` 追加，`output_item.done` 用权威内容覆盖并结束块；usage 和最终状态只在 `response.completed` / `response.incomplete` 里。没有专门的"要调用工具"状态：有工具调用且 completed 就当 toolUse；`incomplete` 且原因为 `max_output_tokens` 才是 length。
+- **usage 口径**和 Chat Completions 一样：`input_tokens` 含缓存命中，要减去 `cached_tokens`。
+
+相关：`study/07-openai-provider/openai-responses-shared.ts` 的 `convertResponsesMessages`、`processResponsesStream`、`mapStopReason`；`openai-responses.ts` 的 `buildParams`

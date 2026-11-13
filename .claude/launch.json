@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "webui-prototype",
+      "runtimeExecutable": "python",
+      "runtimeArgs": ["-m", "http.server", "5190", "--bind", "127.0.0.1", "-d", "web/prototype"],
+      "port": 5190
+    }
+  ]
+}

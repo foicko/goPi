@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>goPi 原型</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="app" id="app" data-inspector="open" data-sidebar="closed">
+
+  <!-- 工作区侧栏（借鉴 beui:ai-sidebar：工作区切换 + 会话 + 文件） -->
+  <aside class="sidebar" id="sidebar" aria-label="工作区">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">π</span> goPi
+      <span class="spacer"></span>
+      <button class="icon-btn" id="themeToggle" type="button" aria-label="切换主题：跟随系统" title="主题：跟随系统">◐</button>
+      <button class="icon-btn only-narrow" id="closeSidebar" type="button" aria-label="关闭侧栏">✕</button>
+    </div>
+
+    <button class="ws-switch" id="wsButton" type="button" aria-haspopup="dialog" aria-expanded="false">
+      <span class="ws-icon" aria-hidden="true">
+        <svg viewBox="0 0 16 16"><path d="M1.75 4.25c0-.69.56-1.25 1.25-1.25h3.1l1.4 1.5H13c.69 0 1.25.56 1.25 1.25v6.5c0 .69-.56 1.25-1.25 1.25H3c-.69 0-1.25-.56-1.25-1.25z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>
+      </span>
+      <span class="ws-text">
+        <span class="ws-name" id="wsName">goPi</span>
+        <span class="ws-path" id="wsPath"></span>
+      </span>
+      <span class="ws-branch" id="wsBranch"></span>
+      <span class="chev-down" aria-hidden="true">⌄</span>
+    </button>
+
+    <button class="new-session" id="newSession" type="button"><span aria-hidden="true">＋</span> 新会话 <kbd>Alt+N</kbd></button>
+
+    <div class="side-tabs" role="tablist" aria-label="侧栏视图">
+      <button class="side-tab" role="tab" id="stab-sessions" aria-controls="spanel-sessions" aria-selected="true">会话</button>
+      <button class="side-tab" role="tab" id="stab-files" aria-controls="spanel-files" aria-selected="false" tabindex="-1">文件<span class="count" id="touchedCount" hidden></span></button>
+    </div>
+    <div class="side-panel" id="spanel-sessions" role="tabpanel" aria-labelledby="stab-sessions">
+      <ul class="session-list" id="sessionList"></ul>
+    </div>
+    <div class="side-panel" id="spanel-files" role="tabpanel" aria-labelledby="stab-files" hidden>
+      <div class="ctx-files" id="ctxFiles"></div>
+      <ul class="tree" id="fileTree" role="tree" aria-label="工作区文件"></ul>
+    </div>
+
+    <div class="sidebar-foot">
+      <span class="dot live" aria-hidden="true"></span><span>SSE 已连接 · 127.0.0.1:5190</span>
+    </div>
+  </aside>
+  <div class="scrim" id="scrim" hidden></div>
+
+  <main class="main">
+    <header class="topbar">
+      <button class="icon-btn only-narrow" id="toggleSidebar" type="button" aria-label="打开侧栏">☰</button>
+      <div class="title-wrap">
+        <h1 id="sessionTitle">goPi 项目维护</h1>
+        <span class="crumb" id="sessionCrumb"></span>
+      </div>
+      <!-- agent-progress：只在真实运行时出现（反例：fake-loading） -->
+      <div class="progress" id="progress" role="status" aria-live="polite" hidden>
+        <span class="glyph" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></span>
+        <span class="verb" id="progressVerb">思考中</span>
+        <span class="turn-no" id="progressTurn"></span>
+        <span class="elapsed" id="progressElapsed">0:00</span>
+      </div>
+      <span class="spacer"></span>
+      <button class="icon-btn" id="replay" type="button" title="重新加载演示会话并运行">↻ <span class="label-long">重放演示</span></button>
+      <button class="icon-btn" id="toggleInspector" type="button" aria-pressed="true" aria-controls="inspector" title="Inspector（Alt+I）">⌗ <span class="label-long">Inspector</span></button>
+    </header>
+
+    <!-- 对话视口：跟随实时输出，读者向上滚动时释放跟随（借鉴 beui:message-scroller） -->
+    <div class="thread" id="thread" tabindex="-1" aria-label="对话">
+      <div class="thread-inner" id="threadInner"></div>
+    </div>
+    <button class="jump" id="jump" type="button" hidden>↓ 跳到最新</button>
+
+    <div class="composer-wrap">
+      <div class="queue" id="queue" aria-label="排队消息"></div>
+      <!-- 输入区（借鉴 beui:prompt-input） -->
+      <form class="composer" id="composer">
+        <label class="sr-only" for="prompt">消息</label>
+        <textarea id="prompt" rows="1" placeholder="让 goPi 做点什么…"></textarea>
+        <div class="composer-bar">
+          <label class="sr-only" for="model">模型</label>
+          <select id="model" class="pill-select"></select>
+          <button class="pill" id="thinkingBtn" type="button" aria-haspopup="dialog" aria-expanded="false" title="思考强度（Shift+Tab 循环切换）">
+            <span class="level-bars" id="thinkingBars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></span>
+            <span id="thinkingLabel">思考 · 中</span>
+          </button>
+          <span class="hint" id="hint"></span>
+          <button class="ctx-meter" id="ctxBtn" type="button" aria-haspopup="dialog" aria-expanded="false">
+            <svg class="ring" viewBox="0 0 20 20" aria-hidden="true">
+              <circle class="ring-track" cx="10" cy="10" r="8"/>
+              <circle class="ring-fill" id="ringFill" cx="10" cy="10" r="8" pathLength="100" stroke-dasharray="0 100"/>
+              <circle class="ring-mark" id="ringMark" cx="10" cy="10" r="8" pathLength="100" stroke-dasharray="0.8 99.2"/>
+            </svg>
+            <span id="ctxLabel">–</span>
+          </button>
+          <button class="send" id="send" type="submit" data-mode="send" aria-label="发送"></button>
+        </div>
+      </form>
+    </div>
+  </main>
+
+  <!-- Inspector：把 agent 的内部变成可见的（goPi 的学习核心） -->
+  <aside class="inspector" id="inspector" aria-label="Inspector">
+    <div class="tabs" role="tablist">
+      <button class="tab" role="tab" id="tab-events" aria-controls="panel-events" aria-selected="true">事件<span class="count" id="evCount">0</span></button>
+      <button class="tab" role="tab" id="tab-request" aria-controls="panel-request" aria-selected="false" tabindex="-1">请求</button>
+      <button class="tab" role="tab" id="tab-usage" aria-controls="panel-usage" aria-selected="false" tabindex="-1">用量</button>
+      <span class="spacer"></span>
+      <button class="icon-btn" id="closeInspector" type="button" aria-label="关闭 Inspector">✕</button>
+    </div>
+    <section class="panel" id="panel-events" role="tabpanel" aria-labelledby="tab-events">
+      <div class="ev-filter" id="evFilter">
+        <label><input type="checkbox" value="agent" checked> agent</label>
+        <label><input type="checkbox" value="turn" checked> turn</label>
+        <label><input type="checkbox" value="message" checked> message</label>
+        <label><input type="checkbox" value="delta"> delta</label>
+        <label><input type="checkbox" value="tool" checked> tool</label>
+        <label><input type="checkbox" value="session" checked> 会话</label>
+        <label><input type="checkbox" value="gopi" checked> goPi</label>
+      </div>
+      <ol class="ev-list" id="evList"></ol>
+    </section>
+    <section class="panel" id="panel-request" role="tabpanel" aria-labelledby="tab-request" hidden>
+      <div class="panel-note">每一轮 <code>convertToLlm</code> 之后真正发给 provider 的内容。</div>
+      <div class="req-turns" id="reqTurns"></div>
+      <pre class="req" id="reqBody">还没有请求。</pre>
+    </section>
+    <section class="panel" id="panel-usage" role="tabpanel" aria-labelledby="tab-usage" hidden>
+      <div class="panel-note">每一轮请求的 token 与费用（按示意单价计算）。上下文占用见输入框右侧的圆环。</div>
+      <div class="bar" id="usageBar"></div>
+      <div class="legend">
+        <span style="--c: var(--c-input)">input</span>
+        <span style="--c: var(--c-cache-read)">cacheRead</span>
+        <span style="--c: var(--c-cache-write)">cacheWrite</span>
+        <span style="--c: var(--c-output)">output</span>
+      </div>
+      <div class="table-scroll">
+        <table class="usage">
+          <thead><tr><th>轮次</th><th>input</th><th>cacheRead</th><th>cacheWrite</th><th>output</th><th>$</th></tr></thead>
+          <tbody id="usageBody"></tbody>
+          <tfoot id="usageFoot"></tfoot>
+        </table>
+      </div>
+    </section>
+  </aside>
+</div>
+
+<!-- 打开文件夹（借鉴 beui:morphing-modal + breadcrumb + file-tree）。用原生 <dialog>：自带焦点限制与 Esc 关闭 -->
+<dialog class="folder-dialog" id="folderDialog" aria-labelledby="folderTitle">
+  <form method="dialog" class="fd" id="folderForm">
+    <header class="fd-head">
+      <h2 id="folderTitle">打开文件夹</h2>
+      <button class="icon-btn" value="cancel" formnovalidate aria-label="关闭">✕</button>
+    </header>
+    <div class="fd-path">
+      <button class="icon-btn" type="button" id="fdUp" aria-label="上一级（Backspace）">↑</button>
+      <label class="sr-only" for="fdInput">路径</label>
+      <input id="fdInput" spellcheck="false" autocomplete="off">
+    </div>
+    <nav class="fd-crumbs" id="fdCrumbs" aria-label="路径"></nav>
+    <ul class="fd-list" id="fdList" role="listbox" aria-label="子文件夹" tabindex="0"></ul>
+    <div class="fd-info" id="fdInfo"></div>
+    <footer class="fd-foot">
+      <span class="fd-keys"><kbd>↑↓</kbd> 选择 <kbd>Enter</kbd> 进入 <kbd>Backspace</kbd> 上一级</span>
+      <button class="btn ghost" value="cancel" formnovalidate>取消</button>
+      <button class="btn primary" type="button" id="fdOpen">打开</button>
+    </footer>
+  </form>
+</dialog>
+
+<!-- 通用浮层（借鉴 beui:popover：锚定在触发器旁，Esc / 点击外部关闭，焦点回到触发器） -->
+<div class="popover" id="popover" role="dialog" hidden></div>
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

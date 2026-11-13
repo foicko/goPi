@@ -8,10 +8,18 @@ goPi is a Go reimplementation of the Pi coding agent (badlogic/pi-mono). Its pri
 
 **The user writes the learning code themselves.** Packages marked `TODO(学习)` in their `doc.go` are the user's to implement, so do not implement them unless explicitly asked. Explain, review, point to the relevant `study/` file, or write tests and scaffolding instead.
 
+**Save what is worth learning to `awesome-learning/`.** Knowledge from any conversation (concept explanations, the user's questions and their answers, design decisions with their reasons, pitfalls, comparisons with pi, still-open questions) goes into Markdown files there, in the same turn it comes up, without waiting to be asked. Follow the format in `awesome-learning/README.md`:
+- One file per topic. Append to an existing topic file before creating a new one, and add any new file to the README index.
+- Each entry records its date and the question that prompted it, and links to the relevant `study/` or source files (with line numbers where useful).
+- Unresolved questions go to `awesome-learning/open-questions.md`. When one gets answered, move the answer into its topic file and mark the question resolved.
+- Write in Chinese. Distill, do not paste whole replies, and link rather than duplicate content that already lives in `docs/` or `study/README.md`.
+- `docs/notes/` belongs to the user (their own stage notes). `awesome-learning/` is where Claude records knowledge from conversations.
+
 Repository layout beyond the Go packages:
 - `study/`: tracked, unmodified copies of the pi-mono files worth studying, grouped by stage (`00-overview` … `08-context-management`). `study/README.md` is the reading guide.
 - `docs/roadmap.md`: the 8 implementation stages, each with its study material and a definition of done. `docs/notes/` holds the user's per-stage notes.
 - The Go module path is `gopi`.
+- `web/prototype/`: a static Web UI prototype driven by a mock event stream (`mock-agent.js` emits pi-shaped `AgentEvent`s plus the goPi extensions `request_sent` / `tool_approval_*`). Run it with the `webui-prototype` launch config. Its design rationale and event contract draft are in `docs/webui-prototype.md`. The real frontend should keep its "UI = reduce(events)" structure.
 
 ## Reference source (pi-mono)
 

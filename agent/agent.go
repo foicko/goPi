@@ -55,6 +55,7 @@ type Options struct {
 	// StreamOptions 是每次请求的基础选项；Reasoning 由 ThinkingLevel 决定，这里填的会被覆盖。
 	StreamOptions   ai.StreamOptions
 	EmitRequestSent bool
+	EmitResponseRaw bool
 
 	ConvertToLLM     func(messages []ai.Message) []ai.Message
 	TransformContext func(ctx context.Context, messages []ai.Message) ([]ai.Message, error)
@@ -341,6 +342,7 @@ func (a *Agent) createLoopConfig(io protocol.RunIO, skipInitialSteeringPoll bool
 		Provider:            a.opts.Provider,
 		StreamOptions:       opts,
 		EmitRequestSent:     a.opts.EmitRequestSent,
+		EmitResponseRaw:     a.opts.EmitResponseRaw,
 		ConvertToLLM:        a.opts.ConvertToLLM,
 		TransformContext:    a.opts.TransformContext,
 		GetSteeringMessages: steering,

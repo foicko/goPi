@@ -30,6 +30,7 @@ err := myAgent.Run(ctx, protocol.RunRequest{Prompt: prompt}, protocol.RunIO{Emit
 | `toolcall_start` | JSON 模式在增量事件上补 `id`、`toolName` | `assistantMessageEvent.toolCall` 带 `{id, name}`（`ai.Event` 原样） |
 | 审批 | 没有内置审批，靠扩展在 `beforeToolCall` 里实现 | `tool_approval_request` / `tool_approval_resolved`，由运行时发出 |
 | 请求体 | 没有 | `request_sent`（Inspector 用，可选） |
+| 原始响应 | 没有（`onProviderStreamEvent` 回调只在进程内） | `response_raw`（Inspector 用，可选）：一次请求收到的原始流，assistant 消息结束后一次发出 |
 | 运行结束 | `agent_end` 后 `agent_settled` | 相同；goPi 的 `agent_settled` 多一个可选的 `errorMessage` |
 | 自动重试 | `auto_retry_start` / `auto_retry_end`；被中断的回复（aborted）也算"重试成功" | 同名同字段，由 `coding.AgentSession` 发出；被中断的不算成功，发 `auto_retry_end {success: false, finalError: "Retry cancelled"}` |
 | 压缩 | `compaction_start` / `compaction_end`；除了运行前后，回合之间也检查阈值（`prepareNextTurn`）；摘要是单独的 `compactionSummary` 消息角色 | 同名同字段，只在运行前和运行结束后检查；超长重跑已经试过一次又失败时，pi 只发一个 `compaction_end`，goPi 成对发 `compaction_start` / `compaction_end`（规则 28）；摘要是一条带固定前缀的 user 消息，会话文件里仍然是 pi 的 `compaction` 条目 |
@@ -90,6 +91,7 @@ type RunIO struct {
 | `tool_execution_update` | `toolCallId`, `toolName`, `args`, `partialResult` | 工具的流式进度，`partialResult` 是到目前为止的累积结果 `{content, details?}` |
 | `tool_execution_end` | `toolCallId`, `toolName`, `result`, `isError`, `durationMs?` | `result` 是 `{content, details?}`；工具没真正执行（被拒绝、被中断、参数无效）时没有 `durationMs` |
 | `request_sent` | `turn`, `provider`, `body` | 可选。每次请求模型之前，实际发出的请求体（经过 `convertToLlm` 和 provider 转换后） |
+| `response_raw` | `turn`, `provider`, `events`, `truncated?` | 可选。这次请求收到的原始流：`events` 是 `[{event, data}]`（Anthropic 的 SSE 事件；HTTP 出错时是 `http_error` 和响应体；faux 是它发出的 `ai.Event` 的 JSON），超过 2 MiB 的部分丢掉并标 `truncated`。在 assistant 消息的 `message_end` 之后、工具执行之前发出，`turn` 和同一次请求的 `request_sent` 相同。provider 没交出任何原始事件时不发 |
 
 `assistantMessageEvent` 的形状就是 `ai.Event`：
 
@@ -151,7 +153,7 @@ type RunIO struct {
 **回合内的顺序**
 
 4. 用户消息（第一回合的 prompt、以后的插话）在 assistant 消息之前。pi 也是先 `turn_start` 再发 prompt 的 `message_start/end`。
-5. 每个回合恰好一条 assistant 消息。`request_sent` 只能在它开始之前。
+5. 每个回合恰好一条 assistant 消息。`request_sent` 只能在它开始之前；`response_raw` 只能在它的 `message_end` 之后，每回合最多一个。
 6. 消息不嵌套：`message_start` 和 `message_end` 成对，角色相同。
 7. 工具相关的事件都在 assistant 消息的 `message_end` 之后。
 

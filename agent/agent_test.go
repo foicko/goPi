@@ -544,6 +544,26 @@ func TestRequestSent(t *testing.T) {
 	}
 }
 
+// response_raw 紧跟在 assistant 的 message_end 后面，Turn 和 request_sent 的相同，内容是 provider 交出的原始事件。
+func TestResponseRaw(t *testing.T) {
+	p := faux.New(faux.Reply(faux.Message(faux.Text("hi"))))
+	a := New(Options{Model: testModel, Provider: p, EmitRequestSent: true, EmitResponseRaw: true})
+	rec := runChecked(t, context.Background(), a, "go", nil)
+	types := rec.Types()
+	i := slices.Index(types, protocol.ResponseRaw)
+	if i < 0 || types[i-1] != protocol.MessageEnd {
+		t.Fatalf("response_raw missing or not right after message_end: %v", types)
+	}
+	var ev struct {
+		Turn   int        `json:"turn"`
+		Events []RawEvent `json:"events"`
+	}
+	json.Unmarshal(rec.Events()[i], &ev)
+	if ev.Turn != 1 || len(ev.Events) == 0 || ev.Events[0].Event != string(ai.EventStart) || ev.Events[len(ev.Events)-1].Event != string(ai.EventDone) {
+		t.Fatalf("response_raw = %+v", ev)
+	}
+}
+
 func TestContinue(t *testing.T) {
 	p := faux.New(faux.Reply(faux.Message(faux.Text("接着说"))))
 	a := New(Options{Model: testModel, Provider: p, Messages: []ai.Message{userMsg("hi")}})

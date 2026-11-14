@@ -18,6 +18,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"gopi/ai"
@@ -215,6 +216,18 @@ func streamAssistantResponse(ctx context.Context, cur *Context, cfg *LoopConfig,
 		}
 	}
 
+	var raw *rawCollector
+	if cfg.EmitResponseRaw {
+		raw = &rawCollector{}
+		userOnRaw := opts.OnRawEvent
+		opts.OnRawEvent = func(event, data string) {
+			raw.add(event, data)
+			if userOnRaw != nil {
+				userOnRaw(event, data)
+			}
+		}
+	}
+
 	provider := cfg.Provider
 	if provider == nil {
 		return emitFailedResponse(ctx, cur, cfg, emit, errors.New("no provider configured"))
@@ -248,8 +261,47 @@ func streamAssistantResponse(ctx context.Context, cur *Context, cfg *LoopConfig,
 		emit(MessageStart{Message: final})
 	}
 	emit(MessageEnd{Message: final})
+	// 原始流在 message_end 之后发：provider 在关闭流之前已经交出了全部原始事件（OnRawEvent 在它的 goroutine
+	// 里同步调用），所以这时拿到的是完整的。
+	if raw != nil {
+		if ev, ok := raw.event(request, cfg.Model.Provider); ok {
+			emit(ev)
+		}
+	}
 	cur.Messages = append(cur.Messages, final)
 	return final
+}
+
+// rawCollector 收集一次请求的原始流（ResponseRaw）。OnRawEvent 在 provider 的 goroutine 里调用，所以带锁。
+// 最多保留 maxRawBytes 字节：很长的回复有成千上万个片段，全部放进事件日志太占内存。
+type rawCollector struct {
+	mu        sync.Mutex
+	events    []RawEvent
+	size      int
+	truncated bool
+}
+
+const maxRawBytes = 2 << 20 // 2 MiB
+
+func (r *rawCollector) add(event, data string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.size+len(event)+len(data) > maxRawBytes {
+		r.truncated = true
+		return
+	}
+	r.size += len(event) + len(data)
+	r.events = append(r.events, RawEvent{Event: event, Data: data})
+}
+
+// event 返回要发出的 ResponseRaw；provider 一个原始事件都没交出来（例如 faux 以外不支持的、或者没连上）时不发。
+func (r *rawCollector) event(turn int, provider string) (ResponseRaw, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.events) == 0 && !r.truncated {
+		return ResponseRaw{}, false
+	}
+	return ResponseRaw{Turn: turn, Provider: provider, Events: r.events, Truncated: r.truncated}, true
 }
 
 // emitFailedResponse 在请求模型之前就失败时（钩子返回 error、没配置 provider），

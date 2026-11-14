@@ -50,8 +50,9 @@
   读：重读 `study/03-agent-loop` 里的 steering / follow-up 部分和 `executeToolCallsParallel`。
   做完的标准：运行中发的消息能作为插话（当前轮结束后马上生效）或追加（全部做完后再处理）；同一轮的多个只读工具调用并行执行，结果按原顺序记录。
   完成情况（2026-11-14，Claude 实现）：并行执行在阶段 2 就做了（`agent/tool_execution.go`，默认并行）。这一阶段补上：`agent.Agent.Continue` 的队列分支和 `ClearAllQueues`（pi 的 `continue` / `clearAllQueues`）；`coding/agent_session_queue.go`（`Steer` / `FollowUp`、`queue_update`、运行快结束时才到的消息用 `Continue` 再送一次、中断时清空并带回 `discarded`）；`protocol.Queuer` 和契约规则 30；`POST …/steer`、`POST …/follow_up`（没在运行时等于 prompt；运行刚好在结束时等它结束再发）；输入框上方的排队提示、运行中 Enter 插话 / Alt+Enter 追加、"放回输入框"。浏览器面板里验证了等审批时插话和追加、两条都按顺序送进对话、中断后放回输入框，流通过 `eventcheck`。
-- [ ] **阶段 7：Inspector 面板**（`web/`）
+- [x] **阶段 7：Inspector 面板**（`web/`）
   做完的标准：能看到每一轮实际发出的请求、原始 SSE 数据，以及 token 和缓存用量。（数据从阶段 1 起就由 `StreamOptions.OnRequest` / `OnRawEvent` 保留着；在这之前可以用 `gopi -raw` 看请求体。）
+  完成情况（2026-11-14，Claude 实现）：agent 的 `response_raw` 事件（`EmitResponseRaw`，和 `request_sent` 一样默认关闭，Web 模式打开）；faux 把自己的事件当作原始流交出；`web/src/components/Inspector.tsx`（原型的四个页签：事件筛选和 delta 折叠、请求体、原始响应、用量和缓存命中率），顶栏按钮和 Alt+I。没有费用：goPi 没有价格表。浏览器面板里用演示模式验证了四个页签，流通过 `eventcheck`。
 - [ ] **阶段 8：OpenAI Responses + 重构 ai 抽象**（`ai/providers/openai`）
   goPi 只支持两种线上协议：Anthropic Messages（阶段 1）和 OpenAI Responses。Chat Completions 暂不实现（没有块边界，各家兼容差异太多），以后需要再加。不做厂商目录，任何兼容端点都通过配置 baseUrl + key + 协议类型接入，但它必须支持这两种协议之一。
   读：`study/07-openai-provider` 的 `openai-responses.ts`、`openai-responses-shared.ts` 和 `transform-messages.ts`（`openai-completions.ts` 选读）。

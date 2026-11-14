@@ -58,6 +58,7 @@ export type AgentEvent =
   | { type: "tool_execution_update"; toolCallId: string; toolName: string; args: unknown; partialResult: ToolResult }
   | { type: "tool_execution_end"; toolCallId: string; toolName: string; result: ToolResult; isError: boolean; durationMs?: number }
   | { type: "request_sent"; turn: number; provider: string; body: unknown }
+  | { type: "response_raw"; turn: number; provider: string; events: { event: string; data: string }[]; truncated?: boolean }
   | { type: "tool_approval_request"; toolCallId: string; toolName: string; args: unknown }
   | { type: "tool_approval_resolved"; toolCallId: string; toolName: string; decision: Decision | "aborted" }
   | { type: "agent_settled"; aborted: boolean; errorMessage?: string }

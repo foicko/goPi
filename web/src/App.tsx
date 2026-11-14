@@ -1,4 +1,4 @@
-// 整个页面：侧栏（会话列表）| 主区（顶栏、对话、输入框）。
+// 整个页面：侧栏（会话列表）| 主区（顶栏、对话、输入框）| Inspector（可以关掉）。
 //
 // 数据流只有一条：SSE 事件 → reduce → view → 渲染。用户的操作（发消息、中断、审批）只发 POST，
 // 不直接改 view；它们的效果会以事件的形式从 SSE 回来。
@@ -6,6 +6,7 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { api, subscribe, UnauthorizedError, type ServerInfo, type SessionInfo } from "./api";
 import { Icon } from "./components/Icon";
+import { Inspector } from "./components/Inspector";
 import { SettingsPage } from "./components/SettingsPage";
 import { Thread } from "./components/Thread";
 import type { Decision, Envelope } from "./state/events";
@@ -27,6 +28,52 @@ export function App() {
   const [unauthorized, setUnauthorized] = useState(false);
   // 主区显示对话还是设置页。设置页不影响会话：切回来时对话还在（事件订阅一直开着）。
   const [page, setPage] = useState<"chat" | "settings">("chat");
+  // Inspector 开着还是关着，记在 localStorage 里（只是这个浏览器的偏好；隐私模式下读写会失败，就用默认值）。
+  const [inspector, setInspector] = useState(() => {
+    try {
+      return localStorage.getItem("gopi.inspector") === "open";
+    } catch {
+      return false;
+    }
+  });
+  const toggleInspector = useCallback(() => {
+    setInspector((open) => {
+      try {
+        localStorage.setItem("gopi.inspector", open ? "closed" : "open");
+      } catch {
+        // 存不下就算了：下次打开页面用默认值
+      }
+      return !open;
+    });
+  }, []);
+  useEffect(() => {
+    // Alt+I 开关 Inspector（和原型一样；Ctrl 组合键多半被浏览器占用）。
+    const onKey = (e: KeyboardEvent) => {
+      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === "i") {
+        e.preventDefault();
+        toggleInspector();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [toggleInspector]);
+  // Inspector 的事件日志：当前会话收到的每个 Envelope，按 id 去重（重连补发的会重复）。
+  // 存在 ref 里原地追加，再用 logVersion 通知重新渲染：流式输出时每秒几百个事件，每次都复制数组太慢；
+  // 通知也合并到下一帧（requestAnimationFrame），一帧最多渲染一次。
+  const log = useRef<Envelope[]>([]);
+  const [logVersion, setLogVersion] = useState(0);
+  const frame = useRef(0);
+  const record = useCallback((env: Envelope) => {
+    const l = log.current;
+    if (l.length > 0 && env.id <= l[l.length - 1].id) return;
+    l.push(env);
+    if (!frame.current) {
+      frame.current = requestAnimationFrame(() => {
+        frame.current = 0;
+        setLogVersion((v) => v + 1);
+      });
+    }
+  }, []);
 
   const fail = useCallback((e: unknown) => {
     if (e instanceof UnauthorizedError) setUnauthorized(true);
@@ -62,10 +109,13 @@ export function App() {
   useEffect(() => {
     if (!current) return;
     dispatch({ type: "reset" });
+    log.current = [];
+    setLogVersion((v) => v + 1);
     return subscribe(
       current,
       (env) => {
         dispatch({ type: "event", env });
+        record(env);
         if (env.event.type === "agent_settled") refreshSessions();
       },
       setConnected,
@@ -82,7 +132,7 @@ export function App() {
         }
       },
     );
-  }, [current, refreshSessions, fail]);
+  }, [current, refreshSessions, fail, record]);
 
   const newSession = async () => {
     try {
@@ -134,7 +184,7 @@ export function App() {
 
   const title = sessions.find((s) => s.id === current)?.title || "新会话";
   return (
-    <div className="app" data-inspector="closed">
+    <div className="app" data-inspector={inspector ? "open" : "closed"}>
       <aside className="sidebar" aria-label="会话">
         <div className="brand">
           <span className="brand-mark" aria-hidden="true">π</span> goPi
@@ -182,6 +232,9 @@ export function App() {
           </div>
           <Progress view={view} />
           <span className="spacer" />
+          <button className="icon-btn" type="button" aria-pressed={inspector} aria-controls="inspector" title="Inspector：事件、请求、原始响应、用量（Alt+I）" onClick={toggleInspector}>
+            <Icon name="panel" /><span className="label-long">Inspector</span>
+          </button>
         </header>
 
         {page === "settings" ? (
@@ -210,6 +263,7 @@ export function App() {
           </>
         )}
       </main>
+      {inspector && <Inspector log={log.current} version={logVersion} onClose={toggleInspector} />}
     </div>
   );
 }

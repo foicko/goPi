@@ -3,6 +3,8 @@ package protocol
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -125,6 +127,12 @@ func TestCheckRejectsCommonMistakes(t *testing.T) {
 			out := append([]json.RawMessage{}, evs[:len(evs)-1]...)
 			return append(out, json.RawMessage(`{"type":"agent_end","messages":[]}`))
 		}, "agent_end has 0 messages"},
+		{"response_raw before message_end", "text", 0, func(evs []json.RawMessage) []json.RawMessage {
+			i := slices.IndexFunc(evs, func(e json.RawMessage) bool { return TypeOf(e) == ResponseRaw })
+			raw := evs[i]
+			out := slices.Delete(slices.Clone(evs), i, i+1)
+			return slices.Insert(out, i-1, raw)
+		}, "still open"},
 		{"unknown event", "text", 0, func(evs []json.RawMessage) []json.RawMessage {
 			out := append([]json.RawMessage{}, evs[:2]...)
 			out = append(out, json.RawMessage(`{"type":"turn_begin"}`))
@@ -162,9 +170,9 @@ func TestCheckStreamEnvelopeRules(t *testing.T) {
 	cases := map[string]struct{ stream, want string }{
 		"gap in ids":        {strings.Join(append(lines[:3:3], lines[4:]...), "\n"), "id must follow"},
 		"missing settled":   {strings.Join(lines[:len(lines)-1], "\n"), "inside a run"},
-		"settled too early": {lines[0] + "\n" + strings.Replace(lines[len(lines)-1], `"id":18`, `"id":2`, 1), "before agent_end"},
+		"settled too early": {lines[0] + "\n" + strings.Replace(lines[len(lines)-1], fmt.Sprintf(`"id":%d`, len(lines)), `"id":2`, 1), "before agent_end"},
 		"bare settled":      {`{"id":1,"at":1,"event":{"type":"agent_settled","aborted":false}}`, "needs errorMessage"},
-		"event between runs": {good + `{"id":19,"at":1763000001000,"event":{"type":"turn_start"}}`,
+		"event between runs": {good + fmt.Sprintf(`{"id":%d,"at":1763000001000,"event":{"type":"turn_start"}}`, len(lines)+1),
 			"between runs"},
 	}
 	for name, c := range cases {

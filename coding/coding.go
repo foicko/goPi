@@ -36,6 +36,7 @@ type Options struct {
 	ThinkingLevel   ai.ThinkingLevel
 	MaxTokens       int
 	EmitRequestSent bool
+	EmitResponseRaw bool
 	Messages        []ai.Message // 已有的历史
 
 	// AppendSystemPrompt 追加在 system prompt 的 <addendum> 段。
@@ -96,6 +97,7 @@ func New(o Options) (*agent.Agent, error) {
 		Provider:        o.Provider,
 		StreamOptions:   ai.StreamOptions{MaxTokens: o.MaxTokens},
 		EmitRequestSent: o.EmitRequestSent,
+		EmitResponseRaw: o.EmitResponseRaw,
 	}), nil
 }
 

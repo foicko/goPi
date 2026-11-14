@@ -35,6 +35,7 @@ const (
 
 	// goPi 扩展，由 agent 发出。
 	RequestSent = "request_sent" // 每次请求模型前：实际发出的请求体（Inspector 用），可选
+	ResponseRaw = "response_raw" // assistant 消息结束后：这次请求收到的原始流（Inspector 用），可选
 
 	// goPi 扩展，由运行时（server / CLI）在 RunIO.Approve 里发出，agent 不发。
 	ToolApprovalRequest  = "tool_approval_request"

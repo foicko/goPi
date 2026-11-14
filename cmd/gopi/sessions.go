@@ -53,7 +53,8 @@ func flagGiven(name string) bool {
 func newSession(c options, store *config.Store, sm *session.Manager) (*coding.AgentSession, error) {
 	files := contextFiles(c)
 	if c.demo {
-		s, err := coding.NewSession(coding.Options{Model: demoModel, Provider: demoProvider(), Cwd: c.cwd, ThinkingLevel: ai.ThinkingLow, ContextFiles: files}, sm, demoRetryPolicy)
+		s, err := coding.NewSession(coding.Options{Model: demoModel, Provider: demoProvider(), Cwd: c.cwd, ThinkingLevel: ai.ThinkingLow, ContextFiles: files,
+			EmitRequestSent: c.web, EmitResponseRaw: c.web}, sm, demoRetryPolicy)
 		if err == nil {
 			s.SetCompactionSettings(demoCompaction)
 		}
@@ -66,6 +67,9 @@ func newSession(c options, store *config.Store, sm *session.Manager) (*coding.Ag
 		Cwd:           c.cwd,
 		ThinkingLevel: s.ThinkingLevel,
 		ContextFiles:  files,
+		// Web 界面的 Inspector 要看每次请求的请求体和原始响应；打印模式不需要（-raw 直接打印请求体）。
+		EmitRequestSent: c.web,
+		EmitResponseRaw: c.web,
 		// MaxTokens 不在这里给：留空时 provider 用 Model.MaxTokens，这样改设置时只要换模型（见 settings.go）。
 	}, sm, ai.DefaultRetryPolicy)
 }

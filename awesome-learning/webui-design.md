@@ -201,3 +201,19 @@ pi 本身**没有给 agent 用的 Web 服务**（`chord` 里的 HTTP/WebSocket �
 - **流式阶段和兜底**：参数还在 `toolcall_delta` 里一段段到达时，`tool.args` 还没有，只能显示拼到一半的原文；`toolcall_end` 之后才换成结构化视图。审批发生在参数完整之后，所以审批时一定能看到结构化视图。参数不符合工具的格式（模型偶尔给错字段）或者是不认识的工具时，退回格式化的 JSON：宁可难看，也不能漏掉信息。
 - **长内容折叠**：超过 20 行先只显示前 20 行，下面有"展开全部 N 行"。展开后的高度上限是 60vh，在框内滚动。
 - **测试方法**：组件测试不装 jsdom，直接用 `react-dom/server` 的 `renderToStaticMarkup` 把组件渲染成 HTML 字符串，再检查里面的内容。vitest 的环境仍然是 node。
+
+## Inspector：原始响应怎么进事件流，前端怎么存几千个事件
+
+> 2026-11-14 · 来源：实现阶段 7
+
+**原始响应为什么是"一次请求一个事件"**：provider 每收到一个 SSE 事件就调一次 `StreamOptions.OnRawEvent`。如果每个原始事件都变成一个线上事件，事件日志里每个片段就有两份（原始的一份、翻译成 `message_update` 的一份），SSE 连接上的量也翻倍。所以 agent 在这次请求里先把它们收集起来（`agent/loop.go` 的 `rawCollector`，带锁，因为 `OnRawEvent` 在 provider 的 goroutine 里调用），等 `message_end` 之后一次发出 `response_raw`，超过 2 MiB 就截断。provider 关闭流之前已经交完了全部原始事件，所以 `message_end` 时拿到的是完整的。
+
+**为什么默认关闭**：`request_sent` 的请求体包含完整的对话历史，每次请求都发一遍；`response_raw` 包含回复的每个片段。打印模式不需要它们，所以是 agent 的选项（`EmitRequestSent` / `EmitResponseRaw`），只有 Web 模式打开。事件日志只在内存里，不写会话文件，重启服务后只剩消息本身（Inspector 的"用量"页会从 `session_loaded` 的消息里补出恢复的那些回复）。
+
+**假 provider 也有"原始流"**：faux 没有线上格式，就把它发出的每个 `ai.Event` 的 JSON 当作原始事件交出来。这样演示模式下"响应"页也有内容，而且能直接对照：真实 provider 的原始流经过 `ai` 层翻译后，正好变成这些 `ai.Event`。
+
+**前端存日志**：Inspector 要列出全部事件，流式输出时每秒几百个。如果每来一个事件就 `setState([...log, env])`，复制数组的总代价是事件数的平方。App 里把日志放在 `useRef` 的数组里原地追加，再用一个版本号通知重新渲染，并且合并到下一帧（`requestAnimationFrame`），一帧最多渲染一次。列表本身在 `useMemo` 里按筛选条件算出来，隐藏的 delta 折叠成一行。
+
+**没有费用**：原型的"用量"页有费用卡片，但 goPi 没有模型价格表（`ai.Usage.Cost` 一直是 0，见 open-questions.md 的"模型元数据从哪来"），所以换成"输入 / 缓存命中 / 输出"三张卡片。
+
+相关：[web/src/components/Inspector.tsx](../web/src/components/Inspector.tsx)、[agent/loop.go](../agent/loop.go) 的 `rawCollector`、[docs/event-contract.md](../docs/event-contract.md) 的 `response_raw`

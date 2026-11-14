@@ -66,6 +66,18 @@ func (g *gen) requestSent(turn int) {
 	}})
 }
 
+// responseRaw 发出这次请求收到的原始 SSE（缩短过的 Anthropic 事件）。
+func (g *gen) responseRaw(turn int) {
+	g.emit(map[string]any{"type": ResponseRaw, "turn": turn, "provider": "anthropic", "events": []map[string]string{
+		{"event": "message_start", "data": `{"type":"message_start","message":{"id":"msg_1","model":"deepseek-v4-flash","usage":{"input_tokens":1200,"output_tokens":1}}}`},
+		{"event": "content_block_start", "data": `{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`},
+		{"event": "content_block_delta", "data": `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"用户想要一句话的介绍。"}}`},
+		{"event": "content_block_stop", "data": `{"type":"content_block_stop","index":0}`},
+		{"event": "message_delta", "data": `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":42}}`},
+		{"event": "message_stop", "data": `{"type":"message_stop"}`},
+	}})
+}
+
 // assistant 按块流式发出 msg：message_start（只有消息头）→ 每块 start / 两个 delta / end → message_end。
 // open 为 true 时最后一块不发 end（模拟中途中断）。
 func (g *gen) assistant(msg *ai.AssistantMessage, open bool) {
@@ -185,6 +197,7 @@ var scenarios = map[string]func(g *gen){
 			ai.ThinkingContent{Thinking: "用户想要一句话的介绍。", ThinkingSignature: "sig-1"},
 			ai.TextContent{Text: "goPi 是用 Go 重写的 pi 编码 agent。"})
 		g.assistant(a, false)
+		g.responseRaw(1)
 		g.turnEnd(a)
 		g.agentEnd(u, a)
 		g.settled(false, "")

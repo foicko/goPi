@@ -305,7 +305,8 @@ function reduceEvent(s: SessionView, ev: AgentEvent, at: number, key: string): S
     }
     case "turn_end":
     case "request_sent":
-      return s;
+    case "response_raw":
+      return s; // 只有 Inspector 用
     default:
       return s; // 不认识的事件（以后的阶段新增的）：忽略，而不是报错
   }

@@ -302,6 +302,7 @@ type wireEvent struct {
 	IsError               *bool             `json:"isError"`
 	Decision              Decision          `json:"decision"`
 	Body                  json.RawMessage   `json:"body"`
+	Events                []json.RawMessage `json:"events"`
 }
 
 // checker 的状态。messageEnds 用来核对 agent_end.messages 的条数。
@@ -320,6 +321,7 @@ type turnState struct {
 	tools            map[string]*toolState
 	results          []string // 按顺序出现的 toolResult 消息的 toolCallId
 	pendingApproval  string
+	responseRaw      bool // 本回合已经发过 response_raw
 }
 
 // toolState 跟踪一个工具调用的生命周期：start → （审批）→ update… → end → toolResult 消息。
@@ -396,6 +398,21 @@ func (c *checker) step(raw json.RawMessage) error {
 
 	case TurnEnd:
 		return c.turnEnd(ev)
+
+	case ResponseRaw:
+		t, err := c.inTurn()
+		if err != nil {
+			return err
+		}
+		switch {
+		case t.assistant == nil:
+			return fmt.Errorf("response_raw before the assistant message_end")
+		case t.responseRaw:
+			return fmt.Errorf("response_raw twice in one turn")
+		case ev.Events == nil:
+			return fmt.Errorf("response_raw needs events")
+		}
+		t.responseRaw = true
 
 	case RequestSent:
 		t, err := c.inTurn()

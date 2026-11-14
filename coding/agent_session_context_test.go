@@ -75,6 +75,12 @@ func TestAgentSessionOverflowCompactsAndRetries(t *testing.T) {
 	p := scripted(faux.Message(faux.Text("one")), overflow, faux.Message(faux.Text("after compaction")))
 	s, _ := compactingSession(t, p)
 	s.SetCompactionSettings(compaction.Settings{Enabled: true, ReserveTokens: 0, KeepRecentTokens: 5}) // 只看超长，不看阈值
+	// 窗口放大：这里只测"错误信息说超长"这条路。窗口太小的话，重跑得到的正常回复的 usage（faux 估算约 1100）
+	// 本身就超过窗口，会被当成"静默超长"再压缩一次（pi 的 isContextOverflow 也这样判断）；它和压缩条目落在
+	// 同一毫秒时又会被当成"压缩之前的消息"跳过，测试就时过时不过。
+	m := s.Agent().State().Model
+	m.ContextWindow = 100_000
+	s.Agent().SetModel(m)
 	if err := s.Run(context.Background(), prompt(strings.Repeat("a", 2000)), protocol.RunIO{}); err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +93,8 @@ func TestAgentSessionOverflowCompactsAndRetries(t *testing.T) {
 		t.Fatalf("events = %s", types(&rec))
 	}
 	if ev := rec.Events(); !strings.Contains(string(ev[len(ev)-1]), "after compaction") {
-		t.Fatalf("the retried run did not answer: %s", ev[len(ev)-1])
+		last := s.Agent().State().Messages
+		t.Fatalf("the retried run did not answer: %s\nevents: %s\nlast message: %+v", ev[len(ev)-1], types(&rec), last[len(last)-1])
 	}
 	calls := p.Calls()
 	last := calls[len(calls)-1]

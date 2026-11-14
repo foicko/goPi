@@ -92,3 +92,17 @@ pi 在 agent 层有自定义消息角色 `compactionSummary`，在 `convertToLlm
 "重新编辑"某条用户消息 = 把会话树的叶子移到这条消息的父节点（没有父节点就 `ResetLeaf`），然后 `SetMessages(BuildSessionContext())`，把这条消息的文字放回输入框。原来那条路线还在文件里（只追加），只是不在当前路径上了；之后发的消息挂在新的叶子下面，形成分叉。界面靠一个 `session_loaded` 重建视图。如果被放弃的路线上有压缩，它也跟着不见了：压缩条目是路径上的一个节点。
 
 没有移植：pi 分支时可以给被放弃的路线写一段 `branch_summary`；也没有浏览整棵树、切回旧分支的界面。
+
+## 坑：时过时不过的压缩测试——"静默超长"和同一毫秒
+
+> 2026-11-14 · 来源：全部阶段做完后用 `-race` 跑测试时，`TestAgentSessionOverflowCompactsAndRetries` 偶尔失败
+
+现象：模型报"上下文超长"→ 压缩 → 重跑成功之后，偶尔又多出一次 `reason: overflow`、`willRetry: false` 的压缩。
+
+原因有两层：
+1. **"超长"不只看错误信息**。`ai.IsContextOverflow`（pi 的 `isContextOverflow`）对正常结束的回复也会判断：`usage.input + cacheRead > contextWindow` 就算"静默超长"（有的服务端不报错，而是悄悄截断）。测试把窗口设成 600，而 faux 估算的重跑请求有一千多 token，所以重跑得到的正常回复也被判成超长。
+2. **同一毫秒**。`checkCompaction` 跳过"比最近一次压缩还旧"的回复（时间戳 ≤ 压缩条目的时间戳），这是为了不拿压缩前的 usage 再触发一次压缩。机器快的时候，重跑的回复和压缩条目落在同一毫秒，回复被当成"旧的"跳过，测试就通过了；慢一点（`-race` 会让程序变慢）就不跳过，多压缩一次。
+
+修法：这个测试只想测"错误信息说超长"这条路，就把窗口放大到不会触发静默超长。教训：测试里的阈值离实际数值太近，加上毫秒级时间戳的比较，就会出现取决于运行速度的结果；`-count=100` 和 `-race` 能把这种问题逼出来。
+
+相关：[coding/agent_session_context_test.go](../coding/agent_session_context_test.go)、[ai/overflow.go](../ai/overflow.go)

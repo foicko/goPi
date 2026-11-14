@@ -98,3 +98,54 @@ Go 1.22 起，`net/http` 的 ServeMux 已经支持按方法和路径参数路由
 > 2026-11-13 · 来源：设计 Web UI 原型时
 
 在 keydown 处理函数里先判断 `if (e.isComposing) return;`，否则用户用拼音输入法选词时按的 Enter 会把消息发出去。
+
+## 服务端写 SSE 的几个坑，以及慢订阅者怎么处理
+
+> 2026-11-13 · 来源：用户要求"规划一下第三阶段"
+
+- **`http.Server.WriteTimeout` 会切断 SSE**：它限制的是整个响应的写入时间，长连接迟早超时。要么不设，要么在 SSE 处理函数里用 `http.NewResponseController(w).SetWriteDeadline(time.Time{})` 单独放开。
+- **压缩、缓冲类中间件会让 SSE 不再实时**：gzip 要攒够数据才输出。SSE 路由不要套这类中间件，每个事件写完都要 `Flush`。
+- **浏览器连接数上限**：HTTP/1.1 下同一个源最多同时 6 个连接，每个打开的标签页的 `EventSource` 都占一个。标签页开多了，POST 请求会排队卡住。
+- **心跳**：每 15 秒左右写一行 `: ping` 注释，既能保持连接，也能及时发现客户端已经断开（写入失败）。
+- **`EventSource` 不能自定义请求头**：token 只能放在 URL 查询参数里，或者用 cookie。查询参数会出现在日志和浏览器历史里；cookie 设成 `HttpOnly; SameSite=Strict` 更干净，再配合 Origin 校验防 CSRF。
+- **慢订阅者：断开，而不是丢事件**。一个事件发给多个订阅者时，给每个订阅者一个带缓冲的 channel，满了就断开它，不能阻塞 agent。不要只丢掉几个事件：丢了一个 delta，浏览器拼出来的消息就是错的，而且自己察觉不到；断开后 `EventSource` 会自动重连，配合 `Last-Event-ID` 补发（阶段 4）就能恢复到正确状态。
+- **agent 用会话自己的 context**：`POST /prompt` 立即返回 202，agent 在新的 goroutine 里运行，不能用 `r.Context()`，否则请求一结束 agent 就被取消了。
+
+相关：[docs/learning-tasks.md](../docs/learning-tasks.md) 的阶段 3（T3.2、T3.4、T3.5）、`study/05-event-protocol/rpc-mode.ts` 的命令分派
+
+## goPi 的 Web 层哪些对齐 pi，哪些是自己的设计
+
+> 2026-11-13 · 来源：用户问"这些功能都对齐 pi 的实现吗"（指阶段 3 的规划）
+
+pi 本身**没有给 agent 用的 Web 服务**（`chord` 里的 HTTP/WebSocket 是通用的对象运行时，和 coding agent 无关；早期的 `pi-web-ui` 包已经没有了）。它给非终端前端的是 RPC 模式：stdin 收 JSONL 命令，stdout 输出 JSONL 事件，一个进程一个会话一个客户端。
+
+| | 对齐 pi | goPi 自己的 |
+|---|---|---|
+| 事件 | 种类、顺序、去掉 partial 的线上格式（`json.md`、`json-event.ts`） | 外面包一层 `{id, at}`，用于 SSE 的 `id:` 和断线补发 |
+| 命令 | prompt 先预检再应答、不等运行结束、返回 `disposition`；运行中没指明 `streamingBehavior` 的 prompt 报错；abort 等中断完成再返回（`rpc-mode.ts` 的 `handleCommand`、`agent-session.ts` 的 `prompt`） | 命令走 HTTP POST，用状态码表达结果（202 / 409 / 404） |
+| 传输 | — | SSE 推事件；一个进程多个会话，一个会话多个订阅者（扇出、慢订阅者断开） |
+| 安全 | — | 127.0.0.1、启动 token、Origin/Host 校验（stdio 天然只有父进程能访问，不需要这些） |
+| 前端 | 核心不认识任何前端（"All interfaces use the same agent and session mechanisms"） | 嵌入的网页，界面 = reduce(事件) |
+
+还有两个 pi 有、goPi 阶段 3 先不做的：`agent_settled` 事件（pi 用它区分"底层运行结束"和"连重试、压缩、排队消息都处理完了"，goPi 在阶段 3 没有这些自动续跑，`agent_end` 就够了）；`new_session` / `switch_session` 之类的会话命令（goPi 用 URL 里的会话 id 代替）。
+
+相关：[docs/learning-tasks.md](../docs/learning-tasks.md) 阶段 3 开头的"和 pi 的对应"、`study/05-event-protocol/`
+
+## 前端技术栈：原生 HTML + ES modules + CSS 变量，不要构建步骤
+
+> 2026-11-13 · 来源：用户问"前端你打算使用什么技术栈"
+
+- **沿用原型的做法**：原生 HTML、ES modules、CSS 自定义属性（设计 token），没有 npm、没有打包，`go:embed` 打进二进制。理由：单个可执行文件就能跑；改一个文件刷新就生效；"界面 = reduce(事件)" 用一个 `handle(event)` 函数就能表达，不需要框架的状态管理。
+- **第三方库只放进仓库，不走 CDN**：Markdown 渲染（例如 `marked`）和代码高亮（例如 `highlight.js`），以固定版本的 ESM 文件放在 `web/static/vendor/`，附上许可证。原因：本地工具要能离线用，并且可以设置 CSP `script-src 'self'`。
+- **原型里要补的两处**：①手写的 `markdown()` 把模型输出经 `innerHTML` 插入页面，必须保证先转义 HTML，否则模型输出（或被提示注入的文件内容）就能往页面里塞脚本，而这个页面能调用 bash；②每个 `text_delta` 都整段重新渲染 Markdown，长回复是 O(n²)，要用 `requestAnimationFrame` 合并，每帧最多渲染一次。
+- **测试**：reducer 等纯函数用 Node 自带的 `node:test` 测（不引入依赖）；端到端靠浏览器手动检查。
+- **什么时候换**：如果 `app.js` 涨到两三千行、组件之间开始互相读状态，可以换成 Preact + htm，它同样不需要构建步骤。不选 React + Vite，因为要引入 Node 工具链和构建产物，违背单文件分发。
+
+相关：`web/prototype/app.js` 的 `markdown`、`handle`；[docs/harness-plan.md](../docs/harness-plan.md) 的 A7
+- **更新（2026-11-13，来源：用户说"我想使用 React 技术栈"）**：正式前端改用 **React + TypeScript + Vite**，上面"不要构建步骤"的方案作废，原型保留作参照。做法和代价：
+  - 构建产物 `web/dist/` 用 `go:embed` 打进二进制，所以仍然是单个可执行文件；但 `go build` 之前要先 `npm run build`。`dist/` 不进 git，只提交一个占位文件，让没有构建过的 `go build` 也能通过，运行时提示"先构建前端"。
+  - 开发时跑 Vite 的开发服务器（热更新），把 `/api` 代理到 Go 服务；token 和 Origin 校验要把开发服务器的源也考虑进去。
+  - "界面 = reduce(事件)"正好对应 `useReducer`：reducer 是纯函数，用 Vitest 单独测。每条消息用 `React.memo` 包起来，流式输出时只有正在更新的那条重新渲染；React 18 起状态更新会自动批处理，逐 delta 全量重渲染的问题基本消失。
+  - Markdown 用 react-markdown（加 remark-gfm 和代码高亮插件），它生成 React 元素而不是 HTML 字符串，原型里 `innerHTML` 的 XSS 风险自然没有了。
+  - 线上事件的 TypeScript 类型可以照着 pi 的 `AgentEvent`、`AssistantMessageEvent` 写，和 `docs/event-contract.md` 保持一致。
+  - 依赖版本固定在 `package-lock.json` 里，不从 CDN 加载。

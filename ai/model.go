@@ -2,7 +2,7 @@ package ai
 
 import "encoding/json"
 
-// 线上协议（pi 里叫 Api）。goPi 只支持这两种，见 docs/roadmap.md 阶段 7。
+// 线上协议（pi 里叫 Api）。goPi 只支持这两种，见 docs/roadmap.md 阶段 8。
 const (
 	APIAnthropicMessages = "anthropic-messages"
 	APIOpenAIResponses   = "openai-responses"
@@ -31,7 +31,7 @@ type Model struct {
 	BaseURL       string // 例如 "https://api.anthropic.com"、"https://api.deepseek.com/anthropic"
 	Reasoning     bool   // 是否支持思考
 	MaxTokens     int    // 默认的最大输出 token 数；0 表示由 provider 决定
-	ContextWindow int    // 上下文窗口，阶段 8 压缩时用；0 表示未知
+	ContextWindow int    // 上下文窗口，阶段 5 压缩时用；0 表示未知
 }
 
 // ThinkingLevel 是与 provider 无关的思考强度，由各 provider 换算成自己的参数
@@ -54,7 +54,7 @@ type StreamOptions struct {
 	// Reasoning 为空或 ThinkingOff 时不开启思考；模型不支持思考（Model.Reasoning 为 false）时忽略。
 	Reasoning ThinkingLevel
 
-	// 下面两个钩子给 Inspector（阶段 5）和调试用：拿到实际发出的请求体和收到的原始 SSE。
+	// 下面两个钩子给 Inspector（阶段 7）和调试用：拿到实际发出的请求体和收到的原始 SSE。
 	// 它们在 provider 的后台 goroutine 里被调用，实现时要注意并发安全，并且不要阻塞太久。
 	OnRequest  func(body []byte)
 	OnRawEvent func(event, data string)

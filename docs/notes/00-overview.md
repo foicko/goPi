@@ -148,7 +148,7 @@ if msg.StopReason == ai.StopError || msg.StopReason == ai.StopAborted {
 - `error-401.json` 是 `{"type":"error","error":{"type":"authentication_error","message":"..."}}`。错误信息要从 `error.message` 里取，拼进 `errorMessage`。
 - 在 Git Bash 里用 `-d '...中文...'` 发请求会被转成本地代码页，服务端报 invalid unicode。请求体写成 UTF-8 文件再 `--data-binary @file` 就好了。
 
-### 补充：三种协议的测试数据对照（为阶段 7 准备）
+### 补充：三种协议的测试数据对照（为阶段 8 准备）
 
 同一个 DeepSeek key 也能用 OpenAI 的两种协议。数据在 [ai/providers/openai/testdata/](../../ai/providers/openai/testdata/)：Chat Completions（`completions-*`）和 Responses（`responses-*`）各有纯文本、两个并行工具调用、**按 pi 的规则回放历史的第二轮**、401 错误。三种协议用的是同样的提问和工具，可以直接对照（之后决定 Chat Completions 暂不实现，这一列只作对照）：
 

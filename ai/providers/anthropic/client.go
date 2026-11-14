@@ -123,3 +123,6 @@ func (c *Client) run(ctx context.Context, model ai.Model, conv ai.Context, opts 
 	}
 	return t.translate(ctx, resp.Body, opts.OnRawEvent)
 }
+
+// Client 满足 ai.Provider。
+var _ ai.Provider = (*Client)(nil)

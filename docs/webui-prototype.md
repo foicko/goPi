@@ -1,6 +1,6 @@
 # Web UI 原型
 
-位置：`web/prototype/`。纯 HTML、CSS 和 ES modules，没有构建步骤。用 Claude 预览配置 `webui-prototype`（`.claude/launch.json`）启动，或者直接运行：
+位置：`web/prototype/`。纯 HTML、CSS 和 ES modules，没有构建步骤。（正式前端改用 React + TypeScript + Vite，见 awesome-learning/webui-design.md 的"前端技术栈"；原型保留，作为交互和事件契约的参照。）用 Claude 预览配置 `webui-prototype`（`.claude/launch.json`）启动，或者直接运行：
 
 ```bash
 python -m http.server 5190 --bind 127.0.0.1 -d web/prototype
@@ -112,7 +112,7 @@ goPi 的扩展事件，pi 里没有：
 
 ## goPi 特有的：Inspector 面板
 
-这是学习用的面板，对应路线图的阶段 5：
+这是学习用的面板，对应路线图的阶段 7：
 - **事件**：完整的事件流，可以按类型过滤，`message_update` 默认隐藏；点击任意一行可以展开它的 JSON。
 - **请求**：每一轮实际发给 provider 的请求体，可以看到 system 上的 `cache_control`，以及 `tool_result` 是怎么合并进 user 消息的。
 - **用量**：每一轮的 input、cacheRead、cacheWrite、output 和费用。从第 2 轮开始能看到缓存命中。

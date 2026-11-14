@@ -38,3 +38,35 @@ TypeScript 写法到 Go 惯用法的对应：做了哪些选择，踩了哪些�
 - **SSE 解析器的细节。** `bufio.Scanner` 默认单行上限 64KB，Responses 的 `response.completed` 可能超过，所以上限调到 16MB。行以单独的 `\r` 结尾时，要多读一个字节才能判断后面是不是 `\n`；`iotest.OneByteReader` 能暴露这类缓冲区边界上的问题。
 
 相关：[docs/notes/01-anthropic-provider.md](../docs/notes/01-anthropic-provider.md)、`ai/event.go`、`ai/stream.go`、`ai/providers/anthropic/stream.go`、`ai/sse/sse.go`
+
+## Runner 接口：`Run(ctx, req, io)` 加回调，而不是 `Prompt` / `Abort` / `Approve` 三个方法
+
+> 2026-11-13 · 来源：批次 1 定义 agent 和前端之间的接口时（harness-plan 里原来写的是三个方法）
+
+```go
+type Runner interface { Run(ctx context.Context, req RunRequest, io RunIO) error }
+type RunIO struct { Emit func(event any); Approve ApproveFunc }
+```
+
+- **中断 = 取消 ctx**：Go 里取消本来就沿着 ctx 传（HTTP → agent → provider → 工具子进程），单独的 `Abort()` 方法还得自己维护"当前运行"的取消函数和锁。
+- **审批 = 一个会阻塞的回调**：agent 写起来是普通的顺序代码（`d, err := io.Approve(ctx, req)`），不用在 agent 内部维护"等待中的审批表"让另一个 goroutine 的 `Approve()` 方法去查。等待和超时都由运行时负责。
+- **agent 不需要是并发安全的**：所有交互都发生在 `Run` 的调用栈里，运行时保证同一时刻只有一个 `Run`。
+- 这和 pi 的 `agentLoop(prompts, context, config, signal)` 是同一个形状：`config` 里的 `beforeToolCall`、`getSteeringMessages` 就是回调，`signal` 就是 ctx。pi 的 `Agent` 类再在外面包一层状态（队列、监听者），对应 goPi 的 server 会话运行时。
+- 放在 `protocol` 包而不是 `server` 包：CLI 和评测也要驱动 agent，不应该为了一个接口去依赖 HTTP 服务端。
+
+相关：[protocol/protocol.go](../protocol/protocol.go)、`study/03-agent-loop/agent-loop.ts` 的 `agentLoop`
+
+## 手写 Myers diff 代替 jsdiff
+
+> 2026-11-13 · 来源：实现 `tools/diff`（批次 1）时
+
+pi 的 edit 工具用 npm 包 `diff`（jsdiff）生成展示用的 diff。goPi 手写了 Myers 1986 年的 O(ND) 算法（N 是两份文本的总行数，D 是编辑距离），约 100 行：
+
+- 把两份文本看成网格上的路径：向右是删除一行，向下是插入一行，两行相同时可以免费走对角线（"蛇"）。
+- 对每个编辑距离 d = 0, 1, 2…，记录每条对角线 k = x − y 上能走到的最远 x（数组 `v`）。第一次走到右下角时的 d 就是最少编辑数。
+- 每轮的 `v` 都存一份快照，找到终点后倒着走回去，还原出具体的删除 / 插入。
+- 实际编辑通常只改几行，所以先剥掉公共的头尾再跑算法；2 万行的文件改一行约 1.4ms。
+
+两个和 jsdiff 对齐的细节：每行带着自己的 `"\n"` 比较（所以文件末尾有没有换行算不同的行）；一处修改里删除行总是排在插入行前面。测试用随机输入和动态规划求的 LCS 长度对比，验证结果是最短的。
+
+相关：[tools/diff/diff.go](../tools/diff/diff.go)、`study/04-tools/edit-diff.ts` 的 `generateDiffString`

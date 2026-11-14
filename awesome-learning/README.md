@@ -13,12 +13,12 @@
 
 | 文件 | 主题 |
 |---|---|
-| [agent-architecture.md](agent-architecture.md) | Agent 的整体架构：核心和适配器分离、一轮的定义、插话/追加/中断 |
+| [agent-architecture.md](agent-architecture.md) | Agent 的整体架构：核心和适配器分离、一轮的定义、插话/追加/中断、事件契约 |
 | [pi-message-model.md](pi-message-model.md) | pi 的消息模型：三层消息类型、内容块、stopReason、Usage |
 | [pi-codebase-map.md](pi-codebase-map.md) | pi-mono 的包结构，以及 goPi 要移植哪些、不移植哪些 |
 | [llm-provider-pitfalls.md](llm-provider-pitfalls.md) | 对接各家 LLM API 时容易出错的地方，以及思考强度 |
 | [context-management.md](context-management.md) | 上下文统计的算法、压缩阈值、上下文由哪些部分组成 |
-| [go-design.md](go-design.md) | pi 的概念在 Go 里怎么写：联合类型、事件流、goroutine 泄漏 |
+| [go-design.md](go-design.md) | pi 的概念在 Go 里怎么写：联合类型、事件流、goroutine 泄漏、Runner 接口、Myers diff |
 | [windows-go-pitfalls.md](windows-go-pitfalls.md) | 在 Windows 上用 Go 写编码工具会遇到的坑 |
 | [webui-design.md](webui-design.md) | Web UI 的设计原则：事件驱动、SSE + POST、本地服务的安全问题、工作区 |
 | [open-questions.md](open-questions.md) | 还没解决的问题 |

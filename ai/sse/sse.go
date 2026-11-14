@@ -1,7 +1,7 @@
 // Package sse 把 Server-Sent Events 字节流切分成一个个事件。
 //
 // 这一层故意保持"愚蠢"：只按 SSE 规范切分 event 和 data，不解析 JSON，也不认识任何厂商的事件。
-// Anthropic（阶段 1）和 OpenAI Responses（阶段 7）都用它。
+// Anthropic（阶段 1）和 OpenAI Responses（阶段 8）都用它。
 //
 // 对应 pi 的 consumeLine / decodeSseLine / flushSseEvent / iterateSseMessages
 // （study/02-anthropic-provider/anthropic-messages.ts）。

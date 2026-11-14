@@ -59,13 +59,13 @@
 
 > 2026-11-13 · 来源：用户问"我该按照怎样的顺序学习 Pi 代码和实现 goPi"
 
-大顺序就是 [docs/roadmap.md](../docs/roadmap.md) 的 8 个阶段，`study/` 的文件夹编号和它一一对应。在路线图之外补充几条：
+大顺序就是 [docs/roadmap.md](../docs/roadmap.md) 的 8 个阶段。（2026-11-13 调整顺序后，`study/` 的文件夹编号和阶段编号不再一一对应，对照表在路线图末尾。）在路线图之外补充几条：
 - **开工前先做阶段 0**：读 `00-overview`，回答 [open-questions.md](open-questions.md) 里的自测题，并定下两个 Go 设计决定（消息联合类型怎么表示；流用 channel 还是 `iter.Seq2`）。阶段 1 的类型都依赖这两个决定。
 - **每个阶段的主线是"一条能跑通的竖切"**，不追求一次写全：阶段 1 先只做文本流，工具参数先累积原始字符串、`toolcall_end` 时再整体解析，`streaming-json` 以后再补；阶段 2 先只做顺序执行，并行执行以后再补。
 - **离线测试是前提**：阶段 1 录一份真实的 SSE 响应存成测试数据，SSE 解析写成 `io.Reader → 事件` 的纯函数；阶段 2 **先移植 `faux.ts`**，再写 `runLoop`，这样循环的测试不需要网络，也不花钱。
 - **工具按坑的多少排序**：read → write → edit（`edit-diff`，含 CRLF）→ truncate → bash（Git Bash/PowerShell、进程树、GBK 最多坑，放最后）。
-- **两件事要提前做**，不要等到它们所在的阶段：`context.Context` 从阶段 1 就贯穿到底（阶段 6 的中断依赖它）；provider 从阶段 1 就保留原始请求和原始 SSE（阶段 5 的 Inspector 依赖它，平时调试也最有用）。
-- **Provider 接口等阶段 7 再提炼**（见 [llm-provider-pitfalls.md](llm-provider-pitfalls.md) 的"Provider 要手写"）。
+- **两件事要提前做**，不要等到它们所在的阶段：`context.Context` 从阶段 1 就贯穿到底（阶段 3 的中断依赖它）；provider 从阶段 1 就保留原始请求和原始 SSE（阶段 7 的 Inspector 依赖它，平时调试也最有用）。
+- **Provider 接口分两步**：阶段 2 加假 provider 时先抽一个最小的接口（agent 需要它），阶段 8 加 Responses 时再根据两种真实协议完善（见 [llm-provider-pitfalls.md](llm-provider-pitfalls.md) 的"Provider 要手写"）。
 - **Web 层复用原型**：阶段 3 的事件契约和 reducer 直接参考 `web/prototype/` 与 [docs/webui-prototype.md](../docs/webui-prototype.md)；安全措施（127.0.0.1、启动 token、Origin 校验）在第一个接口就加上。
 - （同日补充，来源：用户说"以给我一些任务的形式，让我开始学习"）这套顺序已经拆成带编号的任务清单 [docs/learning-tasks.md](../docs/learning-tasks.md)，目前展开到阶段 1（T0.1–T0.4、T1.1–T1.8）。录制 SSE 测试数据时注意：当前 API 版本头是 `anthropic-version: 2026-10-21`；Claude Opus 5.5 总是会思考（`thinking` 只能是 adaptive 或不写，深度用 `output_config.effort` 控制），思考文本默认为空，要设 `display: "summarized"` 才看得到摘要；工具定义加 `eager_input_streaming: true` 能看到参数一小段一小段地流式到达。
 
@@ -146,3 +146,54 @@
 goPi 不要的部分（约 2/3）：OAuth 与 Claude Code 伪装（`toClaudeCodeName`）、GitHub Copilot、workload identity federation（`getAnthropicFederation`）、message threads（`sendThreadRequest` 等服务端续接）、strict tools 被拒后降级重试的 `for(;;)`、beta 头选择（`getBetaFeatures`）、对话中途改 effort（`insertThinkingLevelMessages`）、诊断信息。另外 pi 用官方 SDK 发请求，但 SSE 是自己解析的；goPi 两者都手写。
 
 相关：`study/02-anthropic-provider/anthropic-messages.ts` 开头的【学习导读】、[llm-provider-pitfalls.md](llm-provider-pitfalls.md) 的"provider 的统一结构"
+
+## 路线图调整：先可用、再安全、再好用，学习和扩展用的功能放最后
+
+> 2026-11-13 · 来源：用户问"一共有多少个阶段，做到第几个阶段就可用了"，随后要求"适当调整一下后面的规划"
+
+原来的顺序按"pi 的模块"排；调整后按"每个阶段做完能不能用"排，见 [docs/roadmap.md](../docs/roadmap.md) 开头的表。
+
+| 原来 | 调整后 | 理由 |
+|---|---|---|
+| 阶段 6 才有工具审批 | 阶段 2 命令行确认、阶段 3 Web 弹窗 | pi 没有沙盒，bash 一能跑就该先问用户；钩子本身很简单（`beforeToolCall`），CLI 和 Web 只是两种实现 |
+| 阶段 6 才有中断 | 阶段 3 | 中断只是取消 ctx，阶段 1 起就贯穿了；Web 页面没有中断按钮几乎没法用 |
+| 阶段 8 才有 system prompt | 阶段 2 先做基础版，阶段 5 加 AGENTS.md | 没有 system prompt，模型不太会主动用工具 |
+| 阶段 8 上下文管理 | 阶段 5 | 会话一能持久化（阶段 4）就会越来越长；压缩条目也要写进会话树，所以紧跟在阶段 4 之后 |
+| 重试没有归属 | 阶段 4 | 日常使用一定会碰到 429 / 529 |
+| 阶段 5 Inspector | 阶段 7 | 不影响能不能用；在这之前用 `gopi -raw` 看请求体，数据钩子阶段 1 已经留好 |
+| 阶段 7 Responses | 阶段 8 | 只用一种协议时不需要 |
+
+可用性的里程碑：**阶段 2 命令行可用，阶段 3 浏览器可用且安全，阶段 4 日常可用，阶段 5 长任务可用**。代价：`study/` 的目录编号和阶段编号不再一一对应，对照表在路线图末尾。
+
+## 学习价值排序：循环、上下文、事件、工具最重要；Windows 细节和第二种协议最不重要
+
+> 2026-11-13 · 来源：用户问"哪些部分对于学习最重要"
+
+按"对理解 agent 架构的帮助"排，不按代码量：
+
+| 档次 | 内容 | 在哪个阶段 | 为什么 |
+|---|---|---|---|
+| 必须亲手写 | agent 循环（`runLoop`）：一轮的定义、何时继续、错误变成工具结果交还给模型 | 2（T2.3） | agent 的本质就是这几十行 |
+| 必须亲手写 | 上下文就是状态：消息模型、`convertToLlm`、`TransformMessages`、tool_use 和 tool_result 的配对、签名回传 | 1（已由 Claude 实现）、5 | 几乎所有 400 错误和"模型变笨"都出在这里 |
+| 必须亲手写 | 压缩：什么时候压、压成什么、压缩后怎么拼上下文 | 5 | 长任务能不能做完取决于它 |
+| 必须亲手写 | 工具设计：定义和执行分开、content 和 details 分开、截断、错误信息怎么写 | 2 | 模型通过工具描述和返回的文字"理解"世界，这部分直接影响模型表现 |
+| 必须亲手写 | 事件驱动：核心只发事件，CLI 和 Web 都是对事件的 reduce | 2（T2.2）、3（T3.1、T3.2） | 决定了整个系统怎么分层 |
+| 值得写 | 审批钩子、中断、插话 | 2、3、6 | agent 和人的交互协议 |
+| 值得写 | 会话树（id / parentId、分支、从树上拼出上下文） | 4、5 | 事件溯源思路的具体应用 |
+| 通用工程，可以快速过 | SSE 解析、HTTP 服务、扇出、断线重连、重试 | 1、3、4 | 学的是 Go 和 Web，不是 agent |
+| 学习价值低，可以交给 Claude | bash 的 Windows 细节（进程树、GBK）、Responses 第二种协议、Inspector 和前端打磨 | 2、7、8 | 主要是体力活和平台适配 |
+
+阶段 1 是 Claude 写的，所以建议补一个练习：对照 `anthropic-messages.ts` 读一遍 `ai/transform.go` 和 `ai/providers/anthropic/request.go`，或者删掉自己重写 `TransformMessages`，用现有测试验证。
+
+最有效的几个练习：用 `gopi -raw` 看每一轮实际发出的请求；故意破坏一个不变量（例如不调用 `TransformMessages`）看真实 API 怎么报错；改工具的 description 或 system prompt，观察模型的行为变化。
+
+相关：[docs/roadmap.md](../docs/roadmap.md)、[docs/learning-tasks.md](../docs/learning-tasks.md)、[agent-architecture.md](agent-architecture.md)
+
+## 分工计划草案：Claude 写基础设施，用户只研究四个核心模块
+
+> 2026-11-13 · 来源：用户要求"把通用工程和学习价值低的部分都写好，后面只研究 Agent Loop、Tool Use、Context、Event，做一个和 pi 效果一样好的 harness"
+
+完整计划见 [docs/harness-plan.md](../docs/harness-plan.md)（草案，待确认）。要点：
+- 两边通过五个固定接口接上：`ai.Provider`、`tools.Env`、线上事件格式（pi 的 JSON 事件流 + goPi 扩展）、`server.Runner`、`session.Store`。用户模块写好之前，用假实现跑通整条链路。
+- **"效果一样好"主要取决于用户那四块里的文字和行为**：system prompt、工具描述、截断提示、错误信息、压缩提示词。pi 是 MIT 许可，可以直接移植这些文字（注明出处）。
+- pi 的 `evals` 包主要评测文档，没有编码能力的基准，所以 goPi 要自己建一组小任务来量化效果，每改一处提示词或工具行为就跑一遍。

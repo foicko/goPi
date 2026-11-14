@@ -106,7 +106,7 @@ goPi 的统一抽象要能同时容纳两边：事件层用 `*_start / *_delta /
 
 **决定**：goPi 只实现三种线上协议（pi 里叫 API 实现），不移植 pi-ai 的厂商目录、自动鉴权解析、OAuth、按 baseUrl 自动检测 compat 等内容。
 - Anthropic Messages：阶段 1，`ai/providers/anthropic`。
-- OpenAI Chat Completions 和 OpenAI Responses：阶段 7，同在 `ai/providers/openai`，分两个文件，共用鉴权和 SSE 读取。
+- OpenAI Chat Completions 和 OpenAI Responses：阶段 7（2026-11-13 调整顺序后是阶段 8），同在 `ai/providers/openai`，分两个文件，共用鉴权和 SSE 读取。
 - 其他厂商（Ollama、vLLM、OpenRouter、DeepSeek……）都按"协议类型 + baseUrl + key"配置接入，不为每家写代码。
 
 **pi 里对应的概念**：pi 区分 provider（厂商，负责模型目录和鉴权）和 API（线上协议），三十多个 provider 共用不到十种 API，大部分走 `openai-completions`。goPi 相当于只保留了 API 这一层，provider 退化成一条配置。
@@ -121,7 +121,7 @@ goPi 的统一抽象要能同时容纳两边：事件层用 `*_start / *_delta /
 
 **代价**：没有模型目录，就没有上下文窗口、最大输出、单价、是否支持推理这些元数据，但压缩和费用统计都要用到它们（见 [open-questions.md](open-questions.md)）。
 
-相关：[docs/roadmap.md](../docs/roadmap.md) 阶段 7；`study/07-openai-provider/openai-responses.ts`、`openai-responses-shared.ts`
+相关：[docs/roadmap.md](../docs/roadmap.md) 阶段 8；`study/07-openai-provider/openai-responses.ts`、`openai-responses-shared.ts`
 
 ## Responses 协议要点：item、两个 id、加密推理、store:false
 
@@ -146,7 +146,7 @@ goPi 的统一抽象要能同时容纳两边：事件层用 `*_start / *_delta /
 | OpenAI Chat Completions | `https://api.deepseek.com/chat/completions` | `Authorization: Bearer` |
 | OpenAI Responses | `https://api.deepseek.com/responses`（`/v1/responses` 也行） | `Authorization: Bearer` |
 
-所以阶段 7 不用另外申请 OpenAI 的 key。录制时观察到：
+所以阶段 8（Responses）不用另外申请 OpenAI 的 key。录制时观察到：
 - Anthropic 端点接受 `anthropic-version: 2026-10-21`、`thinking: adaptive`、`output_config.effort`，事件序列和官方一致（中间夹着 `ping`）。
 - **"签名"都是假的**：Anthropic 端点的 thinking 签名就是消息 id；Responses 端点的 `encrypted_content` 是 `"<response id>-0"`。处理方式不变：原样保存、原样回传。
 - **id 格式不同**：工具调用 id 是 `call_00_…`；Responses 的 item id 是 UUID，不是 `fc_` / `rs_` 开头。代码不能假设 id 格式。

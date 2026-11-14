@@ -73,7 +73,7 @@ CLI 打印模式、JSON 模式、RPC 模式和 Web UI，都只是套在核心外
 
 > 2026-11-13 · 来源：阅读 study/00-overview/message-types.md
 
-pi 比较新的设计：system prompt 的增删改、工具的增减，都作为 `SystemMessage` 记录在历史里，按顺序回放就能得到当前状态。这就是事件溯源的思路。goPi 的第一版可以先把 system prompt 当成请求里的一个字段，到阶段 8 再考虑要不要改。
+pi 比较新的设计：system prompt 的增删改、工具的增减，都作为 `SystemMessage` 记录在历史里，按顺序回放就能得到当前状态。这就是事件溯源的思路。goPi 的第一版可以先把 system prompt 当成请求里的一个字段，到阶段 5（上下文管理）再考虑要不要改。
 
 相关：`study/00-overview/message-types.md` 第 94–107 行
 
@@ -125,8 +125,29 @@ pi 提供的是**三层可选手段**，都不在核心里：
 
 **对 goPi 的启示**：
 - 同样不做沙盒，但工具从一开始就通过一个小的执行环境接口（`Exec`、`ReadFile`、`WriteFile`……）去碰系统，以后要接容器或 VM 只需换实现。这就是 CLAUDE.md 里"execution-environment interface"的用意。
-- 拦截危险调用就是 agent 的 `beforeToolCall` 钩子；goPi 的 Web 审批弹窗（阶段 6）是同一个机制。
+- 拦截危险调用就是 agent 的 `beforeToolCall` 钩子；goPi 的命令行确认（阶段 2）和 Web 审批弹窗（阶段 3）是同一个机制。
 - 不要把审批和项目信任当成安全边界，它们只是减少误操作。
 - Web 层的 127.0.0.1 + token + Origin 校验防的是"别的网页借你的浏览器调用 bash"，和沙盒是两回事（见 [webui-design.md](webui-design.md)）。
 
 相关：`study/04-tools/bash.ts` 的 `BashOperations`、`study/04-tools/read.ts` 的 `ReadOperations`、`study/03-agent-loop/agent-loop.ts` 的 `prepareToolCall`（`beforeToolCall`）
+
+## 事件契约就是 agent 的验收标准：把"容易犯的错"写成可执行的检查
+
+> 2026-11-13 · 来源：用户要求"基础设施由 Claude 写，自己只研究 Agent Loop、Tool Use、Context、Event"，批次 1 定下事件契约时
+
+用户的 agent 和 Claude 写的 server / CLI / Web 之间只隔着一份事件契约（[docs/event-contract.md](../docs/event-contract.md)）。为了让两边能各自开发，契约写成了可执行的检查 `protocol.Check`，再配一组 golden 事件流（`protocol/testdata/*.jsonl`）。`check_test.go` 里的每个变异测试都对应一个实现 agent 时容易犯的错误：
+
+| 错误 | 后果 |
+|---|---|
+| 中断后某个 tool_use 没有 toolResult | 下一次请求 400（最常见） |
+| toolResult 消息发在 `tool_execution_end` 之前 | UI 先看到结果、后看到工具结束 |
+| 被拒绝的工具 `isError: false` | 模型以为执行成功 |
+| `start` / `done` 混进 `message_update` | 前端重复建消息，或者提前结束 |
+| `contentIndex` 跳号、块没结束就开始下一块 | 前端按下标拼内容时错位 |
+| `agent_end.messages` 漏了消息 | 会话保存时丢消息 |
+
+两个设计选择：
+- **审批事件由运行时发，不由 agent 发**：agent 只调用 `RunIO.Approve` 并等结果；"什么时候问用户、用户怎么回答、always 记在哪里"是运行时（Web 或 CLI）的事。这样 agent 不需要知道审批是弹窗还是终端 y/n。
+- **`Check` 拒绝未登记的事件类型**：加新事件必须先改契约文档，避免前后端各自加字段。
+
+相关：[protocol/check.go](../protocol/check.go)、[protocol/check_test.go](../protocol/check_test.go)

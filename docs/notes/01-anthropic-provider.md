@@ -40,7 +40,7 @@ GOPI_LIVE_TEST=1 GOPI_MODEL=deepseek-flash go test ./ai/providers/anthropic -run
 3. **`ToolCall.Arguments` 是 `json.RawMessage`**，不是 `map[string]any`：保留模型给出的原文（Inspector 看到的就是它），回放给 Anthropic 时原样嵌进 `input`，阶段 2 的工具可以直接 `json.Unmarshal` 进自己的参数结构体。参数不合法时和 pi 一样：`Arguments` 为 `{}`，`ArgumentsError` 写明原因和原文。
 4. **增量先进 `strings.Builder`，块结束时才写回 `Content`**。内容块是值类型，如果每个 delta 都 `Content[i] = TextContent{Text: old + delta}`，长回复是 O(n²) 的复制。代价：流中途断开时，要调用 `flushOpen` 把还没结束的块写回，部分内容才不会丢（`TestClientAbortMidStreamKeepsPartial` 覆盖了这一点）。
 5. **思考只支持 adaptive + effort**。pi 还要兼容旧模型的 `budget_tokens`；goPi 只面向新模型。不开思考时干脆不写 `thinking` 字段（按当前的 API 规范，Claude Opus 5.5 总是会思考，`thinking` 只能是 adaptive 或者不写）。
-6. **`TransformMessages` 放在 `ai` 包**而不是 provider 里：它和协议无关，阶段 7 的 Responses 直接复用。
+6. **`TransformMessages` 放在 `ai` 包**而不是 provider 里：它和协议无关，阶段 8 的 Responses 直接复用。
 7. **最终消息不经过 channel**（T0.3 实验发现的竞态），`EventStream` 还加了两道保险：生产者 panic 或返回 nil 时，变成一条 error 消息，而不是让程序崩溃或返回 nil。
 
 ## 踩过的坑
@@ -66,6 +66,6 @@ GOPI_LIVE_TEST=1 GOPI_MODEL=deepseek-flash go test ./ai/providers/anthropic -run
 ## 还没做 / 还没想明白
 
 - 工具参数的边流边解析（pi 的 `streaming-json.ts`）：现在 `toolcall_delta` 只带原始片段，UI 只能显示原文。
-- 重试：pi 有 `retryProviderRequest`（429、529、网络错误按退避重试）。goPi 还没有，阶段 6 前补上。
+- 重试：pi 有 `retryProviderRequest`（429、529、网络错误按退避重试）。goPi 还没有，阶段 4 补上。
 - `Usage.Cost` 总是 0：没有模型目录就没有单价（见 open-questions.md）。
 - 图片输入只做了格式转换，没有真实测试过。

@@ -2,28 +2,65 @@
 
 每个阶段的流程都一样：先读 `study/` 里对应的材料，再动手实现，最后把心得写进 `docs/notes/`。拆成具体小任务的版本见 [learning-tasks.md](learning-tasks.md)。
 
+**排序原则**（2026-11-13 调整）：先让它能用，再让它安全，再让它好用，最后补学习和扩展用的功能。
+- 工具审批提前到工具和 Web 页面出现的同一阶段：bash 一能跑，就得先问用户。
+- 上下文管理（AGENTS.md、压缩）提前到会话持久化之后：会话一能存下来，就会越来越长。
+- Inspector 和第二种协议不影响能不能用，放到最后。
+
+**分工**（2026-11-13，见 [harness-plan.md](harness-plan.md)）：用户写 Agent Loop、Event、Tool Use、Context 四块；其余基础设施（provider 接口和假 provider、参数校验、执行环境和进程管理、diff、事件契约、会话存储、Web 服务、前端、CLI、重试、Responses、评测）由 Claude 提供。下面每个阶段注明了哪些是 Claude 提供的。
+
+| 阶段 | 做完后能干什么 |
+|---|---|
+| 1 ✅ | 能和模型对话、看到工具调用，但不会动手 |
+| 2 | **命令行可用**：`gopi -p "..."` 能自己读文件、改代码、跑命令，危险操作前会问你 |
+| 3 | **浏览器可用且安全**：Web 里对话、看工具卡片、审批、中断；但刷新会丢事件，重启会丢会话 |
+| 4 | **日常可用**：会话能保存、恢复，刷新不丢内容，遇到 429 / 529 会自动重试 |
+| 5 | **长任务可用**：读项目的 AGENTS.md，上下文快满时自动压缩 |
+| 6 | **好用**：运行中插话纠偏、排队追加，工具并行执行 |
+| 7 | 能看到每轮实际发出的请求和用量（学习、调试用） |
+| 8 | 能接 OpenAI Responses 协议的模型，并在会话中途切换 |
+
+---
+
 - [x] **阶段 1：ai 类型 + Anthropic provider**（`ai/`、`ai/providers/anthropic`）
   读：`study/00-overview`、`study/01-ai-types`、`study/02-anthropic-provider`。
   做完的标准：写一个小的 CLI 程序，能流式打印模型回复，也能解析出工具调用。
   完成情况（2026-11-13）：`go run ./cmd/gopi -p "..."`，笔记见 [notes/01-anthropic-provider.md](notes/01-anthropic-provider.md)。
-- [ ] **阶段 2：agent 循环 + read/write/edit/bash**（`agent/`、`tools/`）
-  读：`study/03-agent-loop`、`study/04-tools`。
-  做完的标准：在 CLI 的打印模式下，agent 能连续调用多次工具，完成一个小改动；用假 provider 写的单元测试能通过。
-- [ ] **阶段 3：HTTP + SSE + 最简单的聊天页面**（`server/`、`web/`）
+- [ ] **阶段 2：agent 循环 + 工具 + 最简单的 system prompt + 命令行审批**（`agent/`、`tools/`）
+  读：`study/03-agent-loop`、`study/04-tools`；`study/08-context-management/system-prompt.ts` 只看基础指令部分。
+  做完的标准：在 CLI 的打印模式下，agent 能连续调用多次工具，完成一个小改动；执行 write / edit / bash 前在终端里确认；用假 provider 写的单元测试能通过。
+  用户写：agent 循环和事件（实现 `protocol.Runner`，通过 `protocol.Check`）、四个工具、截断、system prompt。Claude 提供（批次 1 ✅）：`ai.Provider`、`faux`、`ai.ValidateToolCall`、`tools/env`、`tools/shell`、`tools/diff`、`protocol` 和 [event-contract.md](event-contract.md)；（批次 2）CLI 接线和终端确认。
+- [ ] **阶段 3：HTTP + SSE + 聊天页面 + Web 审批与中断**（`server/`、`web/`）
   读：`study/05-event-protocol`。
-  做完的标准：浏览器里能对话，并且能看到工具执行的事件；agent 核心不引用任何 HTTP 代码。
-- [ ] **阶段 4：JSONL 会话 + 断线重连**（`session/`）
+  做完的标准：浏览器里能对话，能看到工具执行的事件；审批弹窗会让 agent 暂停，用户确认后继续；中断后再发下一条消息不会报 400；agent 核心不引用任何 HTTP 代码。
+  用户写：agent 一侧的中断。Claude 提供（批次 2）：会话运行时、HTTP API、SSE、安全中间件、Web 审批、React 前端。
+- [ ] **阶段 4：JSONL 会话 + 断线重连 + 重试**（`session/`、`ai/`）
   读：`study/06-session`。
-  做完的标准：刷新浏览器后，用 Last-Event-ID 能把漏掉的事件补回来；重启服务后能恢复会话。
-- [ ] **阶段 5：Inspector 面板**（`web/`）
-  做完的标准：能看到每一轮实际发出的请求、原始 SSE 数据，以及 token 和缓存用量。
-- [ ] **阶段 6：中断、插话、工具审批**（`agent/`、`server/`）
-  读：重读 `study/03-agent-loop` 里的 steering 部分和 `beforeToolCall`。
-  做完的标准：中断后再发下一条消息不会报 400；审批弹窗会让 agent 暂停，用户确认后继续。
-- [ ] **阶段 7：OpenAI Responses + 重构 ai 抽象**（`ai/providers/openai`）
+  做完的标准：刷新浏览器后，用 Last-Event-ID 能把漏掉的事件补回来；重启服务后能恢复会话；provider 遇到 429 / 529 / 网络错误时按退避重试，重试过程在界面上可见。
+  用户写：从会话树的路径拼出上下文（属于 Context）。Claude 提供：JSONL 存储、事件补发、重试。
+- [ ] **阶段 5：上下文管理**（AGENTS.md、system prompt、压缩、分支）
+  读：`study/08-context-management`。
+  做完的标准：启动时加载工作区的 AGENTS.md；上下文快满时会自动压缩，压缩后对话能继续进行；能从历史中某条消息开一个分支。
+  这一阶段基本都是用户的（Context）。Claude 提供：模型元数据（上下文窗口，A3）。
+- [ ] **阶段 6：插话、追加、并行执行工具**（`agent/`、`server/`）
+  读：重读 `study/03-agent-loop` 里的 steering / follow-up 部分和 `executeToolCallsParallel`。
+  做完的标准：运行中发的消息能作为插话（当前轮结束后马上生效）或追加（全部做完后再处理）；同一轮的多个只读工具调用并行执行，结果按原顺序记录。
+- [ ] **阶段 7：Inspector 面板**（`web/`）
+  做完的标准：能看到每一轮实际发出的请求、原始 SSE 数据，以及 token 和缓存用量。（数据从阶段 1 起就由 `StreamOptions.OnRequest` / `OnRawEvent` 保留着；在这之前可以用 `gopi -raw` 看请求体。）
+- [ ] **阶段 8：OpenAI Responses + 重构 ai 抽象**（`ai/providers/openai`）
   goPi 只支持两种线上协议：Anthropic Messages（阶段 1）和 OpenAI Responses。Chat Completions 暂不实现（没有块边界，各家兼容差异太多），以后需要再加。不做厂商目录，任何兼容端点都通过配置 baseUrl + key + 协议类型接入，但它必须支持这两种协议之一。
   读：`study/07-openai-provider` 的 `openai-responses.ts`、`openai-responses-shared.ts` 和 `transform-messages.ts`（`openai-completions.ts` 选读）。
   做完的标准：同一个会话中途在两种协议的模型之间来回切换后，还能继续正常对话。
-- [ ] **阶段 8：上下文管理**（system prompt、AGENTS.md、压缩、分支）
-  读：`study/08-context-management`。
-  做完的标准：上下文快满时会自动压缩，压缩后对话能继续进行。
+
+## 阶段和 study/ 目录的对应
+
+`study/` 的目录按主题编号，2026-11-13 调整顺序后，和阶段编号不再一一对应：
+
+| study 目录 | 用在哪个阶段 |
+|---|---|
+| `00-overview`、`01-ai-types`、`02-anthropic-provider` | 1 |
+| `03-agent-loop`、`04-tools` | 2（并行、插话部分在 6） |
+| `05-event-protocol` | 3 |
+| `06-session` | 4 |
+| `08-context-management` | 5（`system-prompt.ts` 的基础部分在 2） |
+| `07-openai-provider` | 8（`transform-messages.ts` 阶段 1 已经移植成 `ai.TransformMessages`） |

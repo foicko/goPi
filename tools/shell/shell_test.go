@@ -1,0 +1,215 @@
+package shell
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"golang.org/x/text/encoding/simplifiedchinese"
+)
+
+func bash(t *testing.T) *Shell {
+	t.Helper()
+	s, err := DetectBash()
+	if err != nil {
+		t.Skipf("bash not available: %v", err)
+	}
+	return &s
+}
+
+func TestRunEchoAndExitCode(t *testing.T) {
+	sh := bash(t)
+	res, err := Run(context.Background(), Request{Command: "echo hello; echo oops >&2; exit 3", Shell: sh})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.ExitCode != 3 || !strings.Contains(res.Output, "hello") || !strings.Contains(res.Output, "oops") {
+		t.Fatalf("result = %+v", res)
+	}
+	if res.TimedOut || res.Cancelled {
+		t.Fatalf("flags = %+v", res)
+	}
+}
+
+func TestRunChineseOutput(t *testing.T) {
+	res, err := Run(context.Background(), Request{Command: "echo 你好，世界", Shell: bash(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(res.Output) != "你好，世界" {
+		t.Fatalf("output = %q", res.Output)
+	}
+}
+
+func TestRunDirAndEnv(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "marker.txt"), []byte("x"), 0o644)
+	res, err := Run(context.Background(), Request{Command: `ls; echo "v=$GOPI_TEST_VAR"`, Dir: dir, Env: []string{"GOPI_TEST_VAR=42"}, Shell: bash(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(res.Output, "marker.txt") || !strings.Contains(res.Output, "v=42") {
+		t.Fatalf("output = %q", res.Output)
+	}
+}
+
+func TestRunTimeoutKillsTree(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.ToSlash(filepath.Join(dir, "late.txt"))
+	start := time.Now()
+	// 孙进程 1.5 秒后写文件；超时应该连它一起杀掉。
+	res, err := Run(context.Background(), Request{
+		Command: `(sleep 1.5; echo late > "` + marker + `") & sleep 30`,
+		Timeout: 300 * time.Millisecond,
+		Shell:   bash(t),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.TimedOut || res.ExitCode != -1 {
+		t.Fatalf("result = %+v", res)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("Run took %v after timeout", d)
+	}
+	time.Sleep(2 * time.Second)
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("grandchild survived the timeout: marker file was written")
+	}
+}
+
+func TestRunCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { time.Sleep(200 * time.Millisecond); cancel() }()
+	res, err := Run(ctx, Request{Command: "sleep 30", Shell: bash(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Cancelled || res.TimedOut {
+		t.Fatalf("result = %+v", res)
+	}
+}
+
+func TestRunLeavesBackgroundProcessOnNormalExit(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.ToSlash(filepath.Join(dir, "bg.txt"))
+	res, err := Run(context.Background(), Request{
+		Command: `(sleep 0.5; echo bg > "` + marker + `") >/dev/null 2>&1 & echo started`,
+		Shell:   bash(t),
+	})
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("res=%+v err=%v", res, err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(marker); err == nil {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatal("background process was killed after a normal exit")
+}
+
+func TestRunStreamsLines(t *testing.T) {
+	var mu sync.Mutex
+	var got []string
+	res, err := Run(context.Background(), Request{
+		Command:  "echo one; sleep 0.2; echo two; printf three",
+		Shell:    bash(t),
+		OnOutput: func(s string) { mu.Lock(); got = append(got, s); mu.Unlock() },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	joined := strings.Join(got, "")
+	if strings.ReplaceAll(joined, "\r", "") != "one\ntwo\nthree" || len(got) < 2 {
+		t.Fatalf("chunks = %q", got)
+	}
+	if res.Output != joined {
+		t.Fatalf("Output %q != streamed %q", res.Output, joined)
+	}
+}
+
+func TestRunOutputCap(t *testing.T) {
+	res, err := Run(context.Background(), Request{Command: "head -c 5000 /dev/zero | tr '\\0' a", Shell: bash(t), MaxOutputBytes: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.OutputCapped || len(res.Output) != 1000 {
+		t.Fatalf("capped=%v len=%d", res.OutputCapped, len(res.Output))
+	}
+}
+
+func TestRunStripsANSI(t *testing.T) {
+	res, err := Run(context.Background(), Request{Command: `printf '\033[31mred\033[0m plain'`, Shell: bash(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Output != "red plain" {
+		t.Fatalf("output = %q", res.Output)
+	}
+}
+
+func TestRunBadDirIsError(t *testing.T) {
+	if _, err := Run(context.Background(), Request{Command: "echo x", Dir: filepath.Join(t.TempDir(), "missing"), Shell: bash(t)}); err == nil {
+		t.Fatal("expected start error for missing dir")
+	}
+}
+
+func TestPowerShellUTF8(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("windows only")
+	}
+	ps, err := DetectPowerShell()
+	if err != nil {
+		t.Skip(err)
+	}
+	res, err := Run(context.Background(), Request{Command: "Write-Output '你好'; exit 2", Shell: &ps})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(res.Output) != "你好" || res.ExitCode != 2 {
+		t.Fatalf("result = %+v", res)
+	}
+}
+
+func TestDecodeMixedGBKAndUTF8(t *testing.T) {
+	old := legacyCodepage
+	legacyCodepage = func() int { return 936 }
+	defer func() { legacyCodepage = old }()
+
+	gbk, _ := simplifiedchinese.GBK.NewEncoder().Bytes([]byte("系统找不到指定的文件。\r\n"))
+	in := append([]byte("utf8 行：正常\n"), gbk...)
+	if got := Decode(in); got != "utf8 行：正常\n系统找不到指定的文件。\r\n" {
+		t.Fatalf("decode = %q", got)
+	}
+
+	legacyCodepage = func() int { return 0 }
+	if got := Decode([]byte{'a', 0xff, 'b'}); got != "a�b" {
+		t.Fatalf("invalid bytes = %q", got)
+	}
+}
+
+func TestSanitize(t *testing.T) {
+	if got := Sanitize("a\x00b\x07c\td\ne\r￺f"); got != "abc\td\ne\rf" {
+		t.Fatalf("sanitize = %q", got)
+	}
+}
+
+func TestDefaultShell(t *testing.T) {
+	s, err := Default()
+	if err != nil {
+		t.Skip(err)
+	}
+	t.Logf("default shell: %s %s", s.Kind, s.Path)
+	if runtime.GOOS == "windows" && strings.Contains(strings.ToLower(s.Path), `\system32\bash.exe`) {
+		t.Fatal("must not pick the WSL launcher")
+	}
+}

@@ -1,0 +1,387 @@
+// Package shell 执行一条 shell 命令：选择 shell、超时和取消、杀掉整棵进程树、把输出解码成 UTF-8。
+// 它只是"管道"，不认识模型：输出怎么截断、怎么告诉模型，是 bash 工具（tools 包）的事。
+//
+// 对应 pi 的 packages/coding-agent/src/utils/shell.ts（getShellConfig、getPowerShellConfig、killProcessTree）
+// 和 study/04-tools/bash-executor.ts。和 pi 的区别：
+//   - Windows 上用 Job Object 杀进程树（pi 用 taskkill /F /T）：已经脱离父进程的孙进程也能杀掉；
+//   - 命令正常结束时不杀后台进程（和 pi 一样，例如 `npm run dev &` 会继续运行），只在超时或取消时杀；
+//   - 中文 Windows 上原生程序的输出是 GBK，按行判断：合法 UTF-8 的行原样保留，否则按系统代码页解码。
+package shell
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"golang.org/x/text/encoding/simplifiedchinese"
+)
+
+// Kind 是 shell 的种类，决定命令怎么传进去。
+type Kind string
+
+const (
+	Bash       Kind = "bash"
+	PowerShell Kind = "powershell"
+	Sh         Kind = "sh"
+)
+
+// Shell 是一个可用的 shell。
+type Shell struct {
+	Kind Kind
+	Path string
+}
+
+// powerShellArgs 和 pi 的 POWERSHELL_ARGS 一样。
+var powerShellArgs = []string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"}
+
+// argv 返回执行 command 的完整命令行。
+func (s Shell) argv(command string) []string {
+	switch s.Kind {
+	case PowerShell:
+		// 不设置输出编码的话，中文 Windows 上 PowerShell 的输出是 GBK（pi 的 powershell.ts 也这样做）。
+		prefix := "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8; "
+		return append(append([]string{s.Path}, powerShellArgs...), prefix+command)
+	default:
+		return []string{s.Path, "-c", command}
+	}
+}
+
+var (
+	defaultOnce  sync.Once
+	defaultShell Shell
+	defaultErr   error
+)
+
+// Default 返回默认的 shell：优先 bash（Windows 上是 Git Bash），找不到时 Windows 退回 PowerShell，Unix 退回 sh。
+// 结果会被缓存。
+func Default() (Shell, error) {
+	defaultOnce.Do(func() {
+		if s, err := DetectBash(); err == nil {
+			defaultShell = s
+			return
+		}
+		if runtime.GOOS == "windows" {
+			defaultShell, defaultErr = DetectPowerShell()
+			if defaultErr != nil {
+				defaultErr = errors.New("no shell found: install Git for Windows (https://git-scm.com/download/win) or PowerShell")
+			}
+			return
+		}
+		if p, err := exec.LookPath("sh"); err == nil {
+			defaultShell = Shell{Kind: Sh, Path: p}
+			return
+		}
+		defaultErr = errors.New("no shell found")
+	})
+	return defaultShell, defaultErr
+}
+
+// DetectBash 找 bash。Windows：Program Files 下的 Git Bash → 用户目录下的 Git → 从 git.exe 的位置推出来的 Git Bash
+// → PATH 上的 bash.exe（跳过 System32 下的 WSL 启动器）。Unix：/bin/bash → PATH 上的 bash。
+func DetectBash() (Shell, error) {
+	if runtime.GOOS != "windows" {
+		if fileExists("/bin/bash") {
+			return Shell{Kind: Bash, Path: "/bin/bash"}, nil
+		}
+		if p, err := exec.LookPath("bash"); err == nil {
+			return Shell{Kind: Bash, Path: p}, nil
+		}
+		return Shell{}, errors.New("bash not found")
+	}
+
+	var candidates []string
+	for _, env := range []string{"ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"} {
+		if dir := os.Getenv(env); dir != "" {
+			candidates = append(candidates, filepath.Join(dir, "Git", "bin", "bash.exe"))
+		}
+	}
+	if dir := os.Getenv("LOCALAPPDATA"); dir != "" {
+		candidates = append(candidates, filepath.Join(dir, "Programs", "Git", "bin", "bash.exe"))
+	}
+	if git, err := exec.LookPath("git"); err == nil {
+		// <Git>\cmd\git.exe 或 <Git>\mingw64\bin\git.exe → <Git>\bin\bash.exe
+		root := filepath.Dir(filepath.Dir(git))
+		candidates = append(candidates, filepath.Join(root, "bin", "bash.exe"), filepath.Join(filepath.Dir(root), "bin", "bash.exe"))
+	}
+	for _, c := range candidates {
+		if fileExists(c) {
+			return Shell{Kind: Bash, Path: c}, nil
+		}
+	}
+	if p, err := exec.LookPath("bash.exe"); err == nil && !isWSLLauncher(p) {
+		return Shell{Kind: Bash, Path: p}, nil
+	}
+	return Shell{}, fmt.Errorf("Git Bash not found (searched %s)", strings.Join(candidates, ", "))
+}
+
+// DetectPowerShell 找 PowerShell，优先 PowerShell 7（pwsh）。
+func DetectPowerShell() (Shell, error) {
+	if p, err := exec.LookPath("pwsh"); err == nil {
+		return Shell{Kind: PowerShell, Path: p}, nil
+	}
+	if dir := os.Getenv("ProgramFiles"); dir != "" {
+		if p := filepath.Join(dir, "PowerShell", "7", "pwsh.exe"); fileExists(p) {
+			return Shell{Kind: PowerShell, Path: p}, nil
+		}
+	}
+	if p, err := exec.LookPath("powershell"); err == nil {
+		return Shell{Kind: PowerShell, Path: p}, nil
+	}
+	if root := os.Getenv("SystemRoot"); root != "" {
+		if p := filepath.Join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"); fileExists(p) {
+			return Shell{Kind: PowerShell, Path: p}, nil
+		}
+	}
+	return Shell{}, errors.New("PowerShell not found")
+}
+
+func isWSLLauncher(p string) bool {
+	lower := strings.ToLower(filepath.Clean(p))
+	return strings.HasSuffix(lower, `\system32\bash.exe`) || strings.HasSuffix(lower, `\sysnative\bash.exe`)
+}
+
+func fileExists(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && !st.IsDir()
+}
+
+// Request 是一次命令执行。
+type Request struct {
+	Command string
+	Dir     string        // 工作目录；空表示当前进程的目录
+	Timeout time.Duration // 0 表示不限时（仍然受 ctx 控制）
+	Env     []string      // 追加的环境变量，形如 "KEY=value"
+	Shell   *Shell        // nil 表示 Default()
+
+	// OnOutput 在有新的完整行时被调用（已经解码成 UTF-8，含换行符），用于实时显示。
+	// 在执行命令的 goroutine 里调用，不要阻塞。
+	OnOutput func(text string)
+	// MaxOutputBytes 限制保存在内存里的原始输出，默认 64 MiB；超出部分丢弃并设置 Result.OutputCapped。
+	MaxOutputBytes int
+	// KeepANSI 为 true 时保留 ANSI 转义序列（默认去掉，模型看不懂颜色码）。
+	KeepANSI bool
+}
+
+// Result 是执行结果。命令本身失败（退出码非 0）不是 error。
+type Result struct {
+	Output       string // stdout 和 stderr 按到达顺序合并，已解码、去掉控制字符
+	ExitCode     int    // 被杀掉时为 -1
+	TimedOut     bool
+	Cancelled    bool // ctx 被取消（例如用户中断）
+	OutputCapped bool
+	Shell        Shell
+	Duration     time.Duration
+}
+
+// waitDelay：shell 退出后，最多再等这么久让输出管道关闭。后台进程继承了管道时，
+// 不设这个 Wait 会一直等到后台进程结束。
+const waitDelay = 2 * time.Second
+
+// Run 执行命令，直到结束、超时或 ctx 被取消。超时和取消时杀掉整棵进程树。
+// 只有命令根本没能启动（找不到 shell、目录不存在……）时返回 error。
+func Run(ctx context.Context, req Request) (Result, error) {
+	sh := Shell{}
+	if req.Shell != nil {
+		sh = *req.Shell
+	} else {
+		var err error
+		if sh, err = Default(); err != nil {
+			return Result{}, err
+		}
+	}
+	argv := sh.argv(req.Command)
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Dir = req.Dir
+	cmd.Env = append(os.Environ(), req.Env...)
+	cmd.WaitDelay = waitDelay
+	setProcAttr(cmd)
+
+	max := req.MaxOutputBytes
+	if max <= 0 {
+		max = 64 << 20
+	}
+	out := &collector{max: max, onLine: req.OnOutput, keepANSI: req.KeepANSI}
+	cmd.Stdout = out
+	cmd.Stderr = out
+
+	runCtx := ctx
+	if req.Timeout > 0 {
+		var cancel context.CancelFunc
+		runCtx, cancel = context.WithTimeout(ctx, req.Timeout)
+		defer cancel()
+	}
+	if err := runCtx.Err(); err != nil {
+		return Result{Shell: sh, ExitCode: -1, Cancelled: ctx.Err() != nil, TimedOut: ctx.Err() == nil}, nil
+	}
+
+	start := time.Now()
+	if err := cmd.Start(); err != nil {
+		return Result{}, fmt.Errorf("start %s: %w", sh.Path, err)
+	}
+	tree := attachTree(cmd.Process)
+	defer tree.close()
+
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+
+	res := Result{Shell: sh}
+	var waitErr error
+	select {
+	case waitErr = <-done:
+	case <-runCtx.Done():
+		tree.kill()
+		waitErr = <-done
+		res.ExitCode = -1
+		if ctx.Err() != nil {
+			res.Cancelled = true
+		} else {
+			res.TimedOut = true
+		}
+	}
+	res.Duration = time.Since(start)
+	out.flush()
+	res.Output = out.text()
+	res.OutputCapped = out.capped
+
+	if !res.TimedOut && !res.Cancelled {
+		res.ExitCode = cmd.ProcessState.ExitCode()
+		var exitErr *exec.ExitError
+		if waitErr != nil && !errors.As(waitErr, &exitErr) && !errors.Is(waitErr, exec.ErrWaitDelay) {
+			return res, waitErr
+		}
+	}
+	return res, nil
+}
+
+// collector 收集输出：保存原始字节（受 max 限制），并按完整的行实时回调。
+type collector struct {
+	mu       sync.Mutex
+	raw      bytes.Buffer
+	max      int
+	capped   bool
+	pending  []byte
+	onLine   func(string)
+	keepANSI bool
+}
+
+func (c *collector) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if room := c.max - c.raw.Len(); room > 0 {
+		if len(p) > room {
+			c.raw.Write(p[:room])
+			c.capped = true
+		} else {
+			c.raw.Write(p)
+		}
+	} else {
+		c.capped = true
+	}
+	if c.onLine != nil {
+		c.pending = append(c.pending, p...)
+		// 只在换行处切：'\n' 不会出现在 UTF-8 多字节字符或 GBK 双字节字符的中间。
+		if i := bytes.LastIndexByte(c.pending, '\n'); i >= 0 {
+			c.onLine(c.clean(Decode(c.pending[:i+1])))
+			c.pending = append(c.pending[:0], c.pending[i+1:]...)
+		} else if len(c.pending) > 64<<10 { // 很长的一行：不再等换行
+			c.onLine(c.clean(Decode(c.pending)))
+			c.pending = c.pending[:0]
+		}
+	}
+	return len(p), nil
+}
+
+func (c *collector) flush() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.onLine != nil && len(c.pending) > 0 {
+		c.onLine(c.clean(Decode(c.pending)))
+		c.pending = nil
+	}
+}
+
+func (c *collector) text() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.clean(Decode(c.raw.Bytes()))
+}
+
+func (c *collector) clean(s string) string {
+	if !c.keepANSI {
+		s = StripANSI(s)
+	}
+	return Sanitize(s)
+}
+
+// legacyCodepage 返回系统的 ANSI 代码页（中文 Windows 是 936）；非 Windows 返回 0。测试里可以替换。
+var legacyCodepage = systemCodepage
+
+// Decode 把命令输出解码成 UTF-8。按行处理：合法 UTF-8 的行原样保留；否则，系统代码页是 936 时按 GBK 解码，
+// 再不行就把非法字节替换成 U+FFFD。按行是因为同一段输出里可能混着 bash 自己（UTF-8）和 Windows 原生程序（GBK）的输出。
+func Decode(b []byte) string {
+	if utf8.Valid(b) {
+		return string(b)
+	}
+	var sb strings.Builder
+	sb.Grow(len(b))
+	for len(b) > 0 {
+		line := b
+		if i := bytes.IndexByte(b, '\n'); i >= 0 {
+			line = b[:i+1]
+		}
+		b = b[len(line):]
+		switch {
+		case utf8.Valid(line):
+			sb.Write(line)
+		case legacyCodepage() == 936:
+			if dec, err := simplifiedchinese.GBK.NewDecoder().Bytes(line); err == nil {
+				sb.Write(dec)
+				continue
+			}
+			sb.WriteString(strings.ToValidUTF8(string(line), "�"))
+		default:
+			sb.WriteString(strings.ToValidUTF8(string(line), "�"))
+		}
+	}
+	return sb.String()
+}
+
+var ansiRE = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[@-Z\\-_]`)
+
+// StripANSI 去掉 ANSI 转义序列（颜色、光标移动、OSC 标题等）。
+func StripANSI(s string) string {
+	if !strings.Contains(s, "\x1b") {
+		return s
+	}
+	return ansiRE.ReplaceAllString(s, "")
+}
+
+// Sanitize 去掉除 \t \n \r 以外的控制字符，以及 U+FFF9..U+FFFB（对应 pi 的 sanitizeBinaryOutput）。
+func Sanitize(s string) string {
+	clean := true
+	for _, r := range s {
+		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0x7f || (r >= 0xFFF9 && r <= 0xFFFB) {
+			clean = false
+			break
+		}
+	}
+	if clean {
+		return s
+	}
+	return strings.Map(func(r rune) rune {
+		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0x7f || (r >= 0xFFF9 && r <= 0xFFFB) {
+			return -1
+		}
+		return r
+	}, s)
+}

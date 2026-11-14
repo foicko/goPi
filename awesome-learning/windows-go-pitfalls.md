@@ -49,3 +49,30 @@ cmd 和部分程序在中文系统上按 CP936（GBK）输出，直接当 UTF-8 
 在 Git Bash 里执行 `curl -d '{"content":"用一句话介绍 Go 语言"}'`，参数里的中文传给 curl.exe 时变成了本地代码页，服务端报 `invalid unicode code point`。办法：把请求体写成 UTF-8 文件，用 `curl --data-binary @body.json` 发送（`-d @file` 会去掉换行，`--data-binary` 原样发送）。Go 程序自己发 HTTP 没有这个问题，因为 Go 的字符串始终是 UTF-8。
 
 相关：`ai/providers/*/testdata/*.request.json`
+
+## Job Object 的三个细节：先启动再放进 Job、不设 KILL_ON_JOB_CLOSE、正常结束不杀
+
+> 2026-11-13 · 来源：实现 `tools/shell`（批次 1）时
+
+- **先启动再放进 Job**：Go 的 `exec.Cmd` 没有"以挂起状态创建进程"的选项，只能 `Start` 之后 `OpenProcess` + `AssignProcessToJobObject`。中间有极短的窗口，shell 刚启动时还来不及创建子进程，实际影响很小。放不进去时（例如本进程所在的 Job 不允许嵌套）退回只杀 shell 本身。
+- **不设 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`**：设了的话，关闭 Job 句柄就会杀掉里面所有进程，命令正常结束后用户故意留在后台的进程（`npm run dev &`）也会被杀。pi 也是只在中断和超时时杀进程树（它用 `taskkill /F /T`）。
+- **`TerminateJobObject` 能杀掉"脱离"的孙进程**：父进程已经退出，孙进程仍然在 Job 里；`taskkill /T` 靠父子关系遍历，父进程没了就找不到它们。测试 `TestRunTimeoutKillsTree` 用"1.5 秒后写文件的孙进程"验证。
+- 另外加了 `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`：子进程不和我们共用控制台，用户在终端按 Ctrl+C 不会直接打到子进程上，也不会弹黑窗口。
+
+相关：[tools/shell/proc_windows.go](../tools/shell/proc_windows.go)、[tools/shell/shell_test.go](../tools/shell/shell_test.go)
+
+## 后台进程占着管道，`cmd.Wait` 会一直等：设 `WaitDelay`
+
+> 2026-11-13 · 来源：实现 `tools/shell`（批次 1）时
+
+`exec.Cmd` 用管道收集输出时，`Wait` 要等管道的写端全部关闭。命令 `sleep 100 &` 启动的后台进程继承了 stdout，shell 退出了它还开着，`Wait` 就会一直卡到它结束。Go 1.20 起的 `cmd.WaitDelay`：进程退出（或 ctx 取消）后最多再等这么久，然后强制关闭管道，`Wait` 返回 `exec.ErrWaitDelay`（当作正常结束处理）。goPi 设成 2 秒。
+
+## GBK 要按行判断，不能整段判断
+
+> 2026-11-13 · 来源：实现 `tools/shell` 的 `Decode` 时
+
+同一段输出里经常混着两种编码：git、go 这类程序输出 UTF-8，cmd 内置命令和系统错误信息（"系统找不到指定的文件。"）是 GBK。所以按行处理：这一行是合法 UTF-8 就原样保留，否则在代码页 936 下按 GBK 解码，其他情况把非法字节换成 U+FFFD。合法 UTF-8 被误判成 GBK 的概率很低（GBK 的双字节序列很少恰好也是合法 UTF-8）。
+
+原计划直接调 Windows API（`MultiByteToWideChar`），实际改用 `golang.org/x/text`：它本来就是 JSON Schema 库的间接依赖，而且在 Linux 上也能测。代码页用 `GetACP()` 读，测试里可以替换。
+
+相关：[tools/shell/shell.go](../tools/shell/shell.go) 的 `Decode`

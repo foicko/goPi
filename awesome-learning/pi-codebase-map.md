@@ -197,3 +197,20 @@ goPi 不要的部分（约 2/3）：OAuth 与 Claude Code 伪装（`toClaudeCode
 - 两边通过五个固定接口接上：`ai.Provider`、`tools.Env`、线上事件格式（pi 的 JSON 事件流 + goPi 扩展）、`server.Runner`、`session.Store`。用户模块写好之前，用假实现跑通整条链路。
 - **"效果一样好"主要取决于用户那四块里的文字和行为**：system prompt、工具描述、截断提示、错误信息、压缩提示词。pi 是 MIT 许可，可以直接移植这些文字（注明出处）。
 - pi 的 `evals` 包主要评测文档，没有编码能力的基准，所以 goPi 要自己建一组小任务来量化效果，每改一处提示词或工具行为就跑一遍。
+
+## 阶段 2 的阅读顺序：先看"要交付什么"，再看 pi 怎么做
+
+> 2026-11-13 · 来源：用户问"批次 2 是要做什么？我接下来首先要看哪些源码，学什么东西？"
+
+批次 2（Claude 做）：会话存储（A5）、Web 服务（A6）、React 前端的对话部分（A7）、CLI 接线和终端审批（A8）。做完后，用户的 agent 只要实现 `protocol.Runner`，CLI 和浏览器就都能用。批次 2 不阻塞用户：用户现在就可以写 agent，用 `faux` + `protocol.Check` 离线验收。
+
+推荐顺序（大约 2500 行 TS，重点不到一半）：
+
+1. **目标**：[docs/event-contract.md](../docs/event-contract.md) + `protocol/testdata/tools.jsonl`、`abort.jsonl`：一个正确的 agent 要发出什么。
+2. **接口**：`protocol/protocol.go`（`Runner`、`RunIO`）、`ai/provider.go`、`ai/stream.go`（怎么消费事件流）、`ai/providers/faux/faux.go`（测试怎么写）。
+3. **pi 的类型**：`study/03-agent-loop/types.ts` 的 `AgentTool`、`AgentToolResult`、`AgentEvent`、`AgentLoopConfig`。
+4. **pi 的循环**（核心）：`study/03-agent-loop/agent-loop.ts`，按调用链读 `runLoop` → `streamAssistantResponse` → `executeToolCalls` → `executeToolCallsSequential` → `prepareToolCall` → `executePreparedToolCall` → `finalizeExecutedToolCall`，再看 `failToolCallsFromTruncatedMessage`。第一遍跳过 steering / follow-up / `prepareNextTurn` / 并行执行（阶段 6）。
+5. **工具**：`study/04-tools/read.ts`、`write.ts`、`edit.ts` + `edit-diff.ts`（只看匹配和 CRLF/BOM，diff 已经提供）、`truncate.ts`、`bash.ts`（只看工具层，进程管理已经在 `tools/shell`）。
+6. `agent.ts`（pi 的有状态外壳）可以最后看：它对应的是 goPi 的 server 会话运行时，由 Claude 在批次 2 写。
+
+要学会的东西：一轮的边界和循环的终止条件；为什么错误要变成工具结果交还模型；事件发出的顺序和配对；工具结果里 content（给模型）和 details（给 UI）的分工；工具描述文字怎么写才能让模型用对。

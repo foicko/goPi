@@ -1,0 +1,200 @@
+package session
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"gopi/ai"
+)
+
+func user(text string, ts int64) *ai.UserMessage {
+	return &ai.UserMessage{Content: []ai.Content{ai.TextContent{Text: text}}, Timestamp: ts}
+}
+
+func assistant(text string, ts int64) *ai.AssistantMessage {
+	return &ai.AssistantMessage{Content: []ai.Content{ai.TextContent{Text: text}}, API: "anthropic-messages", Provider: "deepseek", Model: "deepseek-flash", StopReason: ai.StopReasonStop, Timestamp: ts}
+}
+
+// must 让测试里可以直接写 must(Create(...))：出错就 panic，测试失败并打印调用栈。
+func must[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
+
+func lines(t *testing.T, path string) []string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+}
+
+// 文件要等第一条对话消息才创建；之后每个条目追加一行，parentId 串成一条链。
+func TestFileCreatedLazilyThenAppended(t *testing.T) {
+	dir := t.TempDir()
+	m := must(Create("/work/proj", dir))
+	must(m.AppendModelChange("deepseek", "deepseek-flash"))
+	must(m.AppendThinkingLevelChange("low"))
+	if _, err := os.Stat(m.File()); !os.IsNotExist(err) {
+		t.Fatalf("file must not exist before the first message, stat err = %v", err)
+	}
+	id1 := must(m.AppendMessage(user("hi", 1)))
+	got := lines(t, m.File())
+	if len(got) != 4 {
+		t.Fatalf("want header + 3 entries, got %d lines:\n%s", len(got), strings.Join(got, "\n"))
+	}
+	if !strings.HasPrefix(got[0], `{"type":"session","version":3,"id":"`) {
+		t.Errorf("header: %s", got[0])
+	}
+	if !strings.Contains(got[1], `"parentId":null`) {
+		t.Errorf("root entry must have parentId null: %s", got[1])
+	}
+	id2 := must(m.AppendMessage(assistant("hello", 2)))
+	got = lines(t, m.File())
+	if len(got) != 5 {
+		t.Fatalf("want 5 lines, got %d", len(got))
+	}
+	var last struct{ ParentID string }
+	json.Unmarshal([]byte(got[4]), &last)
+	if last.ParentID != id1 || m.LeafID() != id2 {
+		t.Errorf("parent = %q, want %q; leaf = %q, want %q", last.ParentID, id1, m.LeafID(), id2)
+	}
+	if base := filepath.Base(m.File()); !strings.HasSuffix(base, "_"+m.ID()+".jsonl") || strings.ContainsAny(base, ":") {
+		t.Errorf("file name %q", base)
+	}
+}
+
+// 重新打开文件后，上下文、设置、条目都和写之前一样，并且接着追加到同一个文件。
+func TestOpenRestoresContext(t *testing.T) {
+	dir := t.TempDir()
+	m := must(Create("/work/proj", dir))
+	must(m.AppendThinkingLevelChange("high"))
+	must(m.AppendMessage(user("hi", 1)))
+	failed := assistant("", 2)
+	failed.StopReason, failed.ErrorMessage = ai.StopReasonError, "HTTP 529 overloaded_error: Overloaded"
+	must(m.AppendMessage(failed))
+	must(m.AppendMessage(assistant("hello", 3)))
+
+	o := must(Open(m.File()))
+	if o.ID() != m.ID() || o.LeafID() != m.LeafID() {
+		t.Fatalf("id/leaf differ after reopen")
+	}
+	c := o.BuildSessionContext()
+	if len(c.Messages) != 3 || c.ThinkingLevel != "high" || c.Model == nil || c.Model.ModelID != "deepseek-flash" {
+		t.Fatalf("context = %+v", c)
+	}
+	if a := c.Messages[2].(*ai.AssistantMessage); a.Text() != "hello" {
+		t.Errorf("last message = %q", a.Text())
+	}
+	must(o.AppendMessage(user("again", 4)))
+	if n := len(lines(t, m.File())); n != 6 {
+		t.Errorf("want 6 lines after appending to the reopened session, got %d", n)
+	}
+}
+
+// 分支：把叶子挪回去再追加，当前路径就换成新的那条，旧路线还在。
+func TestBranch(t *testing.T) {
+	m := InMemory("/w")
+	u1 := must(m.AppendMessage(user("one", 1)))
+	must(m.AppendMessage(assistant("a1", 2)))
+	oldLeaf := m.LeafID()
+	if err := m.Branch(u1); err != nil {
+		t.Fatal(err)
+	}
+	must(m.AppendMessage(assistant("a1-alt", 3)))
+	c := m.BuildSessionContext()
+	if len(c.Messages) != 2 || c.Messages[1].(*ai.AssistantMessage).Text() != "a1-alt" {
+		t.Fatalf("branch context = %+v", c.Messages)
+	}
+	if old := m.GetBranch(oldLeaf); len(old) != 2 || old[1].Message.(*ai.AssistantMessage).Text() != "a1" {
+		t.Errorf("old branch lost")
+	}
+	if m.Branch("nope") == nil {
+		t.Error("branching to a missing entry must fail")
+	}
+}
+
+// 写到一半被杀掉的最后一行：跳过它，补上换行，之前的条目都还在，之后能正常追加。
+func TestTruncatedLastLineIsSkipped(t *testing.T) {
+	dir := t.TempDir()
+	m := must(Create("/w", dir))
+	must(m.AppendMessage(user("hi", 1)))
+	f, _ := os.OpenFile(m.File(), os.O_APPEND|os.O_WRONLY, 0o600)
+	f.WriteString(`{"type":"message","id":"deadbeef","parentId":`)
+	f.Close()
+
+	o := must(Open(m.File()))
+	if n := len(o.Entries()); n != 1 {
+		t.Fatalf("want 1 entry, got %d", n)
+	}
+	must(o.AppendMessage(assistant("ok", 2)))
+	o2 := must(Open(m.File()))
+	if n := len(o2.Entries()); n != 2 {
+		t.Fatalf("want 2 entries after repair, got %d", n)
+	}
+}
+
+// 不认识的条目（pi 的 label、custom 等）原样保留，不进上下文。
+func TestUnknownEntriesKept(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "x_s1.jsonl")
+	content := `{"type":"session","version":3,"id":"s1","timestamp":"2026-11-14T08:00:00.000Z","cwd":"/w"}
+{"type":"message","id":"a1","parentId":null,"timestamp":"2026-11-14T08:00:01.000Z","message":{"role":"user","content":"hi","timestamp":1}}
+{"type":"label","id":"b2","parentId":"a1","timestamp":"2026-11-14T08:00:02.000Z","targetId":"a1","label":"start"}
+{"type":"message","id":"c3","parentId":"b2","timestamp":"2026-11-14T08:00:03.000Z","message":{"role":"custom","customType":"x","content":"injected","display":true,"timestamp":2}}
+`
+	os.WriteFile(path, []byte(content), 0o600)
+	m := must(Open(path))
+	if c := m.BuildSessionContext(); len(c.Messages) != 1 {
+		t.Fatalf("want only the user message in context, got %d", len(c.Messages))
+	}
+	label, _ := json.Marshal(m.Entry("b2"))
+	if !strings.Contains(string(label), `"label":"start"`) {
+		t.Errorf("unknown entry not preserved: %s", label)
+	}
+	custom, _ := json.Marshal(m.Entry("c3"))
+	if !strings.Contains(string(custom), `"customType":"x"`) {
+		t.Errorf("unknown message role not preserved: %s", custom)
+	}
+}
+
+func TestListFindAndName(t *testing.T) {
+	root := t.TempDir()
+	dir := DefaultDir(root, "/work/proj")
+	if strings.ContainsAny(filepath.Base(dir), `:\/`) || !strings.HasPrefix(filepath.Base(dir), "--") {
+		t.Fatalf("DefaultDir = %q", dir)
+	}
+	a := must(Create("/work/proj", dir))
+	must(a.AppendMessage(user("first session", 1000)))
+	b := must(Create("/work/proj", dir))
+	must(b.AppendMessage(user("second\nsession", 2000)))
+	must(b.AppendSessionInfo("Named\nsession"))
+	empty := must(Create("/work/proj", dir)) // 没有对话：不出现在列表里
+	_ = empty
+
+	list := must(List(dir, ""))
+	if len(list) != 2 {
+		t.Fatalf("want 2 sessions, got %d", len(list))
+	}
+	if list[0].ID != b.ID() || list[0].Title() != "Named session" || list[1].Title() != "first session" {
+		t.Errorf("list = %+v", list)
+	}
+	if got := FindByID(dir, a.ID()); got != a.File() {
+		t.Errorf("FindByID = %q, want %q", got, a.File())
+	}
+	if FindByID(dir, "../../etc") != "" || FindByID(dir, "missing") != "" {
+		t.Error("FindByID must reject bad or unknown ids")
+	}
+	if FindMostRecent(dir, "/elsewhere") != "" {
+		t.Error("FindMostRecent must filter by cwd")
+	}
+	if FindMostRecent(dir, "/work/proj") == "" {
+		t.Error("FindMostRecent found nothing")
+	}
+}

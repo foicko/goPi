@@ -69,8 +69,20 @@ export function App() {
         if (env.event.type === "agent_settled") refreshSessions();
       },
       setConnected,
+      // 连接被服务器拒绝（例如 404）：服务重启后，一个从没说过话、因此没有存盘的会话就不存在了。
+      // 重新取列表，换到最近的会话；一个都没有就新建一个。
+      async () => {
+        try {
+          let list = await api.sessions();
+          if (list.length === 0) list = [await api.createSession()];
+          setSessions(list);
+          setCurrent(list.some((s) => s.id === current) ? current : list[0].id);
+        } catch (e) {
+          fail(e);
+        }
+      },
     );
-  }, [current, refreshSessions]);
+  }, [current, refreshSessions, fail]);
 
   const newSession = async () => {
     try {
@@ -130,7 +142,7 @@ export function App() {
                 <span className="session-title">{s.title || "新会话"}</span>
                 <span className="session-meta">
                   {s.running && <span className="dot live" aria-hidden="true" />}
-                  {new Date(s.createdAt).toLocaleTimeString()}
+                  {when(s.updatedAt || s.createdAt)}
                 </span>
               </button>
             </li>
@@ -182,6 +194,15 @@ export function App() {
   );
 }
 
+/** 会话列表里的时间：今天的只显示时刻，更早的显示日期。 */
+function when(ms: number) {
+  const d = new Date(ms);
+  const today = new Date();
+  return d.toDateString() === today.toDateString()
+    ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+    : d.toLocaleDateString([], { month: "numeric", day: "numeric" }) + " " + d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
 function baseName(p?: string) {
   if (!p) return "goPi";
   const parts = p.split(/[\\/]/).filter(Boolean);
@@ -201,7 +222,10 @@ function Progress({ view }: { view: SessionView }) {
   const tools = Object.values(view.tools);
   const waiting = tools.some((t) => t.approval === "pending");
   const runningTool = tools.find((t) => t.status === "running");
-  const verb = waiting
+  const retryLeft = view.retry ? Math.max(0, Math.ceil((view.retry.until - now) / 1000)) : 0;
+  const verb = view.retry
+    ? `等待重试 ${retryLeft} 秒（第 ${view.retry.attempt}/${view.retry.maxAttempts} 次）`
+    : waiting
     ? "等待你的审批"
     : view.streaming === "thinking"
       ? "思考中"

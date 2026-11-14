@@ -4,7 +4,8 @@
 //	print.go    打印模式：跑一次 agent，把事件打印成人能读的样子，或者按 JSONL 输出（-json）
 //	approve.go  终端里的工具审批
 //	web.go      Web 模式：启动 server，打印带 token 的网址
-//	settings.go 从设置（gopi/config）创建模型和 provider；Web 模式下每次运行前重新读取设置
+//	settings.go 从设置（gopi/config）创建模型和 provider；每次运行前重新读取设置
+//	sessions.go 会话存在哪里（gopi/session）：打印模式新建或继续一个会话，Web 模式列出、打开保存过的会话
 //	demo.go     -demo：用 faux 假模型演示，不联网
 //
 // 对应 pi 的 packages/coding-agent/src/main.ts 和 modes/print-mode.ts（goPi 没有 TUI，交互用 Web）。
@@ -19,6 +20,9 @@
 //
 // 模型、端点、key、思考强度和最大输出也可以在 Web 的设置页面里改，保存在 <用户配置目录>/gopi/settings.json。
 // 优先级：命令行上明确写出的参数 > 设置文件 > 环境变量 > 默认值（见 gopi/config）。
+//
+// 对话默认存进 <用户配置目录>/gopi/sessions/--<工作目录>--/ 下的 JSONL 文件（和 pi 的格式相同）：
+// -c 接着上一次的会话说，-no-session 不保存。Web 模式重启后，左边的列表里还是原来的会话。
 package main
 
 import (
@@ -28,10 +32,9 @@ import (
 	"os"
 	"os/signal"
 
-	"gopi/agent"
 	"gopi/ai"
-	"gopi/coding"
 	"gopi/config"
+	"gopi/session"
 )
 
 // options 是命令行参数。model、baseURL、effort、maxTokens 只在命令行上明确写出时才覆盖设置（零值表示没写）。
@@ -43,6 +46,9 @@ type options struct {
 	maxTokens    int
 	settingsPath string
 	cwd          string
+	sessionDir   string
+	noSession    bool
+	continueLast bool
 	yes          bool
 	jsonOut      bool
 	noColor      bool
@@ -72,6 +78,9 @@ func run() int {
 	flag.IntVar(&c.maxTokens, "max-tokens", 0, "每次回复的最大输出 token 数（默认看设置，最后是 16384）")
 	flag.StringVar(&c.settingsPath, "settings", defaultPath, "设置文件的位置（Web 的设置页面保存到这里）")
 	flag.StringVar(&c.cwd, "cwd", "", "工作目录（默认是当前目录）")
+	flag.StringVar(&c.sessionDir, "session-dir", "", "会话文件放在哪个目录（默认 <用户配置目录>/gopi/sessions/--<工作目录>--）")
+	flag.BoolVar(&c.noSession, "no-session", false, "不把对话保存到会话文件")
+	flag.BoolVar(&c.continueLast, "c", false, "打印模式：接着这个工作目录最近的一个会话说")
 	flag.BoolVar(&c.yes, "yes", false, "不询问，自动允许所有工具调用")
 	flag.BoolVar(&c.jsonOut, "json", false, "按 JSONL 输出线上事件（每行一个 Envelope，格式见 docs/event-contract.md）")
 	flag.BoolVar(&c.noColor, "no-color", os.Getenv("NO_COLOR") != "", "不用 ANSI 颜色")
@@ -112,25 +121,30 @@ func run() int {
 	if c.web {
 		return webMode(ctx, c, store)
 	}
-	a, err := newAgent(c, store)
+	sm, err := printSession(c)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gopi:", err)
 		return 1
 	}
-	return printMode(ctx, c, a)
+	s, err := newSession(c, store, sm)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "gopi:", err)
+		return 1
+	}
+	return printMode(ctx, c, s, runnerFor(c, store, s))
 }
 
-// newAgent 按参数和当前设置创建编码 agent：模型 + provider + 四个工具。
-func newAgent(c options, store *config.Store) (*agent.Agent, error) {
-	if c.demo {
-		return coding.New(coding.Options{Model: demoModel, Provider: demoProvider(), Cwd: c.cwd, ThinkingLevel: ai.ThinkingLow})
+// printSession 选打印模式的会话（pi 的 main.ts）：-no-session 只在内存里，-c 继续最近的一个，否则新建。
+func printSession(c options) (*session.Manager, error) {
+	if !persistSessions(c) {
+		return session.InMemory(c.cwd), nil
 	}
-	s := store.Get()
-	return coding.New(coding.Options{
-		Model:         modelFor(s),
-		Provider:      settingsProvider(store, c.showRaw),
-		Cwd:           c.cwd,
-		ThinkingLevel: s.ThinkingLevel,
-		// MaxTokens 不在这里给：留空时 provider 用 Model.MaxTokens，这样改设置时只要换模型（见 settings.go）。
-	})
+	dir, err := sessionDir(c)
+	if err != nil {
+		return nil, err
+	}
+	if c.continueLast {
+		return session.ContinueRecent(c.cwd, dir)
+	}
+	return session.Create(c.cwd, dir)
 }

@@ -12,6 +12,9 @@ package server
 //   - 扇出：一个会话可以有多个订阅者（多个浏览器标签页），每个订阅者一个带缓冲的 channel；
 //     订阅者读得太慢、缓冲满了，就断开它（它会带着 Last-Event-ID 重连，从日志里补齐）。
 //     这样一个卡住的浏览器标签页永远拖不慢 agent。
+//   - 从磁盘打开的会话，事件日志的第一个事件是 session_loaded（带着恢复出来的消息）。
+//     事件日志本身不存盘：消息（会话文件）才是持久的，事件只是"消息是怎么一点点生成的"过程，
+//     重启之后不需要重放这个过程，前端从 session_loaded 的消息直接画出结果。
 
 import (
 	"context"
@@ -41,26 +44,40 @@ type Session struct {
 	runner protocol.Runner
 	gate   *protocol.ApprovalGate
 
-	mu      sync.Mutex
-	title   string
-	log     []protocol.Envelope
-	subs    map[chan protocol.Envelope]struct{}
-	running bool
-	cancel  context.CancelFunc
+	mu        sync.Mutex
+	title     string
+	updatedAt time.Time // 最后一次发消息的时间，列表按它排序
+	log       []protocol.Envelope
+	subs      map[chan protocol.Envelope]struct{}
+	running   bool
+	cancel    context.CancelFunc
 	// pending 是正在等用户决定的审批：toolCallId → 接收决定的 channel。
 	pending map[string]chan protocol.Decision
 	lastAt  int64
 }
 
-func newSession(id string, runner protocol.Runner, needs func(string) bool) *Session {
+// newSession 创建会话运行时。loaded 为 true 表示这是从磁盘打开的会话：先发一个 session_loaded，
+// 带着恢复出来的消息，让前端（包括之后重连的）能从第 1 个事件开始还原界面。
+func newSession(st StoredSession, needs func(string) bool, loaded bool) *Session {
 	s := &Session{
-		ID:        id,
-		CreatedAt: time.Now(),
-		runner:    runner,
+		ID:        st.ID,
+		CreatedAt: st.CreatedAt,
+		runner:    st.Runner,
+		title:     st.Title,
+		updatedAt: st.UpdatedAt,
 		subs:      map[chan protocol.Envelope]struct{}{},
 		pending:   map[string]chan protocol.Decision{},
 	}
+	if s.CreatedAt.IsZero() {
+		s.CreatedAt = time.Now()
+	}
+	if s.updatedAt.IsZero() {
+		s.updatedAt = s.CreatedAt
+	}
 	s.gate = &protocol.ApprovalGate{Needs: needs, Ask: s.ask}
+	if loaded {
+		s.emit(protocol.SessionLoadedEvent{SessionID: st.ID, Messages: st.History})
+	}
 	return s
 }
 
@@ -69,6 +86,7 @@ type SessionInfo struct {
 	ID          string `json:"id"`
 	Title       string `json:"title"`
 	CreatedAt   int64  `json:"createdAt"`
+	UpdatedAt   int64  `json:"updatedAt"`
 	Running     bool   `json:"running"`
 	LastEventID int64  `json:"lastEventId"`
 }
@@ -77,7 +95,7 @@ type SessionInfo struct {
 func (s *Session) Info() SessionInfo {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return SessionInfo{ID: s.ID, Title: s.title, CreatedAt: s.CreatedAt.UnixMilli(), Running: s.running, LastEventID: int64(len(s.log))}
+	return SessionInfo{ID: s.ID, Title: s.title, CreatedAt: s.CreatedAt.UnixMilli(), UpdatedAt: s.updatedAt.UnixMilli(), Running: s.running, LastEventID: int64(len(s.log))}
 }
 
 // Prompt 开始一次运行并立即返回；运行在自己的 goroutine 里进行，和发起请求的 HTTP 连接无关。
@@ -89,6 +107,7 @@ func (s *Session) Prompt(text string) error {
 		return errRunning
 	}
 	s.running = true
+	s.updatedAt = time.Now()
 	if s.title == "" {
 		s.title = clipTitle(text)
 	}

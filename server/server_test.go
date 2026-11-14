@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"gopi/agent"
 	"gopi/ai"
@@ -301,7 +302,7 @@ func TestSecurity(t *testing.T) {
 }
 
 func TestSlowSubscriberIsDropped(t *testing.T) {
-	sess := newSession("s", nil, nil)
+	sess := newSession(StoredSession{ID: "s"}, nil, false)
 	_, events, unsubscribe := sess.Subscribe(0)
 	defer unsubscribe()
 	for i := 0; i < subscriberBuffer+10; i++ {
@@ -372,4 +373,100 @@ func TestSettingsAPI(t *testing.T) {
 	if resp.StatusCode != http.StatusForbidden || store.Get().Model != "deepseek-flash" {
 		t.Fatalf("status %d, model %s", resp.StatusCode, store.Get().Model)
 	}
+}
+
+// fakeStore 是一个"磁盘上已经有一个会话"的 SessionStore，测试恢复会话用。
+type fakeStore struct {
+	p      *faux.Provider
+	opened int
+}
+
+func (f *fakeStore) runner(history []ai.Message) protocol.Runner {
+	return agent.New(agent.Options{Model: ai.Model{ID: "m", API: faux.API}, Provider: f.p, Messages: history})
+}
+
+var savedHistory = []ai.Message{
+	&ai.UserMessage{Content: []ai.Content{ai.TextContent{Text: "earlier question"}}, Timestamp: 1},
+	&ai.AssistantMessage{Content: []ai.Content{ai.TextContent{Text: "earlier answer"}}, StopReason: ai.StopReasonStop, Timestamp: 2},
+}
+
+func (f *fakeStore) Create() (StoredSession, error) {
+	return StoredSession{ID: "new-" + randomHex(4), Runner: f.runner(nil), CreatedAt: time.UnixMilli(3000), UpdatedAt: time.UnixMilli(3000)}, nil
+}
+
+func (f *fakeStore) Open(id string) (StoredSession, error) {
+	if id != "saved" {
+		return StoredSession{}, ErrSessionNotFound
+	}
+	f.opened++
+	return StoredSession{ID: id, Runner: f.runner(savedHistory), Title: "earlier question", CreatedAt: time.UnixMilli(1000), UpdatedAt: time.UnixMilli(2000), History: savedHistory}, nil
+}
+
+func (f *fakeStore) List() ([]StoredInfo, error) {
+	return []StoredInfo{{ID: "saved", Title: "earlier question", CreatedAt: time.UnixMilli(1000), UpdatedAt: time.UnixMilli(2000)}}, nil
+}
+
+// 保存过的会话：出现在列表里；第一次访问时打开（只打开一次），事件日志以 session_loaded 开头，
+// 之后的对话带着恢复的历史；浏览器带着上一次启动的 Last-Event-ID 重连时从头补发。
+func TestStoredSessionIsRestored(t *testing.T) {
+	p := faux.New(faux.Reply(faux.Message(faux.Text("continuing"))))
+	store := &fakeStore{p: p}
+	srv := New(Options{Store: store, Token: "secret"})
+	ts := httptest.NewServer(srv.Handler())
+	srv.opts.Addr = strings.TrimPrefix(ts.URL, "http://")
+	t.Cleanup(ts.Close)
+	s := &testServer{t: t, ts: ts, srv: srv, p: p}
+
+	newID := s.createSession()
+	resp := s.do("GET", "/api/sessions", nil)
+	var list []SessionInfo
+	json.NewDecoder(resp.Body).Decode(&list)
+	resp.Body.Close()
+	if len(list) != 2 || list[0].ID != newID || list[1].ID != "saved" || list[1].Title != "earlier question" {
+		t.Fatalf("list = %+v", list)
+	}
+
+	st := s.events("saved", 0)
+	first := st.next()
+	if first.ID != 1 || protocol.TypeOf(first.Event) != protocol.SessionLoaded || !strings.Contains(string(first.Event), "earlier answer") {
+		t.Fatalf("first event = %s", first.Event)
+	}
+	s.do("POST", "/api/sessions/saved/prompt", map[string]string{"text": "go on"}).Body.Close()
+	st.until(protocol.AgentSettled)
+	st.check()
+	if n := len(p.Calls()[0].Messages); n != 3 {
+		t.Errorf("model saw %d messages, want 3 (2 restored + 1 new)", n)
+	}
+	if store.opened != 1 {
+		t.Errorf("opened %d times, want 1", store.opened)
+	}
+
+	// 上一次启动的 id：epoch 不同，从第 1 个事件补发。这一次启动的 id：只补后面的。
+	stale := s.eventsWithID("saved", "0badbeef-40")
+	if env := stale.next(); env.ID != 1 {
+		t.Errorf("stale Last-Event-ID: first replayed id = %d, want 1", env.ID)
+	}
+	fresh := s.eventsWithID("saved", srv.epoch+"-1")
+	if env := fresh.next(); env.ID != 2 {
+		t.Errorf("current Last-Event-ID: first replayed id = %d, want 2", env.ID)
+	}
+
+	if resp := s.do("GET", "/api/sessions/missing", nil); resp.StatusCode != http.StatusNotFound {
+		t.Errorf("missing session: %d", resp.StatusCode)
+	}
+}
+
+func (s *testServer) eventsWithID(id, lastEventID string) *stream {
+	s.t.Helper()
+	req, _ := http.NewRequest("GET", s.ts.URL+"/api/sessions/"+id+"/events", nil)
+	req.Header.Set("X-Gopi-Token", "secret")
+	req.Header.Set("Last-Event-ID", lastEventID)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	st := &stream{t: s.t, resp: resp, sc: bufio.NewScanner(resp.Body)}
+	st.sc.Buffer(make([]byte, 1<<20), 1<<20)
+	s.t.Cleanup(func() { resp.Body.Close() })
+	return st
 }

@@ -292,6 +292,76 @@ var scenarios = map[string]func(g *gen){
 
 		g.settled(false, "no API key configured for provider anthropic (set ANTHROPIC_API_KEY)")
 	},
+
+	// 自动重试（由 coding.AgentSession 发出，pi 的 auto_retry_*）：
+	//  1. 第一次请求 529 过载 → 等 2 秒重试 → 又失败 → 等 4 秒再试 → 成功。
+	//     重试的运行从现有历史继续（没有新的用户消息）；成功的那条回复一结束就发 auto_retry_end {success: true}。
+	//  2. 失败后在等待重试时被中断：auto_retry_end {success: false, finalError: "Retry cancelled"}，然后 settled。
+	"retry": func(g *gen) {
+		overloaded := "HTTP 529 overloaded_error: Overloaded"
+		failed := func() *ai.AssistantMessage {
+			g.emit(map[string]any{"type": TurnStart})
+			a := g.assistantMsg(ai.StopReasonError)
+			a.ErrorMessage, a.Usage = overloaded, ai.Usage{}
+			g.assistant(a, false)
+			g.turnEnd(a)
+			return a
+		}
+		g.emit(map[string]any{"type": AgentStart})
+		g.emit(map[string]any{"type": TurnStart})
+		u := g.userPrompt("总结一下 README")
+		a1 := g.assistantMsg(ai.StopReasonError)
+		a1.ErrorMessage, a1.Usage = overloaded, ai.Usage{}
+		g.assistant(a1, false)
+		g.turnEnd(a1)
+		g.agentEnd(u, a1)
+		g.emit(map[string]any{"type": AutoRetryStart, "attempt": 1, "maxAttempts": 3, "delayMs": 2000, "errorMessage": overloaded})
+		g.emit(map[string]any{"type": AgentStart})
+		a2 := failed()
+		g.agentEnd(a2)
+		g.emit(map[string]any{"type": AutoRetryStart, "attempt": 2, "maxAttempts": 3, "delayMs": 4000, "errorMessage": overloaded})
+		g.emit(map[string]any{"type": AgentStart})
+		g.emit(map[string]any{"type": TurnStart})
+		a3 := g.assistantMsg(ai.StopReasonStop, ai.TextContent{Text: "README 介绍了 goPi：用 Go 重写的 pi 编码 agent。"})
+		g.assistant(a3, false)
+		g.emit(map[string]any{"type": AutoRetryEnd, "success": true, "attempt": 2})
+		g.turnEnd(a3)
+		g.agentEnd(a3)
+		g.settled(false, "")
+
+		g.emit(map[string]any{"type": AgentStart})
+		g.emit(map[string]any{"type": TurnStart})
+		u2 := g.userPrompt("再试一次")
+		a4 := g.assistantMsg(ai.StopReasonError)
+		a4.ErrorMessage, a4.Usage = overloaded, ai.Usage{}
+		g.assistant(a4, false)
+		g.turnEnd(a4)
+		g.agentEnd(u2, a4)
+		g.emit(map[string]any{"type": AutoRetryStart, "attempt": 1, "maxAttempts": 3, "delayMs": 2000, "errorMessage": overloaded})
+		g.emit(map[string]any{"type": AutoRetryEnd, "success": false, "attempt": 1, "finalError": "Retry cancelled"})
+		g.settled(true, "")
+	},
+
+	// 从磁盘恢复的会话（server 打开会话文件时）：第一个事件是 session_loaded，带着恢复出来的消息，
+	// 之后和普通会话一样。
+	"session": func(g *gen) {
+		read := call("toolu_41", "read", `{"path":"go.mod"}`)
+		history := []ai.Message{
+			&ai.UserMessage{Content: []ai.Content{ai.TextContent{Text: "go.mod 里的模块名是什么？"}}, Timestamp: g.now()},
+			g.assistantMsg(ai.StopReasonToolUse, read),
+			&ai.ToolResultMessage{ToolCallID: read.ID, ToolName: read.Name, Content: []ai.Content{ai.TextContent{Text: "module gopi\n"}}, Timestamp: g.now()},
+			g.assistantMsg(ai.StopReasonStop, ai.TextContent{Text: "模块名是 gopi。"}),
+		}
+		g.emit(map[string]any{"type": SessionLoaded, "sessionId": "019a8f3c-5e2b-7c41-9d3e-2f6a1b0c4d5e", "messages": history})
+		g.emit(map[string]any{"type": AgentStart})
+		g.emit(map[string]any{"type": TurnStart})
+		u := g.userPrompt("它用的 Go 版本呢？")
+		a := g.assistantMsg(ai.StopReasonStop, ai.TextContent{Text: "刚才读到的 go.mod 里没有写，我再看一下。"})
+		g.assistant(a, false)
+		g.turnEnd(a)
+		g.agentEnd(u, a)
+		g.settled(false, "")
+	},
 }
 
 // render 跑一个场景，把所有 Envelope 写成 JSONL（每行一个 JSON）。

@@ -30,7 +30,8 @@ func Check(events []json.RawMessage) error {
 }
 
 // CheckStream 检查运行时写到 SSE 的完整事件流：一行一个 Envelope（JSONL）。
-// 除了每次运行内部的规则，还检查 id 连续、时间戳不倒退、每次运行后紧跟一个 agent_settled。
+// 除了每次运行内部的规则，还检查 id 连续、时间戳不倒退、每次运行后紧跟一个 agent_settled（规则 22–23），
+// session_loaded 只能是第一个事件（规则 24），以及自动重试事件的位置（规则 25–27）。
 func CheckStream(r io.Reader) error {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
@@ -39,7 +40,15 @@ func CheckStream(r io.Reader) error {
 		prevID int64
 		prevAt int64
 		run    *checker // 当前运行；nil 表示两次运行之间
-		ended  bool     // 当前运行已发出 agent_end，等待 agent_settled
+		ended  bool     // 当前运行已发出 agent_end，等待 agent_settled（或者重试）
+
+		// 自动重试的状态。一轮重试从第一个 auto_retry_start 开始，到 auto_retry_end 结束；
+		// 中间可能有好几次运行（每次重试一次）。
+		lastStop     ai.StopReason // 当前运行最后一个 turn_end 的 stopReason
+		retrying     bool          // 一轮重试正在进行
+		attempt      int           // 最近一次 auto_retry_start 的 attempt
+		waitingRetry bool          // 发了 auto_retry_start，还没开始重试的那次运行
+		prevOKEnd    bool          // 上一个事件是一条正常结束的 assistant 消息的 message_end
 	)
 	fail := func(id int64, typ, format string, args ...any) error {
 		return fmt.Errorf("line %d (id %d, %s): %s", line, id, typ, fmt.Sprintf(format, args...))
@@ -65,9 +74,25 @@ func CheckStream(r io.Reader) error {
 			return fail(env.ID, typ, "event has no type")
 		}
 		prevID, prevAt = env.ID, env.At
+		wasOKEnd := prevOKEnd
+		prevOKEnd = false
 
-		// agent_settled 不属于任何一次运行（agent 不发它，运行时发），所以在交给 checker 之前单独处理。
-		if typ == AgentSettled {
+		// 下面几种事件不属于任何一次运行（agent 不发它们），所以在交给 checker 之前单独处理。
+		switch typ {
+		case SessionLoaded:
+			var ev struct {
+				Messages []json.RawMessage `json:"messages"`
+			}
+			json.Unmarshal(env.Event, &ev)
+			switch {
+			case env.ID != 1:
+				return fail(env.ID, typ, "session_loaded must be the first event")
+			case ev.Messages == nil:
+				return fail(env.ID, typ, "missing messages")
+			}
+			continue
+
+		case AgentSettled:
 			var ev struct {
 				Aborted      *bool  `json:"aborted"`
 				ErrorMessage string `json:"errorMessage"`
@@ -82,12 +107,67 @@ func CheckStream(r io.Reader) error {
 			case run == nil && ev.ErrorMessage == "":
 				// 没有 agent_start 的 agent_settled 只表示 Run 一开始就失败了。
 				return fail(env.ID, typ, "agent_settled without a run needs errorMessage")
+			case retrying:
+				return fail(env.ID, typ, "auto_retry_end missing before agent_settled")
 			}
 			run, ended = nil, false
 			continue
+
+		case AutoRetryStart:
+			var ev struct {
+				Attempt     int    `json:"attempt"`
+				MaxAttempts int    `json:"maxAttempts"`
+				DelayMs     *int64 `json:"delayMs"`
+			}
+			json.Unmarshal(env.Event, &ev)
+			want := 1
+			if retrying {
+				want = attempt + 1
+			}
+			switch {
+			case run == nil || !ended || waitingRetry:
+				return fail(env.ID, typ, "auto_retry_start must directly follow an agent_end")
+			case lastStop != ai.StopReasonError:
+				return fail(env.ID, typ, "only a run that ended with stopReason error can be retried, got %q", lastStop)
+			case ev.Attempt != want:
+				return fail(env.ID, typ, "attempt %d, want %d", ev.Attempt, want)
+			case ev.MaxAttempts < ev.Attempt:
+				return fail(env.ID, typ, "attempt %d exceeds maxAttempts %d", ev.Attempt, ev.MaxAttempts)
+			case ev.DelayMs == nil || *ev.DelayMs < 0:
+				return fail(env.ID, typ, "missing or negative delayMs")
+			}
+			retrying, attempt, waitingRetry = true, ev.Attempt, true
+			continue
+
+		case AutoRetryEnd:
+			var ev struct {
+				Success *bool `json:"success"`
+				Attempt int   `json:"attempt"`
+			}
+			json.Unmarshal(env.Event, &ev)
+			switch {
+			case !retrying:
+				return fail(env.ID, typ, "auto_retry_end without auto_retry_start")
+			case ev.Success == nil:
+				return fail(env.ID, typ, "missing success")
+			case ev.Attempt != attempt:
+				return fail(env.ID, typ, "attempt %d, want %d", ev.Attempt, attempt)
+			case *ev.Success && !wasOKEnd:
+				// 成功：在重试拿到的第一条正常回复的 message_end 之后马上发（pi 也是这样），界面能尽早撤掉"正在重试"。
+				return fail(env.ID, typ, "success must directly follow the message_end of a successful assistant message")
+			case !*ev.Success && (run == nil || !ended):
+				// 失败（次数用完、被中断）：在运行结束之后、agent_settled 之前。
+				return fail(env.ID, typ, "a failed retry ends after agent_end")
+			}
+			retrying, attempt, waitingRetry = false, 0, false
+			continue
 		}
+
 		if ended {
-			return fail(env.ID, typ, "expected agent_settled after agent_end")
+			if typ != AgentStart || !waitingRetry {
+				return fail(env.ID, typ, "expected agent_settled after agent_end")
+			}
+			run, ended, waitingRetry = nil, false, false // 重试的那次运行开始了
 		}
 		if run == nil {
 			if typ != AgentStart {
@@ -95,11 +175,27 @@ func CheckStream(r io.Reader) error {
 			}
 			// 每次运行用一个新的 checker：运行之间不共享状态（回合、工具都从零开始）。
 			run = newChecker()
+			lastStop = ""
 		}
 		if err := run.step(env.Event); err != nil {
 			return fail(env.ID, typ, "%v", err)
 		}
 		ended = run.ended
+		switch typ {
+		case TurnEnd, MessageEnd:
+			var ev struct {
+				Message struct {
+					Role       string        `json:"role"`
+					StopReason ai.StopReason `json:"stopReason"`
+				} `json:"message"`
+			}
+			json.Unmarshal(env.Event, &ev)
+			if typ == TurnEnd {
+				lastStop = ev.Message.StopReason
+			} else if ev.Message.Role == ai.RoleAssistant {
+				prevOKEnd = ev.Message.StopReason != ai.StopReasonError && ev.Message.StopReason != ai.StopReasonAborted
+			}
+		}
 	}
 	if err := sc.Err(); err != nil {
 		return err

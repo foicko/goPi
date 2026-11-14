@@ -14,9 +14,9 @@ import (
 	"os"
 	"strings"
 
-	"gopi/agent"
 	"gopi/ai"
 	"gopi/ai/providers/anthropic"
+	"gopi/coding"
 	"gopi/config"
 	"gopi/protocol"
 )
@@ -60,10 +60,11 @@ func settingsProvider(store *config.Store, showRaw bool) ai.Provider {
 // errNoAPIKey 是没有 key 时 Run 返回的错误；server 把它放进 agent_settled 的 errorMessage，界面上显示"没能开始"。
 var errNoAPIKey = errors.New("还没有 API key：点左下角的「设置」填写，或者启动前设置环境变量 ANTHROPIC_API_KEY")
 
-// settingsRunner 包住一个 agent：每次 Run 之前，把当前设置里的模型和思考强度交给 agent。
+// settingsRunner 包住一个 AgentSession：每次 Run 之前，把当前设置里的模型和思考强度交给 agent
+// （AgentSession 接着会把变化记进会话文件）。
 // server 保证同一个会话一次只跑一个 Run（正在运行时 prompt 返回 409），所以这里改 agent 的状态不会和运行中的循环冲突。
 type settingsRunner struct {
-	agent *agent.Agent
+	sess  *coding.AgentSession
 	store *config.Store
 }
 
@@ -72,9 +73,9 @@ func (r settingsRunner) Run(ctx context.Context, req protocol.RunRequest, io pro
 	if s.APIKey == "" {
 		return errNoAPIKey
 	}
-	r.agent.SetModel(modelFor(s))
-	r.agent.SetThinkingLevel(s.ThinkingLevel)
-	return r.agent.Run(ctx, req, io)
+	r.sess.Agent().SetModel(modelFor(s))
+	r.sess.Agent().SetThinkingLevel(s.ThinkingLevel)
+	return r.sess.Run(ctx, req, io)
 }
 
 // providerName 用端点的主机名当 provider 名（例如 api.deepseek.com → deepseek）。

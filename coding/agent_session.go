@@ -1,0 +1,276 @@
+package coding
+
+// AgentSession：agent + 会话文件 + 自动重试。
+// 对应 pi 的 packages/coding-agent/src/core/agent-session.ts 的 AgentSession 类里的一部分：
+//
+//	AgentSession / NewAgentSession ← AgentSession 类和 sdk.ts 的 createAgentSession（从会话恢复历史）
+//	Run（protocol.Runner）          ← prompt() 加 _handlePostAgentRun 的重试循环
+//	handleEvent                     ← _handleAgentEvent 里"持久化"和"重试计数归零"的部分
+//	recordSettings                  ← setModel / setThinkingLevel 里写 model_change / thinking_level_change 的部分
+//	handlePostAgentRun              ← _handlePostAgentRun
+//	prepareRetry                    ← _prepareRetry
+//	finishCancelledRetry            ← _finishCancelledRetry
+//	isRetryableError                ← _isRetryableError
+//
+// pi 的 AgentSession 是个大类（三千多行），把扩展、压缩、分支摘要、bash 命令、队列显示……都放在一起。
+// goPi 目前只移植两件事：消息写进会话文件，以及临时性错误的自动重试。压缩等阶段 5 再加到这里。
+//
+// 分层：agent 包只管循环，不知道文件，也不知道重试；server 和 CLI 只知道 protocol.Runner。
+// AgentSession 夹在中间，它本身也是一个 protocol.Runner，所以 server 和 CLI 不用改就能用上这两件事。
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"time"
+
+	"gopi/agent"
+	"gopi/ai"
+	"gopi/protocol"
+	"gopi/session"
+)
+
+// AgentSession 包住一个 agent.Agent 和一个 session.Manager，实现 protocol.Runner。
+// 和 agent.Agent 一样，同一时刻只能有一次 Run。
+type AgentSession struct {
+	agent   *agent.Agent
+	session *session.Manager
+	retry   ai.RetryPolicy
+
+	mu sync.Mutex
+	// retryAttempt 是当前这一轮重试已经重试了几次（pi 的 _retryAttempt）；0 表示没在重试。
+	retryAttempt int
+	// lastAssistant 是这次运行里最后一条 assistant 消息（pi 的 _lastAssistantMessage），运行结束后看它要不要重试。
+	lastAssistant *ai.AssistantMessage
+	// recorded 是会话文件里最后记下的模型和思考强度，变了才写新的 model_change / thinking_level_change。
+	recordedModel    session.ModelRef
+	recordedThinking string
+	// persistErr 是这次运行里第一次写会话文件失败的错误。
+	persistErr error
+}
+
+var _ protocol.Runner = (*AgentSession)(nil)
+
+// NewSession 创建编码 agent，并用 sm 里保存的历史恢复它（pi 的 createAgentSession：
+// "existingSession = sessionManager.buildSessionContext()"，再把消息交给 agent）。
+// o.Messages 会被会话里的消息替换。sm 为 nil 时用一个不写文件的内存会话。retry 为零值时不自动重试。
+func NewSession(o Options, sm *session.Manager, retry ai.RetryPolicy) (*AgentSession, error) {
+	if sm == nil {
+		sm = session.InMemory(o.Cwd)
+	}
+	ctx := sm.BuildSessionContext()
+	o.Messages = ctx.Messages
+	a, err := New(o)
+	if err != nil {
+		return nil, err
+	}
+	s := &AgentSession{agent: a, session: sm, retry: retry, recordedThinking: ctx.ThinkingLevel}
+	if ctx.Model != nil {
+		s.recordedModel = *ctx.Model
+	}
+	// pi 恢复会话时也会恢复当时的模型和思考强度。goPi 不这样做：模型和思考强度来自全局设置
+	// （cmd/gopi 的 settingsRunner 在每次运行前设置），所以恢复的会话用的是现在的设置，换了的话
+	// recordSettings 会在下一次运行前写一条 model_change。
+	return s, nil
+}
+
+// Agent 返回里面的 agent（换模型、看状态用）。
+func (s *AgentSession) Agent() *agent.Agent { return s.agent }
+
+// Session 返回会话管理器。
+func (s *AgentSession) Session() *session.Manager { return s.session }
+
+// Run 实现 protocol.Runner：跑一次 agent，消息随时写进会话文件；最后一条回复是临时性错误时，
+// 等一会儿用 Continue 再跑一次，最多 retry.MaxRetries 次（pi 的 prompt + _handlePostAgentRun）。
+//
+// 事件顺序（docs/event-contract.md 规则 25–27）：失败的运行照常 agent_end，然后 auto_retry_start，
+// 然后重试的那次运行 agent_start … agent_end；所有重试都在同一次 Run 里，运行时最后只发一个 agent_settled。
+func (s *AgentSession) Run(ctx context.Context, req protocol.RunRequest, io protocol.RunIO) error {
+	s.mu.Lock()
+	s.lastAssistant, s.persistErr = nil, nil
+	s.mu.Unlock()
+	if err := s.recordSettings(); err != nil {
+		return err
+	}
+
+	// 订阅 agent 的进程内事件：它在 io.Emit 之后调用（agent.processEvent 先发给运行时，再通知订阅者），
+	// 所以这里补发的 auto_retry_end 一定排在触发它的 message_end 后面。
+	unsubscribe := s.agent.Subscribe(func(ev agent.Event) { s.handleEvent(ev, io) })
+	defer unsubscribe()
+
+	if err := s.agent.Run(ctx, req, io); err != nil {
+		return err
+	}
+	for s.handlePostAgentRun(ctx, io) {
+		if err := s.agent.Continue(ctx, io); err != nil {
+			return err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.persistErr != nil {
+		// 对话本身已经完成了，但没能完整保存：用 Run 的返回值告诉运行时，界面上会显示出来。
+		return fmt.Errorf("会话没能保存到文件：%w", s.persistErr)
+	}
+	return nil
+}
+
+// handleEvent 处理 agent 的每个事件（pi 的 _handleAgentEvent 里和这里相关的部分）：
+//   - message_end：把消息写进会话文件。只在 message_end 写，流式的半截消息从不落盘，和 agent 的历史一致；
+//   - assistant 消息正常结束、而且正在重试：这一轮重试成功了，发 auto_retry_end，计数归零。
+func (s *AgentSession) handleEvent(ev agent.Event, io protocol.RunIO) {
+	end, ok := ev.(agent.MessageEnd)
+	if !ok {
+		return
+	}
+	if _, err := s.session.AppendMessage(end.Message); err != nil {
+		s.mu.Lock()
+		if s.persistErr == nil {
+			s.persistErr = err
+		}
+		s.mu.Unlock()
+	}
+	a, ok := end.Message.(*ai.AssistantMessage)
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	s.lastAssistant = a
+	// pi 的条件是 stopReason !== "error"，被中断（aborted）的也算成功。goPi 不算：中断之后
+	// handlePostAgentRun 会发 "Retry cancelled"，界面上看到的是"重试被取消"，而不是"重试成功"。
+	succeeded := a.StopReason != ai.StopReasonError && a.StopReason != ai.StopReasonAborted && s.retryAttempt > 0
+	attempt := s.retryAttempt
+	if succeeded {
+		s.retryAttempt = 0
+	}
+	s.mu.Unlock()
+	if succeeded && io.Emit != nil {
+		io.Emit(protocol.AutoRetryEndEvent{Success: true, Attempt: attempt})
+	}
+}
+
+// recordSettings 在运行开始前，把和上次记录不同的模型、思考强度写进会话文件
+// （pi 在 setModel / setThinkingLevel 时写；goPi 的设置在运行前才交给 agent，所以在这里比较）。
+// 这样以后回看会话文件，能知道每段对话是哪个模型、什么强度下产生的。
+func (s *AgentSession) recordSettings() error {
+	st := s.agent.State()
+	model := session.ModelRef{Provider: st.Model.Provider, ModelID: st.Model.ID}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if model != s.recordedModel {
+		if _, err := s.session.AppendModelChange(model.Provider, model.ModelID); err != nil {
+			return err
+		}
+		s.recordedModel = model
+	}
+	if level := string(st.ThinkingLevel); level != s.recordedThinking {
+		if _, err := s.session.AppendThinkingLevelChange(level); err != nil {
+			return err
+		}
+		s.recordedThinking = level
+	}
+	return nil
+}
+
+// handlePostAgentRun 在一次运行结束后决定要不要再跑一次（pi 的 _handlePostAgentRun）。返回 true 表示重试。
+func (s *AgentSession) handlePostAgentRun(ctx context.Context, io protocol.RunIO) bool {
+	s.mu.Lock()
+	msg := s.lastAssistant
+	s.lastAssistant = nil
+	s.mu.Unlock()
+	if ctx.Err() != nil {
+		s.finishCancelledRetry(io)
+		return false
+	}
+	if msg == nil {
+		return false
+	}
+	if s.isRetryableError(msg) && s.prepareRetry(ctx, io, msg) {
+		return true
+	}
+	if ctx.Err() != nil {
+		s.finishCancelledRetry(io)
+		return false
+	}
+	// 还在重试、而这次又失败了，并且不再重试（次数用完，或者这次的错误不是临时性的）：这一轮重试以失败告终。
+	s.mu.Lock()
+	attempt := s.retryAttempt
+	failed := msg.StopReason == ai.StopReasonError && attempt > 0
+	if failed {
+		s.retryAttempt = 0
+	}
+	s.mu.Unlock()
+	if failed {
+		emit(io, protocol.AutoRetryEndEvent{Success: false, Attempt: attempt, FinalError: msg.ErrorMessage})
+	}
+	return false
+}
+
+// isRetryableError 判断要不要重试（pi 的 _isRetryableError）。pi 在这里先排除"上下文超长"（要压缩，不是重试），
+// 那一步等阶段 5 有了上下文窗口和压缩再加；超长的错误一般是 400，本来也不在可重试的模式里。
+func (s *AgentSession) isRetryableError(m *ai.AssistantMessage) bool {
+	return ai.IsRetryableAssistantError(m)
+}
+
+// prepareRetry 准备第 n 次重试：发 auto_retry_start，把失败的回复从 agent 的历史里拿掉，按指数退避等待
+// （pi 的 _prepareRetry）。返回 false 表示不重试（没开启、次数用完、等待时被中断）。
+func (s *AgentSession) prepareRetry(ctx context.Context, io protocol.RunIO, msg *ai.AssistantMessage) bool {
+	if !s.retry.Enabled {
+		return false
+	}
+	s.mu.Lock()
+	s.retryAttempt++
+	if s.retryAttempt > s.retry.MaxRetries {
+		// 保留已经用掉的次数，handlePostAgentRun 接着发失败的 auto_retry_end。
+		s.retryAttempt--
+		s.mu.Unlock()
+		return false
+	}
+	attempt := s.retryAttempt
+	s.mu.Unlock()
+
+	delay := ai.RetryDelay(s.retry, attempt)
+	errMsg := msg.ErrorMessage
+	if errMsg == "" {
+		errMsg = "Unknown error"
+	}
+	emit(io, protocol.AutoRetryStartEvent{Attempt: attempt, MaxAttempts: s.retry.MaxRetries, DelayMs: delay.Milliseconds(), ErrorMessage: errMsg})
+
+	// 失败的回复要从 agent 的历史里去掉：agent.Continue 要求最后一条消息不是 assistant，
+	// 而且重试应该是"重新回答同一个问题"，不是"接着一条失败的回复往下说"。
+	// 会话文件里它还在（只追加，不删），恢复会话时 ai.TransformMessages 会在发给模型前把出错的消息丢掉。
+	// pi 新版用 context_edit 条目把它从"模型看到的上下文"里标记删除，效果一样，goPi 暂不移植那种条目。
+	if msgs := s.agent.State().Messages; len(msgs) > 0 && msgs[len(msgs)-1] == ai.Message(msg) {
+		if err := s.agent.SetMessages(msgs[:len(msgs)-1]); err != nil {
+			return false
+		}
+	}
+
+	// 等待可以被中断：用户在等待期间点了中断，就不再重试。
+	t := time.NewTimer(delay)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		s.finishCancelledRetry(io)
+		return false
+	}
+}
+
+// finishCancelledRetry：重试被中断了，如果正在重试就发 auto_retry_end（pi 的 _finishCancelledRetry）。
+func (s *AgentSession) finishCancelledRetry(io protocol.RunIO) {
+	s.mu.Lock()
+	attempt := s.retryAttempt
+	s.retryAttempt = 0
+	s.mu.Unlock()
+	if attempt > 0 {
+		emit(io, protocol.AutoRetryEndEvent{Success: false, Attempt: attempt, FinalError: "Retry cancelled"})
+	}
+}
+
+func emit(io protocol.RunIO, ev any) {
+	if io.Emit != nil {
+		io.Emit(ev)
+	}
+}

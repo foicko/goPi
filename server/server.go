@@ -6,15 +6,15 @@
 //	PUT  /api/settings                修改设置，对之后发出的消息生效
 //	GET  /api/auth?token=…            用启动 token 换 cookie，然后跳转到首页
 //	POST /api/sessions                新建会话
-//	GET  /api/sessions                会话列表
-//	GET  /api/sessions/{id}           会话摘要（是否在运行、最后一个事件的编号）
+//	GET  /api/sessions                会话列表：这次启动后打开过的，加上保存在磁盘上的（最近活动的在前）
+//	GET  /api/sessions/{id}           会话摘要（是否在运行、最后一个事件的编号）；保存过的会话第一次访问时从磁盘打开
 //	POST /api/sessions/{id}/prompt    发送用户消息（不等运行结束，202）
 //	POST /api/sessions/{id}/abort     中断
 //	POST /api/sessions/{id}/approve   工具审批（once / always / deny）
 //	GET  /api/sessions/{id}/events    SSE 事件流，支持 Last-Event-ID 补发
 //	其他路径                           前端静态文件（找不到的路径回退到 index.html）
 //
-// 文件：server.go（路由和处理函数）、session.go（会话运行时）、sse.go（事件流）、
+// 文件：server.go（路由和处理函数）、session.go（会话运行时）、store.go（会话从哪里来）、sse.go（事件流）、
 // security.go（Host / Origin / token 检查）、static.go（静态文件）。
 //
 // pi 没有 Web 服务；它给非终端前端的是 RPC 模式（modes/rpc/rpc-mode.ts：stdin 收 JSONL 命令、stdout 输出 JSONL 事件）。
@@ -22,6 +22,7 @@
 package server
 
 import (
+	"cmp"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -31,6 +32,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"gopi/config"
 	"gopi/protocol"
@@ -38,7 +40,9 @@ import (
 
 // Options 是创建 Server 的参数。
 type Options struct {
-	// NewRunner 为每个新会话创建一个 agent。
+	// Store 是会话的来源：新建、打开保存过的、列出保存过的。nil 时会话只在内存里，用 NewRunner 创建。
+	Store SessionStore
+	// NewRunner 为每个新会话创建一个 agent（只在 Store 为 nil 时使用）。
 	NewRunner func() (protocol.Runner, error)
 	// NeedsApproval 决定哪些工具执行前要问用户；nil 表示都要问。
 	NeedsApproval func(toolName string) bool
@@ -65,11 +69,14 @@ type SettingsStore interface {
 
 // Server 管理所有会话，提供 HTTP 接口。
 type Server struct {
-	opts Options
+	opts  Options
+	store SessionStore
+	// epoch 是这次启动的随机标识，写在 SSE 的 id 里（"epoch-编号"）。服务重启后事件从 1 重新编号，
+	// 浏览器带着上一次启动的 Last-Event-ID 重连时，epoch 对不上，就从头补发，而不是把新的事件当成已经收到过的。
+	epoch string
 
 	mu       sync.Mutex
-	sessions map[string]*Session
-	order    []string // 创建顺序，列表按它返回
+	sessions map[string]*Session // 这次启动后打开过的会话
 }
 
 // New 创建 Server。
@@ -77,7 +84,11 @@ func New(o Options) *Server {
 	if o.Token == "" {
 		o.Token = randomHex(16)
 	}
-	return &Server{opts: o, sessions: map[string]*Session{}}
+	store := o.Store
+	if store == nil {
+		store = memoryStore{newRunner: o.NewRunner}
+	}
+	return &Server{opts: o, store: store, epoch: randomHex(4), sessions: map[string]*Session{}}
 }
 
 // Token 返回启动 token（打印给用户的网址里要带上它）。
@@ -141,40 +152,85 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
-	runner, err := s.opts.NewRunner()
+	st, err := s.store.Create()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	sess := newSession(randomHex(8), runner, s.opts.NeedsApproval)
+	sess := newSession(st, s.opts.NeedsApproval, false)
 	s.mu.Lock()
 	s.sessions[sess.ID] = sess
-	s.order = append(s.order, sess.ID)
 	s.mu.Unlock()
 	writeJSON(w, http.StatusCreated, sess.Info())
 }
 
+// handleList 合并两种会话：这次启动后打开过的（信息最新，可能正在运行），和磁盘上保存的、还没打开的。
+// 最近活动的在前。
 func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
-	s.mu.Lock()
-	ids := slices.Clone(s.order)
-	s.mu.Unlock()
-	list := make([]SessionInfo, 0, len(ids))
-	for i := len(ids) - 1; i >= 0; i-- { // 最新的在前
-		list = append(list, s.session(ids[i]).Info())
+	stored, err := s.store.List()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
 	}
+	s.mu.Lock()
+	open := make([]*Session, 0, len(s.sessions))
+	for _, sess := range s.sessions {
+		open = append(open, sess)
+	}
+	s.mu.Unlock()
+
+	list := make([]SessionInfo, 0, len(open)+len(stored))
+	seen := map[string]bool{}
+	for _, sess := range open {
+		list = append(list, sess.Info())
+		seen[sess.ID] = true
+	}
+	for _, st := range stored {
+		if !seen[st.ID] {
+			list = append(list, SessionInfo{ID: st.ID, Title: st.Title, CreatedAt: st.CreatedAt.UnixMilli(), UpdatedAt: st.UpdatedAt.UnixMilli()})
+		}
+	}
+	// 最近活动的在前；同时创建的（测试里常见）再按创建时间、id 排，保证顺序稳定。
+	slices.SortFunc(list, func(a, b SessionInfo) int {
+		return cmp.Or(cmp.Compare(b.UpdatedAt, a.UpdatedAt), cmp.Compare(b.CreatedAt, a.CreatedAt), strings.Compare(a.ID, b.ID))
+	})
 	writeJSON(w, http.StatusOK, list)
 }
 
-func (s *Server) session(id string) *Session {
+// session 找到 id 对应的会话：已经打开的直接返回；否则让 store 从磁盘打开（第一次访问时才读文件）。
+// 找不到返回 nil。
+//
+// 整个查找和打开都在 s.mu 里：两个请求同时访问同一个还没打开的会话时，只会打开一次，
+// 否则会有两个 agent 往同一个会话文件里追加，文件里的树就乱了。打开只是读一个文件，持锁的时间很短。
+func (s *Server) session(id string) (*Session, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.sessions[id]
+	if sess := s.sessions[id]; sess != nil {
+		return sess, nil
+	}
+	st, err := s.store.Open(id)
+	if errors.Is(err, ErrSessionNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if st.UpdatedAt.IsZero() {
+		st.UpdatedAt = time.Now()
+	}
+	sess := newSession(st, s.opts.NeedsApproval, true)
+	s.sessions[id] = sess
+	return sess, nil
 }
 
 // withSession 找到路径里的会话，找不到时返回 404。
 func (s *Server) withSession(h func(http.ResponseWriter, *http.Request, *Session)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		sess := s.session(r.PathValue("id"))
+		sess, err := s.session(r.PathValue("id"))
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 		if sess == nil {
 			writeError(w, http.StatusNotFound, "no such session")
 			return

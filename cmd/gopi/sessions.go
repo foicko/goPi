@@ -1,0 +1,131 @@
+package main
+
+// 会话存在哪里、怎么打开：把 gopi/session（文件格式）、gopi/coding（AgentSession）和 server.SessionStore 接起来。
+//
+// 对应 pi 的 main.ts 里选会话的部分（--continue、--no-session、--session-dir 这几个参数和
+// SessionManager.create / continueRecent / inMemory 的选择）。Web 模式要同时管理很多会话，
+// 所以多了一个 fileStore，它让 server 能列出、打开保存过的会话。
+
+import (
+	"flag"
+	"time"
+
+	"gopi/ai"
+	"gopi/coding"
+	"gopi/config"
+	"gopi/protocol"
+	"gopi/server"
+	"gopi/session"
+)
+
+// sessionDir 返回会话文件放在哪里：-session-dir 指定的目录，或者 <用户配置目录>/gopi/sessions/--<工作目录>--。
+func sessionDir(c options) (string, error) {
+	if c.sessionDir != "" {
+		return c.sessionDir, nil
+	}
+	root, err := session.DefaultRoot()
+	if err != nil {
+		return "", err
+	}
+	return session.DefaultDir(root, c.cwd), nil
+}
+
+// persistSessions 报告这次运行要不要把会话写进文件：-no-session 不写；演示模式默认不写
+// （假模型的对话不该混进真正的会话列表），除非明确给了 -session-dir（测试"重启后恢复"时用）。
+func persistSessions(c options) bool {
+	if c.noSession {
+		return false
+	}
+	return !c.demo || flagGiven("session-dir")
+}
+
+// flagGiven 报告命令行上有没有明确写出某个参数（flag.Visit 只访问写出来的参数）。
+func flagGiven(name string) bool {
+	found := false
+	flag.Visit(func(f *flag.Flag) { found = found || f.Name == name })
+	return found
+}
+
+// newSession 用会话管理器 sm 创建一个 AgentSession：模型、provider、四个工具，加上 sm 里保存的历史。
+func newSession(c options, store *config.Store, sm *session.Manager) (*coding.AgentSession, error) {
+	if c.demo {
+		return coding.NewSession(coding.Options{Model: demoModel, Provider: demoProvider(), Cwd: c.cwd, ThinkingLevel: ai.ThinkingLow}, sm, demoRetryPolicy)
+	}
+	s := store.Get()
+	return coding.NewSession(coding.Options{
+		Model:         modelFor(s),
+		Provider:      settingsProvider(store, c.showRaw),
+		Cwd:           c.cwd,
+		ThinkingLevel: s.ThinkingLevel,
+		// MaxTokens 不在这里给：留空时 provider 用 Model.MaxTokens，这样改设置时只要换模型（见 settings.go）。
+	}, sm, ai.DefaultRetryPolicy)
+}
+
+// runnerFor 把 AgentSession 包成交给 server / 打印模式的 Runner：真实模型每次运行前读一次设置（settingsRunner），
+// 演示模式用固定的假模型，不看设置。
+func runnerFor(c options, store *config.Store, s *coding.AgentSession) protocol.Runner {
+	if c.demo {
+		return s
+	}
+	return settingsRunner{sess: s, store: store}
+}
+
+// fileStore 实现 server.SessionStore：会话是 dir 里的 JSONL 文件。
+type fileStore struct {
+	c     options
+	store *config.Store
+	dir   string
+	cwd   string
+}
+
+var _ server.SessionStore = (*fileStore)(nil)
+
+// Create 新建会话。文件要等第一条消息才创建（session.Manager 的约定），所以建了不说话的会话不会留下文件，
+// 服务重启后也就不会出现在列表里。
+func (f *fileStore) Create() (server.StoredSession, error) {
+	sm, err := session.Create(f.cwd, f.dir)
+	if err != nil {
+		return server.StoredSession{}, err
+	}
+	s, err := newSession(f.c, f.store, sm)
+	if err != nil {
+		return server.StoredSession{}, err
+	}
+	now := time.Now()
+	return server.StoredSession{ID: sm.ID(), Runner: runnerFor(f.c, f.store, s), CreatedAt: now, UpdatedAt: now}, nil
+}
+
+// Open 按 id 找到会话文件并打开，历史交给 agent，也交给 server（放进 session_loaded 事件）。
+func (f *fileStore) Open(id string) (server.StoredSession, error) {
+	path := session.FindByID(f.dir, id)
+	if path == "" {
+		return server.StoredSession{}, server.ErrSessionNotFound
+	}
+	sm, err := session.Open(path)
+	if err != nil {
+		return server.StoredSession{}, err
+	}
+	s, err := newSession(f.c, f.store, sm)
+	if err != nil {
+		return server.StoredSession{}, err
+	}
+	info, _ := session.ReadInfo(path)
+	return server.StoredSession{
+		ID: id, Runner: runnerFor(f.c, f.store, s), Title: info.Title(),
+		CreatedAt: info.Created, UpdatedAt: info.Modified,
+		History: sm.BuildSessionContext().Messages,
+	}, nil
+}
+
+// List 列出 dir 里属于这个工作目录的会话。
+func (f *fileStore) List() ([]server.StoredInfo, error) {
+	infos, err := session.List(f.dir, f.cwd)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]server.StoredInfo, len(infos))
+	for i, in := range infos {
+		out[i] = server.StoredInfo{ID: in.ID, Title: in.Title(), CreatedAt: in.Created, UpdatedAt: in.Modified}
+	}
+	return out, nil
+}

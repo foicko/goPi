@@ -3,7 +3,7 @@
 
 import type { Decision, Envelope } from "./state/events";
 
-export type SessionInfo = { id: string; title: string; createdAt: number; running: boolean; lastEventId: number };
+export type SessionInfo = { id: string; title: string; createdAt: number; updatedAt: number; running: boolean; lastEventId: number };
 export type ServerInfo = { model?: string; cwd?: string; thinkingLevel?: string; demo?: boolean; hasApiKey?: boolean };
 
 export type ThinkingLevel = "off" | "low" | "medium" | "high" | "xhigh";
@@ -68,15 +68,22 @@ export const api = {
 /**
  * 订阅一个会话的事件。EventSource 断线后会自动重连，并在 Last-Event-ID 里带上最后收到的 id，
  * 服务器从那之后补发；reducer 会忽略重复的 id，所以这里不用操心去重。
+ *
+ * 服务器返回错误状态（例如会话不存在的 404）时，EventSource 不会再重连（readyState 变成 CLOSED），
+ * 这时调用 onClosed，让页面自己决定怎么办。
  */
 export function subscribe(
   id: string,
   onEnvelope: (env: Envelope) => void,
   onStatus: (connected: boolean) => void,
+  onClosed?: () => void,
 ): () => void {
   const es = new EventSource(`/api/sessions/${id}/events`);
   es.onopen = () => onStatus(true);
-  es.onerror = () => onStatus(false);
+  es.onerror = () => {
+    onStatus(false);
+    if (es.readyState === EventSource.CLOSED) onClosed?.();
+  };
   es.onmessage = (e) => onEnvelope(JSON.parse(e.data) as Envelope);
   return () => es.close();
 }

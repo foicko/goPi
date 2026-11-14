@@ -8,12 +8,17 @@ package server
 //
 // 浏览器的 EventSource 断线后会自动重连，并在请求头 Last-Event-ID 里带上最后收到的 id，
 // 服务器从日志里把之后的事件补发给它，所以刷新页面、网络抖动都不会丢事件。
+//
+// SSE 的 id 写成 "epoch-编号"（例如 3f9a01c2-12），不是只写编号：服务重启后事件日志从 1 重新编号，
+// 如果 id 只是编号，浏览器带着旧的 Last-Event-ID: 500 重连，服务器会以为它什么都不缺。
+// 带上 epoch，对不上就说明是上一次启动的编号，从头补发（第一个事件是 session_loaded，前端据此重建界面）。
 
 import (
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"gopi/protocol"
@@ -26,6 +31,22 @@ func mustMarshal(env protocol.Envelope) []byte {
 		panic(err)
 	}
 	return b
+}
+
+// parseEventID 解析 Last-Event-ID："epoch-编号"。epoch 不是这次启动的，返回 0（从头补发）。
+// 只有编号、没有 epoch 的（例如测试、curl 手写的）按这次启动的编号处理。
+func (s *Server) parseEventID(v string) int64 {
+	epoch, num, found := strings.Cut(v, "-")
+	if !found {
+		num = epoch
+	} else if epoch != s.epoch {
+		return 0
+	}
+	n, err := strconv.ParseInt(num, 10, 64)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
 }
 
 // heartbeatInterval：没有事件时也定期写一行注释，防止代理或浏览器把空闲连接断掉，
@@ -43,7 +64,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, sess *Sess
 	// 从哪里开始：重连时浏览器带 Last-Event-ID；第一次连接时前端也可以用 ?after= 指定。
 	after := int64(0)
 	if v := r.Header.Get("Last-Event-ID"); v != "" {
-		after, _ = strconv.ParseInt(v, 10, 64)
+		after = s.parseEventID(v)
 	} else if v := r.URL.Query().Get("after"); v != "" {
 		after, _ = strconv.ParseInt(v, 10, 64)
 	}
@@ -59,7 +80,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, sess *Sess
 	defer unsubscribe()
 
 	write := func(id int64, data []byte) error {
-		_, err := fmt.Fprintf(w, "id: %d\ndata: %s\n\n", id, data)
+		_, err := fmt.Fprintf(w, "id: %s-%d\ndata: %s\n\n", s.epoch, id, data)
 		return err
 	}
 	// 让浏览器断线后 1 秒重连（默认大约 3 秒）。

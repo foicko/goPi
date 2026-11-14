@@ -175,6 +175,84 @@ func TestCheckStreamEnvelopeRules(t *testing.T) {
 	}
 }
 
+// restream 把事件重新编号成一条合法的 Envelope 流，变异测试改完事件后用它，id 和时间戳不会先出错。
+func restream(events []json.RawMessage) string {
+	var b strings.Builder
+	for i, e := range events {
+		line, _ := json.Marshal(Envelope{ID: int64(i + 1), At: int64(1000 + i), Event: e})
+		b.Write(line)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// streamEvents 取出某个 golden 场景的全部事件（不含 Envelope 外层）。
+func streamEvents(t *testing.T, scenario string) []json.RawMessage {
+	t.Helper()
+	var out []json.RawMessage
+	for _, line := range bytes.Split(bytes.TrimSpace(render(scenarios[scenario])), []byte("\n")) {
+		var env Envelope
+		if err := json.Unmarshal(line, &env); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, env.Event)
+	}
+	return out
+}
+
+// 自动重试和 session_loaded 的位置规则（24–27）。
+func TestCheckStreamRetryAndSessionRules(t *testing.T) {
+	index := func(evs []json.RawMessage, typ string, nth int) int {
+		for i, e := range evs {
+			if TypeOf(e) == typ {
+				if nth == 0 {
+					return i
+				}
+				nth--
+			}
+		}
+		t.Fatalf("no %s #%d", typ, nth)
+		return -1
+	}
+	without := func(evs []json.RawMessage, i int) []json.RawMessage {
+		return append(append([]json.RawMessage(nil), evs[:i]...), evs[i+1:]...)
+	}
+	insert := func(evs []json.RawMessage, i int, e json.RawMessage) []json.RawMessage {
+		out := append([]json.RawMessage(nil), evs[:i]...)
+		return append(append(out, e), evs[i:]...)
+	}
+	retry := streamEvents(t, "retry")
+	success := index(retry, AutoRetryEnd, 0)
+	cases := map[string]struct {
+		events []json.RawMessage
+		want   string
+	}{
+		"success end missing": {without(retry, success), "auto_retry_end missing"},
+		"success end late": {
+			insert(without(retry, success), success+1, retry[success]), "directly follow"},
+		"second retry start missing": {without(retry, index(retry, AutoRetryStart, 1)), "expected agent_settled"},
+		"attempt skipped": {
+			insert(without(retry, index(retry, AutoRetryStart, 1)), index(retry, AutoRetryStart, 1),
+				json.RawMessage(`{"type":"auto_retry_start","attempt":3,"maxAttempts":3,"delayMs":8000,"errorMessage":"x"}`)),
+			"attempt 3, want 2"},
+		"retry after success": {
+			insert(streamEvents(t, "text"), len(streamEvents(t, "text"))-1,
+				json.RawMessage(`{"type":"auto_retry_start","attempt":1,"maxAttempts":3,"delayMs":2000,"errorMessage":"x"}`)),
+			"stopReason error"},
+		"session_loaded not first": {
+			append(streamEvents(t, "session")[1:], streamEvents(t, "session")[0]), "must be the first event"},
+	}
+	if err := CheckStream(strings.NewReader(restream(retry))); err != nil {
+		t.Fatalf("restream broke the valid stream: %v", err)
+	}
+	for name, c := range cases {
+		err := CheckStream(strings.NewReader(restream(c.events)))
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: got %v, want error mentioning %q", name, err, c.want)
+		}
+	}
+}
+
 // Recorder 接受任何能序列化成 JSON 的值（map、结构体都行），序列化失败的记下来由 Err 报告。
 func TestRecorder(t *testing.T) {
 	var rec Recorder

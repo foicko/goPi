@@ -1,6 +1,6 @@
 package protocol
 
-// 运行时（CLI、Web 服务）这一侧共用的东西：运行时自己发出的三种事件，以及审批的通用逻辑。
+// 运行时（CLI、Web 服务）这一侧共用的东西：agent 之外发出的事件，以及审批的通用逻辑。
 //
 // agent 只知道 RunIO.Approve 这一个函数；"这个工具要不要问""用户已经选过总是允许""弹窗前后发事件"
 // 这些都是运行时的事，CLI 和 Web 只是"怎么问用户"不一样（终端里读一行 / 浏览器里弹窗等 POST），
@@ -10,6 +10,8 @@ import (
 	"context"
 	"encoding/json"
 	"sync"
+
+	"gopi/ai"
 )
 
 // ToolApprovalRequestEvent：运行时开始等用户审批（契约里的 tool_approval_request）。
@@ -61,6 +63,62 @@ func (e AgentSettledEvent) MarshalJSON() ([]byte, error) {
 		Aborted      bool   `json:"aborted"`
 		ErrorMessage string `json:"errorMessage,omitempty"`
 	}{AgentSettled, e.Aborted, e.ErrorMessage})
+}
+
+// AutoRetryStartEvent：第 Attempt 次重试，等 DelayMs 毫秒后开始（pi 的 auto_retry_start）。
+// 发在失败的那次运行的 agent_end 之后、重试的那次运行的 agent_start 之前。
+type AutoRetryStartEvent struct {
+	Attempt      int
+	MaxAttempts  int
+	DelayMs      int64
+	ErrorMessage string
+}
+
+func (e AutoRetryStartEvent) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Type         string `json:"type"`
+		Attempt      int    `json:"attempt"`
+		MaxAttempts  int    `json:"maxAttempts"`
+		DelayMs      int64  `json:"delayMs"`
+		ErrorMessage string `json:"errorMessage"`
+	}{AutoRetryStart, e.Attempt, e.MaxAttempts, e.DelayMs, e.ErrorMessage})
+}
+
+// AutoRetryEndEvent：一轮重试结束（pi 的 auto_retry_end）。Success 为 true 表示某次重试拿到了正常的回复
+// （在那条 assistant 消息的 message_end 之后马上发）；为 false 时 FinalError 说明原因
+// （重试次数用完时是最后一次的错误，被中断时是 "Retry cancelled"）。Attempt 是一共重试了几次。
+type AutoRetryEndEvent struct {
+	Success    bool
+	Attempt    int
+	FinalError string
+}
+
+func (e AutoRetryEndEvent) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Type       string `json:"type"`
+		Success    bool   `json:"success"`
+		Attempt    int    `json:"attempt"`
+		FinalError string `json:"finalError,omitempty"`
+	}{AutoRetryEnd, e.Success, e.Attempt, e.FinalError})
+}
+
+// SessionLoadedEvent：从磁盘恢复了一个会话（goPi 扩展）。Messages 是恢复出来的全部消息，
+// 前端拿它从头重建界面。它只能是事件日志的第一个事件。
+type SessionLoadedEvent struct {
+	SessionID string
+	Messages  []ai.Message
+}
+
+func (e SessionLoadedEvent) MarshalJSON() ([]byte, error) {
+	msgs := e.Messages
+	if msgs == nil {
+		msgs = []ai.Message{}
+	}
+	return json.Marshal(struct {
+		Type      string       `json:"type"`
+		SessionID string       `json:"sessionId"`
+		Messages  []ai.Message `json:"messages"`
+	}{SessionLoaded, e.SessionID, msgs})
 }
 
 // ApprovalGate 实现 RunIO.Approve 的通用部分：

@@ -27,7 +27,8 @@ import (
 // sink 接收事件：agent.Event 或运行时自己的事件（protocol.*Event）。
 type sink interface{ handle(ev any) }
 
-func printMode(ctx context.Context, c options, a *agent.Agent) int {
+// printMode 跑一次 runner（通常是包着 sess 的 settingsRunner），sess 用来在最后看结果。
+func printMode(ctx context.Context, c options, sess *coding.AgentSession, runner protocol.Runner) int {
 	var out sink
 	color := !c.noColor && !c.jsonOut
 	if c.jsonOut {
@@ -50,7 +51,7 @@ func printMode(ctx context.Context, c options, a *agent.Agent) int {
 	}
 
 	prompt := &ai.UserMessage{Content: []ai.Content{ai.TextContent{Text: c.prompt}}, Timestamp: time.Now().UnixMilli()}
-	err := a.Run(ctx, protocol.RunRequest{Prompt: prompt}, protocol.RunIO{Emit: emit, Approve: gate.Approve(emit)})
+	err := runner.Run(ctx, protocol.RunRequest{Prompt: prompt}, protocol.RunIO{Emit: emit, Approve: gate.Approve(emit)})
 
 	// agent_settled 由运行时（这里就是 CLI）在 Run 返回后发出。
 	settled := protocol.AgentSettledEvent{Aborted: ctx.Err() != nil}
@@ -65,7 +66,7 @@ func printMode(ctx context.Context, c options, a *agent.Agent) int {
 	if err != nil {
 		return 1
 	}
-	msgs := a.State().Messages
+	msgs := sess.Agent().State().Messages
 	if last, ok := msgs[len(msgs)-1].(*ai.AssistantMessage); ok &&
 		(last.StopReason == ai.StopReasonError || last.StopReason == ai.StopReasonAborted) {
 		return 1
@@ -138,6 +139,16 @@ func (p *printer) handle(ev any) {
 	case protocol.ToolApprovalResolvedEvent:
 		if e.Decision == protocol.DecisionDeny {
 			fmt.Fprintln(os.Stderr, p.style("33", "  已拒绝"))
+		}
+	case protocol.AutoRetryStartEvent:
+		p.endLines()
+		fmt.Fprintln(os.Stderr, p.style("33", fmt.Sprintf("⟳ 请求失败，%.1f 秒后第 %d/%d 次重试", float64(e.DelayMs)/1000, e.Attempt, e.MaxAttempts)))
+	case protocol.AutoRetryEndEvent:
+		p.endLines()
+		if e.Success {
+			fmt.Fprintln(os.Stderr, p.style("2", fmt.Sprintf("⟳ 第 %d 次重试成功", e.Attempt)))
+		} else {
+			fmt.Fprintln(os.Stderr, p.style("31", fmt.Sprintf("⟳ 重试 %d 次后放弃：%s", e.Attempt, e.FinalError)))
 		}
 	case protocol.AgentSettledEvent:
 		p.endLines()

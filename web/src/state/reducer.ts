@@ -5,8 +5,11 @@
 //   - 测试只要把 protocol/testdata 里的 golden 事件流喂进来，检查结果（reducer.test.ts）。
 //
 // 状态是不可变的：每个事件返回一个新对象（只复制改动到的那部分），React 用引用比较就知道哪里要重绘。
+//
+// 从磁盘恢复的会话，第一个事件是 session_loaded：它带的是消息（结果），不是生成消息的过程，
+// fromMessages 把消息直接变成界面状态。之后的事件照常增量处理。
 
-import type { AgentEvent, AssistantMessage, BlockEvent, Content, Envelope, ToolResult } from "./events";
+import type { AgentEvent, AssistantMessage, BlockEvent, Content, Envelope, Message, ToolResult } from "./events";
 
 export type ToolStatus = "pending" | "waiting" | "running" | "success" | "error";
 
@@ -37,7 +40,12 @@ export type AssistantItem = {
   errorMessage?: string;
   usage?: AssistantMessage["usage"];
 };
-export type Item = UserItem | AssistantItem;
+/** 对话里的一行提示（目前只有自动重试用）。 */
+export type NoticeItem = { kind: "notice"; key: string; tone: "warn" | "ok" | "error"; text: string };
+export type Item = UserItem | AssistantItem | NoticeItem;
+
+/** 正在等待的自动重试（auto_retry_start 之后、重试的那次运行开始之前）。 */
+export type RetryView = { attempt: number; maxAttempts: number; until: number; errorMessage: string };
 
 export type SessionView = {
   items: Item[];
@@ -48,6 +56,7 @@ export type SessionView = {
   streaming?: "thinking" | "text" | "tool"; // 正在流式输出的块类型（顶部的进度提示用）
   lastEventId: number;
   lastSettled?: { aborted: boolean; errorMessage?: string };
+  retry?: RetryView; // 正在等待重试
 };
 
 export const initialView: SessionView = { items: [], tools: {}, running: false, turn: 0, lastEventId: 0 };
@@ -62,6 +71,55 @@ const pretty = (v: unknown) => {
     return String(v);
   }
 };
+
+const seconds = (ms: number) => (ms / 1000).toFixed(ms % 1000 === 0 ? 0 : 1);
+
+/** 把一条 assistant 消息的内容变成块；toolCall 块同时登记到 tools 里。 */
+function blocksOf(m: AssistantMessage, tools: Record<string, ToolView>): { blocks: Block[]; tools: Record<string, ToolView> } {
+  const blocks: Block[] = m.content.flatMap((c): Block[] => {
+    switch (c.type) {
+      case "text":
+        return [{ kind: "text", text: c.text, done: true }];
+      case "thinking":
+        return [{ kind: "thinking", text: c.thinking, done: true }];
+      case "toolCall": {
+        const prev: ToolView = tools[c.id] ?? { id: c.id, name: c.name, status: "pending", argsText: "" };
+        tools = { ...tools, [c.id]: { ...prev, args: c.arguments, argsText: pretty(c.arguments) } };
+        return [{ kind: "tool", toolCallId: c.id }];
+      }
+      default:
+        return [];
+    }
+  });
+  return { blocks, tools };
+}
+
+/**
+ * fromMessages 从一组消息直接得到界面状态（session_loaded 用）：用户消息、assistant 回复按顺序排开，
+ * 工具卡片的结果从对应的 toolResult 消息里取。恢复出来的工具都已经结束了：有结果的按 isError 显示成功或失败，
+ * 没有结果的（那条回复出错或被中断了，工具根本没执行）显示为失败。
+ */
+export function fromMessages(messages: Message[]): Pick<SessionView, "items" | "tools"> {
+  const items: Item[] = [];
+  let tools: Record<string, ToolView> = {};
+  messages.forEach((m, i) => {
+    const key = `h${i}`;
+    if (m.role === "user") {
+      items.push({ kind: "user", key, text: textOf(m.content) });
+    } else if (m.role === "assistant") {
+      const r = blocksOf(m, tools);
+      tools = r.tools;
+      items.push({ kind: "assistant", key, model: m.model, blocks: r.blocks, stopReason: m.stopReason, errorMessage: m.errorMessage, usage: m.usage });
+    } else {
+      const t = tools[m.toolCallId];
+      if (t) tools = { ...tools, [t.id]: { ...t, status: m.isError ? "error" : "success", result: { content: m.content, details: m.details } } };
+    }
+  });
+  for (const [id, t] of Object.entries(tools)) {
+    if (t.status === "pending") tools = { ...tools, [id]: { ...t, status: "error" } };
+  }
+  return { items, tools };
+}
 
 /** 替换最后一个 item（必须是正在流式输出的 assistant 消息）。 */
 function updateLastAssistant(s: SessionView, f: (a: AssistantItem) => AssistantItem): SessionView {
@@ -137,22 +195,7 @@ function applyBlockEvent(s: SessionView, ev: BlockEvent): SessionView {
 
 /** message_end 带的是消息的最终权威版本：用它整个替换流式拼出来的内容（契约里的要求）。 */
 function finalizeAssistant(s: SessionView, m: AssistantMessage): SessionView {
-  let tools = s.tools;
-  const blocks: Block[] = m.content.flatMap((c): Block[] => {
-    switch (c.type) {
-      case "text":
-        return [{ kind: "text", text: c.text, done: true }];
-      case "thinking":
-        return [{ kind: "thinking", text: c.thinking, done: true }];
-      case "toolCall": {
-        const prev: ToolView = tools[c.id] ?? { id: c.id, name: c.name, status: "pending", argsText: "" };
-        tools = { ...tools, [c.id]: { ...prev, args: c.arguments, argsText: pretty(c.arguments) } };
-        return [{ kind: "tool", toolCallId: c.id }];
-      }
-      default:
-        return [];
-    }
-  });
+  const { blocks, tools } = blocksOf(m, s.tools);
   const next = updateLastAssistant({ ...s, tools }, (a) => ({
     ...a,
     blocks,
@@ -165,8 +208,10 @@ function finalizeAssistant(s: SessionView, m: AssistantMessage): SessionView {
 
 function reduceEvent(s: SessionView, ev: AgentEvent, at: number, key: string): SessionView {
   switch (ev.type) {
+    case "session_loaded":
+      return { ...initialView, ...fromMessages(ev.messages) };
     case "agent_start":
-      return { ...s, running: true, turn: 0, startedAt: at, lastSettled: undefined };
+      return { ...s, running: true, turn: 0, startedAt: at, lastSettled: undefined, retry: undefined };
     case "turn_start":
       return { ...s, turn: s.turn + 1 };
     case "message_start": {
@@ -202,7 +247,25 @@ function reduceEvent(s: SessionView, ev: AgentEvent, at: number, key: string): S
     case "agent_end":
       return { ...s, streaming: undefined };
     case "agent_settled":
-      return { ...s, running: false, streaming: undefined, lastSettled: { aborted: ev.aborted, errorMessage: ev.errorMessage } };
+      return { ...s, running: false, streaming: undefined, retry: undefined, lastSettled: { aborted: ev.aborted, errorMessage: ev.errorMessage } };
+    case "auto_retry_start": {
+      // 失败的回复已经显示了"出错"，这里在它下面加一行说明接下来会怎样，顶部的进度条显示倒计时。
+      const text = `请求失败，${seconds(ev.delayMs)} 秒后自动重试（第 ${ev.attempt}/${ev.maxAttempts} 次）`;
+      return {
+        ...s,
+        items: [...s.items, { kind: "notice", key, tone: "warn", text }],
+        retry: { attempt: ev.attempt, maxAttempts: ev.maxAttempts, until: at + ev.delayMs, errorMessage: ev.errorMessage },
+      };
+    }
+    case "auto_retry_end": {
+      const text = ev.success
+        ? `第 ${ev.attempt} 次重试成功`
+        : ev.finalError === "Retry cancelled"
+          ? "已取消重试"
+          : `重试 ${ev.attempt} 次后仍然失败：${ev.finalError ?? ""}`;
+      const tone = ev.success ? "ok" : "error";
+      return { ...s, items: [...s.items, { kind: "notice", key, tone, text }], retry: undefined };
+    }
     case "turn_end":
     case "request_sent":
       return s;
@@ -211,9 +274,13 @@ function reduceEvent(s: SessionView, ev: AgentEvent, at: number, key: string): S
   }
 }
 
-/** reduce 处理一个 Envelope。id 不大于已处理的最后一个时直接忽略：断线重连时可能收到重复的事件。 */
+/**
+ * reduce 处理一个 Envelope。id 不大于已处理的最后一个时直接忽略：断线重连时可能收到重复的事件。
+ * session_loaded 例外：它总是第 1 个事件，收到它说明服务器重启过、事件重新编号了
+ * （浏览器带着上一次启动的 Last-Event-ID 重连，服务器从头补发），这时整个界面按它重建。
+ */
 export function reduce(s: SessionView, env: Envelope): SessionView {
-  if (env.id <= s.lastEventId) return s;
+  if (env.event.type !== "session_loaded" && env.id <= s.lastEventId) return s;
   const next = reduceEvent(s, env.event, env.at, `e${env.id}`);
   return { ...next, lastEventId: env.id };
 }

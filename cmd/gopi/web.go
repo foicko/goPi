@@ -17,6 +17,7 @@ import (
 	"gopi/config"
 	"gopi/protocol"
 	"gopi/server"
+	"gopi/session"
 	"gopi/web"
 )
 
@@ -45,13 +46,24 @@ func webMode(ctx context.Context, c options, store *config.Store) int {
 	if c.devOrigin != "" {
 		devOrigins = []string{c.devOrigin}
 	}
+	// 会话：默认存成文件（fileStore），重启服务后还在；-no-session 和演示模式只放在内存里。
+	var sessions server.SessionStore
+	dir := ""
+	if persistSessions(c) {
+		if dir, err = sessionDir(c); err != nil {
+			fmt.Fprintln(os.Stderr, "gopi:", err)
+			return 1
+		}
+		sessions = &fileStore{c: c, store: store, dir: dir, cwd: cwd}
+	}
 	srv := server.New(server.Options{
+		Store: sessions,
 		NewRunner: func() (protocol.Runner, error) {
-			a, err := newAgent(c, store)
-			if err != nil || c.demo {
-				return a, err // 演示模式用固定的假模型，不看设置
+			s, err := newSession(c, store, session.InMemory(cwd))
+			if err != nil {
+				return nil, err
 			}
-			return settingsRunner{agent: a, store: store}, nil
+			return runnerFor(c, store, s), nil
 		},
 		NeedsApproval: coding.NeedsApproval,
 		Addr:          c.addr,
@@ -78,7 +90,11 @@ func webMode(ctx context.Context, c options, store *config.Store) int {
 	}
 
 	model, _ := displayModel(c, store)
-	fmt.Fprintf(os.Stderr, "goPi Web 已启动（模型 %s，工作目录 %s）\n设置文件：%s\n在浏览器里打开：\n\n  http://%s/api/auth?token=%s\n\n", model, cwd, c.settingsPath, ln.Addr(), srv.Token())
+	where := "不保存（-no-session 或演示模式）"
+	if dir != "" {
+		where = dir
+	}
+	fmt.Fprintf(os.Stderr, "goPi Web 已启动（模型 %s，工作目录 %s）\n设置文件：%s\n会话目录：%s\n在浏览器里打开：\n\n  http://%s/api/auth?token=%s\n\n", model, cwd, c.settingsPath, where, ln.Addr(), srv.Token())
 	if !c.demo && store.Get().APIKey == "" {
 		fmt.Fprintln(os.Stderr, "还没有 API key：打开页面后点左下角的「设置」填写。")
 	}

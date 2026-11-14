@@ -42,6 +42,11 @@ export function Thread({
           {view.items.map((item) =>
             item.kind === "user" ? (
               <div key={item.key} className="msg-user">{item.text}</div>
+            ) : item.kind === "notice" ? (
+              <div key={item.key} className={`notice ${item.tone}`} role="status">
+                <Icon name={item.tone === "ok" ? "check" : item.tone === "error" ? "x" : "alert"} />
+                <span>{item.text}</span>
+              </div>
             ) : (
               <Turn key={item.key} item={item} view={view} onDecide={onDecide} />
             ),

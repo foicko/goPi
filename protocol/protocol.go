@@ -41,6 +41,15 @@ const (
 
 	// 由运行时在 Run 返回后发出，对应 pi 的 agent_settled：这一次运行彻底结束，可以接受新的 prompt。
 	AgentSettled = "agent_settled"
+
+	// 自动重试（pi 的 AgentSessionEvent 里的同名事件），由 coding.AgentSession 发出：
+	// 模型请求因为临时性错误失败后，等一会儿再跑一次，界面上显示"正在重试"。
+	AutoRetryStart = "auto_retry_start"
+	AutoRetryEnd   = "auto_retry_end"
+
+	// 由 server 在打开一个保存在磁盘上的会话时发出，是这个会话事件日志的第一个事件：
+	// 带着恢复出来的全部消息，前端用它重建界面（pi 没有这个事件，见 docs/event-contract.md）。
+	SessionLoaded = "session_loaded"
 )
 
 // Decision 是用户对一次工具调用的审批结果。

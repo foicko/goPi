@@ -6,11 +6,13 @@ import (
 	"path/filepath"
 	"testing"
 
-	"gopi/agent"
 	"gopi/ai"
 	"gopi/ai/providers/faux"
+	"gopi/coding"
 	"gopi/config"
 	"gopi/protocol"
+	"gopi/tools/env"
+	"gopi/tools/shell"
 )
 
 // 设置改了以后，同一个 agent 的下一次运行用的是新模型、新思考强度、新的最大输出。
@@ -33,7 +35,12 @@ func TestSettingsRunnerAppliesSettingsEachRun(t *testing.T) {
 		calls = append(calls, call{m, opts})
 		return p.Stream(ctx, m, conv, opts)
 	})
-	r := settingsRunner{agent: agent.New(agent.Options{Provider: provider}), store: store}
+	sh := shell.Shell{Kind: shell.Bash, Path: "bash"}
+	sess, err := coding.NewSession(coding.Options{Provider: provider, Env: env.NewMemory("/p", nil), Shell: &sh}, nil, ai.RetryPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := settingsRunner{sess: sess, store: store}
 	run := func() error {
 		return r.Run(context.Background(), protocol.RunRequest{Prompt: &ai.UserMessage{Content: []ai.Content{ai.TextContent{Text: "hi"}}}}, protocol.RunIO{Emit: func(any) {}})
 	}

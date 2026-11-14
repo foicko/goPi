@@ -61,3 +61,10 @@
 .targs-sub + .targs-code { border-top: 0; }
 .targs-more { display: block; width: 100%; border: 0; border-top: 1px solid var(--border); background: var(--card); color: var(--primary); font-size: 12px; padding: 5px 12px; text-align: left; }
 .targs-more:hover { background: var(--card-2); }
+
+/* ---------- 对话里的提示行（自动重试） ---------- */
+.notice { display: flex; gap: 8px; align-items: center; font-size: 12.5px; padding: 6px 12px; border-radius: var(--radius-sm); color: var(--muted); background: var(--card-2); }
+.notice svg { width: 14px; height: 14px; flex: none; }
+.notice.warn { color: var(--warning); }
+.notice.ok { color: var(--success); }
+.notice.error { background: var(--danger-bg); color: var(--danger); }

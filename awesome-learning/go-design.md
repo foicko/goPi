@@ -84,6 +84,8 @@ pi 的 edit 工具用 npm 包 `diff`（jsdiff）生成展示用的 diff。goPi �
 
 相关：`agent/loop.go`、`agent/tool_execution.go`、`agent/agent.go`、[docs/event-contract.md](../docs/event-contract.md)
 
+阶段 4（会话文件、自动重试）和 pi 不一样的地方记在 [sessions-and-retry.md](sessions-and-retry.md) 的最后一节。
+
 ## 代码注释里讲到的 Go 细节（读代码时的索引）
 
 > 2026-11-13 · 来源：用户要求"更新代码注释，没有注释的添加易懂的讲解性注释"

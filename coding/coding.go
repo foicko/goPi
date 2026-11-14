@@ -4,8 +4,9 @@
 //
 //	system_prompt.go ← system-prompt.ts  BuildSystemPrompt
 //	coding.go        ← sdk.ts            New：选工具、拼 system prompt、创建 agent.Agent
+//	agent_session.go ← agent-session.ts  AgentSession：消息写进会话文件、临时性错误自动重试
 //
-// CLI（cmd/gopi）和 Web 服务（server）都通过 New 创建 agent，所以两边的行为完全一样。
+// CLI（cmd/gopi）和 Web 服务（server）都通过 NewSession 创建 agent，所以两边的行为完全一样。
 // 以后的阶段在这里加：AGENTS.md 加载、压缩（阶段 5）。
 package coding
 

@@ -1,6 +1,12 @@
 // Package session 把会话存成只追加写入的 JSONL；每条记录带 id/parentId，构成一棵树。
 //
-// 实现阶段：4（持久化 + 断线重放），5（压缩、分支）。参考：study/06-session、study/08-context-management。
+// 对应 pi 的 packages/coding-agent/src/core/session-manager.ts，文件格式和 pi 的 v3 相同
+// （study/06-session/session-format.md）：
 //
-// TODO(学习)：记录格式、追加写入、从叶子节点还原上下文。
+//	entry.go    文件头和条目的类型、JSON 格式
+//	manager.go  Manager：内存里的树 + 追加写文件；从叶子走到根还原上下文
+//	list.go     列出、查找会话文件
+//
+// 阶段 4 实现了持久化和恢复；压缩条目（compaction）、分支摘要（branch_summary）在阶段 5 加。
+// 谁往里写：coding.AgentSession 在每条消息的 message_end 时调用 AppendMessage（pi 的 AgentSession 也是这样）。
 package session

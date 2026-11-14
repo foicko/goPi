@@ -72,3 +72,46 @@ describe("reducer over golden streams", () => {
     expect(twice).toEqual(once);
   });
 });
+
+describe("reducer: sessions and retries", () => {
+  it("session: a restored session starts from session_loaded, then continues normally", () => {
+    const s = replay("session");
+    expect(s.items.map((i) => i.kind)).toEqual(["user", "assistant", "assistant", "user", "assistant"]);
+    const read = Object.values(s.tools)[0];
+    expect(read.name).toBe("read");
+    expect(read.status).toBe("success");
+    expect(resultText(read.result)).toContain("module gopi");
+    expect(s.running).toBe(false);
+  });
+
+  it("session_loaded resets the view even if its id was seen before (server restarted)", () => {
+    const url = new URL("../../../protocol/testdata/session.jsonl", import.meta.url);
+    const envs = readFileSync(url, "utf-8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Envelope);
+    const stale = replay("tools"); // 上一次启动时看到的另一段对话，lastEventId 已经很大
+    const s = envs.reduce(reduce, stale);
+    expect(s).toEqual(replay("session"));
+  });
+
+  it("retry: notices for each attempt and the outcome", () => {
+    const s = replay("retry");
+    const notices = s.items.filter((i) => i.kind === "notice").map((i) => (i.kind === "notice" ? `${i.tone}:${i.text}` : ""));
+    expect(notices).toEqual([
+      "warn:请求失败，2 秒后自动重试（第 1/3 次）",
+      "warn:请求失败，4 秒后自动重试（第 2/3 次）",
+      "ok:第 2 次重试成功",
+      "warn:请求失败，2 秒后自动重试（第 1/3 次）",
+      "error:已取消重试",
+    ]);
+    expect(s.retry).toBeUndefined();
+    expect(s.lastSettled?.aborted).toBe(true);
+  });
+
+  it("retry: while waiting, the view knows when the next attempt starts", () => {
+    const url = new URL("../../../protocol/testdata/retry.jsonl", import.meta.url);
+    const envs = readFileSync(url, "utf-8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Envelope);
+    const i = envs.findIndex((e) => e.event.type === "auto_retry_start");
+    const s = envs.slice(0, i + 1).reduce(reduce, initialView);
+    expect(s.retry).toEqual({ attempt: 1, maxAttempts: 3, until: envs[i].at + 2000, errorMessage: "HTTP 529 overloaded_error: Overloaded" });
+    expect(s.running).toBe(true);
+  });
+});

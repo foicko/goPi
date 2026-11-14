@@ -60,7 +60,10 @@ export type AgentEvent =
   | { type: "request_sent"; turn: number; provider: string; body: unknown }
   | { type: "tool_approval_request"; toolCallId: string; toolName: string; args: unknown }
   | { type: "tool_approval_resolved"; toolCallId: string; toolName: string; decision: Decision | "aborted" }
-  | { type: "agent_settled"; aborted: boolean; errorMessage?: string };
+  | { type: "agent_settled"; aborted: boolean; errorMessage?: string }
+  | { type: "auto_retry_start"; attempt: number; maxAttempts: number; delayMs: number; errorMessage: string }
+  | { type: "auto_retry_end"; success: boolean; attempt: number; finalError?: string }
+  | { type: "session_loaded"; sessionId: string; messages: Message[] };
 
 export type Decision = "once" | "always" | "deny";
 

@@ -53,10 +53,11 @@
 - [x] **阶段 7：Inspector 面板**（`web/`）
   做完的标准：能看到每一轮实际发出的请求、原始 SSE 数据，以及 token 和缓存用量。（数据从阶段 1 起就由 `StreamOptions.OnRequest` / `OnRawEvent` 保留着；在这之前可以用 `gopi -raw` 看请求体。）
   完成情况（2026-11-14，Claude 实现）：agent 的 `response_raw` 事件（`EmitResponseRaw`，和 `request_sent` 一样默认关闭，Web 模式打开）；faux 把自己的事件当作原始流交出；`web/src/components/Inspector.tsx`（原型的四个页签：事件筛选和 delta 折叠、请求体、原始响应、用量和缓存命中率），顶栏按钮和 Alt+I。没有费用：goPi 没有价格表。浏览器面板里用演示模式验证了四个页签，流通过 `eventcheck`。
-- [ ] **阶段 8：OpenAI Responses + 重构 ai 抽象**（`ai/providers/openai`）
+- [x] **阶段 8：OpenAI Responses + 重构 ai 抽象**（`ai/providers/openai`）
   goPi 只支持两种线上协议：Anthropic Messages（阶段 1）和 OpenAI Responses。Chat Completions 暂不实现（没有块边界，各家兼容差异太多），以后需要再加。不做厂商目录，任何兼容端点都通过配置 baseUrl + key + 协议类型接入，但它必须支持这两种协议之一。
   读：`study/07-openai-provider` 的 `openai-responses.ts`、`openai-responses-shared.ts` 和 `transform-messages.ts`（`openai-completions.ts` 选读）。
   做完的标准：同一个会话中途在两种协议的模型之间来回切换后，还能继续正常对话。
+  完成情况（2026-11-14，Claude 实现）：`ai/providers/openai`（request.go ← `buildParams` / `convertResponsesMessages`，stream.go ← `processResponsesStream`，client.go）；两个 provider 共用的 `ai.ParseToolArguments`；设置里的接口协议（`api`，`-api` 参数，设置页面可选，换协议时接口地址跟着换）；`settingsProvider` 按 `Model.API` 从 `ai.Registry` 里选 provider，所以会话中途换协议从下一条消息起生效。验收：离线测试 `TestSwitchProtocolsMidConversation`（Anthropic → Responses → Anthropic，两个本地服务回放录好的响应，并像真的服务端那样检查工具调用配对、id 格式、不带别的协议的签名）；第二轮请求的 input 和录制时 DeepSeek 接受的完全一致。真实端点的 `TestLiveSwitchProtocols` 写好了，但这次机器上没有 key，**没有跑过**（命令见 CLAUDE.md）。没有移植：OpenAI 自家后端才用的 grammar 工具、tool_search、configuration_update、prompt cache key、service tier。
 
 ## 阶段和 study/ 目录的对应
 

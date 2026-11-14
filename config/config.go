@@ -30,8 +30,8 @@ import (
 // Settings 是全部设置。JSON 字段名就是设置文件里的字段名；文件里没写的字段（零值）用下层的值。
 type Settings struct {
 	Model         string           `json:"model,omitempty"`
-	API           string           `json:"api,omitempty"`     // 线上协议，目前只有 anthropic-messages
-	BaseURL       string           `json:"baseUrl,omitempty"` // 例如 https://api.deepseek.com/anthropic
+	API           string           `json:"api,omitempty"`     // 线上协议：anthropic-messages 或 openai-responses
+	BaseURL       string           `json:"baseUrl,omitempty"` // 例如 https://api.deepseek.com/anthropic（Messages）或 https://api.deepseek.com（Responses）
 	APIKey        string           `json:"apiKey,omitempty"`
 	ThinkingLevel ai.ThinkingLevel `json:"thinkingLevel,omitempty"`
 	MaxTokens     int              `json:"maxTokens,omitempty"`
@@ -47,8 +47,8 @@ func (s Settings) Validate() error {
 	if strings.TrimSpace(s.Model) == "" {
 		return errors.New("模型 ID 不能为空")
 	}
-	if s.API != ai.APIAnthropicMessages {
-		return fmt.Errorf("暂时只支持 %s 协议", ai.APIAnthropicMessages)
+	if s.API != ai.APIAnthropicMessages && s.API != ai.APIOpenAIResponses {
+		return fmt.Errorf("不认识的接口协议 %q（只支持 %s 和 %s）", s.API, ai.APIAnthropicMessages, ai.APIOpenAIResponses)
 	}
 	if !strings.HasPrefix(s.BaseURL, "http://") && !strings.HasPrefix(s.BaseURL, "https://") {
 		return errors.New("接口地址要以 http:// 或 https:// 开头")
@@ -92,6 +92,7 @@ type Public struct {
 // Update 是设置页面提交的修改。指针字段为 nil 表示不改；APIKey 为空字符串表示不改，ClearAPIKey 才是删除。
 type Update struct {
 	Model         *string           `json:"model"`
+	API           *string           `json:"api"`
 	BaseURL       *string           `json:"baseUrl"`
 	APIKey        *string           `json:"apiKey"`
 	ClearAPIKey   bool              `json:"clearApiKey"`
@@ -214,6 +215,10 @@ func (s *Store) Apply(u Update) error {
 	if u.Model != nil {
 		next.Model = strings.TrimSpace(*u.Model)
 		saved.Model = next.Model
+	}
+	if u.API != nil {
+		next.API = strings.TrimSpace(*u.API)
+		saved.API = next.API
 	}
 	if u.BaseURL != nil {
 		next.BaseURL = strings.TrimRight(strings.TrimSpace(*u.BaseURL), "/")

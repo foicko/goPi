@@ -167,3 +167,29 @@ func TestNormalizeToolCallID(t *testing.T) {
 		}
 	}
 }
+
+// 会话中途从 OpenAI Responses 换到 Anthropic（阶段 8）：别的模型的推理 item（签名是 Responses 的 JSON）丢掉，
+// 文本的 Responses 签名去掉，"call_id|item_id" 形式的工具调用 id 改成 Anthropic 接受的字符，工具结果跟着改。
+func TestHistoryFromOpenAIResponses(t *testing.T) {
+	resp := &ai.AssistantMessage{
+		API: ai.APIOpenAIResponses, Provider: "deepseek", Model: "deepseek-flash", StopReason: ai.StopReasonToolUse,
+		Content: []ai.Content{
+			ai.ThinkingContent{Thinking: "reasoning", ThinkingSignature: `{"type":"reasoning","id":"rs_1","encrypted_content":"x"}`},
+			ai.TextContent{Text: "reading", TextSignature: `{"v":1,"id":"msg_1"}`},
+			ai.ToolCall{ID: "call_00_PD|ac1ed118-fa7d", Name: "read_file", Arguments: json.RawMessage(`{"path":"go.mod"}`)},
+		},
+	}
+	c := ai.Context{Messages: []ai.Message{
+		&ai.UserMessage{Content: []ai.Content{ai.TextContent{Text: "read go.mod"}}},
+		resp,
+		&ai.ToolResultMessage{ToolCallID: "call_00_PD|ac1ed118-fa7d", ToolName: "read_file", Content: []ai.Content{ai.TextContent{Text: "module gopi"}}},
+	}}
+	data, _ := json.Marshal(buildRequest(testModel, c, ai.StreamOptions{}).Messages)
+	got := string(data)
+	if strings.Contains(got, "reasoning") || strings.Contains(got, "msg_1") || strings.Contains(got, "|") {
+		t.Fatalf("foreign reasoning / signatures leaked: %s", got)
+	}
+	if strings.Count(got, `"call_00_PD_ac1ed118-fa7d"`) != 2 {
+		t.Fatalf("tool_use and tool_result ids should both be normalized: %s", got)
+	}
+}

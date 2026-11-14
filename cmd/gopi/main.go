@@ -42,6 +42,7 @@ type options struct {
 	prompt         string
 	model          string
 	baseURL        string
+	api            string
 	effort         string
 	maxTokens      int
 	settingsPath   string
@@ -74,7 +75,8 @@ func run() int {
 	defaultPath, _ := config.DefaultPath()
 	flag.StringVar(&c.prompt, "p", "", "打印模式：发送这条消息，agent 做完后退出")
 	flag.StringVar(&c.model, "model", "", "模型名（默认看设置，再看环境变量 GOPI_MODEL，最后是 claude-opus-5-5）")
-	flag.StringVar(&c.baseURL, "base-url", "", "Anthropic Messages 端点（默认看设置，再看环境变量 ANTHROPIC_BASE_URL）")
+	flag.StringVar(&c.baseURL, "base-url", "", "接口地址（默认看设置，再看环境变量 ANTHROPIC_BASE_URL）")
+	flag.StringVar(&c.api, "api", "", "接口协议：anthropic-messages 或 openai-responses（默认看设置，最后是 anthropic-messages）")
 	flag.StringVar(&c.effort, "effort", "", "思考强度：off / low / medium / high / xhigh（默认看设置，最后是 low）")
 	flag.IntVar(&c.maxTokens, "max-tokens", 0, "每次回复的最大输出 token 数（默认看设置，最后是 16384）")
 	flag.StringVar(&c.settingsPath, "settings", defaultPath, "设置文件的位置（Web 的设置页面保存到这里）")
@@ -99,7 +101,7 @@ func run() int {
 		return 2
 	}
 	store, err := config.Load(c.settingsPath, config.Settings{
-		Model: c.model, BaseURL: c.baseURL, ThinkingLevel: ai.ThinkingLevel(c.effort), MaxTokens: c.maxTokens,
+		Model: c.model, API: c.api, BaseURL: c.baseURL, ThinkingLevel: ai.ThinkingLevel(c.effort), MaxTokens: c.maxTokens,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gopi:", err)

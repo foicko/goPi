@@ -158,3 +158,20 @@ goPi 的统一抽象要能同时容纳两边：事件层用 `*_start / *_delta /
 - 错误体不同：Anthropic 是 `{type: "error", error: {type, message}}`，Responses 是 `{error: {message, type, param, code}}`。
 
 相关：[ai/providers/anthropic/testdata/README.md](../ai/providers/anthropic/testdata/README.md)、[ai/providers/openai/testdata/README.md](../ai/providers/openai/testdata/README.md)、[docs/notes/00-overview.md](../docs/notes/00-overview.md) 的 T0.4
+
+## 实现 Responses provider 时的几个细节，以及"会话中途换协议"为什么能成立
+
+> 2026-11-14 · 来源：实现阶段 8（pi 的 openai-responses.ts、openai-responses-shared.ts）
+
+- **以 `output_item.done` 为准**：增量（`*.delta`）只是为了界面上能流式显示；item 结束时服务端把完整内容再给一遍，pi 用它覆盖拼出来的结果。工具参数也一样：`function_call_arguments.done` 和 `output_item.done` 都带完整参数。goPi 在拼出来的正好是完整参数的前缀时，把缺的那段补发成最后一个增量，否则直接替换。
+- **签名就是整个 item**：thinking 的 `ThinkingSignature` 存整个 reasoning item 的 JSON，文本的 `TextSignature` 存 `{"v":1,"id":<message item id>,"phase":…}`。回放时 reasoning item 原样放回 `input`，message item 带上原来的 id。和 Anthropic 一样，签名对我们是不透明的。
+- **`msg_pi_N` 的 N 不是消息下标**：pi 在跳过的消息（例如内容为空）上 `continue`，也就跳过了计数；照着 `range` 的下标写就会和 pi 不一致。
+- **usage 要减缓存**：`input_tokens` 包含 `cached_tokens`（和 `cache_write_tokens`），减掉以后和 Anthropic 的 `input` 口径一样，Inspector 的缓存命中率才可比。
+- **错误信息以 "HTTP <状态码>" 开头**：重试判断（`ai.IsRetryableAssistantError`）和上下文超长判断（`ai.IsContextOverflow`）都看错误文字，所以两个 provider 用同一种格式。
+- **`shortHash` 要逐位等于 pi**：它用来把别家的 item id 变成 `fc_xxx`。JS 的 `charCodeAt` 按 UTF-16 码元遍历、`Math.imul` 是 32 位乘法，Go 里用 `uint32` 乘法加 UTF-16 展开就逐位相同（测试里的期望值是在 Node 里用 pi 的函数算的）。
+
+**为什么能中途换协议**：每次请求前，`ai.TransformMessages` 先按"是不是同一个模型"清洗历史，判断依据是 Provider、API、Model 三个都相同。换了协议，API 就不同，旧回复全部按"别的模型"处理：思考整块丢掉（它的签名只有原来的协议认）、文本去掉签名、工具调用的 id 交给目标 provider 的改写函数（Anthropic 只接受 `[a-zA-Z0-9_-]`，`call_id|item_id` 里的 `|` 变成 `_`；Responses 只认 `call_id`，别家的 item id 不发或者哈希成 `fc_`），工具结果的 id 跟着改，配对不会断。离线验收测试 `TestSwitchProtocolsMidConversation` 用两个本地服务模拟两个端点，检查的就是这几条。
+
+**一个 key 两种协议**：设置里只有一个 API key，所以在 DeepSeek 的两个端点之间切换不用改 key；换到别家的端点时要在设置页面里换 key。
+
+相关：[ai/providers/openai/](../ai/providers/openai/)、[ai/transform.go](../ai/transform.go)、[ai/providers/openai/switch_test.go](../ai/providers/openai/switch_test.go)

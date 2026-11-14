@@ -25,6 +25,7 @@ export type Settings = {
 /** PUT /api/settings 的请求体：没写的字段不改；apiKey 为空字符串也不改，clearApiKey 才删除。 */
 export type SettingsUpdate = {
   model?: string;
+  api?: string;
   baseUrl?: string;
   apiKey?: string;
   clearApiKey?: boolean;

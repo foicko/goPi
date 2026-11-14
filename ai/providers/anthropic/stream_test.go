@@ -139,9 +139,9 @@ func TestParseArguments(t *testing.T) {
 		{`null`, `{}`, true},  // 不是对象
 	}
 	for _, c := range cases {
-		args, errMsg := parseArguments(c.in)
+		args, errMsg := ai.ParseToolArguments(c.in)
 		if string(args) != c.args || (errMsg != "") != c.hasErr {
-			t.Errorf("parseArguments(%q) = %s, %q", c.in, args, errMsg)
+			t.Errorf("ai.ParseToolArguments(%q) = %s, %q", c.in, args, errMsg)
 		}
 	}
 }

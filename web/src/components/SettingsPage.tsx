@@ -1,4 +1,4 @@
-// 设置页面：模型、接口地址、API key、思考强度、最大输出。
+// 设置页面：模型、接口协议、接口地址、API key、思考强度、最大输出、上下文窗口。
 //
 // 和对话不一样，设置不走事件流：GET /api/settings 读，PUT /api/settings 存，存完用响应刷新表单。
 // API key 只发不收：服务器只告诉我们"有没有 key、首尾几位"，输入框留空表示不改。
@@ -15,16 +15,22 @@ const THINKING: { value: ThinkingLevel; label: string }[] = [
   { value: "xhigh", label: "很高（xhigh）" },
 ];
 
-// 输入框的候选值：只是建议，可以填任何兼容 Anthropic Messages 协议的模型和端点。
-const MODEL_SUGGESTIONS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "deepseek-flash"];
-const BASE_URL_SUGGESTIONS = ["https://api.anthropic.com", "https://api.deepseek.com/anthropic"];
+// 两种线上协议。goPi 没有厂商目录：任何兼容端点都可以，只要它说这两种协议之一。
+// path 是请求发到的路径（拼在接口地址后面），bases 是接口地址的候选值（只是建议）。
+const APIS: Record<string, { label: string; path: string; bases: string[] }> = {
+  "anthropic-messages": { label: "Anthropic Messages", path: "/v1/messages", bases: ["https://api.anthropic.com", "https://api.deepseek.com/anthropic"] },
+  "openai-responses": { label: "OpenAI Responses", path: "/responses", bases: ["https://api.openai.com/v1", "https://api.deepseek.com"] },
+};
+
+// 输入框的候选值：只是建议，可以填任何兼容的模型。
+const MODEL_SUGGESTIONS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "deepseek-flash", "gpt-6"];
 
 const KEY_SOURCE: Record<string, string> = { file: "设置文件", env: "环境变量 ANTHROPIC_API_KEY", flag: "命令行" };
 
-type Form = { model: string; baseUrl: string; apiKey: string; thinkingLevel: ThinkingLevel; maxTokens: string; contextWindow: string };
+type Form = { model: string; api: string; baseUrl: string; apiKey: string; thinkingLevel: ThinkingLevel; maxTokens: string; contextWindow: string };
 
 function toForm(s: Settings): Form {
-  return { model: s.model, baseUrl: s.baseUrl, apiKey: "", thinkingLevel: s.thinkingLevel, maxTokens: String(s.maxTokens), contextWindow: String(s.contextWindow) };
+  return { model: s.model, api: s.api, baseUrl: s.baseUrl, apiKey: "", thinkingLevel: s.thinkingLevel, maxTokens: String(s.maxTokens), contextWindow: String(s.contextWindow) };
 }
 
 export function SettingsPage({ demo, onSaved, onClose }: { demo?: boolean; onSaved: () => void; onClose: () => void }) {
@@ -60,6 +66,7 @@ export function SettingsPage({ demo, onSaved, onClose }: { demo?: boolean; onSav
   const changes = (): SettingsUpdate => {
     const u: SettingsUpdate = {};
     if (form.model.trim() !== saved.model) u.model = form.model;
+    if (form.api !== saved.api) u.api = form.api;
     if (form.baseUrl.trim() !== saved.baseUrl) u.baseUrl = form.baseUrl;
     if (form.thinkingLevel !== saved.thinkingLevel) u.thinkingLevel = form.thinkingLevel;
     if (Number(form.maxTokens) !== saved.maxTokens) u.maxTokens = Number(form.maxTokens);
@@ -112,15 +119,27 @@ export function SettingsPage({ demo, onSaved, onClose }: { demo?: boolean; onSav
 
         <div className="field">
           <label htmlFor="set-api">接口协议</label>
-          <input id="set-api" value="Anthropic Messages" readOnly disabled />
-          <span className="field-help">OpenAI Responses 在阶段 8 加入。</span>
+          <select
+            id="set-api"
+            value={form.api}
+            onChange={(e) => {
+              // 换协议时，如果接口地址还是旧协议的某个候选值，顺手换成新协议对应的那个（同一家厂商的放在同一个位置）。
+              const prev = APIS[form.api]?.bases.indexOf(form.baseUrl.replace(/\/+$/, "")) ?? -1;
+              const next = APIS[e.target.value];
+              setForm({ ...form, api: e.target.value, baseUrl: prev >= 0 && next ? next.bases[prev] : form.baseUrl });
+              setStatus(undefined);
+            }}
+          >
+            {Object.entries(APIS).map(([id, a]) => <option key={id} value={id}>{a.label}</option>)}
+          </select>
+          <span className="field-help">会话中途可以换：旧回复里别的协议、别的模型才认得的部分（思考的签名、推理 item）会在发送前去掉。</span>
         </div>
 
         <div className="field">
           <label htmlFor="set-base">接口地址</label>
           <input id="set-base" list="base-suggestions" value={form.baseUrl} onChange={(e) => set("baseUrl", e.target.value)} spellCheck={false} autoComplete="off" />
-          <datalist id="base-suggestions">{BASE_URL_SUGGESTIONS.map((u) => <option key={u} value={u} />)}</datalist>
-          <span className="field-help">请求发到 <code>{(form.baseUrl || "…").replace(/\/+$/, "")}/v1/messages</code>。</span>
+          <datalist id="base-suggestions">{(APIS[form.api]?.bases ?? []).map((u) => <option key={u} value={u} />)}</datalist>
+          <span className="field-help">请求发到 <code>{(form.baseUrl || "…").replace(/\/+$/, "")}{APIS[form.api]?.path ?? ""}</code>。</span>
         </div>
 
         <div className="field">

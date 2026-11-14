@@ -257,7 +257,7 @@ func (t *translator) flushBlock(ob *openBlock) {
 		if strings.TrimSpace(raw) == "" && len(ob.initialInput) > 0 {
 			raw = string(ob.initialInput) // 没有流式参数时，content_block_start 里的 input 就是完整参数
 		}
-		tc.Arguments, tc.ArgumentsError = parseArguments(raw)
+		tc.Arguments, tc.ArgumentsError = ai.ParseToolArguments(raw)
 		t.out.Content[ob.contentIndex] = tc
 	}
 }
@@ -289,24 +289,6 @@ func (t *translator) applyUsage(u *wireUsage) {
 		usage.Reasoning = *u.OutputTokensDetails.ThinkingTokens // 已包含在 Output 里
 	}
 	usage.TotalTokens = usage.Input + usage.Output + usage.CacheRead + usage.CacheWrite
-}
-
-// parseArguments 严格解析完整的工具参数。必须是 JSON 对象；空字符串当作 {}。
-// 失败时返回 {} 和错误说明（带上收到的原文），由工具校验阶段报告给模型。
-func parseArguments(raw string) (json.RawMessage, string) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return json.RawMessage("{}"), ""
-	}
-	// 这里是"严格"解析：开了 eager_input_streaming 后，参数被 max_tokens 截断时就是半截 JSON。
-	// 不要尝试修补它：猜出来的参数可能执行错误的操作（例如写了半个文件），交给模型重新发更安全。
-	if !json.Valid([]byte(trimmed)) {
-		return json.RawMessage("{}"), "invalid JSON in tool arguments\n\nReceived arguments:\n" + raw
-	}
-	if trimmed[0] != '{' {
-		return json.RawMessage("{}"), "tool arguments must be a JSON object\n\nReceived arguments:\n" + raw
-	}
-	return json.RawMessage(trimmed), ""
 }
 
 // mapStopReason：Anthropic 的 stop_reason → 统一的 StopReason。对应 pi 的 mapStopReason。

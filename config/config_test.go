@@ -165,3 +165,23 @@ func TestPublicNeverContainsKey(t *testing.T) {
 		t.Fatalf("key leaked: %s", data)
 	}
 }
+
+// 接口协议可以换成 OpenAI Responses（阶段 8），不认识的协议被拒绝；换协议会写进设置文件。
+func TestApplyAPI(t *testing.T) {
+	clearEnv(t)
+	path := filepath.Join(t.TempDir(), "settings.json")
+	s, _ := Load(path, Settings{})
+	if err := s.Apply(Update{API: ptr("openai-chat")}); err == nil {
+		t.Fatal("unknown API accepted")
+	}
+	if err := s.Apply(Update{API: ptr(ai.APIOpenAIResponses), BaseURL: ptr("https://api.deepseek.com/")}); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Get(); got.API != ai.APIOpenAIResponses || got.BaseURL != "https://api.deepseek.com" {
+		t.Fatalf("settings = %+v", got)
+	}
+	data, _ := os.ReadFile(path)
+	if !strings.Contains(string(data), `"api": "openai-responses"`) {
+		t.Fatalf("file = %s", data)
+	}
+}

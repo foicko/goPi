@@ -92,7 +92,7 @@ type tool struct {
 	Description string          `json:"description"`
 	InputSchema json.RawMessage `json:"input_schema"`
 	// 让工具参数一小段一小段地流式到达，而不是服务端缓冲完再一次性发来。
-	// 代价是参数可能被截断，所以 content_block_stop 时要严格解析（见 stream.go 的 parseArguments）。
+	// 代价是参数可能被截断，所以 content_block_stop 时要严格解析（见 ai.ParseToolArguments）。
 	EagerInputStreaming bool `json:"eager_input_streaming,omitempty"`
 }
 

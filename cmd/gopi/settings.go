@@ -16,6 +16,7 @@ import (
 
 	"gopi/ai"
 	"gopi/ai/providers/anthropic"
+	"gopi/ai/providers/openai"
 	"gopi/coding"
 	"gopi/config"
 	"gopi/protocol"
@@ -37,18 +38,27 @@ func modelFor(s config.Settings) ai.Model {
 	}
 }
 
-// settingsProvider 返回一个 provider：每次请求时才从 store 里取 API key。
-// 这样在设置页面里填上或换掉 key 之后，已经存在的会话不用重建就能用新 key。
+// settingsProvider 返回一个 provider：每次请求时才从 store 里取 API key，按模型的 API 字段选协议
+// （ai.Registry：Anthropic Messages 或 OpenAI Responses）。
+// 这样在设置页面里填上或换掉 key、换了协议之后，已经存在的会话不用重建就能用上（阶段 8：会话中途换协议）。
 // showRaw 为 true 时，把实际发出的请求体打印到 stderr（-raw）。
 //
 // ai.ProviderFunc 让一个普通函数满足 ai.Provider 接口（和 http.HandlerFunc 是同一个技巧）。
 func settingsProvider(store *config.Store, showRaw bool) ai.Provider {
 	return ai.ProviderFunc(func(ctx context.Context, m ai.Model, conv ai.Context, opts ai.StreamOptions) *ai.EventStream {
-		registry := ai.Registry{ai.APIAnthropicMessages: &anthropic.Client{APIKey: store.Get().APIKey}}
+		key := store.Get().APIKey
+		registry := ai.Registry{
+			ai.APIAnthropicMessages: &anthropic.Client{APIKey: key},
+			ai.APIOpenAIResponses:   &openai.Client{APIKey: key},
+		}
 		if showRaw {
 			prev := opts.OnRequest
+			url := strings.TrimRight(m.BaseURL, "/") + "/v1/messages"
+			if m.API == ai.APIOpenAIResponses {
+				url = openai.Endpoint(m.BaseURL)
+			}
 			opts.OnRequest = func(body []byte) {
-				fmt.Fprintf(os.Stderr, "→ POST %s/v1/messages\n%s\n\n", strings.TrimRight(m.BaseURL, "/"), body)
+				fmt.Fprintf(os.Stderr, "→ POST %s\n%s\n\n", url, body)
 				if prev != nil {
 					prev(body)
 				}

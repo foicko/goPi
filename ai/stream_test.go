@@ -8,6 +8,8 @@ import (
 )
 
 // fakeProducer 每隔 d 发一个 text_delta，ctx 取消时以 aborted 结束并保留已经收到的部分。
+// fakeProducer 是一个最小的"provider"：不联网，只按固定节奏吐出几个单词。
+// 它演示了生产者要遵守的两条规则：ctx 取消时返回 aborted 并带上已有内容；emit 返回 false 时立刻收手。
 func fakeProducer(words []string, d time.Duration) ProduceFunc {
 	return func(ctx context.Context, emit func(Event) bool) *AssistantMessage {
 		msg := &AssistantMessage{API: "fake", Provider: "fake", Model: "fake"}
@@ -41,6 +43,7 @@ func fakeProducer(words []string, d time.Duration) ProduceFunc {
 	}
 }
 
+// 最基本的契约：事件按顺序到达，增量拼起来等于最终消息的文本。
 func TestStreamDeliversEventsInOrderAndResult(t *testing.T) {
 	s := NewEventStream(context.Background(), fakeProducer([]string{"Go ", "is ", "fun"}, time.Millisecond))
 	var types []EventType
@@ -64,6 +67,7 @@ func TestStreamDeliversEventsInOrderAndResult(t *testing.T) {
 	}
 }
 
+// 不遍历事件、直接要结果也可以（例如后台生成压缩摘要时不关心中间过程）。
 func TestStreamResultWithoutIterating(t *testing.T) {
 	m := NewEventStream(context.Background(), fakeProducer([]string{"a", "b"}, time.Millisecond)).Result()
 	if m.Text() != "ab" {
@@ -71,6 +75,8 @@ func TestStreamResultWithoutIterating(t *testing.T) {
 	}
 }
 
+// 超时取消：最终消息是 aborted，并且保留了已经收到的一部分文本（既不是空，也不是全部）。
+// 跑 20 次再检查 goroutine 数量，确认每次的生产者都退出了，没有泄漏。
 func TestStreamCancelKeepsPartialAndProducerExits(t *testing.T) {
 	before := runtime.NumGoroutine()
 	for i := 0; i < 20; i++ {
@@ -87,6 +93,7 @@ func TestStreamCancelKeepsPartialAndProducerExits(t *testing.T) {
 	waitGoroutines(t, before)
 }
 
+// 消费者 break 时生产者也要停：这是 iter.Seq 版本的 All() 最重要的保证。
 func TestStreamBreakCancelsProducer(t *testing.T) {
 	before := runtime.NumGoroutine()
 	for i := 0; i < 50; i++ {
@@ -101,6 +108,7 @@ func TestStreamBreakCancelsProducer(t *testing.T) {
 	waitGoroutines(t, before)
 }
 
+// 生产者 panic 不会让测试进程崩溃，而是变成一条 error 消息。
 func TestStreamProducerPanicBecomesError(t *testing.T) {
 	m := NewEventStream(context.Background(), func(ctx context.Context, emit func(Event) bool) *AssistantMessage {
 		panic("boom")
@@ -119,6 +127,8 @@ func TestStreamNilResultBecomesError(t *testing.T) {
 	}
 }
 
+// waitGoroutines 等待 goroutine 数量回落。退出需要一点时间，所以轮询最多一秒；
+// "+2" 是给测试框架自身的 goroutine 留的余量。
 func waitGoroutines(t *testing.T, before int) {
 	t.Helper()
 	deadline := time.Now().Add(time.Second)

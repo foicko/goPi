@@ -30,6 +30,7 @@ func roles(msgs []Message) string {
 	return strings.Join(parts, ",")
 }
 
+// 出错 / 中断的 assistant 消息整条丢掉，连同它半截的工具调用（所以也不用补结果）。
 func TestTransformDropsErroredAndAbortedAssistant(t *testing.T) {
 	in := []Message{
 		user("hi"),
@@ -43,6 +44,8 @@ func TestTransformDropsErroredAndAbortedAssistant(t *testing.T) {
 	}
 }
 
+// "有调用没结果"时补一条错误结果，位置在下一条 user 消息之前；历史末尾的孤儿调用也要补。
+// 这是避免下一次请求 400 的关键。
 func TestTransformSynthesizesMissingToolResults(t *testing.T) {
 	in := []Message{
 		user("hi"),
@@ -65,6 +68,7 @@ func TestTransformSynthesizesMissingToolResults(t *testing.T) {
 	}
 }
 
+// thinking 的去留规则（见 TransformMessages 的注释），并确认输入的消息没有被原地修改。
 func TestTransformThinkingRules(t *testing.T) {
 	in := []Message{
 		assistant("m1", StopReasonStop,
@@ -97,6 +101,8 @@ func TestTransformThinkingRules(t *testing.T) {
 	}
 }
 
+// 别的模型产生的工具调用 id 可能不符合当前 API 的格式要求（例如含有 |），
+// 改写 id 时，后面对应的 toolResult 也要跟着改，否则配对就断了。
 func TestTransformNormalizesForeignToolCallIDs(t *testing.T) {
 	in := []Message{
 		assistant("other-model", StopReasonToolUse, call("call|with|pipes")),

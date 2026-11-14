@@ -11,6 +11,8 @@ import (
 	"gopi/ai"
 )
 
+// golden 文件测试：把生成的请求体和 testdata/request.golden.json 逐字节比较。
+// 改了请求构造逻辑后，用 go test -run Golden -update 重新生成，再用 git diff 人工检查变化是否符合预期。
 var update = flag.Bool("update", false, "rewrite golden files")
 
 var testModel = ai.Model{
@@ -51,6 +53,8 @@ func goldenContext() ai.Context {
 	}
 }
 
+// 请求体的完整形状：system 的缓存标记、thinking 带签名回传、两条 toolResult 合并成一条 user 消息、
+// 最后一个块的缓存标记、adaptive 思考和 effort。
 func TestBuildRequestGolden(t *testing.T) {
 	req := buildRequest(testModel, goldenContext(), ai.StreamOptions{Reasoning: ai.ThinkingMedium})
 	got, err := json.MarshalIndent(req, "", "  ")
@@ -89,6 +93,7 @@ func TestBuildRequestGolden(t *testing.T) {
 	}
 }
 
+// 被中断的 assistant 消息（半截思考、半截工具参数）不能回放给模型，否则请求会被拒绝或让模型困惑。
 func TestBuildRequestAbortedAssistantIsDropped(t *testing.T) {
 	c := ai.Context{Messages: []ai.Message{
 		&ai.UserMessage{Content: []ai.Content{ai.TextContent{Text: "hi"}}},
@@ -112,6 +117,7 @@ func TestBuildRequestAbortedAssistantIsDropped(t *testing.T) {
 	}
 }
 
+// 没签名的 thinking 降级成 text；redacted 的作为 redacted_thinking 原样回传；空白文本被过滤。
 func TestConvertUnsignedThinkingBecomesText(t *testing.T) {
 	msgs := convertMessages([]ai.Message{&ai.AssistantMessage{Content: []ai.Content{
 		ai.ThinkingContent{Thinking: "no signature"},
@@ -125,6 +131,7 @@ func TestConvertUnsignedThinkingBecomesText(t *testing.T) {
 	}
 }
 
+// 思考参数只在"要求了、且模型支持"时才出现；MaxTokens 参数覆盖模型的默认值。
 func TestBuildRequestThinkingOptions(t *testing.T) {
 	c := ai.Context{Messages: []ai.Message{&ai.UserMessage{Content: []ai.Content{ai.TextContent{Text: "hi"}}}}}
 	if r := buildRequest(testModel, c, ai.StreamOptions{}); r.Thinking != nil || r.OutputConfig != nil {
@@ -144,6 +151,7 @@ func TestBuildRequestThinkingOptions(t *testing.T) {
 	}
 }
 
+// 别家的工具调用 id 里的非法字符换成下划线，超长的截到 64 个字符；本来合法的保持不变。
 func TestNormalizeToolCallID(t *testing.T) {
 	long := strings.Repeat("a", 80)
 	cases := map[string]string{

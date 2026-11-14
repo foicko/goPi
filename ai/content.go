@@ -59,6 +59,9 @@ type ToolCall struct {
 	ArgumentsError string          `json:"argumentsError,omitempty"`
 }
 
+// 这四个空方法就是"封闭"的全部机制：isContent 首字母小写，只有 ai 包内的类型能实现它，
+// 所以别的包无法往 Content 里塞自己的类型，type switch 列出这四种就一定覆盖全了。
+// TypeScript 里靠联合类型 + type 字段做到的事，Go 里靠"未导出方法的接口"做到。
 func (TextContent) isContent()     {}
 func (ThinkingContent) isContent() {}
 func (ImageContent) isContent()    {}
@@ -68,6 +71,10 @@ func (ToolCall) isContent()        {}
 // 所以每种块自己实现 MarshalJSON，把 type 加回去。
 // 这里用"本地类型别名 + 匿名嵌入"的写法：plain 没有 MarshalJSON 方法，避免无限递归；
 // 嵌入的字段会被 encoding/json 展开到同一层。
+//
+// 接收者用值（c TextContent）而不是指针：值方法同时属于 T 和 *T 的方法集，
+// 于是不管 []Content 里放的是值还是指针，序列化时都会走到这里。
+// 例如 TextContent{Text: "hi"} 序列化为 {"type":"text","text":"hi"}。
 
 func (c TextContent) MarshalJSON() ([]byte, error) {
 	type plain TextContent
@@ -96,6 +103,8 @@ func (c ImageContent) MarshalJSON() ([]byte, error) {
 func (c ToolCall) MarshalJSON() ([]byte, error) {
 	type plain ToolCall
 	p := plain(c)
+	// nil 的 RawMessage 会被序列化成 null，长度为 0 但非 nil 的则会让 json.Marshal 报错；
+	// 而回放给模型时 input 必须是对象。所以没有参数时统一写成 {}。
 	if len(p.Arguments) == 0 {
 		p.Arguments = json.RawMessage("{}")
 	}
@@ -109,12 +118,15 @@ func (c ToolCall) MarshalJSON() ([]byte, error) {
 // 加新的块类型时：定义结构体 + isContent + MarshalJSON，再在这里加一个 case。
 // 未知的 type 返回错误，不静默丢弃。
 func decodeContent(raw json.RawMessage) (Content, error) {
+	// 第一遍：只关心 type。结构体里没声明的字段，encoding/json 会直接忽略，所以这一步很便宜。
 	var head struct {
 		Type string `json:"type"`
 	}
 	if err := json.Unmarshal(raw, &head); err != nil {
 		return nil, fmt.Errorf("decode content block: %w", err)
 	}
+	// 第二遍：知道了具体类型，再把同一段 JSON 完整解一次。
+	// 注意解出来的是值（c），不是 &c：和"内容块一律用值"的约定保持一致。
 	switch head.Type {
 	case "text":
 		var c TextContent
@@ -133,6 +145,8 @@ func decodeContent(raw json.RawMessage) (Content, error) {
 		if err := json.Unmarshal(raw, &c); err != nil {
 			return nil, err
 		}
+		// 缺少 arguments 字段时 RawMessage 为空；字段写成 null 时 RawMessage 是字面量 "null"。
+		// 两种都规范成 {}，后面的代码就不用到处判断了。
 		if len(c.Arguments) == 0 || string(c.Arguments) == "null" {
 			c.Arguments = json.RawMessage("{}")
 		}
@@ -158,6 +172,10 @@ func decodeContentList(raws []json.RawMessage, owner string, allowed func(Conten
 	}
 	return out, nil
 }
+
+// 下面两个函数是 decodeContentList 的 allowed 参数，对应各角色允许出现的块：
+// user 和 toolResult 只能有文本和图片；assistant 可以有文本、思考和工具调用，但不能有图片。
+// 在解码时就拦住不合法的组合，比等到发请求时被 API 拒绝更容易定位问题。
 
 func isTextOrImage(c Content) bool {
 	switch c.(type) {

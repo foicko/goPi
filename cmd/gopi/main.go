@@ -26,10 +26,14 @@ import (
 )
 
 func main() {
+	// 真正的逻辑放在 run() 里并返回退出码：os.Exit 会跳过所有 defer，
+	// 所以只在最外层调用一次，run 里的 defer（例如 stop()）都能正常执行。
 	os.Exit(run())
 }
 
 func run() int {
+	// flag.String 等函数返回指针，flag.Parse() 之后才填入命令行给的值，所以下面用 *prompt 读取。
+	// 默认值先看环境变量，再用写死的值（envOr）。
 	var (
 		prompt    = flag.String("p", "", "打印模式：发送这条消息并流式打印回复")
 		model     = flag.String("model", envOr("GOPI_MODEL", "claude-opus-5-5"), "模型名（环境变量 GOPI_MODEL）")
@@ -53,6 +57,8 @@ func run() int {
 	}
 
 	// Ctrl+C 取消 ctx：provider 会以 aborted 结束，并保留已经收到的内容。
+	// signal.NotifyContext：收到 Ctrl+C 时取消返回的 ctx。stop 恢复默认的信号处理，
+	// 之后再按一次 Ctrl+C 就会直接结束进程。
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
@@ -84,6 +90,7 @@ func run() int {
 	p := newPrinter(!*noColor)
 	client := &anthropic.Client{APIKey: apiKey}
 	s := client.Stream(ctx, m, conv, opts)
+	// 消费事件流：边收边打印，就是"打字机效果"。最终的完整消息从 Result() 取。
 	for ev := range s.All() {
 		p.handle(ev)
 	}
@@ -96,6 +103,9 @@ func run() int {
 }
 
 // printer 把事件打印到终端：思考是灰色（或带 "[thinking]" 前缀），文本照常输出，工具调用单独一行。
+//
+// 它不保存消息内容，只靠事件里的增量（delta）往终端追加文字：
+// 这和 Web 前端的做法一样，都是"界面 = 按顺序处理事件"。
 type printer struct {
 	color  bool
 	inLine bool // 当前行是否还没换行
@@ -103,6 +113,7 @@ type printer struct {
 
 func newPrinter(color bool) *printer { return &printer{color: color} }
 
+// style 用 ANSI 转义序列给文字上色："\x1b[" + 代码 + "m" 开始，"\x1b[0m" 恢复默认。
 func (p *printer) style(code, s string) string {
 	if !p.color {
 		return s
@@ -172,6 +183,7 @@ func providerName(baseURL string) string {
 	return u.Hostname()
 }
 
+// envOr 返回环境变量的值；没设置或为空时返回 def。
 func envOr(key, def string) string {
 	if v := os.Getenv(key); v != "" {
 		return v

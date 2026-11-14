@@ -34,17 +34,29 @@ const MaxLineSize = 16 << 20
 //   - 空行表示一个事件结束；既没有 event 也没有 data 的空事件不产出；
 //   - 流结束时最后一个事件后面没有空行，也照样产出（和 pi 一样，比规范宽松）。
 //   - id、retry 等其他字段忽略。
+//
+// 一个 SSE 事件在线上长这样（每行一个字段，空行结束）：
+//
+//	event: content_block_delta
+//	data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}
+//
+// iter.Seq2 让调用方写 for ev, err := range sse.Parse(body)；调用方 break 时 yield 返回 false，
+// 我们立刻停止读取（真正关闭 HTTP 连接是调用方 resp.Body.Close 的事）。
 func Parse(r io.Reader) iter.Seq2[Event, error] {
 	return func(yield func(Event, error) bool) {
 		sc := bufio.NewScanner(r)
+		// bufio.Scanner 默认单行最多 64KB，超过就报 ErrTooLong。初始缓冲 64KB，最多允许涨到 MaxLineSize。
 		sc.Buffer(make([]byte, 0, 64*1024), MaxLineSize)
+		// 默认的 ScanLines 不认单独的 \r，所以换成自己的切行函数。
 		sc.Split(scanLines)
 
+		// 正在累积的事件：遇到空行时由 flush 交出去并清空。
 		var (
 			event   string
-			hasData bool
+			hasData bool // 区分"没有 data 行"和"有一行空的 data:"，后者也算一个事件
 			data    strings.Builder
 		)
+		// flush 返回 false 表示调用方不想再要了，外层应该立刻 return。
 		flush := func() bool {
 			if event == "" && !hasData {
 				return true
@@ -66,6 +78,8 @@ func Parse(r io.Reader) iter.Seq2[Event, error] {
 			if strings.HasPrefix(line, ":") {
 				continue // 注释
 			}
+			// strings.Cut 只按第一个冒号切："data: {"a":1}" → field="data"，value=` {"a":1}`，
+			// JSON 里的冒号不受影响。
 			field, value, found := strings.Cut(line, ":")
 			if found {
 				value = strings.TrimPrefix(value, " ")
@@ -81,15 +95,22 @@ func Parse(r io.Reader) iter.Seq2[Event, error] {
 				hasData = true
 			}
 		}
+		// sc.Scan 返回 false 有两种原因：正常读到 EOF（Err 为 nil），或者读取出错（例如连接中断、行太长）。
 		if err := sc.Err(); err != nil {
 			yield(Event{}, err)
 			return
 		}
+		// 正常结束：交出最后一个没有以空行结尾的事件（如果有）。
 		flush()
 	}
 }
 
 // scanLines 是 bufio.SplitFunc：按 \n、\r\n 或单独的 \r 切行，返回的行不含行结束符。
+//
+// SplitFunc 的约定：Scanner 把缓冲区里还没处理的字节 data 交给我们，
+//   - 返回 (advance>0, token, nil)：消耗 advance 个字节，产出 token 这一行；
+//   - 返回 (0, nil, nil)：数据不够，请再多读一些再来问我；
+//   - atEOF 为 true 表示后面不会再有数据了，剩下的必须处理掉。
 func scanLines(data []byte, atEOF bool) (advance int, token []byte, err error) {
 	if atEOF && len(data) == 0 {
 		return 0, nil, nil

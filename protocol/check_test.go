@@ -29,6 +29,7 @@ func runEvents(t *testing.T, scenario string, n int) []json.RawMessage {
 	return runs[n]
 }
 
+// 正向测试：所有 golden 场景里的每一次运行都必须通过 Check。
 func TestCheckAcceptsGoldenRuns(t *testing.T) {
 	for _, c := range []struct {
 		name string
@@ -41,6 +42,8 @@ func TestCheckAcceptsGoldenRuns(t *testing.T) {
 }
 
 // 每个变异都模拟一个实现 agent 时容易犯的错误，Check 必须报出来。
+// 变异测试（mutation testing）：拿一个合法的事件序列，故意改坏一处（删掉、调换、改字段），
+// 确认 Check 能发现。只有正向测试的话，一个"什么都接受"的 Check 也能通过。
 func TestCheckRejectsCommonMistakes(t *testing.T) {
 	drop := func(pred func(i int, typ string, raw string) bool) func([]json.RawMessage) []json.RawMessage {
 		return func(evs []json.RawMessage) []json.RawMessage {
@@ -152,6 +155,7 @@ func TestCheckRejectsCommonMistakes(t *testing.T) {
 	}
 }
 
+// 整条流的外层规则：id 连续、每次运行后有 agent_settled、两次运行之间不能有别的事件。
 func TestCheckStreamEnvelopeRules(t *testing.T) {
 	good := string(render(scenarios["text"]))
 	lines := strings.Split(strings.TrimSpace(good), "\n")
@@ -171,6 +175,7 @@ func TestCheckStreamEnvelopeRules(t *testing.T) {
 	}
 }
 
+// Recorder 接受任何能序列化成 JSON 的值（map、结构体都行），序列化失败的记下来由 Err 报告。
 func TestRecorder(t *testing.T) {
 	var rec Recorder
 	rec.Emit(map[string]any{"type": AgentStart})

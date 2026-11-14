@@ -15,6 +15,8 @@ import (
 //
 // 规则和 docs/event-contract.md 的"顺序规则"一节一一对应。
 func Check(events []json.RawMessage) error {
+	// checker 是一个状态机：每喂一个事件，先检查"在当前状态下这个事件合不合法"，再更新状态。
+	// 状态分三层，和事件的嵌套结构一致：运行（started/ended）→ 回合（turn）→ 消息（open）。
 	c := newChecker()
 	for i, raw := range events {
 		if err := c.step(raw); err != nil {
@@ -64,6 +66,7 @@ func CheckStream(r io.Reader) error {
 		}
 		prevID, prevAt = env.ID, env.At
 
+		// agent_settled 不属于任何一次运行（agent 不发它，运行时发），所以在交给 checker 之前单独处理。
 		if typ == AgentSettled {
 			var ev struct {
 				Aborted      *bool  `json:"aborted"`
@@ -90,6 +93,7 @@ func CheckStream(r io.Reader) error {
 			if typ != AgentStart {
 				return fail(env.ID, typ, "only agent_start or agent_settled may appear between runs")
 			}
+			// 每次运行用一个新的 checker：运行之间不共享状态（回合、工具都从零开始）。
 			run = newChecker()
 		}
 		if err := run.step(env.Event); err != nil {
@@ -107,6 +111,7 @@ func CheckStream(r io.Reader) error {
 }
 
 // wireEvent 是所有事件字段的并集；每种事件只用到其中几个。
+// 指针字段（*bool）用来区分"没有这个字段"和"值是 false"：isError 缺失也是一种错误。
 type wireEvent struct {
 	Type                  string            `json:"type"`
 	Message               json.RawMessage   `json:"message"`
@@ -123,6 +128,7 @@ type wireEvent struct {
 	Body                  json.RawMessage   `json:"body"`
 }
 
+// checker 的状态。messageEnds 用来核对 agent_end.messages 的条数。
 type checker struct {
 	started, ended bool
 	turn           *turnState // nil 表示不在回合里
@@ -130,6 +136,7 @@ type checker struct {
 	messageEnds    int
 }
 
+// turnState 是一个回合内的状态：assistant 消息有没有开始 / 结束、它的工具调用、每个工具执行到哪一步。
 type turnState struct {
 	assistantStarted bool
 	assistant        *ai.AssistantMessage // assistant 的 message_end 之后才有
@@ -139,6 +146,7 @@ type turnState struct {
 	pendingApproval  string
 }
 
+// toolState 跟踪一个工具调用的生命周期：start → （审批）→ update… → end → toolResult 消息。
 type toolState struct {
 	name     string
 	ended    bool
@@ -147,6 +155,8 @@ type toolState struct {
 	result   bool
 }
 
+// openMessage 是 message_start 之后、message_end 之前的消息。
+// 对 assistant 消息，blocks / closed 跟踪流式块：第 i 个块的种类，以及它是否已经 *_end。
 type openMessage struct {
 	role       string
 	toolCallID string
@@ -156,10 +166,13 @@ type openMessage struct {
 
 func newChecker() *checker { return &checker{} }
 
+// isTerminalStop：error 和 aborted 的回复是"终结性"的，不能再执行工具，下一次请求前也会被丢掉。
 func isTerminalStop(r ai.StopReason) bool {
 	return r == ai.StopReasonError || r == ai.StopReasonAborted
 }
 
+// step 处理一个事件：先做所有事件都要满足的检查，再按 type 分派。
+// 简单的事件直接在 switch 里处理，复杂的（消息、回合结束）交给单独的方法。
 func (c *checker) step(raw json.RawMessage) error {
 	var ev wireEvent
 	if err := json.Unmarshal(raw, &ev); err != nil {
@@ -315,6 +328,7 @@ func (c *checker) step(raw json.RawMessage) error {
 	return nil
 }
 
+// inTurn 是很多事件共同的前提：必须在回合里，而且没有正在发送中的消息（消息之间不能插入别的事件）。
 func (c *checker) inTurn() (*turnState, error) {
 	if c.turn == nil {
 		return nil, fmt.Errorf("must be inside a turn (after turn_start)")
@@ -325,6 +339,7 @@ func (c *checker) inTurn() (*turnState, error) {
 	return c.turn, nil
 }
 
+// runningTool 是 update / end / 审批事件的共同前提：这个工具已经开始、还没结束，名字也对得上。
 func (c *checker) runningTool(ev wireEvent) (*toolState, error) {
 	t, err := c.inTurn()
 	if err != nil {
@@ -343,6 +358,8 @@ func (c *checker) runningTool(ev wireEvent) (*toolState, error) {
 	return ts, nil
 }
 
+// messageStart 按角色检查消息出现的位置：user 在 assistant 之前；assistant 每回合一条；
+// toolResult 必须在它的工具执行结束之后，并且和执行结果一致。
 func (c *checker) messageStart(ev wireEvent) error {
 	t, err := c.inTurn()
 	if err != nil {
@@ -388,6 +405,7 @@ func (c *checker) messageStart(ev wireEvent) error {
 	return nil
 }
 
+// blockKinds 把 9 种块事件拆成"种类 + 阶段"，messageUpdate 就能用同一套逻辑处理三种块。
 var blockKinds = map[ai.EventType]struct{ kind, phase string }{
 	ai.EventTextStart:     {"text", "start"},
 	ai.EventTextDelta:     {"text", "delta"},
@@ -400,6 +418,7 @@ var blockKinds = map[ai.EventType]struct{ kind, phase string }{
 	ai.EventToolCallEnd:   {"toolcall", "end"},
 }
 
+// messageUpdate 检查流式块的编号和开闭顺序（规则 8–10）。前端按 contentIndex 拼内容，编号错了界面就会错位。
 func (c *checker) messageUpdate(ev wireEvent) error {
 	if c.open == nil || c.open.role != ai.RoleAssistant {
 		return fmt.Errorf("message_update must be inside an assistant message")
@@ -446,6 +465,7 @@ func (c *checker) messageUpdate(ev wireEvent) error {
 	return nil
 }
 
+// messageEnd 检查最终消息和流式过程是否一致，并记下 assistant 消息的工具调用，供后面的工具事件核对。
 func (c *checker) messageEnd(ev wireEvent) error {
 	o := c.open
 	if o == nil {
@@ -494,6 +514,7 @@ func (c *checker) messageEnd(ev wireEvent) error {
 	return nil
 }
 
+// turnEnd 是最重要的检查点（规则 15–18）：回合结束时，每个工具调用都必须有结果，没有悬而未决的审批。
 func (c *checker) turnEnd(ev wireEvent) error {
 	t, err := c.inTurn()
 	if err != nil {
@@ -551,6 +572,7 @@ func (c *checker) turnEnd(ev wireEvent) error {
 	return nil
 }
 
+// asToolCall 兼容内容块是值或指针两种情况（ai 包约定用值，但 agent 的实现可能不小心放了指针）。
 func asToolCall(c ai.Content) (ai.ToolCall, bool) {
 	switch v := c.(type) {
 	case ai.ToolCall:

@@ -45,17 +45,22 @@ type Shell struct {
 var powerShellArgs = []string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"}
 
 // argv 返回执行 command 的完整命令行。
+// 例：bash 执行 `ls -la` 时是 [C:\Program Files\Git\bin\bash.exe -c "ls -la"]。
+// 整条命令作为一个参数交给 shell 自己解析（管道、重定向、&& 都由 shell 处理），我们不做任何拆分。
 func (s Shell) argv(command string) []string {
 	switch s.Kind {
 	case PowerShell:
 		// 不设置输出编码的话，中文 Windows 上 PowerShell 的输出是 GBK（pi 的 powershell.ts 也这样做）。
 		prefix := "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8; "
+		// -NoProfile 不加载用户的配置脚本（又慢又不可预测），-NonInteractive 让需要输入的命令直接失败而不是卡住等待，
+		// -ExecutionPolicy Bypass 允许运行脚本，-Command 后面跟要执行的命令。
 		return append(append([]string{s.Path}, powerShellArgs...), prefix+command)
 	default:
 		return []string{s.Path, "-c", command}
 	}
 }
 
+// sync.Once 保证 Default 里的检测只做一次，并发调用也安全；之后每次调用直接返回缓存的结果。
 var (
 	defaultOnce  sync.Once
 	defaultShell Shell
@@ -145,6 +150,8 @@ func DetectPowerShell() (Shell, error) {
 	return Shell{}, errors.New("PowerShell not found")
 }
 
+// System32\bash.exe 是 WSL 的启动器，不是 Git Bash：它在 Linux 子系统里执行命令，
+// 看到的路径（/mnt/c/...）和 Windows 程序不一样，所以必须跳过。
 func isWSLLauncher(p string) bool {
 	lower := strings.ToLower(filepath.Clean(p))
 	return strings.HasSuffix(lower, `\system32\bash.exe`) || strings.HasSuffix(lower, `\sysnative\bash.exe`)
@@ -200,8 +207,11 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		}
 	}
 	argv := sh.argv(req.Command)
+	// 用 exec.Command 而不是 exec.CommandContext：CommandContext 在取消时只杀 shell 进程本身，
+	// 它启动的子进程（例如 go test 启动的测试二进制）会变成孤儿继续运行。这里自己监听 ctx，用 tree.kill 杀整棵树。
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = req.Dir
+	// 继承当前进程的环境变量（PATH 等），再追加调用方指定的；同名变量后面的会覆盖前面的。
 	cmd.Env = append(os.Environ(), req.Env...)
 	cmd.WaitDelay = waitDelay
 	setProcAttr(cmd)
@@ -211,15 +221,20 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		max = 64 << 20
 	}
 	out := &collector{max: max, onLine: req.OnOutput, keepANSI: req.KeepANSI}
+	// stdout 和 stderr 写进同一个 collector：两者按真实发生的顺序交错，和在终端里看到的一样。
+	// Go 的 os/exec 在 Stdout 和 Stderr 是同一个对象时只会建一个管道，所以顺序不会乱。
 	cmd.Stdout = out
 	cmd.Stderr = out
 
+	// runCtx = 调用方的 ctx + 可选的超时。之后用 ctx.Err() 区分两种结束方式：
+	// 调用方取消了（Cancelled），还是只是超时（TimedOut）。
 	runCtx := ctx
 	if req.Timeout > 0 {
 		var cancel context.CancelFunc
 		runCtx, cancel = context.WithTimeout(ctx, req.Timeout)
 		defer cancel()
 	}
+	// 还没启动就已经被取消或超时了：不启动进程，直接返回。
 	if err := runCtx.Err(); err != nil {
 		return Result{Shell: sh, ExitCode: -1, Cancelled: ctx.Err() != nil, TimedOut: ctx.Err() == nil}, nil
 	}
@@ -228,9 +243,12 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	if err := cmd.Start(); err != nil {
 		return Result{}, fmt.Errorf("start %s: %w", sh.Path, err)
 	}
+	// 进程启动后马上放进"进程树"管理（Windows 是 Job Object，Unix 是进程组，见 proc_*.go）。
 	tree := attachTree(cmd.Process)
 	defer tree.close()
 
+	// Wait 会阻塞到进程结束，放进 goroutine 里，主流程用 select 同时等"进程结束"和"ctx 取消"。
+	// channel 带 1 个缓冲：即使没人接收，这个 goroutine 也能写完退出，不会泄漏。
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 
@@ -238,6 +256,7 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	var waitErr error
 	select {
 	case waitErr = <-done:
+	// 超时或取消：杀掉整棵进程树，再等 Wait 返回（进程被杀后 Wait 很快就会返回）。
 	case <-runCtx.Done():
 		tree.kill()
 		waitErr = <-done
@@ -249,6 +268,7 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		}
 	}
 	res.Duration = time.Since(start)
+	// 把最后一段没有换行结尾的输出也交给 OnOutput。
 	out.flush()
 	res.Output = out.text()
 	res.OutputCapped = out.capped
@@ -256,6 +276,8 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	if !res.TimedOut && !res.Cancelled {
 		res.ExitCode = cmd.ProcessState.ExitCode()
 		var exitErr *exec.ExitError
+		// ExitError（退出码非 0）是命令自己的结果，不是我们的错误；ErrWaitDelay 表示后台进程还占着管道，
+		// 等了 waitDelay 后被强制关闭，也算正常结束。除此之外的错误才返回。
 		if waitErr != nil && !errors.As(waitErr, &exitErr) && !errors.Is(waitErr, exec.ErrWaitDelay) {
 			return res, waitErr
 		}
@@ -264,6 +286,8 @@ func Run(ctx context.Context, req Request) (Result, error) {
 }
 
 // collector 收集输出：保存原始字节（受 max 限制），并按完整的行实时回调。
+// collector 实现了 io.Writer，exec 包会在后台 goroutine 里调用它的 Write，所以要加锁。
+// raw 保存全部原始字节（用于最终的 Result.Output）；pending 是还没凑成完整一行的部分（用于实时回调）。
 type collector struct {
 	mu       sync.Mutex
 	raw      bytes.Buffer
@@ -274,6 +298,7 @@ type collector struct {
 	keepANSI bool
 }
 
+// Write 必须返回 len(p)，即使内容被丢弃了也一样：返回更少的字节数会让 exec 认为写入失败，进而中断输出拷贝。
 func (c *collector) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -316,6 +341,7 @@ func (c *collector) text() string {
 	return c.clean(Decode(c.raw.Bytes()))
 }
 
+// clean 是给模型看之前的最后一道清理：去颜色码、去控制字符。
 func (c *collector) clean(s string) string {
 	if !c.keepANSI {
 		s = StripANSI(s)
@@ -329,6 +355,7 @@ var legacyCodepage = systemCodepage
 // Decode 把命令输出解码成 UTF-8。按行处理：合法 UTF-8 的行原样保留；否则，系统代码页是 936 时按 GBK 解码，
 // 再不行就把非法字节替换成 U+FFFD。按行是因为同一段输出里可能混着 bash 自己（UTF-8）和 Windows 原生程序（GBK）的输出。
 func Decode(b []byte) string {
+	// 快速路径：绝大多数输出本来就是合法的 UTF-8，直接返回，不用逐行处理。
 	if utf8.Valid(b) {
 		return string(b)
 	}
@@ -356,6 +383,8 @@ func Decode(b []byte) string {
 	return sb.String()
 }
 
+// 三种 ANSI 转义序列：CSI（ESC [ ... 字母，颜色和光标移动）、OSC（ESC ] ... BEL，设置窗口标题）、
+// 以及两个字符的短序列（ESC 加一个字符）。
 var ansiRE = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[@-Z\\-_]`)
 
 // StripANSI 去掉 ANSI 转义序列（颜色、光标移动、OSC 标题等）。
@@ -368,6 +397,7 @@ func StripANSI(s string) string {
 
 // Sanitize 去掉除 \t \n \r 以外的控制字符，以及 U+FFF9..U+FFFB（对应 pi 的 sanitizeBinaryOutput）。
 func Sanitize(s string) string {
+	// 先扫一遍看有没有要去掉的字符：大多数输出是干净的，这样可以避免 strings.Map 分配新字符串。
 	clean := true
 	for _, r := range s {
 		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0x7f || (r >= 0xFFF9 && r <= 0xFFFB) {

@@ -41,6 +41,7 @@ func compress(events []ai.Event) string {
 	return strings.Join(parts, " ")
 }
 
+// 用录制的纯文本回复（thinking + text）检查事件顺序、最终内容和 usage。
 func TestTranslateRecordedText(t *testing.T) {
 	out, events := runTranslator(t, "testdata/text.sse")
 
@@ -75,6 +76,7 @@ func TestTranslateRecordedText(t *testing.T) {
 	}
 }
 
+// 用录制的工具调用回复检查：两个并排的工具调用，参数被正确拼接并解析成 JSON 对象。
 func TestTranslateRecordedToolCalls(t *testing.T) {
 	out, events := runTranslator(t, "testdata/tool.sse")
 
@@ -123,6 +125,7 @@ func TestTranslateRecordedToolCalls(t *testing.T) {
 	}
 }
 
+// 严格解析的各种情况：空、合法对象、半截 JSON、不是对象（例如数组）。
 func TestParseArguments(t *testing.T) {
 	cases := []struct {
 		in, args string
@@ -143,6 +146,7 @@ func TestParseArguments(t *testing.T) {
 	}
 }
 
+// Anthropic 的每种 stop_reason 都映射到统一的 StopReason；不认识的值要报错而不是瞎猜。
 func TestMapStopReason(t *testing.T) {
 	cases := map[string]ai.StopReason{
 		"end_turn": ai.StopReasonStop, "max_tokens": ai.StopReasonLength, "tool_use": ai.StopReasonToolUse,

@@ -60,6 +60,7 @@ func Lines(a, b string) []Part {
 	return group(edits(SplitLines(a), SplitLines(b)))
 }
 
+// edit 是一行的编辑操作：保留（Equal）、删除（Delete，来自旧文本）、插入（Insert，来自新文本）。
 type edit struct {
 	kind Kind
 	line string
@@ -67,6 +68,7 @@ type edit struct {
 
 // edits 先剥掉公共前缀和后缀（真实编辑里通常占绝大部分），再对中间部分跑 Myers。
 func edits(a, b []string) []edit {
+	// 例：a = [x y z]，b = [x Y z]：公共前缀 1 行（x），公共后缀 1 行（z），只需要对 [y] 和 [Y] 跑 Myers。
 	pre := 0
 	for pre < len(a) && pre < len(b) && a[pre] == b[pre] {
 		pre++
@@ -91,12 +93,19 @@ func edits(a, b []string) []edit {
 // 在编辑图上，x 走 a、y 走 b；向右是删除、向下是插入、对角线是相同的行（"蛇"）。
 // 对每个编辑距离 d，v[k] 记录对角线 k = x - y 上能走到的最远 x。
 // 每一轮的 v 都保存进 trace，找到终点后再倒着走回去还原路径。
+//
+// 小例子：a = [A B C]，b = [A C]。
+//
+//	d=0：从 (0,0) 沿对角线走，A==A，到 (1,1)；B!=C，停下。v[0]=1。
+//	d=1：k=-1（插入一行）走到 (1,2)，再走不动；k=+1（删除 B）走到 (2,1)，
+//	     接着 C==C 沿对角线到 (3,2) = 终点。最短编辑脚本：保留 A、删除 B、保留 C。
 func myers(a, b []string) []edit {
 	n, m := len(a), len(b)
 	if n == 0 && m == 0 {
 		return nil
 	}
 	max := n + m
+	// v 的下标 k 可能是负数（-d..d），Go 的切片不能用负下标，所以整体偏移 off。
 	off := max + 1
 	v := make([]int, 2*max+3)
 	var trace [][]int // trace[d] 是第 d 轮开始前 v 在 [-d-1, d+1] 上的快照
@@ -104,14 +113,18 @@ func myers(a, b []string) []edit {
 		snap := make([]int, 2*d+3)
 		copy(snap, v[off-d-1:off+d+2])
 		trace = append(trace, snap)
+		// k 每次加 2：走了 d 步之后，x - y 和 d 的奇偶性相同，另一半对角线根本到不了。
 		for k := -d; k <= d; k += 2 {
 			var x int
+			// 选择从哪条相邻对角线过来：k == -d 只能从上面（k+1）下来；k == d 只能从左边（k-1）过来；
+			// 否则选走得更远的那个。两者一样远时选向右（删除），所以删除倾向于排在插入前面。
 			if k == -d || (k != d && v[off+k-1] < v[off+k+1]) {
 				x = v[off+k+1] // 从 k+1 向下走：插入
 			} else {
 				x = v[off+k-1] + 1 // 从 k-1 向右走：删除
 			}
 			y := x - k
+			// 沿"蛇"免费前进：相同的行不消耗编辑次数，一直走到不同为止。
 			for x < n && y < m && a[x] == b[y] {
 				x++
 				y++
@@ -125,11 +138,15 @@ func myers(a, b []string) []edit {
 	panic("diff: unreachable")
 }
 
+// backtrack 从终点 (len(a), len(b)) 倒着走：对每个 d，用当时的 v 快照判断"这一步是从哪条对角线来的"
+// （和前进时的选择规则完全一样），先倒退这一步之后的蛇（相同的行），再倒退这一步本身（一次插入或删除）。
+// 倒着收集完再反转，就得到从头到尾的编辑序列。
 func backtrack(a, b []string, trace [][]int) []edit {
 	var rev []edit
 	x, y := len(a), len(b)
 	for d := len(trace) - 1; d >= 0; d-- {
 		snap := trace[d]
+		// 快照只保存了 [-d-1, d+1] 这一段，at 把对角线编号换算成快照里的下标。
 		at := func(k int) int { return snap[k+d+1] }
 		k := x - y
 		var prevK int
@@ -178,6 +195,7 @@ func group(es []edit) []Part {
 			i++
 			continue
 		}
+		// 找到每一段连续的非 Equal 编辑，把其中的删除和插入分别归拢。例：[-a +x -b +y] → [-a -b] [+x +y]。
 		j := i
 		for j < len(es) && es[j].kind != Equal {
 			j++
@@ -220,6 +238,7 @@ func Display(oldText, newText string, contextLines int) (diff string, firstChang
 	oldLine, newLine := 1, 1
 	lastWasChange := false
 	for i, p := range parts {
+		// 去掉每行结尾的 "\n"，用于显示；pi 用 split("\n") 再丢掉最后的空串，效果相同。
 		raw := make([]string, len(p.Lines))
 		for j, l := range p.Lines {
 			raw[j] = strings.TrimSuffix(l, "\n")
@@ -255,6 +274,7 @@ func Display(oldText, newText string, contextLines int) (diff string, firstChang
 		leading := lastWasChange
 		trailing := i < len(parts)-1 && parts[i+1].Kind != Equal
 		switch {
+		// 一段相同的行夹在两处改动之间：不超过 2*context 行就全部显示，否则头尾各留 context 行，中间用 "..."。
 		case leading && trailing:
 			if len(raw) <= contextLines*2 {
 				context(raw)
@@ -296,6 +316,8 @@ func Unified(path, oldText, newText string, contextLines int) string {
 	b.WriteString("--- " + path + "\n+++ " + path + "\n")
 
 	// 每个位置之前已经出现过多少旧行 / 新行，用来算 hunk 的起始行号。
+	// 前缀和：oldBefore[i] 是 es[:i] 里旧文件的行数（Equal + Delete），newBefore 同理。
+	// 这样任意一段 es[start:stop] 的起始行号和行数都能 O(1) 算出来。
 	oldBefore := make([]int, len(es)+1)
 	newBefore := make([]int, len(es)+1)
 	for i, e := range es {
@@ -313,6 +335,8 @@ func Unified(path, oldText, newText string, contextLines int) string {
 			i++
 			continue
 		}
+		// 从第 i 个编辑（一处改动的开始）往前留 contextLines 行上下文；
+		// 然后不断向后合并：两处改动之间相同的行不超过 2*contextLines，就放进同一个 hunk。
 		start := max(0, i-contextLines)
 		end := i // hunk 内最后一个改动之后的位置
 		for {
@@ -333,6 +357,7 @@ func Unified(path, oldText, newText string, contextLines int) string {
 
 		oldStart, newStart := oldBefore[start]+1, newBefore[start]+1
 		oldCount, newCount := oldBefore[stop]-oldBefore[start], newBefore[stop]-newBefore[start]
+		// unified diff 的老规矩：某一侧行数为 0 时（纯插入或纯删除），起始行号写成"前一行"，所以要减 1。
 		if oldCount == 0 {
 			oldStart--
 		}

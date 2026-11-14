@@ -19,6 +19,18 @@ import (
 // 文本、思考、工具参数都是一小段一小段到达的。如果每个 delta 都去拼接 Content 里的字符串，
 // 长回复会变成 O(n²) 的复制；所以增量先累积在 openBlock 的 strings.Builder 里，
 // 块结束（或流中断）时再写回 out.Content。
+//
+// Anthropic 一次流式回复的事件顺序（真实样例见 testdata/text.sse）：
+//
+//	message_start                       消息头：id、model、输入 token 数
+//	content_block_start   index=0       一个块开始（text / thinking / tool_use）
+//	content_block_delta   index=0  ×N   块的增量：text_delta / thinking_delta / signature_delta / input_json_delta
+//	content_block_stop    index=0       块结束
+//	content_block_start   index=1 ...   下一个块，依此类推
+//	message_delta                       stop_reason 和最终的输出 token 数
+//	message_stop                        整条消息结束
+//
+// 中间可能夹着 ping（保活）和 error（例如服务端过载）。
 type translator struct {
 	out  *ai.AssistantMessage
 	emit func(ai.Event) bool
@@ -30,6 +42,7 @@ type translator struct {
 	stopDetail string // refusal 等映射成 error 的停止原因说明
 }
 
+// openBlock 是一个"正在流式接收"的块的临时状态，块结束时由 flushBlock 写回 Content。
 type openBlock struct {
 	contentIndex int
 	kind         string // "text" | "thinking" | "tool_use"
@@ -43,6 +56,7 @@ func newTranslator(out *ai.AssistantMessage, emit func(ai.Event) bool) *translat
 	return &translator{out: out, emit: emit, open: map[int]*openBlock{}}
 }
 
+// push 发出一个统一事件，并记下消费者是否已经不读了（translate 会在下一步检查 cancelled 并退出）。
 func (t *translator) push(ev ai.Event) {
 	if !t.emit(ev) {
 		t.cancelled = true
@@ -51,6 +65,8 @@ func (t *translator) push(ev ai.Event) {
 
 // ---- Anthropic 事件的线上格式（只取用到的字段）----
 
+// 字段都用指针：JSON 里缺这个字段（nil）和值为 0 是两回事。message_delta 里的 usage 往往只带
+// output_tokens，如果用 int，缺失的 input_tokens 会被当成 0，覆盖掉 message_start 里拿到的值。
 type wireUsage struct {
 	InputTokens              *int `json:"input_tokens"`
 	OutputTokens             *int `json:"output_tokens"`
@@ -61,6 +77,8 @@ type wireUsage struct {
 	} `json:"output_tokens_details"`
 }
 
+// wireEvent 是所有事件字段的"并集"：不同事件只会填其中一部分（message_start 填 Message，
+// content_block_delta 填 Delta……）。用一个结构体解所有事件，比每种事件定义一个类型简单。
 type wireEvent struct {
 	Type    string `json:"type"`
 	Index   int    `json:"index"`
@@ -100,6 +118,7 @@ type apiError struct {
 }
 
 // handle 处理一个 SSE 事件。返回 error 表示流应该以错误结束。
+// 第一个 switch 只按事件名分流：认识的事件往下走，error 事件直接返回错误，其余（ping 等）忽略。
 func (t *translator) handle(ev sse.Event) error {
 	switch ev.Event {
 	case "message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop":
@@ -133,6 +152,8 @@ func (t *translator) handle(ev sse.Event) error {
 			return nil
 		}
 		b := w.ContentBlock
+		// idx 是这个块在我们自己的 Content 里的下标，和 Anthropic 的 w.Index 不一定相同：
+		// 被我们跳过的块（例如服务端工具）不占 Content 的位置。所以要用 t.open 把 w.Index 映射到 contentIndex。
 		idx := len(t.out.Content)
 		switch b.Type {
 		case "text":
@@ -189,6 +210,7 @@ func (t *translator) handle(ev sse.Event) error {
 		if ob == nil {
 			return nil
 		}
+		// 先从 open 里删掉再 flush：这样流如果在之后中断，flushOpen 不会把它再处理一次。
 		delete(t.open, w.Index)
 		t.flushBlock(ob)
 		switch c := t.out.Content[ob.contentIndex].(type) {
@@ -248,6 +270,7 @@ func (t *translator) flushOpen() {
 	}
 }
 
+// applyUsage 把 Anthropic 的 usage 字段（累计值）写进统一的 Usage，只覆盖这次事件里出现的字段。
 func (t *translator) applyUsage(u *wireUsage) {
 	usage := &t.out.Usage
 	if u.InputTokens != nil {
@@ -275,6 +298,8 @@ func parseArguments(raw string) (json.RawMessage, string) {
 	if trimmed == "" {
 		return json.RawMessage("{}"), ""
 	}
+	// 这里是"严格"解析：开了 eager_input_streaming 后，参数被 max_tokens 截断时就是半截 JSON。
+	// 不要尝试修补它：猜出来的参数可能执行错误的操作（例如写了半个文件），交给模型重新发更安全。
 	if !json.Valid([]byte(trimmed)) {
 		return json.RawMessage("{}"), "invalid JSON in tool arguments\n\nReceived arguments:\n" + raw
 	}
@@ -316,6 +341,7 @@ func (t *translator) translate(ctx context.Context, r io.Reader, onRaw func(even
 		if err := t.handle(ev); err != nil {
 			return err
 		}
+		// context.Cause 返回取消的原因（通常是 context.Canceled），上层据此把 StopReason 设成 aborted。
 		if t.cancelled {
 			return context.Cause(ctx)
 		}

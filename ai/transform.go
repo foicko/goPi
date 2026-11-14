@@ -20,13 +20,18 @@ import "time"
 //
 // 不修改传入的消息；需要改的消息会复制一份。
 func TransformMessages(msgs []Message, target Model, normalizeID func(string) string) []Message {
+	// idMap：旧的工具调用 id → 改写后的 id。toolCall 在前、toolResult 在后，
+	// 所以扫到 toolResult 时，它对应的调用一定已经登记过了。
 	idMap := map[string]string{}
 	transformed := make([]Message, 0, len(msgs))
 
+	// ---- 第一遍：逐条清洗内容块 ----
 	for _, msg := range msgs {
 		switch m := msg.(type) {
 		case *ToolResultMessage:
 			if newID, ok := idMap[m.ToolCallID]; ok && newID != m.ToolCallID {
+				// "复制再改"：c := *m 拷贝结构体，改 c 不影响调用方手里的原消息。
+				// 历史是会话里共享的数据，原地修改会让下一轮、会话文件、UI 看到被改过的内容。
 				c := *m
 				c.ToolCallID = newID
 				transformed = append(transformed, &c)
@@ -35,7 +40,10 @@ func TransformMessages(msgs []Message, target Model, normalizeID func(string) st
 			transformed = append(transformed, m)
 
 		case *AssistantMessage:
+			// 三个字段都相同才算"同一个模型"：只有这时签名、专有 id 才能被服务端认出来。
+			// 会话中途切换模型（阶段 8）时，旧消息就会走 !sameModel 的分支。
 			sameModel := m.Provider == target.Provider && m.API == target.API && m.Model == target.ID
+			// 新建 content 切片而不是在 m.Content 上删改，理由同上：不动原消息。
 			content := make([]Content, 0, len(m.Content))
 			for _, block := range m.Content {
 				switch b := block.(type) {
@@ -73,6 +81,11 @@ func TransformMessages(msgs []Message, target Model, normalizeID func(string) st
 		}
 	}
 
+	// ---- 第二遍：保证每个 tool_use 都有 tool_result ----
+	// pending 是最近一条 assistant 消息里的工具调用，answered 记录其中哪些已经有了结果。
+	// 遇到下一条 assistant / user 消息（或者历史结束），说明这一组调用不会再有结果了，
+	// closePending 给没回答的补上错误结果。
+	// 典型场景：用户在工具执行中按了中断，或者进程在执行到一半时崩溃，会话文件里只有调用没有结果。
 	result := make([]Message, 0, len(transformed))
 	var pending []ToolCall
 	answered := map[string]bool{}
@@ -96,6 +109,8 @@ func TransformMessages(msgs []Message, target Model, normalizeID func(string) st
 		switch m := msg.(type) {
 		case *AssistantMessage:
 			closePending()
+			// 出错或被中断的回复可能只有半截内容（半句话、参数不完整的工具调用），
+			// 发回去只会让模型困惑，整条丢掉；它的工具调用也就不需要配对了。
 			if m.StopReason == StopReasonError || m.StopReason == StopReasonAborted {
 				continue
 			}

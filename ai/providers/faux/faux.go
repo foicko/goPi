@@ -30,6 +30,14 @@ const API = "faux"
 
 // Step 是剧本的一步：根据收到的上下文决定这次回复什么。
 // 大多数测试用 Reply 返回固定消息；需要断言请求内容或按情况回复时，直接写函数。
+//
+// 例：根据最后一条 toolResult 决定回复内容
+//
+//	faux.Step(func(c ai.Context) *ai.AssistantMessage {
+//		last := c.Messages[len(c.Messages)-1].(*ai.ToolResultMessage)
+//		if last.IsError { return faux.Message(faux.Text("出错了，我换个办法")) }
+//		return faux.Message(faux.Text("好了"))
+//	})
 type Step func(conv ai.Context) *ai.AssistantMessage
 
 // Reply 返回固定消息的一步。
@@ -46,6 +54,8 @@ func Thinking(s string) ai.ThinkingContent {
 	return ai.ThinkingContent{Thinking: s, ThinkingSignature: "faux-signature"}
 }
 
+// callSeq 是全局递增的工具调用编号。匿名结构体里嵌入 sync.Mutex 是 Go 的常见写法：
+// callSeq.Lock() 直接可用，锁和它保护的数据放在一起。并行跑的测试也可能同时构造剧本，所以要加锁。
 var callSeq struct {
 	sync.Mutex
 	n int
@@ -61,6 +71,7 @@ func ToolCall(name string, args any) ai.ToolCall {
 	return ToolCallWithID(id, name, args)
 }
 
+// ToolCallWithID 和 ToolCall 一样，但使用给定的 id（需要在断言里写出 id 时用）。
 func ToolCallWithID(id, name string, args any) ai.ToolCall {
 	var raw json.RawMessage
 	switch a := args.(type) {
@@ -115,6 +126,7 @@ type Provider struct {
 	// Name 写进消息的 Provider 字段，默认 "faux"（会被 Model.Provider 覆盖）。
 	Name string
 
+	// mu 保护下面两个字段：agent 的测试可能在另一个 goroutine 里调用 Stream，同时测试 goroutine 调 Calls()。
 	mu    sync.Mutex
 	steps []Step
 	calls []ai.Context
@@ -150,6 +162,8 @@ func (p *Provider) Calls() []ai.Context {
 
 // Stream 取剧本的下一步并按真实协议发出事件。剧本用完时返回一条 error 消息（不 panic）。
 func (p *Provider) Stream(ctx context.Context, model ai.Model, conv ai.Context, opts ai.StreamOptions) *ai.EventStream {
+	// 先复制切片：agent 之后会往自己的历史里追加消息，如果这里只保存切片头，
+	// 它和 agent 的切片可能共用同一块底层数组，Calls() 里看到的历史就会被"事后改掉"。
 	conv.Messages = append([]ai.Message(nil), conv.Messages...)
 	conv.Tools = append([]ai.Tool(nil), conv.Tools...)
 
@@ -188,10 +202,13 @@ func (p *Provider) Stream(ctx context.Context, model ai.Model, conv ai.Context, 
 		}
 	}
 
+	// 剧本用完了还被调用，说明 agent 比预期多请求了一次（例如没在该停的时候停下）。
+	// 返回 error 消息而不是 panic，测试能看到清楚的错误，而且 agent 也会按出错处理退出循环。
 	if step == nil {
 		return ai.ErrorStream(ctx, model, fmt.Errorf("faux: no more scripted responses (call %d)", len(p.Calls())))
 	}
 
+	// step 在 Stream 的调用方 goroutine 里同步执行（不在后台），这样 Step 函数里调用 t.Fatal 之类也是安全的。
 	script := step(conv)
 	return ai.NewEventStream(ctx, func(ctx context.Context, emit func(ai.Event) bool) *ai.AssistantMessage {
 		out := &ai.AssistantMessage{
@@ -211,6 +228,7 @@ func (p *Provider) Stream(ctx context.Context, model ai.Model, conv ai.Context, 
 		out.Usage = estimateUsage(conv, script)
 
 		s := &streamer{ctx: ctx, emit: emit, out: out, chunk: chunk, delay: delay}
+		// start 事件里放一份不含内容的消息头副本：out 之后还会被修改，不能把同一个指针交出去（会有数据竞争）。
 		header := *out
 		header.Content = nil
 		if !s.send(ai.Event{Type: ai.EventStart, Message: &header}) {
@@ -236,6 +254,8 @@ func (p *Provider) Stream(ctx context.Context, model ai.Model, conv ai.Context, 
 	})
 }
 
+// streamer 负责"把一条完整消息拆成事件流"：每个块按 start → 若干 delta → end 发出，
+// 每发一块之前检查 ctx，被取消时 out 里正好是"已经发出去的部分"。
 type streamer struct {
 	ctx   context.Context
 	emit  func(ai.Event) bool
@@ -252,6 +272,8 @@ func (s *streamer) send(ev ai.Event) bool {
 	return s.emit(ev)
 }
 
+// wait 在两个 delta 之间停 delay 那么久；等待期间 ctx 被取消就立刻返回 false。
+// 用 NewTimer + Stop 而不是 time.After：提前返回时 Stop 能立即释放定时器。
 func (s *streamer) wait() bool {
 	if s.delay <= 0 {
 		return s.ctx.Err() == nil
@@ -324,6 +346,8 @@ func (s *streamer) block(b ai.Content) bool {
 			}
 			sb.WriteString(piece)
 			tc := ai.ToolCall{ID: b.ID, Name: b.Name, Arguments: json.RawMessage("{}")}
+			// 和真实 provider 一样：参数还没收完时，Arguments 保持 {}，原因写进 ArgumentsError。
+			// 这样测试中断时，能得到一个"参数不完整的工具调用"，和真实情况一致。
 			if json.Valid([]byte(sb.String())) {
 				tc.Arguments = json.RawMessage(sb.String())
 			} else {

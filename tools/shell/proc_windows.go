@@ -1,3 +1,6 @@
+// 构建约束：这个文件只在 Windows 上编译；Unix 上用 proc_unix.go。两个文件定义同名的
+// setProcAttr / processTree / attachTree / systemCodepage，shell.go 不用关心当前是哪个平台。
+//
 //go:build windows
 
 package shell
@@ -29,16 +32,20 @@ type processTree struct {
 
 func attachTree(p *os.Process) *processTree {
 	t := &processTree{proc: p}
+	// 1. 创建一个匿名的 Job Object（两个 nil：默认安全属性、不起名字）。
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
 		return t
 	}
+	// 2. 按 pid 打开 shell 进程，拿到一个句柄。AssignProcessToJobObject 要求句柄有这两个权限。
 	h, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(p.Pid))
 	if err != nil {
 		windows.CloseHandle(job)
 		return t
 	}
+	// 句柄是要手动释放的系统资源，用完就关；关闭进程句柄不会影响进程本身。
 	defer windows.CloseHandle(h)
+	// 3. 把 shell 放进 Job。之后 shell 创建的子进程、孙进程都会自动加入同一个 Job。
 	if err := windows.AssignProcessToJobObject(job, h); err != nil {
 		windows.CloseHandle(job)
 		return t
@@ -49,6 +56,7 @@ func attachTree(p *os.Process) *processTree {
 
 func (t *processTree) kill() {
 	if t.job != 0 {
+		// 一次调用结束 Job 里的所有进程（退出码 1），不管它们之间的父子关系如何。
 		if err := windows.TerminateJobObject(t.job, 1); err == nil {
 			return
 		}

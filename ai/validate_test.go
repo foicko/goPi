@@ -6,6 +6,8 @@ import (
 	"testing"
 )
 
+// editTool 是一个仿照 pi 的 edit 工具写的参数 schema，覆盖了各种需要宽松转换的类型：
+// integer、boolean、字符串数组、对象数组，以及 additionalProperties: false（不允许多余字段）。
 var editTool = Tool{
 	Name: "edit",
 	Parameters: json.RawMessage(`{
@@ -32,6 +34,8 @@ func validate(t *testing.T, args string) (string, error) {
 	return string(out), err
 }
 
+// 模型常见的"差不多对"的参数都应该被修正后接受。
+// 期望的输出键是按字母排序的，因为 json.Marshal 序列化 map 时会排序。
 func TestValidateAcceptsAndCoerces(t *testing.T) {
 	cases := map[string]struct{ in, want string }{
 		"already valid":            {`{"path":"a.go","limit":10}`, `{"limit":10,"path":"a.go"}`},
@@ -54,6 +58,7 @@ func TestValidateAcceptsAndCoerces(t *testing.T) {
 	}
 }
 
+// 修不好的参数要报错，而且错误信息要让模型看得懂：指出哪个路径错了，并把收到的参数打印出来。
 func TestValidateRejectsWithReadableMessage(t *testing.T) {
 	_, err := validate(t, `{"limit":0,"edits":[{"oldText":"x"}],"extra":1}`)
 	if err == nil {
@@ -75,6 +80,7 @@ func TestValidateRejectsWithReadableMessage(t *testing.T) {
 	}
 }
 
+// provider 已经发现参数不是合法 JSON（ArgumentsError）时直接报错；找不到工具时报"not found"。
 func TestValidateArgumentsErrorAndUnknownTool(t *testing.T) {
 	_, err := ValidateToolArguments(editTool, ToolCall{Name: "edit", ArgumentsError: "invalid JSON in tool arguments"})
 	if err == nil || !strings.Contains(err.Error(), `Invalid arguments for tool "edit"`) {

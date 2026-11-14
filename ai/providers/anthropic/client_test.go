@@ -38,6 +38,8 @@ func simpleContext() ai.Context {
 	}
 }
 
+// httptest.NewServer 在本机随机端口起一个真的 HTTP 服务，把录制好的 SSE 原样写回去。
+// 这样测试走的是完整的 HTTP 路径（请求头、请求体、读响应流），但不需要联网，也不花钱。
 func TestClientStreamsRecordedResponse(t *testing.T) {
 	sseBody := readFile(t, "testdata/tool.sse")
 	var gotReq struct {
@@ -58,6 +60,8 @@ func TestClientStreamsRecordedResponse(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	// OnRequest / OnRawEvent 在 provider 的后台 goroutine 里被调用，测试 goroutine 读这些变量时要加锁，
+	// 否则 go test -race 会报数据竞争。
 	var mu sync.Mutex
 	var requestBody []byte
 	var rawEvents int
@@ -98,6 +102,7 @@ func TestClientStreamsRecordedResponse(t *testing.T) {
 	}
 }
 
+// HTTP 错误不返回 Go 的 error，而是变成一条 StopReason=error 的消息，错误信息从响应体里提取。
 func TestClientHTTPErrorBecomesErrorMessage(t *testing.T) {
 	errBody := readFile(t, "testdata/error-401.json")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -125,6 +130,8 @@ func TestClientHTTPErrorBecomesErrorMessage(t *testing.T) {
 	}
 }
 
+// 模拟"用户在工具参数流到一半时按了中断"：服务端发到一半就挂起，客户端取消 ctx。
+// 要验证三件事：Result() 能及时返回（不会卡死）、StopReason 是 aborted、已收到的内容都还在。
 func TestClientAbortMidStreamKeepsPartial(t *testing.T) {
 	full := readFile(t, "testdata/tool.sse")
 	// 只发到第一个工具调用的参数 `{"path": "go` 为止，然后挂起，直到客户端断开。
@@ -176,6 +183,7 @@ func TestClientAbortMidStreamKeepsPartial(t *testing.T) {
 	}
 }
 
+// 流中途收到 error 事件（例如服务端过载）：以 error 结束，message_start 里的 usage 保留。
 func TestClientMidStreamErrorEvent(t *testing.T) {
 	full := readFile(t, "testdata/text.sse")
 	start := full[:strings.Index(full, "\n\n")+2] // 只有 message_start
@@ -191,6 +199,8 @@ func TestClientMidStreamErrorEvent(t *testing.T) {
 	}
 }
 
+// 连接"正常"关闭但没有 message_stop（例如代理超时）：必须识别为错误，而不是当成正常结束。
+// 两种断法：在事件边界断开，和在一行 data 的中间断开（这时最后一个事件的 JSON 是半截的）。
 func TestClientTruncatedStream(t *testing.T) {
 	full := readFile(t, "testdata/text.sse")
 	half := len(full) / 2

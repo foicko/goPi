@@ -10,6 +10,7 @@ import (
 	"testing/iotest"
 )
 
+// collect 把 Parse 的所有事件收集成切片，任何解析错误都让测试失败。
 func collect(t *testing.T, r io.Reader) []Event {
 	t.Helper()
 	var out []Event
@@ -62,6 +63,8 @@ func TestParseOneByteReader(t *testing.T) {
 	}
 }
 
+// 表驱动测试（table-driven test）：Go 里最常见的测试写法。每个用例一行，t.Run 给每个用例一个子测试名，
+// 失败时能直接看出是哪一种情况。这些用例对照的是 SSE 规范里容易写错的细节。
 func TestParseEdgeCases(t *testing.T) {
 	cases := []struct {
 		name string
@@ -92,6 +95,7 @@ func TestParseEdgeCases(t *testing.T) {
 	}
 }
 
+// 调用方 break 之后不再产出事件（yield 返回 false 时 Parse 必须立刻返回，否则会 panic）。
 func TestParseStopsWhenConsumerBreaks(t *testing.T) {
 	n := 0
 	for range Parse(strings.NewReader("data: 1\n\ndata: 2\n\ndata: 3\n\n")) {
@@ -105,6 +109,8 @@ func TestParseStopsWhenConsumerBreaks(t *testing.T) {
 	}
 }
 
+// 读到一半连接断了：已经完整的事件照常交出，然后报告错误。
+// iotest.ErrReader 是标准库提供的"一读就出错"的 Reader，专门用来测这种情况。
 func TestParseReportsReadError(t *testing.T) {
 	boom := errors.New("connection reset")
 	r := io.MultiReader(strings.NewReader("data: 1\n\n"), iotest.ErrReader(boom))

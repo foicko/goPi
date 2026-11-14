@@ -70,3 +70,23 @@ pi 的 edit 工具用 npm 包 `diff`（jsdiff）生成展示用的 diff。goPi �
 两个和 jsdiff 对齐的细节：每行带着自己的 `"\n"` 比较（所以文件末尾有没有换行算不同的行）；一处修改里删除行总是排在插入行前面。测试用随机输入和动态规划求的 LCS 长度对比，验证结果是最短的。
 
 相关：[tools/diff/diff.go](../tools/diff/diff.go)、`study/04-tools/edit-diff.ts` 的 `generateDiffString`
+
+## 代码注释里讲到的 Go 细节（读代码时的索引）
+
+> 2026-11-13 · 来源：用户要求"更新代码注释，没有注释的添加易懂的讲解性注释"
+
+给全部非学习代码补了讲解性注释后，下面这些点最值得在代码里看一眼（按"容易踩坑"排序）：
+
+| 知识点 | 一句话 | 位置 |
+|---|---|---|
+| defer 的执行顺序 + channel 关闭的可见性 | 后注册的先执行：recover 先写 `final`，close 最后执行；close 之前的写对"收到关闭"之后的读可见，所以读 `final` 不用加锁 | `ai/stream.go` 的 `NewEventStream` |
+| `exec.CommandContext` 只杀 shell 本身 | 取消时它的子进程会变成孤儿，所以 goPi 用 `exec.Command` + 自己监听 ctx + 杀整棵树 | `tools/shell/shell.go` 的 `Run` |
+| JSON 字段用指针区分"缺失"和"零值" | Anthropic 的 `message_delta` 只带 output_tokens，用 int 会把 input_tokens 覆盖成 0 | `ai/providers/anthropic/stream.go` 的 `wireUsage` |
+| 值接收者 vs 指针接收者 | MarshalJSON 用值（T 和 *T 都能用），UnmarshalJSON 必须用指针（要改接收者） | `ai/message.go` |
+| 未导出方法实现"封闭接口" | `isContent()` 小写，别的包无法实现 Content，type switch 就能穷举 | `ai/content.go` |
+| `io.Writer` 必须返回 `len(p)` | 丢弃内容时也要返回全长，否则 exec 认为写入失败 | `tools/shell/shell.go` 的 `collector.Write` |
+| `bufio.SplitFunc` 的三种返回 | 产出一行 / 数据不够再读 / atEOF 时收尾 | `ai/sse/sse.go` 的 `scanLines` |
+| 变异测试 | 只有正向测试的话，"什么都接受"的检查器也能通过 | `protocol/check_test.go` |
+| 与 LCS 对照的随机测试 | 固定随机种子，用动态规划的结果当标准答案验证 Myers 是最短的 | `tools/diff/diff_test.go` |
+
+注释只改了注释：用 `go/scanner` 对比改动前后去掉注释的 token 序列，全部一致。

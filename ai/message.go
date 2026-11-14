@@ -95,9 +95,11 @@ func (*AssistantMessage) isMessage()  {}
 func (*ToolResultMessage) isMessage() {}
 
 // ToolCalls 返回消息里的所有工具调用，按出现顺序。
+// agent 循环每轮都要问"这条回复里有没有工具调用"，这就是那个问题的答案。
 func (m *AssistantMessage) ToolCalls() []ToolCall {
 	var calls []ToolCall
 	for _, c := range m.Content {
+		// 类型断言的 "comma ok" 写法：c 不是 ToolCall 时 ok 为 false，不会 panic。
 		if tc, ok := c.(ToolCall); ok {
 			calls = append(calls, tc)
 		}
@@ -120,10 +122,15 @@ func (m *AssistantMessage) Text() string {
 // 序列化：加上 role 字段；[]Content 里每个元素会调用自己的 MarshalJSON 带上 type。
 // 反序列化：content 先解成 []json.RawMessage，再逐个 decodeContent。
 // 外层同名的 Content 字段（深度 0）会盖过嵌入的 plain.Content（深度 1），这是 encoding/json 的规则。
+//
+// 为什么 MarshalJSON 用值接收者、UnmarshalJSON 用指针接收者：
+//   - 序列化只读不写，值接收者让 UserMessage 和 *UserMessage 都能用；
+//   - 反序列化要修改接收者本身，必须是指针，否则改的只是一份副本。
 
 func (m UserMessage) MarshalJSON() ([]byte, error) {
 	type plain UserMessage
 	p := plain(m)
+	// nil 切片会序列化成 null，空切片才是 []。前端和 API 都期望 content 是数组，所以补成空切片。
 	if p.Content == nil {
 		p.Content = []Content{}
 	}
@@ -135,6 +142,7 @@ func (m UserMessage) MarshalJSON() ([]byte, error) {
 
 func (m *UserMessage) UnmarshalJSON(b []byte) error {
 	type plain UserMessage
+	// w 先把 content 原样留成 RawMessage（其余字段照常解进 plain），稍后再看它是字符串还是数组。
 	var w struct {
 		plain
 		Content json.RawMessage `json:"content"`
@@ -142,7 +150,9 @@ func (m *UserMessage) UnmarshalJSON(b []byte) error {
 	if err := json.Unmarshal(b, &w); err != nil {
 		return err
 	}
+	// plain 和 UserMessage 字段完全相同，可以直接类型转换；这一步拷贝 Timestamp 等普通字段。
 	*m = UserMessage(w.plain)
+	// 只看第一个非空白字符就能区分：'"' 是字符串，'[' 是数组。
 	trimmed := bytes.TrimSpace(w.Content)
 	switch {
 	case len(trimmed) == 0 || string(trimmed) == "null":
@@ -230,12 +240,16 @@ func (m *ToolResultMessage) UnmarshalJSON(b []byte) error {
 // DecodeMessage 按 role 字段把一条 JSON 消息解成对应的具体类型。未知的 role 返回错误
 // （ai 层只认识三种消息；agent/会话层如果要容忍自定义角色，应该在调用这里之前自己分流）。
 func DecodeMessage(data []byte) (Message, error) {
+	// 和 decodeContent 一样的两遍解码：先读 role，再解进具体类型。
+	// 会话文件、事件契约检查（protocol.Check）读消息时都走这里。
 	var head struct {
 		Role string `json:"role"`
 	}
 	if err := json.Unmarshal(data, &head); err != nil {
 		return nil, fmt.Errorf("decode message: %w", err)
 	}
+	// m 的静态类型是接口 Message，动态类型是指针；json.Unmarshal(data, m) 会找到指针上的
+	// UnmarshalJSON 方法，所以下面一行就能解进正确的具体类型。
 	var m Message
 	switch head.Role {
 	case RoleUser:

@@ -11,6 +11,10 @@ import (
 // 默认的最大输出 token 数（StreamOptions.MaxTokens 和 Model.MaxTokens 都为 0 时使用）。
 const defaultMaxTokens = 16384
 
+// 这些结构体和 Anthropic Messages API 的 JSON 一一对应（字段名用 json tag 写成 snake_case）。
+// 手写而不是用官方 SDK：一是为了看清协议本身，二是只需要很少的字段。
+// 每种块都有一个 Type 字段，值是固定的字符串；构造时要记得填，否则 API 不认识这个块。
+//
 // ---- 线上格式：只定义 goPi 用到的字段 ----
 
 type request struct {
@@ -24,6 +28,8 @@ type request struct {
 	OutputConfig *outputConfig `json:"output_config,omitempty"`
 }
 
+// message.Content 是 []any：一条消息里可以混着多种块（text、tool_use……），
+// 放进去的是各种 *xxxBlock 指针，json.Marshal 会按各自的实际类型序列化。
 type message struct {
 	Role    string `json:"role"` // "user" 或 "assistant"
 	Content []any  `json:"content"`
@@ -33,6 +39,8 @@ type cacheControl struct {
 	Type string `json:"type"` // "ephemeral"
 }
 
+// ephemeral 是 prompt caching 的标记："把到这个块为止的前缀缓存起来"。
+// 下一次请求的前缀和它完全相同时，这部分按缓存读计费（便宜很多，也更快）。
 var ephemeral = &cacheControl{Type: "ephemeral"}
 
 type textBlock struct {
@@ -98,6 +106,8 @@ type outputConfig struct {
 }
 
 // cacheable 是可以打 cache_control 的块（text、image、tool_result）。
+// 小接口的用法：convertMessages 不需要知道最后一个块具体是哪种，只要它能打缓存标记就行。
+// 方法定义在指针上，因为要修改块本身；所以 Content 里放的必须是指针（&textBlock{...}）。
 type cacheable interface{ setCacheControl(*cacheControl) }
 
 func (b *textBlock) setCacheControl(c *cacheControl)       { b.CacheControl = c }
@@ -106,6 +116,8 @@ func (b *toolResultBlock) setCacheControl(c *cacheControl) { b.CacheControl = c 
 
 // buildRequest 把统一的上下文转换成 Anthropic 的请求体，对应 pi 的 buildParams。
 func buildRequest(model ai.Model, c ai.Context, opts ai.StreamOptions) *request {
+	// MaxTokens 的优先级：这次调用的参数 > 模型配置 > 默认值。
+	// Messages 分两步：先做和协议无关的清洗（TransformMessages），再翻译成 Anthropic 的格式（convertMessages）。
 	req := &request{
 		Model:     model.ID,
 		MaxTokens: firstPositive(opts.MaxTokens, model.MaxTokens, defaultMaxTokens),
@@ -120,6 +132,7 @@ func buildRequest(model ai.Model, c ai.Context, opts ai.StreamOptions) *request 
 
 	for _, t := range c.Tools {
 		schema := t.Parameters
+		// API 要求 input_schema 必须存在且是 object 类型的 schema；没声明参数的工具给一个空对象 schema。
 		if len(schema) == 0 {
 			schema = json.RawMessage(`{"type":"object","properties":{}}`)
 		}
@@ -144,6 +157,7 @@ func buildRequest(model ai.Model, c ai.Context, opts ai.StreamOptions) *request 
 //   - 最后一条 user 消息的最后一个块打 cache_control，下一轮请求时这之前的历史都能命中缓存。
 func convertMessages(msgs []ai.Message) []message {
 	var out []message
+	// 这里用下标循环而不是 range，因为处理 toolResult 时要在内层一次吃掉多条消息（手动推进 i）。
 	for i := 0; i < len(msgs); i++ {
 		switch m := msgs[i].(type) {
 		case *ai.UserMessage:
@@ -201,6 +215,8 @@ func convertMessages(msgs []ai.Message) []message {
 		}
 	}
 
+	// 缓存标记打在"最后一条 user 消息的最后一个块"：agent 循环的下一轮请求只是在后面追加内容，
+	// 所以这一轮发出的全部历史会成为下一轮的公共前缀，被缓存命中。system prompt 那里还有一个标记。
 	if n := len(out); n > 0 && out[n-1].Role == "user" {
 		last := out[n-1].Content
 		if b, ok := last[len(last)-1].(cacheable); ok {
@@ -237,6 +253,7 @@ func normalizeToolCallID(id string) string {
 	return id
 }
 
+// firstPositive 返回第一个大于 0 的参数；全都不是时返回 0。
 func firstPositive(vals ...int) int {
 	for _, v := range vals {
 		if v > 0 {

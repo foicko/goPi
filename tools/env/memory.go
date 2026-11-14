@@ -30,6 +30,7 @@ type Memory struct {
 	Execs []shell.Request
 }
 
+// memFile 是一个内存里的文件：内容和修改时间。
 type memFile struct {
 	data    []byte
 	modTime time.Time
@@ -45,11 +46,14 @@ func NewMemory(cwd string, files map[string]string) *Memory {
 	m := &Memory{files: map[string]memFile{}, dirs: map[string]bool{}}
 	m.cwd = m.clean("/", cwd)
 	for p, content := range files {
+		// 预置文件的修改时间固定为 Unix 0，测试结果可重复。
 		m.files[m.Abs(p)] = memFile{data: []byte(content), modTime: time.Unix(0, 0)}
 	}
 	return m
 }
 
+// clean 把路径规范成以 / 开头的绝对虚拟路径。用 path（正斜杠）而不是 path/filepath（随操作系统变化），
+// 这样同一个测试在 Windows 和 Linux 上得到同样的路径。
 func (m *Memory) clean(base, p string) string {
 	p = strings.ReplaceAll(p, `\`, "/")
 	if !strings.HasPrefix(p, "/") {
@@ -82,9 +86,13 @@ func (m *Memory) MkdirAll(p string) {
 	m.dirs[m.Abs(p)] = true
 }
 
+// notExist 构造和 os 包一样的错误：*fs.PathError 包着 fs.ErrNotExist，
+// 所以调用方可以用 errors.Is(err, fs.ErrNotExist) 判断，Memory 和 Local 的行为一致。
 func notExist(op, p string) error { return &fs.PathError{Op: op, Path: p, Err: fs.ErrNotExist} }
 
 // isDir 要求持有锁。
+// 目录是隐式的：只要有文件或显式创建的目录以 "p/" 开头，p 就是目录。
+// 文件很少（测试里通常几个），线性扫描就够了。
 func (m *Memory) isDir(p string) bool {
 	if p == "/" || m.dirs[p] {
 		return true
@@ -117,6 +125,7 @@ func (m *Memory) ReadFile(ctx context.Context, p string) ([]byte, error) {
 		}
 		return nil, notExist("open", abs)
 	}
+	// 返回副本：调用方修改返回的切片不会改到"磁盘"上的内容，和真实文件系统一样。
 	return append([]byte(nil), f.data...), nil
 }
 
@@ -131,6 +140,7 @@ func (m *Memory) WriteFile(ctx context.Context, p string, data []byte) error {
 		return &fs.PathError{Op: "open", Path: abs, Err: fmt.Errorf("is a directory")}
 	}
 	// 父路径上不能有同名文件（真实文件系统里 mkdir -p 会失败）。
+	// 从父目录一路往上检查到根。
 	for dir := path.Dir(abs); dir != "/"; dir = path.Dir(dir) {
 		if _, ok := m.files[dir]; ok {
 			return &fs.PathError{Op: "mkdir", Path: dir, Err: fmt.Errorf("not a directory")}
@@ -169,6 +179,7 @@ func (m *Memory) ReadDir(ctx context.Context, p string) ([]fs.DirEntry, error) {
 	if !m.isDir(abs) {
 		return nil, notExist("open", abs)
 	}
+	// 列目录：找出所有以 "abs/" 开头的路径，只取下一级的名字；更深的路径说明下一级是目录。
 	prefix := strings.TrimSuffix(abs, "/") + "/"
 	children := map[string]memInfo{}
 	add := func(full string, f *memFile) {
@@ -191,6 +202,7 @@ func (m *Memory) ReadDir(ctx context.Context, p string) ([]fs.DirEntry, error) {
 	}
 	out := make([]fs.DirEntry, 0, len(children))
 	for _, info := range children {
+		// map 的遍历顺序是随机的，所以最后要排序，和 os.ReadDir 一样按名字返回。
 		out = append(out, fs.FileInfoToDirEntry(info))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name() < out[j].Name() })
@@ -201,6 +213,8 @@ func (m *Memory) Exec(ctx context.Context, req shell.Request) (shell.Result, err
 	req.Dir = m.Abs(req.Dir)
 	m.mu.Lock()
 	m.Execs = append(m.Execs, req)
+	// 在锁里取出 ExecFunc，解锁后再调用：ExecFunc 可能执行很久，也可能回调 Memory 的其他方法，
+	// 持锁调用会阻塞别的操作甚至死锁。
 	fn := m.ExecFunc
 	m.mu.Unlock()
 	if fn == nil {
@@ -209,6 +223,7 @@ func (m *Memory) Exec(ctx context.Context, req shell.Request) (shell.Result, err
 	return fn(ctx, req)
 }
 
+// memInfo 实现 fs.FileInfo 接口，Stat 和 ReadDir 返回它。
 type memInfo struct {
 	name    string
 	size    int64

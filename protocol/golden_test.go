@@ -20,8 +20,12 @@ var update = flag.Bool("update", false, "rewrite testdata/*.jsonl")
 //   - Web 前端（A7）：reducer 的测试直接回放这些文件。
 // 改动契约时用 go test ./protocol -run Golden -update 重新生成，再人工检查 diff。
 
+// 时间戳从一个固定值开始、按固定步长增加，而不是用 time.Now()：这样每次生成的文件都一模一样，
+// golden 比较才有意义。
 const baseTime = 1763000000000
 
+// gen 是一个小小的"事件流生成器"：每个方法发出一类事件，场景函数像写剧本一样把它们串起来。
+// 它不是 agent，只是手工写出"正确的 agent 应该发出什么"。
 type gen struct {
 	envs []Envelope
 	at   int64
@@ -48,6 +52,7 @@ func (g *gen) emit(ev map[string]any) {
 
 func (g *gen) now() int64 { g.ts += 1000; return baseTime + g.ts }
 
+// userPrompt 发出用户消息的 message_start / message_end（用户消息不流式，所以没有 update）。
 func (g *gen) userPrompt(text string) *ai.UserMessage {
 	m := &ai.UserMessage{Content: []ai.Content{ai.TextContent{Text: text}}, Timestamp: g.now()}
 	g.emit(map[string]any{"type": MessageStart, "message": m})
@@ -289,6 +294,7 @@ var scenarios = map[string]func(g *gen){
 	},
 }
 
+// render 跑一个场景，把所有 Envelope 写成 JSONL（每行一个 JSON）。
 func render(build func(*gen)) []byte {
 	g := &gen{}
 	build(g)
@@ -301,6 +307,8 @@ func render(build func(*gen)) []byte {
 	return buf.Bytes()
 }
 
+// 每个场景：先生成（-update 时写文件），再和文件逐字节比较，最后用 CheckStream 验证它确实合法。
+// "文件和代码一致"和"文件符合契约"两件事都要保证。
 func TestGoldenStreams(t *testing.T) {
 	for name, build := range scenarios {
 		t.Run(name, func(t *testing.T) {

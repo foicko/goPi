@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="680" height="530" viewBox="0 0 680 530" role="img"><title>pi 的 runLoop 怎样处理各种失败</title><desc>streamAssistantResponse 总是得到一条 AssistantMessage，runLoop 按 stopReason 分流：error 或 aborted 不执行工具、硬退出；length 且有工具调用时把每个调用判为失败再进下一轮；toolUse 正常执行工具，中途被中断就 break，下一轮模型调用立刻以 aborted 返回并硬退出；stop 且没有工具时内层循环结束。循环本身抛出的异常由 Agent.handleRunFailure 兜底。</desc>
+<defs><style>
+text { font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; }
+.t { font-size: 14px; fill: #2C2C2A; }
+.ts { font-size: 12px; fill: #5F5E5A; }
+.th { font-size: 14px; font-weight: 500; fill: #2C2C2A; }
+.arr { stroke: #888780; stroke-width: 1.5; fill: none; }
+.arrowhead { stroke: #888780; }
+.c-purple > rect, rect.c-purple { fill: #EEEDFE; stroke: #534AB7; }
+.c-purple > .th { fill: #3C3489; } .c-purple > .ts { fill: #534AB7; }
+.c-teal > rect, rect.c-teal { fill: #E1F5EE; stroke: #0F6E56; }
+.c-teal > .th { fill: #085041; } .c-teal > .ts { fill: #0F6E56; }
+.c-gray > rect, rect.c-gray { fill: #F1EFE8; stroke: #5F5E5A; }
+.c-gray > .th { fill: #444441; } .c-gray > .ts { fill: #5F5E5A; }
+.c-coral > rect, rect.c-coral { fill: #FAECE7; stroke: #993C1D; }
+.c-coral > .th { fill: #712B13; } .c-coral > .ts { fill: #993C1D; }
+@media (prefers-color-scheme: dark) {
+  .t, .th { fill: #D3D1C7; } .ts { fill: #B4B2A9; }
+  .arr, .arrowhead { stroke: #B4B2A9; }
+  .c-purple > rect, rect.c-purple { fill: #3C3489; stroke: #AFA9EC; }
+  .c-purple > .th { fill: #EEEDFE; } .c-purple > .ts { fill: #CECBF6; }
+  .c-teal > rect, rect.c-teal { fill: #085041; stroke: #5DCAA5; }
+  .c-teal > .th { fill: #E1F5EE; } .c-teal > .ts { fill: #9FE1CB; }
+  .c-gray > rect, rect.c-gray { fill: #444441; stroke: #B4B2A9; }
+  .c-gray > .th { fill: #F1EFE8; } .c-gray > .ts { fill: #D3D1C7; }
+  .c-coral > rect, rect.c-coral { fill: #712B13; stroke: #F0997B; }
+  .c-coral > .th { fill: #FAECE7; } .c-coral > .ts { fill: #F5C4B3; }
+}
+</style><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path class="arrowhead" d="M2 1L8 5L2 9" fill="none" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker></defs>
+<g class="c-gray"><rect x="230" y="30" width="220" height="56" rx="8" stroke-width="0.5"/><text class="th" x="340" y="48" text-anchor="middle" dominant-baseline="central">streamAssistantResponse</text><text class="ts" x="340" y="66" text-anchor="middle" dominant-baseline="central">总能得到一条 AssistantMessage</text></g>
+<path d="M340 86 L340 106" fill="none" class="arr"/>
+<path d="M95 106 L590 106" fill="none" class="arr"/>
+<line x1="95" y1="106" x2="95" y2="138" class="arr" marker-end="url(#arrow)"/>
+<line x1="260" y1="106" x2="260" y2="138" class="arr" marker-end="url(#arrow)"/>
+<line x1="425" y1="106" x2="425" y2="138" class="arr" marker-end="url(#arrow)"/>
+<line x1="590" y1="106" x2="590" y2="138" class="arr" marker-end="url(#arrow)"/>
+<g class="c-coral"><rect x="20" y="140" width="150" height="56" rx="8" stroke-width="0.5"/><text class="th" x="95" y="158" text-anchor="middle" dominant-baseline="central">error / aborted</text><text class="ts" x="95" y="176" text-anchor="middle" dominant-baseline="central">有工具调用也不执行</text></g>
+<g class="c-coral"><rect x="185" y="140" width="150" height="56" rx="8" stroke-width="0.5"/><text class="th" x="260" y="158" text-anchor="middle" dominant-baseline="central">length + 工具调用</text><text class="ts" x="260" y="176" text-anchor="middle" dominant-baseline="central">参数可能是半截的</text></g>
+<g class="c-teal"><rect x="350" y="140" width="150" height="56" rx="8" stroke-width="0.5"/><text class="th" x="425" y="158" text-anchor="middle" dominant-baseline="central">toolUse</text><text class="ts" x="425" y="176" text-anchor="middle" dominant-baseline="central">executeToolCalls</text></g>
+<g class="c-gray"><rect x="515" y="140" width="150" height="56" rx="8" stroke-width="0.5"/><text class="th" x="590" y="158" text-anchor="middle" dominant-baseline="central">stop / 没有工具</text><text class="ts" x="590" y="176" text-anchor="middle" dominant-baseline="central">内层循环结束</text></g>
+<line x1="95" y1="196" x2="95" y2="218" class="arr" marker-end="url(#arrow)"/>
+<line x1="260" y1="196" x2="260" y2="218" class="arr" marker-end="url(#arrow)"/>
+<line x1="425" y1="196" x2="425" y2="218" class="arr" marker-end="url(#arrow)"/>
+<line x1="590" y1="196" x2="590" y2="218" class="arr" marker-end="url(#arrow)"/>
+<g class="c-coral"><rect x="20" y="220" width="150" height="56" rx="8" stroke-width="0.5"/><text class="th" x="95" y="238" text-anchor="middle" dominant-baseline="central">硬退出</text><text class="ts" x="95" y="256" text-anchor="middle" dominant-baseline="central">turn_end → agent_end</text></g>
+<g class="c-purple"><rect x="185" y="220" width="150" height="56" rx="8" stroke-width="0.5"/><text class="th" x="260" y="238" text-anchor="middle" dominant-baseline="central">全部判失败</text><text class="ts" x="260" y="256" text-anchor="middle" dominant-baseline="central">每个调用都有结果</text></g>
+<g class="c-purple"><rect x="350" y="220" width="150" height="56" rx="8" stroke-width="0.5"/><text class="th" x="425" y="238" text-anchor="middle" dominant-baseline="central">中途按了停止</text><text class="ts" x="425" y="256" text-anchor="middle" dominant-baseline="central">break，剩下的不管</text></g>
+<g class="c-gray"><rect x="515" y="220" width="150" height="56" rx="8" stroke-width="0.5"/><text class="th" x="590" y="238" text-anchor="middle" dominant-baseline="central">follow-up？</text><text class="ts" x="590" y="256" text-anchor="middle" dominant-baseline="central">没有就 agent_end</text></g>
+<line x1="260" y1="276" x2="260" y2="318" class="arr" marker-end="url(#arrow)"/>
+<line x1="425" y1="276" x2="425" y2="318" class="arr" marker-end="url(#arrow)"/>
+<g class="c-gray"><rect x="185" y="320" width="315" height="56" rx="8" stroke-width="0.5"/><text class="th" x="342" y="338" text-anchor="middle" dominant-baseline="central">下一轮：再调一次模型</text><text class="ts" x="342" y="356" text-anchor="middle" dominant-baseline="central">已中断时 provider 立刻返回 aborted</text></g>
+<path d="M185 348 L95 348 L95 278" fill="none" class="arr" stroke-dasharray="4 4" marker-end="url(#arrow)"/>
+<text class="ts" x="140" y="366" text-anchor="middle" dominant-baseline="central">aborted</text>
+<g class="c-gray"><rect x="20" y="420" width="300" height="56" rx="8" stroke-width="0.5"/><text class="th" x="170" y="438" text-anchor="middle" dominant-baseline="central">循环本身抛异常</text><text class="ts" x="170" y="456" text-anchor="middle" dominant-baseline="central">convertToLlm、getApiKey、监听器…</text></g>
+<line x1="320" y1="448" x2="358" y2="448" class="arr" marker-end="url(#arrow)"/>
+<g class="c-coral"><rect x="360" y="420" width="305" height="56" rx="8" stroke-width="0.5"/><text class="th" x="512" y="438" text-anchor="middle" dominant-baseline="central">Agent.handleRunFailure</text><text class="ts" x="512" y="456" text-anchor="middle" dominant-baseline="central">合成一条失败消息，补齐四个事件</text></g>
+<text class="ts" x="340" y="506" text-anchor="middle" dominant-baseline="central">虚线：下一轮的回复被中断，转入左边的硬退出</text>
+</svg>

@@ -289,8 +289,8 @@ async function runLoop(
 			newMessages.push(message);
 
 			// 【注】出错或被中断：直接结束整个运行。这条失败的 assistant 消息已经在上下文里了。
-			// 注意：如果被中断的回复里有 toolCall 但没有执行，历史里就留下了没有结果的 tool_use；
-			// 下次请求时由 ai 层的 transformMessages 给它们补上合成的错误结果（见 07-openai-provider/transform-messages.ts）。
+			// 注意：这条回复里即使有 toolCall 也不执行。下次请求时 ai 层的 transformMessages 会把 error/aborted
+			// 的 assistant 消息整条丢掉，里面的 tool_use 随之消失，所以不用补结果（见 07-openai-provider/transform-messages.ts）。
 			if (message.stopReason === "error" || message.stopReason === "aborted") {
 				lastCompletedTurn = {
 					message,

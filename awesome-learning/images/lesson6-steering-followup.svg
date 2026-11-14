@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="680" height="290" viewBox="0 0 680 290" role="img"><title>steering 和 follow-up 的注入时机</title><desc>用户在工具执行时调用 steer，消息在这一轮结束后的检查点一被取出，作为插话消息在下一次回复之前注入。用户在第二次回复期间调用 followUp，消息要等到内层循环本来要结束、steering 为空时的检查点二才取出，然后再跑一轮。</desc>
+<defs><style>
+text { font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; }
+.t { font-size: 14px; fill: #2C2C2A; }
+.ts { font-size: 12px; fill: #5F5E5A; }
+.th { font-size: 14px; font-weight: 500; fill: #2C2C2A; }
+.arr { stroke: #888780; stroke-width: 1.5; fill: none; }
+.arrowhead { stroke: #888780; }
+.c-purple > rect, rect.c-purple { fill: #EEEDFE; stroke: #534AB7; }
+.c-purple > .th { fill: #3C3489; } .c-purple > .ts { fill: #534AB7; }
+.c-teal > rect, rect.c-teal { fill: #E1F5EE; stroke: #0F6E56; }
+.c-teal > .th { fill: #085041; } .c-teal > .ts { fill: #0F6E56; }
+.c-gray > rect, rect.c-gray { fill: #F1EFE8; stroke: #5F5E5A; }
+.c-gray > .th { fill: #444441; } .c-gray > .ts { fill: #5F5E5A; }
+.c-coral > rect, rect.c-coral { fill: #FAECE7; stroke: #993C1D; }
+.c-coral > .th { fill: #712B13; } .c-coral > .ts { fill: #993C1D; }
+@media (prefers-color-scheme: dark) {
+  .t, .th { fill: #D3D1C7; } .ts { fill: #B4B2A9; }
+  .arr, .arrowhead { stroke: #B4B2A9; }
+  .c-purple > rect, rect.c-purple { fill: #3C3489; stroke: #AFA9EC; }
+  .c-purple > .th { fill: #EEEDFE; } .c-purple > .ts { fill: #CECBF6; }
+  .c-teal > rect, rect.c-teal { fill: #085041; stroke: #5DCAA5; }
+  .c-teal > .th { fill: #E1F5EE; } .c-teal > .ts { fill: #9FE1CB; }
+  .c-gray > rect, rect.c-gray { fill: #444441; stroke: #B4B2A9; }
+  .c-gray > .th { fill: #F1EFE8; } .c-gray > .ts { fill: #D3D1C7; }
+  .c-coral > rect, rect.c-coral { fill: #712B13; stroke: #F0997B; }
+  .c-coral > .th { fill: #FAECE7; } .c-coral > .ts { fill: #F5C4B3; }
+}
+</style><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path class="arrowhead" d="M2 1L8 5L2 9" fill="none" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker></defs>
+<text class="ts" x="207" y="30" text-anchor="middle" dominant-baseline="central">用户 steer()</text>
+<line x1="207" y1="40" x2="207" y2="72" class="arr" marker-end="url(#arrow)"/>
+<text class="ts" x="412" y="30" text-anchor="middle" dominant-baseline="central">用户 followUp()</text>
+<line x1="412" y1="40" x2="412" y2="72" class="arr" marker-end="url(#arrow)"/>
+<rect class="c-purple" x="20" y="74" width="130" height="40" rx="4" stroke-width="0.5"/><text class="t" x="85" y="94" text-anchor="middle" dominant-baseline="central">回复 1：调工具</text>
+<rect class="c-teal" x="152" y="74" width="110" height="40" rx="4" stroke-width="0.5"/><text class="t" x="207" y="94" text-anchor="middle" dominant-baseline="central">执行工具</text>
+<line x1="266" y1="62" x2="266" y2="128" class="arr" stroke-dasharray="3 3"/>
+<rect class="c-coral" x="270" y="74" width="70" height="40" rx="4" stroke-width="0.5"/><text class="t" x="305" y="94" text-anchor="middle" dominant-baseline="central">插话</text>
+<rect class="c-purple" x="342" y="74" width="140" height="40" rx="4" stroke-width="0.5"/><text class="t" x="412" y="94" text-anchor="middle" dominant-baseline="central">回复 2：不调工具</text>
+<line x1="486" y1="62" x2="486" y2="128" class="arr" stroke-dasharray="3 3"/>
+<rect class="c-coral" x="490" y="74" width="70" height="40" rx="4" stroke-width="0.5"/><text class="t" x="525" y="94" text-anchor="middle" dominant-baseline="central">追加</text>
+<rect class="c-purple" x="562" y="74" width="98" height="40" rx="4" stroke-width="0.5"/><text class="t" x="611" y="94" text-anchor="middle" dominant-baseline="central">回复 3</text>
+<text class="ts" x="266" y="142" text-anchor="middle" dominant-baseline="central">检查点 ①</text>
+<text class="ts" x="486" y="142" text-anchor="middle" dominant-baseline="central">检查点 ②</text>
+<text class="ts" x="40" y="186" dominant-baseline="central">① 每轮 turn_end 之后：getSteeringMessages()，取到就在下一次回复之前注入</text>
+<text class="ts" x="40" y="210" dominant-baseline="central">② 没有工具调用、也没有插话，本来要停：getFollowUpMessages()，取到就再跑一轮</text>
+<text class="ts" x="40" y="234" dominant-baseline="central">插话不会打断正在执行的工具，也不会跳过同一批里剩下的工具调用</text>
+<text class="ts" x="40" y="258" dominant-baseline="central">注入的消息和用户消息一样：message_start、message_end，然后进上下文</text>
+</svg>

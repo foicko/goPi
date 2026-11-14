@@ -27,12 +27,13 @@ import (
 // 是不是"同一个模型"产生的：换了模型以后，旧模型的思考块不会再发给新模型（签名对不上会 400）。
 func modelFor(s config.Settings) ai.Model {
 	return ai.Model{
-		ID:        s.Model,
-		API:       s.API,
-		Provider:  providerName(s.BaseURL),
-		BaseURL:   s.BaseURL,
-		Reasoning: true,
-		MaxTokens: s.MaxTokens,
+		ID:            s.Model,
+		API:           s.API,
+		Provider:      providerName(s.BaseURL),
+		BaseURL:       s.BaseURL,
+		Reasoning:     true,
+		MaxTokens:     s.MaxTokens,
+		ContextWindow: s.ContextWindow,
 	}
 }
 
@@ -73,10 +74,28 @@ func (r settingsRunner) Run(ctx context.Context, req protocol.RunRequest, io pro
 	if s.APIKey == "" {
 		return errNoAPIKey
 	}
-	r.sess.Agent().SetModel(modelFor(s))
-	r.sess.Agent().SetThinkingLevel(s.ThinkingLevel)
+	r.apply(s)
 	return r.sess.Run(ctx, req, io)
 }
+
+// apply 把设置里的模型和思考强度交给 agent。
+func (r settingsRunner) apply(s config.Settings) {
+	r.sess.Agent().SetModel(modelFor(s))
+	r.sess.Agent().SetThinkingLevel(s.ThinkingLevel)
+}
+
+// Compact 实现 protocol.Compactor：用当前设置里的模型生成摘要。
+func (r settingsRunner) Compact(ctx context.Context, instructions string, io protocol.RunIO) error {
+	s := r.store.Get()
+	if s.APIKey == "" {
+		return errNoAPIKey
+	}
+	r.apply(s)
+	return r.sess.Compact(ctx, instructions, io)
+}
+
+// Branch 实现 protocol.Brancher（不需要模型）。
+func (r settingsRunner) Branch(ts int64) (protocol.BranchResult, error) { return r.sess.Branch(ts) }
 
 // providerName 用端点的主机名当 provider 名（例如 api.deepseek.com → deepseek）。
 func providerName(baseURL string) string {

@@ -48,3 +48,47 @@ contextTokens = 最近一条有效 assistant 消息的 usage（input + output + 
 > 2026-11-13 · 来源：测试 Web UI 原型时
 
 同样 140k tokens，在 200k 窗口的模型上是 70%，在 262k 窗口的模型上是 54%。所以百分比必须按**当前模型**的 `contextWindow` 来算，自动压缩阈值也跟着变。
+
+## goPi 的实现：压缩在哪几个时刻检查
+
+> 2026-11-14 · 来源：实现阶段 5（对应 pi 的 agent-session.ts `_checkCompaction`、`_runAutoCompaction`）
+
+| 时刻 | 函数 | 条件 | 做什么 |
+|---|---|---|---|
+| 发 prompt 之前 | `checkBeforePrompt` | 估算值超过阈值 | 先压缩（`threshold`），再发消息 |
+| 运行结束后，最后一条回复是"上下文超长"错误，或者因 `length` 停下而且可以恢复 | `checkCompaction` | 还没为这次超长尝试过（`overflowRecoveryAttempted`） | 压缩（`overflow`），`willRetry: true`，去掉那条失败的回复后重跑一次 |
+| 运行结束后，正常结束但超过阈值 | `checkCompaction` | — | 压缩（`threshold`），不重跑 |
+| 用户点"压缩" | `Compact` | 有可以压缩的消息、上次之后有新消息 | 压缩（`manual`），否则报 `Nothing to compact` / `Already compacted` |
+
+几个容易漏的点：
+
+- **只信压缩之后的 usage**。`EstimateSessionContextTokens` 找最后一条有效 assistant 消息时，只看最近一次压缩之后的；压缩之前那条的 usage 反映的是压缩前的大小（见上面"刚压缩完时，上下文大小是未知"）。
+- **超长重跑只试一次**。重跑之后还是超长，就不再压缩，错误留给用户，避免"压缩 → 重跑 → 超长 → 压缩"的死循环。收到一条正常结束（不是 error / length）的回复时才清掉这个标记。
+- **重跑之前要去掉失败的回复**。不去掉的话上下文最后一条是 assistant 消息，`Continue` 会拒绝（没有可以回答的东西）。`compactWith` 在 `willRetry` 时把末尾的出错 / `length` 回复剪掉；文件里仍然保留。
+- **超长错误不走自动重试**。`isRetryableError` 排除了 `ai.IsContextOverflow`：超长再等几秒重试也还是超长，应该压缩。
+- **演示模式要用很小的窗口才看得到**。上下文的大头是 system prompt 和工具定义，压缩缩小不了它们；演示对话很短，所以 `-demo` 把窗口设成 16000、保留 300 token。
+
+相关：[coding/agent_session_context.go](../coding/agent_session_context.go)、[coding/compaction/compaction.go](../coding/compaction/compaction.go)、[ai/overflow.go](../ai/overflow.go)
+
+## goPi 的实现：切点、拆开的回合、文件清单
+
+> 2026-11-14 · 来源：移植 pi 的 compaction.ts `findCutPoint`、`prepareCompaction`
+
+- **切点不能落在 toolResult 上**：tool_use 和 tool_result 必须一起留下或一起被总结，否则留下来的上下文里有孤立的 tool_result，请求会 400。`FindCutPoint` 从最新的消息往回累计 token，到 `keepRecentTokens` 时往前找最近一个合法的切点（user、assistant 或其他非 toolResult 消息）。
+- **拆开的回合**：切点落在一个回合中间（切点是 assistant 消息，回合的 user 消息在切点之前），这个回合的前半段要单独总结一次（turn prefix summary），和历史摘要拼在一起，否则模型不知道后半段在回答什么。
+- **增量摘要**：已经有摘要时用 "update" 提示词，把上次的摘要和新被总结的消息一起交给模型更新，而不是从头总结；读过 / 改过的文件清单也从上次的 `details` 继承，摘要末尾附上 `<read-files>` / `<modified-files>`。
+- **序列化**：被总结的消息先变成纯文本（`[User]:`、`[Assistant]:`、`[Assistant tool calls]:`、`[Tool result]:`），工具结果截到 2000 字符，思考块不要。这样摘要请求本身不会因为太长而失败，也不需要带工具定义。
+
+## goPi 和 pi 的差别：摘要用 user 消息表示
+
+> 2026-11-14 · 来源：实现阶段 5
+
+pi 在 agent 层有自定义消息角色 `compactionSummary`，在 `convertToLlm` 时才变成 user 消息。goPi 的 `ai.Message` 是密封接口，加新角色要改 `ai`、provider 和前端，所以直接把摘要存成一条带固定前缀的 `ai.UserMessage`（前缀和后缀就是 pi 的 `COMPACTION_SUMMARY_PREFIX` / `SUFFIX`），发给模型的内容和 pi 完全一样。需要认出它的地方（`session.SummaryOf`、前端的 `summaryOf`）按前缀判断，界面上显示成"之前的对话已压缩成摘要"的提示。会话文件里仍然是 pi 格式的 `compaction` 条目，pi 能读。
+
+## 分支：只移动叶子指针
+
+> 2026-11-14 · 来源：实现阶段 5（对应 pi 的 `navigateTree` 的简化版）
+
+"重新编辑"某条用户消息 = 把会话树的叶子移到这条消息的父节点（没有父节点就 `ResetLeaf`），然后 `SetMessages(BuildSessionContext())`，把这条消息的文字放回输入框。原来那条路线还在文件里（只追加），只是不在当前路径上了；之后发的消息挂在新的叶子下面，形成分叉。界面靠一个 `session_loaded` 重建视图。如果被放弃的路线上有压缩，它也跟着不见了：压缩条目是路径上的一个节点。
+
+没有移植：pi 分支时可以给被放弃的路线写一段 `branch_summary`；也没有浏览整棵树、切回旧分支的界面。

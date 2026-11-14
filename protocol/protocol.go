@@ -47,9 +47,20 @@ const (
 	AutoRetryStart = "auto_retry_start"
 	AutoRetryEnd   = "auto_retry_end"
 
-	// 由 server 在打开一个保存在磁盘上的会话时发出，是这个会话事件日志的第一个事件：
-	// 带着恢复出来的全部消息，前端用它重建界面（pi 没有这个事件，见 docs/event-contract.md）。
+	// 由 server 在打开一个保存在磁盘上的会话时发出（事件日志的第一个事件），或者在分支之后发出：
+	// 带着当前的全部消息，前端用它重建界面（pi 没有这个事件，见 docs/event-contract.md）。
 	SessionLoaded = "session_loaded"
+
+	// 压缩上下文（pi 的 AgentSessionEvent 里的同名事件），由 coding.AgentSession 发出。
+	CompactionStart = "compaction_start"
+	CompactionEnd   = "compaction_end"
+)
+
+// 压缩的原因（pi 的 reason）。
+const (
+	CompactionManual    = "manual"    // 用户点了"压缩"
+	CompactionThreshold = "threshold" // 上下文超过了"窗口减去预留"
+	CompactionOverflow  = "overflow"  // 模型报"上下文超长"，压缩后重试
 )
 
 // Decision 是用户对一次工具调用的审批结果。
@@ -88,6 +99,25 @@ type RunIO struct {
 	// Approve 在工具执行前调用（在 tool_execution_start 之后、真正执行之前，对应 pi 的
 	// prepareToolCall / beforeToolCall）。为 nil 表示全部自动允许。
 	Approve ApproveFunc
+}
+
+// Compactor 是可以手动压缩上下文的 Runner（coding.AgentSession 实现它）。运行时保证调用时没有 Run 在跑。
+// 它和 Run 一样发事件：compaction_start … compaction_end，运行时在它返回后发 agent_settled。
+type Compactor interface {
+	Compact(ctx context.Context, customInstructions string, io RunIO) error
+}
+
+// Brancher 是可以"从某条用户消息重新开始"的 Runner（coding.AgentSession 实现它）。
+// 用户消息用它的 timestamp 指明（前端从事件里拿到的消息只有这个能当 id 用）。
+// 分支之后，那条消息和它之后的内容不再是当前的对话，但还留在会话文件里。
+type Brancher interface {
+	Branch(userMessageTimestamp int64) (BranchResult, error)
+}
+
+// BranchResult 是分支的结果。
+type BranchResult struct {
+	Text     string       // 那条用户消息的文字，前端放回输入框，用户改一改再发
+	Messages []ai.Message // 分支之后的全部消息（运行时用它发 session_loaded）
 }
 
 // Runner 是前端驱动 agent 的唯一入口，用户的 agent 实现它。

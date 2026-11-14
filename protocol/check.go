@@ -31,7 +31,7 @@ func Check(events []json.RawMessage) error {
 
 // CheckStream 检查运行时写到 SSE 的完整事件流：一行一个 Envelope（JSONL）。
 // 除了每次运行内部的规则，还检查 id 连续、时间戳不倒退、每次运行后紧跟一个 agent_settled（规则 22–23），
-// session_loaded 只能是第一个事件（规则 24），以及自动重试事件的位置（规则 25–27）。
+// session_loaded 的位置（规则 24）、自动重试事件的位置（规则 25–27）和压缩事件的位置（规则 28–29）。
 func CheckStream(r io.Reader) error {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
@@ -49,6 +49,14 @@ func CheckStream(r io.Reader) error {
 		attempt      int           // 最近一次 auto_retry_start 的 attempt
 		waitingRetry bool          // 发了 auto_retry_start，还没开始重试的那次运行
 		prevOKEnd    bool          // 上一个事件是一条正常结束的 assistant 消息的 message_end
+
+		// 一次"操作"是运行时的一次 Run 或 Compact：从第一个事件到 agent_settled。
+		opActive bool
+		// 压缩的状态：compacting 表示发了 compaction_start、还没 end；waitingCompactRetry 表示
+		// compaction_end 说了 willRetry，下一个事件必须是重跑那一回合的 agent_start。
+		compacting          bool
+		compactReason       string
+		waitingCompactRetry bool
 	)
 	fail := func(id int64, typ, format string, args ...any) error {
 		return fmt.Errorf("line %d (id %d, %s): %s", line, id, typ, fmt.Sprintf(format, args...))
@@ -85,11 +93,54 @@ func CheckStream(r io.Reader) error {
 			}
 			json.Unmarshal(env.Event, &ev)
 			switch {
-			case env.ID != 1:
-				return fail(env.ID, typ, "session_loaded must be the first event")
+			case env.ID != 1 && (run != nil || opActive):
+				// 分支之后也会发 session_loaded，但只能在两次操作之间（没有运行、没有压缩的时候）。
+				return fail(env.ID, typ, "session_loaded must be the first event or come between operations")
 			case ev.Messages == nil:
 				return fail(env.ID, typ, "missing messages")
 			}
+			continue
+
+		case CompactionStart:
+			var ev struct {
+				Reason string `json:"reason"`
+			}
+			json.Unmarshal(env.Event, &ev)
+			switch {
+			case compacting:
+				return fail(env.ID, typ, "compactions do not nest")
+			case ev.Reason != CompactionManual && ev.Reason != CompactionThreshold && ev.Reason != CompactionOverflow:
+				return fail(env.ID, typ, "unknown reason %q", ev.Reason)
+			case run != nil && (!ended || waitingRetry || retrying):
+				// 运行结束后的压缩：在 agent_end 之后，而且不在一轮重试中间。
+				return fail(env.ID, typ, "compaction_start must come after agent_end or between runs")
+			case waitingCompactRetry:
+				return fail(env.ID, typ, "expected agent_start after compaction_end with willRetry")
+			}
+			compacting, compactReason, opActive = true, ev.Reason, true
+			continue
+
+		case CompactionEnd:
+			var ev struct {
+				Reason    string          `json:"reason"`
+				Result    json.RawMessage `json:"result"`
+				WillRetry bool            `json:"willRetry"`
+				Aborted   *bool           `json:"aborted"`
+			}
+			json.Unmarshal(env.Event, &ev)
+			ok := len(ev.Result) > 0 && string(ev.Result) != "null"
+			switch {
+			case !compacting:
+				return fail(env.ID, typ, "compaction_end without compaction_start")
+			case ev.Reason != compactReason:
+				return fail(env.ID, typ, "reason %q, want %q", ev.Reason, compactReason)
+			case ev.Aborted == nil:
+				return fail(env.ID, typ, "missing aborted")
+			case ev.WillRetry && (!ok || run == nil || !ended):
+				// 只有"运行结束后、因为超长而压缩成功"才会重跑。
+				return fail(env.ID, typ, "willRetry needs a successful compaction after agent_end")
+			}
+			compacting, waitingCompactRetry = false, ev.WillRetry
 			continue
 
 		case AgentSettled:
@@ -104,13 +155,17 @@ func CheckStream(r io.Reader) error {
 			switch {
 			case run != nil && !ended:
 				return fail(env.ID, typ, "run settled before agent_end")
-			case run == nil && ev.ErrorMessage == "":
-				// 没有 agent_start 的 agent_settled 只表示 Run 一开始就失败了。
+			case run == nil && !opActive && ev.ErrorMessage == "":
+				// 既没有运行也没有压缩的 agent_settled 只表示 Run 一开始就失败了。
 				return fail(env.ID, typ, "agent_settled without a run needs errorMessage")
 			case retrying:
 				return fail(env.ID, typ, "auto_retry_end missing before agent_settled")
+			case compacting:
+				return fail(env.ID, typ, "compaction_end missing before agent_settled")
+			case waitingCompactRetry:
+				return fail(env.ID, typ, "expected agent_start after compaction_end with willRetry")
 			}
-			run, ended = nil, false
+			run, ended, opActive = nil, false, false
 			continue
 
 		case AutoRetryStart:
@@ -163,11 +218,20 @@ func CheckStream(r io.Reader) error {
 			continue
 		}
 
+		if compacting {
+			return fail(env.ID, typ, "only compaction_end may follow compaction_start")
+		}
+		if waitingCompactRetry && typ != AgentStart {
+			return fail(env.ID, typ, "expected agent_start after compaction_end with willRetry")
+		}
 		if ended {
-			if typ != AgentStart || !waitingRetry {
+			if typ != AgentStart || !(waitingRetry || waitingCompactRetry) {
 				return fail(env.ID, typ, "expected agent_settled after agent_end")
 			}
-			run, ended, waitingRetry = nil, false, false // 重试的那次运行开始了
+			run, ended, waitingRetry, waitingCompactRetry = nil, false, false, false // 重试的那次运行开始了
+		}
+		if typ == AgentStart {
+			opActive = true
 		}
 		if run == nil {
 			if typ != AgentStart {

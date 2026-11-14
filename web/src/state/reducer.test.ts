@@ -115,3 +115,28 @@ describe("reducer: sessions and retries", () => {
     expect(s.running).toBe(true);
   });
 });
+
+describe("reducer: compaction and branching", () => {
+  it("compaction: notices for each compaction, then the branch resets the view", () => {
+    const url = new URL("../../../protocol/testdata/compaction.jsonl", import.meta.url);
+    const envs = readFileSync(url, "utf-8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Envelope);
+    const beforeBranch = envs.slice(0, envs.findIndex((e) => e.event.type === "session_loaded")).reduce(reduce, initialView);
+    const notices = beforeBranch.items.filter((i) => i.kind === "notice");
+    expect(notices.map((n) => (n.kind === "notice" ? n.tone : ""))).toEqual(["ok", "ok", "error"]);
+    expect(notices[0].kind === "notice" && notices[0].detail).toContain("## Goal");
+    expect(notices[2].kind === "notice" && notices[2].text).toContain("Already compacted");
+    expect(beforeBranch.compacting).toBeUndefined();
+
+    const s = replay("compaction");
+    // 分支之后：只剩 session_loaded 带来的两条消息，加上新的一问一答。
+    expect(s.items.map((i) => i.kind)).toEqual(["user", "assistant", "user", "assistant"]);
+    expect(s.items[0].kind === "user" && s.items[0].timestamp).toBeGreaterThan(0);
+  });
+
+  it("a restored compaction summary is shown as a notice, not as something the user said", () => {
+    const text = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n## Goal\nx\n</summary>";
+    const env: Envelope = { id: 1, at: 1, event: { type: "session_loaded", sessionId: "s", messages: [{ role: "user", content: [{ type: "text", text }], timestamp: 1 }] } };
+    const s = reduce(initialView, env);
+    expect(s.items).toEqual([{ kind: "notice", key: "h0", tone: "ok", text: "之前的对话已压缩成摘要", detail: "## Goal\nx" }]);
+  });
+});

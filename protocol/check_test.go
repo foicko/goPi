@@ -200,7 +200,7 @@ func streamEvents(t *testing.T, scenario string) []json.RawMessage {
 	return out
 }
 
-// 自动重试和 session_loaded 的位置规则（24–27）。
+// session_loaded、自动重试和压缩的位置规则（24–29）。
 func TestCheckStreamRetryAndSessionRules(t *testing.T) {
 	index := func(evs []json.RawMessage, typ string, nth int) int {
 		for i, e := range evs {
@@ -239,8 +239,26 @@ func TestCheckStreamRetryAndSessionRules(t *testing.T) {
 			insert(streamEvents(t, "text"), len(streamEvents(t, "text"))-1,
 				json.RawMessage(`{"type":"auto_retry_start","attempt":1,"maxAttempts":3,"delayMs":2000,"errorMessage":"x"}`)),
 			"stopReason error"},
-		"session_loaded not first": {
-			append(streamEvents(t, "session")[1:], streamEvents(t, "session")[0]), "must be the first event"},
+		"session_loaded inside a run": {
+			insert(streamEvents(t, "session")[1:], 2, streamEvents(t, "session")[0]), "between operations"},
+	}
+	comp := streamEvents(t, "compaction")
+	compEnd := index(comp, CompactionEnd, 0)
+	retryEnd := index(comp, CompactionEnd, 1)
+	cases["compaction_end missing"] = struct {
+		events []json.RawMessage
+		want   string
+	}{without(comp, compEnd), "compaction_end missing"}
+	cases["willRetry without a retry run"] = struct {
+		events []json.RawMessage
+		want   string
+	}{without(comp, retryEnd+1), "expected agent_start after compaction_end"}
+	cases["compaction inside a run"] = struct {
+		events []json.RawMessage
+		want   string
+	}{insert(comp, 2, json.RawMessage(`{"type":"compaction_start","reason":"threshold"}`)), "after agent_end or between runs"}
+	if err := CheckStream(strings.NewReader(restream(comp))); err != nil {
+		t.Fatalf("compaction stream: %v", err)
 	}
 	if err := CheckStream(strings.NewReader(restream(retry))); err != nil {
 		t.Fatalf("restream broke the valid stream: %v", err)

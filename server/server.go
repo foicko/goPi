@@ -11,6 +11,8 @@
 //	POST /api/sessions/{id}/prompt    发送用户消息（不等运行结束，202）
 //	POST /api/sessions/{id}/abort     中断
 //	POST /api/sessions/{id}/approve   工具审批（once / always / deny）
+//	POST /api/sessions/{id}/compact   手动压缩上下文（不等结束，202）
+//	POST /api/sessions/{id}/branch    从某条用户消息重新开始，返回那条消息的文字
 //	GET  /api/sessions/{id}/events    SSE 事件流，支持 Last-Event-ID 补发
 //	其他路径                           前端静态文件（找不到的路径回退到 index.html）
 //
@@ -108,6 +110,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/sessions/{id}/prompt", s.withSession(s.handlePrompt))
 	mux.HandleFunc("POST /api/sessions/{id}/abort", s.withSession(s.handleAbort))
 	mux.HandleFunc("POST /api/sessions/{id}/approve", s.withSession(s.handleApprove))
+	mux.HandleFunc("POST /api/sessions/{id}/compact", s.withSession(s.handleCompact))
+	mux.HandleFunc("POST /api/sessions/{id}/branch", s.withSession(s.handleBranch))
 	mux.HandleFunc("GET /api/sessions/{id}/events", s.withSession(s.handleEvents))
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) { writeError(w, http.StatusNotFound, "no such API") })
 	if s.opts.Static != nil {
@@ -284,6 +288,47 @@ func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request, sess *Ses
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleCompact(w http.ResponseWriter, r *http.Request, sess *Session) {
+	var body struct {
+		Instructions string `json:"instructions"`
+	}
+	if r.ContentLength != 0 && !readJSON(w, r, &body) {
+		return
+	}
+	if err := sess.Compact(body.Instructions); err != nil {
+		status := http.StatusConflict
+		if errors.Is(err, errNotSupported) {
+			status = http.StatusNotImplemented
+		}
+		writeError(w, status, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, sess.Info())
+}
+
+// handleBranch：{"timestamp": 用户消息的 timestamp} → {"text": 那条消息的文字}。
+func (s *Server) handleBranch(w http.ResponseWriter, r *http.Request, sess *Session) {
+	var body struct {
+		Timestamp int64 `json:"timestamp"`
+	}
+	if !readJSON(w, r, &body) {
+		return
+	}
+	text, err := sess.Branch(body.Timestamp)
+	if err != nil {
+		status := http.StatusNotFound // 找不到那条消息
+		switch {
+		case errors.Is(err, errRunning):
+			status = http.StatusConflict
+		case errors.Is(err, errNotSupported):
+			status = http.StatusNotImplemented
+		}
+		writeError(w, status, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"text": text})
 }
 
 // readJSON 读请求体里的 JSON（最多 1 MiB）。失败时已经写好了 400 响应，返回 false。

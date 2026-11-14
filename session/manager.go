@@ -15,7 +15,11 @@ package session
 //	AppendMessage …        ← appendMessage / appendModelChange / appendThinkingLevelChange / appendSessionInfo
 //	SessionName            ← getSessionName
 //	GetBranch / Branch     ← getBranch / branch（从某个条目走到根 / 把叶子移到某个条目）
-//	BuildSessionContext    ← buildSessionContext（不含压缩，阶段 5 加）
+//	ResetLeaf              ← resetLeaf
+//	AppendCompaction       ← appendCompaction
+//	EntryMessages          ← sessionEntryToContextMessages
+//	ContextEntries         ← buildContextEntries（考虑压缩：最新的压缩条目 + 保留的条目 + 之后的条目）
+//	BuildSessionContext    ← buildSessionContext
 //	DefaultDir             ← getDefaultSessionDirPath
 //	newSessionID / generateID / ValidID ← createSessionId（uuidv7）/ generateId / assertValidSessionId
 //
@@ -237,6 +241,12 @@ func (m *Manager) AppendSessionInfo(name string) (string, error) {
 	return m.appendEntry(&Entry{Type: TypeSessionInfo, Name: name})
 }
 
+// AppendCompaction 追加一个压缩条目（pi 的 appendCompaction）。之后 BuildSessionContext 就从它开始：
+// 摘要替换掉 firstKeptEntryID 之前的消息。
+func (m *Manager) AppendCompaction(summary, firstKeptEntryID string, tokensBefore int, details *CompactionDetails, usage *ai.Usage) (string, error) {
+	return m.appendEntry(&Entry{Type: TypeCompaction, Summary: summary, FirstKeptEntryID: firstKeptEntryID, TokensBefore: tokensBefore, Details: details, Usage: usage})
+}
+
 // SessionName 返回最新的 session_info 里的名字（pi 的 getSessionName）。
 func (m *Manager) SessionName() string {
 	m.mu.Lock()
@@ -299,6 +309,14 @@ func (m *Manager) Branch(id string) error {
 	return nil
 }
 
+// ResetLeaf 把叶子清空（pi 的 resetLeaf）：下一个追加的条目成为一个新的根，parentId 为 null。
+// 从第一条用户消息重新开始时用它。
+func (m *Manager) ResetLeaf() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.leafID = ""
+}
+
 // pathTo 从 id 沿 parentId 走到根，再倒过来（pi 的 buildSessionPath）。
 // 父条目不存在（文件被手工改坏了）时就停在那里，而不是报错：能恢复多少恢复多少。
 func pathTo(byID map[string]*Entry, id string) []*Entry {
@@ -335,14 +353,68 @@ func (m *Manager) BuildSessionContext() Context {
 	return BuildSessionContext(pathTo(m.byID, m.leafID))
 }
 
+// ContextEntries 返回当前路径上真正进上下文的条目（pi 的 buildContextEntries），压缩会用它找切分点。
+func (m *Manager) ContextEntries() []*Entry {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return ContextEntries(pathTo(m.byID, m.leafID))
+}
+
+// EntryMessages 返回一个条目在上下文里变成的消息（pi 的 sessionEntryToContextMessages）：
+// message 条目是它的消息，compaction 条目是一条压缩摘要消息，其他条目（设置变化、名字……）没有消息。
+func EntryMessages(e *Entry) []ai.Message {
+	switch e.Type {
+	case TypeMessage:
+		if e.Message != nil { // nil：不认识的消息角色（pi 的自定义消息），不进上下文
+			return []ai.Message{e.Message}
+		}
+	case TypeCompaction:
+		ts := int64(0)
+		if t, err := time.Parse(time.RFC3339Nano, e.Timestamp); err == nil {
+			ts = t.UnixMilli()
+		}
+		return []ai.Message{CompactionSummaryMessage(e.Summary, ts)}
+	}
+	return nil
+}
+
+// ContextEntries 从一条路径里挑出进上下文的条目（pi 的 buildContextEntries）。
+//
+// 路径上没有压缩条目时就是整条路径。有的话用最新的那个：先放压缩条目本身（它变成摘要消息），
+// 再放它之前、从 firstKeptEntryId 开始的条目（压缩时决定原样保留的最近几轮），最后是压缩条目之后的所有条目。
+// firstKeptEntryId 之前的条目还在文件里，只是不再发给模型。
+func ContextEntries(path []*Entry) []*Entry {
+	ci := -1
+	for i, e := range path {
+		if e.Type == TypeCompaction {
+			ci = i
+		}
+	}
+	if ci < 0 {
+		return path
+	}
+	c := path[ci]
+	out := []*Entry{c}
+	kept := false
+	for _, e := range path[:ci] {
+		if e.ID == c.FirstKeptEntryID {
+			kept = true
+		}
+		// 更早的压缩条目可能落在保留的范围里，它的摘要已经被新摘要包含了，不再放进来。
+		if kept && e.Type != TypeCompaction {
+			out = append(out, e)
+		}
+	}
+	return append(out, path[ci+1:]...)
+}
+
 // BuildSessionContext 把一条路径变成上下文（pi 的 buildSessionContext + getSessionContextSettings）。
 //
-// 设置：沿路径往下走，最后一次 thinking_level_change 是思考强度；模型取最后一次 model_change，
+// 设置：沿整条路径往下走，最后一次 thinking_level_change 是思考强度；模型取最后一次 model_change，
 // 或者 assistant 消息上写着的模型（谁在后面听谁的）。
 //
-// 消息：路径上每个 message 条目的消息，按顺序。出错、被中断的 assistant 消息也在里面：
+// 消息：ContextEntries 挑出的条目各自变成的消息，按顺序。出错、被中断的 assistant 消息也在里面：
 // 它们是历史的一部分（界面要显示），发给模型之前 ai.TransformMessages 会把它们去掉。
-// pi 在这里还要处理压缩条目（摘要替换掉 firstKeptEntryId 之前的部分），阶段 5 加。
 func BuildSessionContext(path []*Entry) Context {
 	c := Context{ThinkingLevel: string(ai.ThinkingOff)}
 	for _, e := range path {
@@ -352,16 +424,28 @@ func BuildSessionContext(path []*Entry) Context {
 		case TypeModelChange:
 			c.Model = &ModelRef{Provider: e.Provider, ModelID: e.ModelID}
 		case TypeMessage:
-			if e.Message == nil {
-				continue // 不认识的消息角色（pi 的自定义消息）
-			}
 			if a, ok := e.Message.(*ai.AssistantMessage); ok {
 				c.Model = &ModelRef{Provider: a.Provider, ModelID: a.Model}
 			}
-			c.Messages = append(c.Messages, e.Message)
 		}
 	}
+	for _, e := range ContextEntries(path) {
+		c.Messages = append(c.Messages, EntryMessages(e)...)
+	}
 	return c
+}
+
+// LatestCompaction 返回当前路径上最新的压缩条目；没有时返回 nil（pi 的 getLatestCompactionEntry）。
+func (m *Manager) LatestCompaction() *Entry {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	path := pathTo(m.byID, m.leafID)
+	for i := len(path) - 1; i >= 0; i-- {
+		if path[i].Type == TypeCompaction {
+			return path[i]
+		}
+	}
+	return nil
 }
 
 // loadEntriesFromFile 读会话文件（pi 的 loadEntriesFromFile）：一行一个 JSON，空行和解析不了的行跳过。

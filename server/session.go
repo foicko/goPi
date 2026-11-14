@@ -32,8 +32,9 @@ import (
 const subscriberBuffer = 1024
 
 var (
-	errRunning   = errors.New("session is already running; wait for it to finish or abort it")
-	errNoPending = errors.New("no pending approval with this toolCallId")
+	errRunning      = errors.New("session is already running; wait for it to finish or abort it")
+	errNoPending    = errors.New("no pending approval with this toolCallId")
+	errNotSupported = errors.New("this session does not support the operation")
 )
 
 // Session 是一个会话。所有方法都可以在多个 goroutine 里调用。
@@ -117,23 +118,71 @@ func (s *Session) Prompt(text string) error {
 	s.mu.Unlock()
 
 	prompt := &ai.UserMessage{Content: []ai.Content{ai.TextContent{Text: text}}, Timestamp: time.Now().UnixMilli()}
-	go func() {
-		defer cancel()
-		err := s.runner.Run(ctx, protocol.RunRequest{Prompt: prompt}, protocol.RunIO{Emit: s.emit, Approve: s.gate.Approve(s.emit)})
-		settled := protocol.AgentSettledEvent{Aborted: ctx.Err() != nil}
-		if err != nil {
-			settled.ErrorMessage = err.Error()
-		}
-		// 在同一把锁里把 running 置回 false 并发出 agent_settled：
-		//   - 前端收到 settled 立刻发下一条 prompt，不会被 409 拒绝；
-		//   - 新一次运行的 agent_start 也不可能插到这个 settled 前面（契约规则 23）。
-		s.mu.Lock()
-		s.running = false
-		s.cancel = nil
-		s.emitLocked(settled)
-		s.mu.Unlock()
-	}()
+	go s.operate(ctx, cancel, func(ctx context.Context, io protocol.RunIO) error {
+		return s.runner.Run(ctx, protocol.RunRequest{Prompt: prompt}, io)
+	})
 	return nil
+}
+
+// Compact 手动压缩上下文（pi 的 /compact），和 Prompt 一样在自己的 goroutine 里进行、可以被 Abort 中断，
+// 结束后发 agent_settled。Runner 不支持压缩时返回 errNotSupported。
+func (s *Session) Compact(instructions string) error {
+	c, ok := s.runner.(protocol.Compactor)
+	if !ok {
+		return errNotSupported
+	}
+	s.mu.Lock()
+	if s.running {
+		s.mu.Unlock()
+		return errRunning
+	}
+	s.running = true
+	ctx, cancel := context.WithCancel(context.Background())
+	s.cancel = cancel
+	s.mu.Unlock()
+	go s.operate(ctx, cancel, func(ctx context.Context, io protocol.RunIO) error {
+		return c.Compact(ctx, instructions, io)
+	})
+	return nil
+}
+
+// Branch 从某条用户消息重新开始（见 protocol.Brancher），返回那条消息的文字。
+// 成功后发一个 session_loaded，带着分支之后的全部消息：前端据此重建界面（原来的那条路线不再显示）。
+// 整个过程持有 s.mu：分支只是改内存里的指针，很快；这样也不会有一条 prompt 插到中间。
+func (s *Session) Branch(userMessageTimestamp int64) (string, error) {
+	b, ok := s.runner.(protocol.Brancher)
+	if !ok {
+		return "", errNotSupported
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.running {
+		return "", errRunning
+	}
+	res, err := b.Branch(userMessageTimestamp)
+	if err != nil {
+		return "", err
+	}
+	s.emitLocked(protocol.SessionLoadedEvent{SessionID: s.ID, Messages: res.Messages})
+	return res.Text, nil
+}
+
+// operate 跑一次操作（Run 或 Compact），结束后发 agent_settled。
+func (s *Session) operate(ctx context.Context, cancel context.CancelFunc, op func(context.Context, protocol.RunIO) error) {
+	defer cancel()
+	err := op(ctx, protocol.RunIO{Emit: s.emit, Approve: s.gate.Approve(s.emit)})
+	settled := protocol.AgentSettledEvent{Aborted: ctx.Err() != nil}
+	if err != nil {
+		settled.ErrorMessage = err.Error()
+	}
+	// 在同一把锁里把 running 置回 false 并发出 agent_settled：
+	//   - 前端收到 settled 立刻发下一条 prompt，不会被 409 拒绝；
+	//   - 新一次运行的 agent_start 也不可能插到这个 settled 前面（契约规则 23）。
+	s.mu.Lock()
+	s.running = false
+	s.cancel = nil
+	s.emitLocked(settled)
+	s.mu.Unlock()
 }
 
 // Abort 中断当前的运行（取消它的 ctx）。没有在运行时什么都不做。

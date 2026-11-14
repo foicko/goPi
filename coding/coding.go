@@ -7,7 +7,9 @@
 //	agent_session.go ← agent-session.ts  AgentSession：消息写进会话文件、临时性错误自动重试
 //
 // CLI（cmd/gopi）和 Web 服务（server）都通过 NewSession 创建 agent，所以两边的行为完全一样。
-// 以后的阶段在这里加：AGENTS.md 加载、压缩（阶段 5）。
+//
+//	resource_loader.go ← resource-loader.ts LoadProjectContextFiles：AGENTS.md 等说明文件
+//	compaction/      ← compaction/        上下文压缩
 package coding
 
 import (
@@ -38,6 +40,8 @@ type Options struct {
 
 	// AppendSystemPrompt 追加在 system prompt 的 <addendum> 段。
 	AppendSystemPrompt string
+	// ContextFiles 是项目说明文件（AGENTS.md 等，由 LoadProjectContextFiles 加载），放进 system prompt。
+	ContextFiles []ContextFile
 }
 
 // New 创建一个带四个编码工具的 agent.Agent。
@@ -79,6 +83,7 @@ func New(o Options) (*agent.Agent, error) {
 		ToolSnippets:       snippets,
 		ToolGuidelines:     guidelines,
 		AppendSystemPrompt: o.AppendSystemPrompt,
+		ContextFiles:       o.ContextFiles,
 		Cwd:                e.Cwd(),
 	})
 

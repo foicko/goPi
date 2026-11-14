@@ -32,6 +32,7 @@ err := myAgent.Run(ctx, protocol.RunRequest{Prompt: prompt}, protocol.RunIO{Emit
 | 请求体 | 没有 | `request_sent`（Inspector 用，可选） |
 | 运行结束 | `agent_end` 后 `agent_settled` | 相同；goPi 的 `agent_settled` 多一个可选的 `errorMessage` |
 | 自动重试 | `auto_retry_start` / `auto_retry_end`；被中断的回复（aborted）也算"重试成功" | 同名同字段，由 `coding.AgentSession` 发出；被中断的不算成功，发 `auto_retry_end {success: false, finalError: "Retry cancelled"}` |
+| 压缩 | `compaction_start` / `compaction_end`；除了运行前后，回合之间也检查阈值（`prepareNextTurn`）；摘要是单独的 `compactionSummary` 消息角色 | 同名同字段，只在运行前和运行结束后检查；超长重跑已经试过一次又失败时，pi 只发一个 `compaction_end`，goPi 成对发 `compaction_start` / `compaction_end`（规则 28）；摘要是一条带固定前缀的 user 消息，会话文件里仍然是 pi 的 `compaction` 条目 |
 | 恢复会话 | 没有这个事件（TUI 启动时直接读会话文件画出历史；RPC 客户端用 `get_messages` 命令取） | `session_loaded`：从磁盘打开的会话，事件日志的第一个事件，带着恢复出来的全部消息 |
 | 中断后剩下的工具调用 | `executeToolCallsSequential` / `Parallel` 在中断后 `break`，剩下的调用没有任何事件和结果；下一轮请求立刻以 aborted 结束，缺的结果等下次请求时由 `transformMessages` 合成 "No result provided" | 当轮补齐：剩下的每个调用也发 `tool_execution_start` / `end`（`isError: true`）和 toolResult 消息（规则 15，见 `abort.jsonl`）。会话文件和界面上不会留下没有结局的调用，`TransformMessages` 只是最后一道保险 |
 
@@ -106,7 +107,7 @@ type RunIO struct {
 | `tool_approval_request` | `toolCallId`, `toolName`, `args` | 运行时的 `Approve` 开始等用户。已经"总是允许"的工具不发 |
 | `tool_approval_resolved` | `toolCallId`, `toolName`, `decision` | `once`、`always`、`deny`，或 `aborted`（等待时被中断） |
 | `agent_settled` | `aborted`, `errorMessage?` | `Run` 返回之后发。`aborted` 表示 ctx 被取消过。没有对应运行、只带 `errorMessage` 的 `agent_settled` 表示 `Run` 一开始就失败了 |
-| `session_loaded` | `sessionId`, `messages` | server 从磁盘打开一个会话时发，是这个会话事件日志的第一个事件。`messages` 是恢复出来的全部消息（会话树上从根到叶子的那条路径），前端用它重建界面；收到它时前端丢掉已有的状态（服务重启过） |
+| `session_loaded` | `sessionId`, `messages` | server 从磁盘打开一个会话时发，是这个会话事件日志的第一个事件。`messages` 是恢复出来的上下文（会话树上从叶子到根的那条路径；压缩过的话是摘要消息加上保留下来的消息），前端用它重建界面；收到它时前端丢掉已有的状态（服务重启过）。分支（`POST …/branch`）之后也会发一次，带着分支点之前的消息 |
 
 ### 由 `coding.AgentSession` 发出的（自动重试，pi 的同名事件）
 
@@ -115,9 +116,18 @@ type RunIO struct {
 | `auto_retry_start` | `attempt`, `maxAttempts`, `delayMs`, `errorMessage` | 最后一条回复是临时性错误（`ai.IsRetryableAssistantError`：过载、限流、5xx、网络断开……），等 `delayMs` 毫秒后第 `attempt` 次重试。重试的那次运行从现有历史继续，没有新的用户消息；失败的回复从 agent 的历史里去掉，会话文件里保留 |
 | `auto_retry_end` | `success`, `attempt`, `finalError?` | 一轮重试结束。`success: true` 在重试拿到的第一条正常回复的 `message_end` 之后马上发；`false` 时 `finalError` 是最后一次的错误，或者 `"Retry cancelled"`（等待或重试时被中断） |
 
+### 由 `coding.AgentSession` 发出的（压缩，pi 的同名事件）
+
+| 事件 | 字段 | 说明 |
+|---|---|---|
+| `compaction_start` | `reason` | 开始压缩上下文。`reason` 是 `manual`（用户点了"压缩"，`POST …/compact`）、`threshold`（运行结束后上下文超过 `contextWindow - reserveTokens`）或 `overflow`（模型报上下文超长） |
+| `compaction_end` | `reason`, `result`, `aborted`, `willRetry`, `errorMessage?` | `reason` 和 `compaction_start` 的相同。成功时 `result` 是 `{summary, firstKeptEntryId, tokensBefore, details}`，失败或被中断时为 `null`，`errorMessage` 说明原因（例如 `Nothing to compact (session too small)`）。`willRetry: true` 只在 `overflow` 压缩成功后出现：接下来重跑刚才失败的那一回合，没有新的用户消息 |
+
+摘要在上下文里是一条 user 消息，文字以 `The conversation history before this point was compacted into the following summary:` 开头、摘要包在 `<summary>` 里（pi 的 `compactionSummary` 角色，goPi 没有新增消息角色，见 `session.SummaryOf`）。前端用同样的前缀认出它，显示成一条提示而不是用户消息。
+
 ### 以后的阶段会加的（保留名字，尚未定义字段）
 
-`queue_update`（阶段 6）、`compaction_start` / `compaction_end`、`context_usage`（阶段 5）、`model_change`、`thinking_level_change`。名字取自 pi 的 `AgentSessionEvent` 和 [`docs/webui-prototype.md`](webui-prototype.md) 的草案。加入时先改本文和 `protocol`，`Check` 会拒绝未登记的事件类型。
+`queue_update`（阶段 6）、`context_usage`、`model_change`、`thinking_level_change`。名字取自 pi 的 `AgentSessionEvent` 和 [`docs/webui-prototype.md`](webui-prototype.md) 的草案。加入时先改本文和 `protocol`，`Check` 会拒绝未登记的事件类型。
 
 ## 顺序规则
 
@@ -163,13 +173,18 @@ type RunIO struct {
 
 22. `id` 从 1 开始连续，`at` 不倒退。
 23. 每次运行（`agent_start` … `agent_end`）之后紧跟一个 `agent_settled`，除非紧跟的是 `auto_retry_start`（规则 25）；两次运行之间只能有 `agent_settled`。
-24. `session_loaded` 只能是第一个事件（`id` 为 1），带 `messages` 数组。（`must be the first event`）
+24. `session_loaded` 带 `messages` 数组，只能是第一个事件（`id` 为 1），或者在两次操作之间（没有运行、没有压缩的时候；分支之后发）。（`must be the first event or come between operations`）
 
 **自动重试**（一轮重试从第一个 `auto_retry_start` 开始，到 `auto_retry_end` 结束，中间可能有好几次运行）
 
 25. `auto_retry_start` 紧跟在一次运行的 `agent_end` 之后，这次运行最后一个回合的 `stopReason` 是 `error`；`attempt` 从 1 开始逐次加 1，不超过 `maxAttempts`；`delayMs` 不为负。它后面只能是重试的那次运行的 `agent_start`，或者 `auto_retry_end {success: false}`（等待时被中断）。（`must directly follow an agent_end`、`stopReason error`、`attempt N, want M`）
 26. `auto_retry_end` 的 `attempt` 等于最近一次 `auto_retry_start` 的。`success: true` 紧跟在一条正常结束（不是 `error` / `aborted`）的 assistant 消息的 `message_end` 之后；`success: false` 在运行的 `agent_end` 之后。（`directly follow the message_end`）
 27. 一轮重试必须在 `agent_settled` 之前结束。（`auto_retry_end missing`）
+
+**压缩**
+
+28. `compaction_start` / `compaction_end` 成对、不嵌套，`reason` 是 `manual` / `threshold` / `overflow` 之一，两者相同；`compaction_end` 带 `aborted`。`compaction_start` 只能在一次运行的 `agent_end` 之后（不在一轮重试中间），或者两次操作之间（手动压缩是一次单独的操作，结束后同样发 `agent_settled`）。压缩必须在 `agent_settled` 之前结束。（`compactions do not nest`、`must come after agent_end or between runs`、`compaction_end missing`）
+29. `willRetry: true` 要求压缩成功（`result` 不为 `null`）并且在 `agent_end` 之后；它后面紧跟重跑的那次运行的 `agent_start`。（`willRetry needs a successful compaction`、`expected agent_start after compaction_end with willRetry`）
 
 ## 中断
 
@@ -192,5 +207,6 @@ type RunIO struct {
 | `errors.jsonl` | `length` 截断导致工具不执行、继续下一回合；模型请求 429 出错；`Run` 没开始就失败 |
 | `retry.jsonl` | 两次 529 后第三次成功；失败后在等待重试时被中断 |
 | `session.jsonl` | 从磁盘恢复的会话：`session_loaded`（带一次 read 工具调用的历史），然后接着对话 |
+| `compaction.jsonl` | 运行结束后超过阈值的压缩；上下文超长 → 压缩 → `willRetry` 重跑；手动压缩但已经压缩过（失败）；分支后的 `session_loaded` 和接着的对话 |
 
 它们由 [`protocol/golden_test.go`](../protocol/golden_test.go) 生成，消息 JSON 直接来自 `ai` 包的序列化，所以和真实 agent 发出的一致。Web 前端的 reducer 测试也回放这些文件。

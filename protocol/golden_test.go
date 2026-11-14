@@ -342,6 +342,61 @@ var scenarios = map[string]func(g *gen){
 		g.settled(true, "")
 	},
 
+	// 压缩（由 coding.AgentSession 发出）和分支：
+	//  1. 运行结束后上下文超过阈值：compaction_start {threshold} … compaction_end，不重跑；
+	//  2. 模型报上下文超长：压缩，compaction_end {willRetry: true}，紧接着重跑那一回合（没有新的用户消息）；
+	//  3. 手动压缩：一次单独的操作，只有 compaction_start / compaction_end，然后 agent_settled；
+	//  4. 从某条用户消息开分支：两次操作之间发 session_loaded（分支之后的全部消息），再接着对话。
+	"compaction": func(g *gen) {
+		result := func(tokens int) map[string]any {
+			return map[string]any{"summary": "## Goal\n总结 README\n\n<read-files>\nREADME.md\n</read-files>", "firstKeptEntryId": "a1b2c3d4",
+				"tokensBefore": tokens, "usage": ai.Usage{Input: 3000, Output: 200, TotalTokens: 3200}, "details": map[string]any{"readFiles": []string{"README.md"}, "modifiedFiles": []string{}}}
+		}
+		g.emit(map[string]any{"type": AgentStart})
+		g.emit(map[string]any{"type": TurnStart})
+		u1 := g.userPrompt("总结 README")
+		a1 := g.assistantMsg(ai.StopReasonStop, ai.TextContent{Text: "README 介绍了 goPi。"})
+		a1.Usage = ai.Usage{Input: 190000, Output: 300, TotalTokens: 190300}
+		g.assistant(a1, false)
+		g.turnEnd(a1)
+		g.agentEnd(u1, a1)
+		g.emit(map[string]any{"type": CompactionStart, "reason": CompactionThreshold})
+		g.emit(map[string]any{"type": CompactionEnd, "reason": CompactionThreshold, "result": result(190300), "aborted": false, "willRetry": false})
+		g.settled(false, "")
+
+		g.emit(map[string]any{"type": AgentStart})
+		g.emit(map[string]any{"type": TurnStart})
+		u2 := g.userPrompt("把所有文件都读一遍")
+		a2 := g.assistantMsg(ai.StopReasonError)
+		a2.ErrorMessage, a2.Usage = "HTTP 400 invalid_request_error: prompt is too long: 213462 tokens > 200000 maximum", ai.Usage{}
+		g.assistant(a2, false)
+		g.turnEnd(a2)
+		g.agentEnd(u2, a2)
+		g.emit(map[string]any{"type": CompactionStart, "reason": CompactionOverflow})
+		g.emit(map[string]any{"type": CompactionEnd, "reason": CompactionOverflow, "result": result(213462), "aborted": false, "willRetry": true})
+		g.emit(map[string]any{"type": AgentStart})
+		g.emit(map[string]any{"type": TurnStart})
+		a3 := g.assistantMsg(ai.StopReasonStop, ai.TextContent{Text: "上下文压缩过了，我分批来读。"})
+		g.assistant(a3, false)
+		g.turnEnd(a3)
+		g.agentEnd(a3)
+		g.settled(false, "")
+
+		g.emit(map[string]any{"type": CompactionStart, "reason": CompactionManual})
+		g.emit(map[string]any{"type": CompactionEnd, "reason": CompactionManual, "result": nil, "aborted": false, "willRetry": false, "errorMessage": "Already compacted"})
+		g.settled(false, "")
+
+		g.emit(map[string]any{"type": SessionLoaded, "sessionId": "019a8f3c-5e2b-7c41-9d3e-2f6a1b0c4d5e", "messages": []ai.Message{u1, a1}})
+		g.emit(map[string]any{"type": AgentStart})
+		g.emit(map[string]any{"type": TurnStart})
+		u4 := g.userPrompt("换个问法：README 里有哪些命令？")
+		a4 := g.assistantMsg(ai.StopReasonStop, ai.TextContent{Text: "go build、go test 和 go run。"})
+		g.assistant(a4, false)
+		g.turnEnd(a4)
+		g.agentEnd(u4, a4)
+		g.settled(false, "")
+	},
+
 	// 从磁盘恢复的会话（server 打开会话文件时）：第一个事件是 session_loaded，带着恢复出来的消息，
 	// 之后和普通会话一样。
 	"session": func(g *gen) {

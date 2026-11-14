@@ -9,7 +9,7 @@
 // 从磁盘恢复的会话，第一个事件是 session_loaded：它带的是消息（结果），不是生成消息的过程，
 // fromMessages 把消息直接变成界面状态。之后的事件照常增量处理。
 
-import type { AgentEvent, AssistantMessage, BlockEvent, Content, Envelope, Message, ToolResult } from "./events";
+import { COMPACTION_SUMMARY_PREFIX, COMPACTION_SUMMARY_SUFFIX, type AgentEvent, type AssistantMessage, type BlockEvent, type Content, type Envelope, type Message, type ToolResult } from "./events";
 
 export type ToolStatus = "pending" | "waiting" | "running" | "success" | "error";
 
@@ -30,7 +30,8 @@ export type Block =
   | { kind: "thinking"; text: string; done: boolean }
   | { kind: "tool"; toolCallId: string };
 
-export type UserItem = { kind: "user"; key: string; text: string };
+/** timestamp 是消息自己的时间戳：分支（"从这里重新编辑"）时用它指明是哪一条。 */
+export type UserItem = { kind: "user"; key: string; text: string; timestamp: number };
 export type AssistantItem = {
   kind: "assistant";
   key: string;
@@ -41,7 +42,7 @@ export type AssistantItem = {
   usage?: AssistantMessage["usage"];
 };
 /** 对话里的一行提示（目前只有自动重试用）。 */
-export type NoticeItem = { kind: "notice"; key: string; tone: "warn" | "ok" | "error"; text: string };
+export type NoticeItem = { kind: "notice"; key: string; tone: "warn" | "ok" | "error"; text: string; detail?: string };
 export type Item = UserItem | AssistantItem | NoticeItem;
 
 /** 正在等待的自动重试（auto_retry_start 之后、重试的那次运行开始之前）。 */
@@ -57,6 +58,7 @@ export type SessionView = {
   lastEventId: number;
   lastSettled?: { aborted: boolean; errorMessage?: string };
   retry?: RetryView; // 正在等待重试
+  compacting?: string; // 正在压缩（值是原因）
 };
 
 export const initialView: SessionView = { items: [], tools: {}, running: false, turn: 0, lastEventId: 0 };
@@ -71,6 +73,12 @@ const pretty = (v: unknown) => {
     return String(v);
   }
 };
+
+/** 压缩摘要消息里的摘要；不是摘要消息时返回 undefined。 */
+export function summaryOf(text: string): string | undefined {
+  if (!text.startsWith(COMPACTION_SUMMARY_PREFIX) || !text.endsWith(COMPACTION_SUMMARY_SUFFIX)) return undefined;
+  return text.slice(COMPACTION_SUMMARY_PREFIX.length, text.length - COMPACTION_SUMMARY_SUFFIX.length);
+}
 
 const seconds = (ms: number) => (ms / 1000).toFixed(ms % 1000 === 0 ? 0 : 1);
 
@@ -105,7 +113,10 @@ export function fromMessages(messages: Message[]): Pick<SessionView, "items" | "
   messages.forEach((m, i) => {
     const key = `h${i}`;
     if (m.role === "user") {
-      items.push({ kind: "user", key, text: textOf(m.content) });
+      const text = textOf(m.content);
+      const summary = summaryOf(text);
+      if (summary !== undefined) items.push({ kind: "notice", key, tone: "ok", text: "之前的对话已压缩成摘要", detail: summary });
+      else items.push({ kind: "user", key, text, timestamp: m.timestamp });
     } else if (m.role === "assistant") {
       const r = blocksOf(m, tools);
       tools = r.tools;
@@ -216,7 +227,7 @@ function reduceEvent(s: SessionView, ev: AgentEvent, at: number, key: string): S
       return { ...s, turn: s.turn + 1 };
     case "message_start": {
       const m = ev.message;
-      if (m.role === "user") return { ...s, items: [...s.items, { kind: "user", key, text: textOf(m.content) }] };
+      if (m.role === "user") return { ...s, items: [...s.items, { kind: "user", key, text: textOf(m.content), timestamp: m.timestamp }] };
       if (m.role === "assistant") return { ...s, items: [...s.items, { kind: "assistant", key, model: m.model, blocks: [] }] };
       return s; // toolResult：工具卡片已经由 tool_execution_* 事件画好了
     }
@@ -247,7 +258,23 @@ function reduceEvent(s: SessionView, ev: AgentEvent, at: number, key: string): S
     case "agent_end":
       return { ...s, streaming: undefined };
     case "agent_settled":
-      return { ...s, running: false, streaming: undefined, retry: undefined, lastSettled: { aborted: ev.aborted, errorMessage: ev.errorMessage } };
+      return { ...s, running: false, streaming: undefined, retry: undefined, compacting: undefined, lastSettled: { aborted: ev.aborted, errorMessage: ev.errorMessage } };
+    case "compaction_start":
+      // 手动压缩是一次单独的操作（没有 agent_start），所以这里也要标成"运行中"。
+      return { ...s, running: true, compacting: ev.reason, startedAt: s.running ? s.startedAt : at, lastSettled: undefined };
+    case "compaction_end": {
+      const why = ev.reason === "overflow" ? "上下文超长" : ev.reason === "threshold" ? "上下文快满了" : "手动";
+      let item: NoticeItem;
+      if (ev.result) {
+        const tail = ev.willRetry ? "，接着重试刚才那一轮" : "";
+        item = { kind: "notice", key, tone: "ok", text: `已压缩上下文（${why}，压缩前约 ${ev.result.tokensBefore} token）：较早的对话换成了摘要${tail}`, detail: ev.result.summary };
+      } else if (ev.aborted) {
+        item = { kind: "notice", key, tone: "error", text: "压缩被中断" };
+      } else {
+        item = { kind: "notice", key, tone: "error", text: `压缩失败：${ev.errorMessage ?? ""}` };
+      }
+      return { ...s, compacting: undefined, items: [...s.items, item] };
+    }
     case "auto_retry_start": {
       // 失败的回复已经显示了"出错"，这里在它下面加一行说明接下来会怎样，顶部的进度条显示倒计时。
       const text = `请求失败，${seconds(ev.delayMs)} 秒后自动重试（第 ${ev.attempt}/${ev.maxAttempts} 次）`;

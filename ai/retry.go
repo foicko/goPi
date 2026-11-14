@@ -9,9 +9,11 @@ package ai
 //
 // 这里只有"判断"和"算延迟"，不负责真正去重试：重试的循环在 coding.AgentSession 里（pi 的 agent-session.ts），
 // 因为重试要重新跑整个回合，还要发事件让界面显示"正在重试"，这些都不是 ai 层的事。
-// pi 的 retryAssistantCall（给压缩等单次调用用的重试循环）等阶段 5 做压缩时再移植。
+//	RetryCallbacks            ← RetryCallbacks
+//	RetryAssistantCall        ← retryAssistantCall（给压缩时的总结请求这类单次调用用的重试循环）
 
 import (
+	"context"
 	"regexp"
 	"strings"
 	"time"
@@ -164,4 +166,71 @@ func IsRetryableAssistantError(m *AssistantMessage) bool {
 		return false
 	}
 	return retryableProviderErrorPattern.MatchString(m.ErrorMessage)
+}
+
+// RetryCallbacks 是 RetryAssistantCall 在每次重试前后调用的回调（pi 的 RetryCallbacks），可以为 nil。
+type RetryCallbacks struct {
+	// OnRetryScheduled 在每次重试的等待开始前调用，attempt 从 1 开始。
+	OnRetryScheduled func(attempt, maxAttempts int, delay time.Duration, errorMessage string)
+	// OnRetryAttemptStart 在等待结束、重试的请求发出之前调用。
+	OnRetryAttemptStart func()
+	// OnRetryFinished 在整轮重试结束时调用一次（成功、次数用完、被中断）。
+	OnRetryFinished func(success bool, attempt int, finalError string)
+}
+
+// RetryAssistantCall 跑一次"产生一条 assistant 消息"的调用，临时性错误时按策略重试（pi 的 retryAssistantCall）。
+// 用于压缩时的总结请求这类单次调用；agent 回合的重试在 coding.AgentSession 里，因为那要重跑整个回合。
+//
+//   - 成功（不是 error / aborted）：直接返回；
+//   - 被中断：直接返回，不重试；
+//   - 不是临时性错误，或者次数用完：返回最后一次的错误消息；
+//   - 等待重试时 ctx 被取消：返回一条 stopReason 为 aborted 的消息（和 provider 被中断时的形状一样，调用方不用区分）。
+func RetryAssistantCall(ctx context.Context, produce func() *AssistantMessage, policy RetryPolicy, cb RetryCallbacks) *AssistantMessage {
+	maxAttempts := 0
+	if policy.Enabled {
+		maxAttempts = policy.MaxRetries
+	}
+	attempt := 0
+	lastErr := ""
+	finish := func(success bool, final string) {
+		if attempt > 0 && cb.OnRetryFinished != nil {
+			cb.OnRetryFinished(success, attempt, final)
+		}
+	}
+	for {
+		resp := produce()
+		switch {
+		case resp.StopReason == StopReasonAborted:
+			finish(false, "")
+			return resp
+		case resp.StopReason != StopReasonError:
+			finish(true, "")
+			return resp
+		case attempt >= maxAttempts || !IsRetryableAssistantError(resp):
+			finish(false, resp.ErrorMessage)
+			return resp
+		}
+		attempt++
+		lastErr = resp.ErrorMessage
+		if lastErr == "" {
+			lastErr = "Unknown error"
+		}
+		delay := RetryDelay(policy, attempt)
+		if cb.OnRetryScheduled != nil {
+			cb.OnRetryScheduled(attempt, maxAttempts, delay, lastErr)
+		}
+		t := time.NewTimer(delay)
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			t.Stop()
+			finish(false, lastErr)
+			aborted := *resp
+			aborted.StopReason, aborted.ErrorMessage = StopReasonAborted, ""
+			return &aborted
+		}
+		if cb.OnRetryAttemptStart != nil {
+			cb.OnRetryAttemptStart()
+		}
+	}
 }

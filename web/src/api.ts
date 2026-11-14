@@ -4,7 +4,7 @@
 import type { Decision, Envelope } from "./state/events";
 
 export type SessionInfo = { id: string; title: string; createdAt: number; updatedAt: number; running: boolean; lastEventId: number };
-export type ServerInfo = { model?: string; cwd?: string; thinkingLevel?: string; demo?: boolean; hasApiKey?: boolean };
+export type ServerInfo = { model?: string; cwd?: string; thinkingLevel?: string; demo?: boolean; hasApiKey?: boolean; contextFiles?: string[] };
 
 export type ThinkingLevel = "off" | "low" | "medium" | "high" | "xhigh";
 
@@ -15,6 +15,7 @@ export type Settings = {
   baseUrl: string;
   thinkingLevel: ThinkingLevel;
   maxTokens: number;
+  contextWindow: number;
   hasApiKey: boolean;
   apiKeyHint?: string;
   apiKeySource?: "env" | "file" | "flag";
@@ -29,6 +30,7 @@ export type SettingsUpdate = {
   clearApiKey?: boolean;
   thinkingLevel?: ThinkingLevel;
   maxTokens?: number;
+  contextWindow?: number;
 };
 
 export class UnauthorizedError extends Error {}
@@ -63,6 +65,9 @@ export const api = {
   abort: (id: string) => call<void>("POST", `/api/sessions/${id}/abort`),
   approve: (id: string, toolCallId: string, decision: Decision) =>
     call<void>("POST", `/api/sessions/${id}/approve`, { toolCallId, decision }),
+  compact: (id: string, instructions = "") => call<SessionInfo>("POST", `/api/sessions/${id}/compact`, { instructions }),
+  /** 从某条用户消息重新开始；返回那条消息的文字（放回输入框）。 */
+  branch: (id: string, timestamp: number) => call<{ text: string }>("POST", `/api/sessions/${id}/branch`, { timestamp }),
 };
 
 /**

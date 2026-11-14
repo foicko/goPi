@@ -68,3 +68,15 @@
 .notice.warn { color: var(--warning); }
 .notice.ok { color: var(--success); }
 .notice.error { background: var(--danger-bg); color: var(--danger); }
+
+/* ---------- 压缩摘要（可展开）、"重新编辑"按钮 ---------- */
+.notice-detail { display: block; }
+.notice-detail > summary { display: flex; gap: 8px; align-items: center; cursor: pointer; list-style: none; }
+.notice-detail > summary::-webkit-details-marker { display: none; }
+.notice-body { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); color: var(--text); font-size: 13px; }
+.notice-body h2 { font-size: 13.5px; margin: 10px 0 4px; }
+.notice-body h3 { font-size: 13px; margin: 8px 0 4px; }
+.msg-user-wrap { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; }
+.branch-btn { opacity: 0; transition: opacity .15s; font-size: 12px; }
+.msg-user-wrap:hover .branch-btn, .branch-btn:focus-visible { opacity: 1; }
+.pill:disabled { opacity: .5; cursor: default; }

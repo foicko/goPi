@@ -39,20 +39,21 @@ import (
 
 // options 是命令行参数。model、baseURL、effort、maxTokens 只在命令行上明确写出时才覆盖设置（零值表示没写）。
 type options struct {
-	prompt       string
-	model        string
-	baseURL      string
-	effort       string
-	maxTokens    int
-	settingsPath string
-	cwd          string
-	sessionDir   string
-	noSession    bool
-	continueLast bool
-	yes          bool
-	jsonOut      bool
-	noColor      bool
-	showRaw      bool
+	prompt         string
+	model          string
+	baseURL        string
+	effort         string
+	maxTokens      int
+	settingsPath   string
+	cwd            string
+	sessionDir     string
+	noSession      bool
+	continueLast   bool
+	noContextFiles bool
+	yes            bool
+	jsonOut        bool
+	noColor        bool
+	showRaw        bool
 
 	web       bool
 	addr      string
@@ -81,6 +82,7 @@ func run() int {
 	flag.StringVar(&c.sessionDir, "session-dir", "", "会话文件放在哪个目录（默认 <用户配置目录>/gopi/sessions/--<工作目录>--）")
 	flag.BoolVar(&c.noSession, "no-session", false, "不把对话保存到会话文件")
 	flag.BoolVar(&c.continueLast, "c", false, "打印模式：接着这个工作目录最近的一个会话说")
+	flag.BoolVar(&c.noContextFiles, "no-context-files", false, "不加载 AGENTS.md / CLAUDE.md 等项目说明文件")
 	flag.BoolVar(&c.yes, "yes", false, "不询问，自动允许所有工具调用")
 	flag.BoolVar(&c.jsonOut, "json", false, "按 JSONL 输出线上事件（每行一个 Envelope，格式见 docs/event-contract.md）")
 	flag.BoolVar(&c.noColor, "no-color", os.Getenv("NO_COLOR") != "", "不用 ANSI 颜色")

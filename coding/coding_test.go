@@ -10,6 +10,8 @@ import (
 	"gopi/protocol"
 	"gopi/tools/env"
 	"gopi/tools/shell"
+	"os"
+	"path/filepath"
 )
 
 func TestBuildSystemPrompt(t *testing.T) {
@@ -84,5 +86,30 @@ func TestNewWiresToolsAndPrompt(t *testing.T) {
 	}
 	if strings.Join(names, ",") != "read,bash,edit,write" {
 		t.Errorf("tools = %v", names)
+	}
+}
+
+// 说明文件：全局的在前，然后从根往下，离工作目录越近越靠后；每个目录只取第一个找到的文件名。
+func TestLoadProjectContextFiles(t *testing.T) {
+	root := t.TempDir()
+	agentDir := filepath.Join(root, "agent")
+	proj := filepath.Join(root, "repo", "pkg")
+	os.MkdirAll(agentDir, 0o755)
+	os.MkdirAll(proj, 0o755)
+	os.WriteFile(filepath.Join(agentDir, "AGENTS.md"), []byte("global"), 0o644)
+	os.WriteFile(filepath.Join(root, "repo", "CLAUDE.md"), append([]byte{0xEF, 0xBB, 0xBF}, "repo"...), 0o644)
+	os.WriteFile(filepath.Join(proj, "AGENTS.md"), []byte("pkg"), 0o644)
+	os.WriteFile(filepath.Join(proj, "AGENTS.override.md"), []byte("override"), 0o644)
+
+	files := LoadProjectContextFiles(proj, agentDir)
+	var got []string
+	for _, f := range files {
+		// 临时目录的上级目录（例如用户主目录）里也可能有 AGENTS.md，只看这个测试自己建的。
+		if strings.HasPrefix(f.Path, root) {
+			got = append(got, f.Content)
+		}
+	}
+	if strings.Join(got, ",") != "global,repo,override" {
+		t.Fatalf("context files = %v", got)
 	}
 }

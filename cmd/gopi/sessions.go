@@ -8,6 +8,8 @@ package main
 
 import (
 	"flag"
+	"os"
+	"path/filepath"
 	"time"
 
 	"gopi/ai"
@@ -46,10 +48,16 @@ func flagGiven(name string) bool {
 	return found
 }
 
-// newSession 用会话管理器 sm 创建一个 AgentSession：模型、provider、四个工具，加上 sm 里保存的历史。
+// newSession 用会话管理器 sm 创建一个 AgentSession：模型、provider、四个工具、项目说明文件（AGENTS.md 等），
+// 加上 sm 里保存的历史。说明文件在每个会话创建时读一次（pi 也是启动时读）。
 func newSession(c options, store *config.Store, sm *session.Manager) (*coding.AgentSession, error) {
+	files := contextFiles(c)
 	if c.demo {
-		return coding.NewSession(coding.Options{Model: demoModel, Provider: demoProvider(), Cwd: c.cwd, ThinkingLevel: ai.ThinkingLow}, sm, demoRetryPolicy)
+		s, err := coding.NewSession(coding.Options{Model: demoModel, Provider: demoProvider(), Cwd: c.cwd, ThinkingLevel: ai.ThinkingLow, ContextFiles: files}, sm, demoRetryPolicy)
+		if err == nil {
+			s.SetCompactionSettings(demoCompaction)
+		}
+		return s, err
 	}
 	s := store.Get()
 	return coding.NewSession(coding.Options{
@@ -57,8 +65,22 @@ func newSession(c options, store *config.Store, sm *session.Manager) (*coding.Ag
 		Provider:      settingsProvider(store, c.showRaw),
 		Cwd:           c.cwd,
 		ThinkingLevel: s.ThinkingLevel,
+		ContextFiles:  files,
 		// MaxTokens 不在这里给：留空时 provider 用 Model.MaxTokens，这样改设置时只要换模型（见 settings.go）。
 	}, sm, ai.DefaultRetryPolicy)
+}
+
+// contextFiles 加载项目说明文件：全局的 <用户配置目录>/gopi/AGENTS.md，加上从工作目录往上每一层的。
+// -no-context-files 时不加载（pi 的 --no-context-files）。
+func contextFiles(c options) []coding.ContextFile {
+	if c.noContextFiles {
+		return nil
+	}
+	agentDir := ""
+	if base, err := os.UserConfigDir(); err == nil {
+		agentDir = filepath.Join(base, "gopi")
+	}
+	return coding.LoadProjectContextFiles(c.cwd, agentDir)
 }
 
 // runnerFor 把 AgentSession 包成交给 server / 打印模式的 Runner：真实模型每次运行前读一次设置（settingsRunner），

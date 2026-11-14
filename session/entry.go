@@ -8,8 +8,8 @@ package session
 //	TypeMessage …                  ← 各个 *Entry 接口的 type 字面量
 //
 // 格式和 pi 的 v3 完全一样（study/06-session/session-format.md），所以 pi 的会话文件 goPi 也能打开，反过来也行。
-// goPi 目前只写 message、model_change、thinking_level_change、session_info 四种；
-// compaction、branch_summary 等在阶段 5 加。不认识的条目原样保留（写回时不丢），在树里照常占一个位置，
+// goPi 写 message、model_change、thinking_level_change、session_info、compaction 五种；
+// 不认识的条目（branch_summary、label、custom……）原样保留（写回时不丢），在树里照常占一个位置，
 // 但不进模型的上下文。
 
 import (
@@ -31,7 +31,15 @@ const (
 	TypeModelChange         = "model_change"
 	TypeThinkingLevelChange = "thinking_level_change"
 	TypeSessionInfo         = "session_info"
+	TypeCompaction          = "compaction"
 )
+
+// CompactionDetails 是 goPi（和 pi 的默认实现）生成的压缩条目的 details：被总结掉的那段对话读过、改过哪些文件。
+// 下一次压缩会继承这两个列表，所以文件记录在多次压缩之间是累积的（pi 的 CompactionDetails）。
+type CompactionDetails struct {
+	ReadFiles     []string `json:"readFiles"`
+	ModifiedFiles []string `json:"modifiedFiles"`
+}
 
 // Header 是文件的第一行（pi 的 SessionHeader）。它只是元数据，不属于树（没有 id/parentId）。
 type Header struct {
@@ -61,6 +69,14 @@ type Entry struct {
 	ThinkingLevel string     // thinking_level_change
 	Name          string     // session_info：用户给会话起的名字；空表示清除
 
+	// compaction（pi 的 CompactionEntry）：
+	Summary          string             // 被总结掉的那段对话的摘要
+	FirstKeptEntryID string             // 压缩之后，从这个条目开始的消息原样保留
+	TokensBefore     int                // 压缩前上下文的 token 数（估算）
+	Details          *CompactionDetails // 读过、改过的文件；扩展生成的压缩可能没有
+	Usage            *ai.Usage          // 生成摘要花掉的用量
+	FromHook         bool               // 由扩展生成（pi 的字段，goPi 不会写 true）
+
 	// raw 是读进来的原始 JSON。不认识的条目类型靠它原样写回去；认识的类型写的时候重新序列化。
 	raw json.RawMessage
 }
@@ -76,11 +92,18 @@ type entryJSON struct {
 	ModelID       string          `json:"modelId,omitempty"`
 	ThinkingLevel string          `json:"thinkingLevel,omitempty"`
 	Name          *string         `json:"name,omitempty"`
+
+	Summary          string             `json:"summary,omitempty"`
+	FirstKeptEntryID string             `json:"firstKeptEntryId,omitempty"`
+	TokensBefore     *int               `json:"tokensBefore,omitempty"`
+	Details          *CompactionDetails `json:"details,omitempty"`
+	Usage            *ai.Usage          `json:"usage,omitempty"`
+	FromHook         bool               `json:"fromHook,omitempty"`
 }
 
 func (e Entry) MarshalJSON() ([]byte, error) {
 	known := e.Type == TypeModelChange || e.Type == TypeThinkingLevelChange || e.Type == TypeSessionInfo ||
-		(e.Type == TypeMessage && e.Message != nil)
+		e.Type == TypeCompaction || (e.Type == TypeMessage && e.Message != nil)
 	if !known && len(e.raw) > 0 {
 		return e.raw, nil
 	}
@@ -106,6 +129,10 @@ func (e Entry) MarshalJSON() ([]byte, error) {
 	case TypeSessionInfo:
 		name := e.Name
 		j.Name = &name
+	case TypeCompaction:
+		tokens := e.TokensBefore
+		j.Summary, j.FirstKeptEntryID, j.TokensBefore = e.Summary, e.FirstKeptEntryID, &tokens
+		j.Details, j.Usage, j.FromHook = e.Details, e.Usage, e.FromHook
 	}
 	return json.Marshal(j)
 }
@@ -134,6 +161,12 @@ func (e *Entry) UnmarshalJSON(b []byte) error {
 		if j.Name != nil {
 			e.Name = *j.Name
 		}
+	case TypeCompaction:
+		e.Summary, e.FirstKeptEntryID, e.Details, e.Usage, e.FromHook = j.Summary, j.FirstKeptEntryID, j.Details, j.Usage, j.FromHook
+		if j.TokensBefore != nil {
+			e.TokensBefore = *j.TokensBefore
+		}
+		// pi 的 details 是任意 JSON（扩展可以放自己的格式）；解析不成 CompactionDetails 时 Details 为 nil，raw 里还有原文。
 	}
 	return nil
 }

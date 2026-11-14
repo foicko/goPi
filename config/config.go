@@ -35,6 +35,8 @@ type Settings struct {
 	APIKey        string           `json:"apiKey,omitempty"`
 	ThinkingLevel ai.ThinkingLevel `json:"thinkingLevel,omitempty"`
 	MaxTokens     int              `json:"maxTokens,omitempty"`
+	// ContextWindow 是模型的上下文窗口（token 数），决定什么时候自动压缩。goPi 没有模型目录，由用户填写。
+	ContextWindow int `json:"contextWindow,omitempty"`
 }
 
 // ThinkingLevels 是可选的思考强度。
@@ -61,6 +63,12 @@ func (s Settings) Validate() error {
 	if s.MaxTokens < 256 || s.MaxTokens > 1_000_000 {
 		return errors.New("最大输出 token 数要在 256 到 1000000 之间")
 	}
+	if s.ContextWindow < 4096 || s.ContextWindow > 100_000_000 {
+		return errors.New("上下文窗口要在 4096 到 100000000 之间")
+	}
+	if s.MaxTokens >= s.ContextWindow {
+		return errors.New("最大输出 token 数要小于上下文窗口")
+	}
 	return nil
 }
 
@@ -72,6 +80,7 @@ type Public struct {
 	BaseURL       string           `json:"baseUrl"`
 	ThinkingLevel ai.ThinkingLevel `json:"thinkingLevel"`
 	MaxTokens     int              `json:"maxTokens"`
+	ContextWindow int              `json:"contextWindow"`
 	HasAPIKey     bool             `json:"hasApiKey"`
 	APIKeyHint    string           `json:"apiKeyHint,omitempty"`
 	// APIKeySource 说明 key 从哪里来："file"（设置文件）、"env"（环境变量）或 ""（没有）。
@@ -88,6 +97,7 @@ type Update struct {
 	ClearAPIKey   bool              `json:"clearApiKey"`
 	ThinkingLevel *ai.ThinkingLevel `json:"thinkingLevel"`
 	MaxTokens     *int              `json:"maxTokens"`
+	ContextWindow *int              `json:"contextWindow"`
 }
 
 // Store 是内存里的当前设置，加上它对应的文件。可以在多个 goroutine 里使用。
@@ -118,6 +128,7 @@ func Defaults() Settings {
 		APIKey:        os.Getenv("ANTHROPIC_API_KEY"),
 		ThinkingLevel: ai.ThinkingLow,
 		MaxTokens:     16384,
+		ContextWindow: 200000, // Claude 模型的窗口；DeepSeek 等更大的要在设置页面里改
 	}
 }
 
@@ -171,6 +182,9 @@ func overlay(dst *Settings, src Settings) {
 	if src.MaxTokens != 0 {
 		dst.MaxTokens = src.MaxTokens
 	}
+	if src.ContextWindow != 0 {
+		dst.ContextWindow = src.ContextWindow
+	}
 }
 
 // Get 返回当前设置（值拷贝）。
@@ -186,7 +200,7 @@ func (s *Store) Public() Public {
 	defer s.mu.Unlock()
 	c := s.current
 	return Public{
-		Model: c.Model, API: c.API, BaseURL: c.BaseURL, ThinkingLevel: c.ThinkingLevel, MaxTokens: c.MaxTokens,
+		Model: c.Model, API: c.API, BaseURL: c.BaseURL, ThinkingLevel: c.ThinkingLevel, MaxTokens: c.MaxTokens, ContextWindow: c.ContextWindow,
 		HasAPIKey: c.APIKey != "", APIKeyHint: keyHint(c.APIKey), APIKeySource: s.keySource, Path: s.path,
 	}
 }
@@ -212,6 +226,10 @@ func (s *Store) Apply(u Update) error {
 	if u.MaxTokens != nil {
 		next.MaxTokens = *u.MaxTokens
 		saved.MaxTokens = next.MaxTokens
+	}
+	if u.ContextWindow != nil {
+		next.ContextWindow = *u.ContextWindow
+		saved.ContextWindow = next.ContextWindow
 	}
 	keySource := s.keySource
 	if u.ClearAPIKey {

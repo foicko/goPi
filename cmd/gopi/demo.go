@@ -15,11 +15,19 @@ import (
 
 	"gopi/ai"
 	"gopi/ai/providers/faux"
+	"gopi/coding/compaction"
 	"gopi/tools"
 	"gopi/tools/shell"
 )
 
-var demoModel = ai.Model{ID: "faux-demo", API: faux.API, Provider: "faux", Reasoning: true}
+// demoModel 的上下文窗口故意设得很小（16000），聊十来轮就会触发自动压缩，演示压缩的效果；也可以随时点"压缩"。
+// 几轮能触发取决于 system prompt 有多长：工作目录里的 AGENTS.md / CLAUDE.md 也算在里面，而压缩缩小不了它们，
+// 只能把对话换成摘要。
+var demoModel = ai.Model{ID: "faux-demo", API: faux.API, Provider: "faux", Reasoning: true, ContextWindow: 16000}
+
+// demoCompaction：上下文超过 12000 token 就压缩，最近约 300 token 的对话原样保留
+// （pi 的默认是预留 16384、保留 20000，演示的对话太短，用默认值什么都压缩不了）。
+var demoCompaction = compaction.Settings{Enabled: true, ReserveTokens: 4000, KeepRecentTokens: 300}
 
 // demoProvider 每次请求都往剧本里追加一步 demoStep 再回放：faux 本来是按固定剧本走完就结束的，
 // 这样就能无限地对话下去。
@@ -34,7 +42,9 @@ func demoProvider() ai.Provider {
 	failed := map[int64]bool{} // 已经假装失败过的用户消息（按时间戳），每条只失败一次
 	return ai.ProviderFunc(func(ctx context.Context, m ai.Model, conv ai.Context, opts ai.StreamOptions) *ai.EventStream {
 		step := faux.Step(demoStep)
-		if n := len(conv.Messages); n > 0 {
+		if conv.SystemPrompt == compaction.SummarizationSystemPrompt {
+			step = demoSummary // 压缩时的总结请求
+		} else if n := len(conv.Messages); n > 0 {
 			if u, ok := conv.Messages[n-1].(*ai.UserMessage); ok && strings.Contains(textOf(u.Content), "重试") {
 				mu.Lock()
 				if !failed[u.Timestamp] {
@@ -48,6 +58,36 @@ func demoProvider() ai.Provider {
 		return p.Stream(ctx, m, conv, opts)
 	})
 }
+
+// demoSummary 回答压缩时的总结请求：照着 pi 的摘要格式写一段固定的内容。
+func demoSummary(ai.Context) *ai.AssistantMessage {
+	return faux.Message(faux.Text(demoSummaryText))
+}
+
+const demoSummaryText = `## Goal
+演示 goPi：查看工作目录、读 go.mod。
+
+## Constraints & Preferences
+- (none)
+
+## Progress
+### Done
+- [x] 运行了 ls，读了 go.mod
+
+### In Progress
+- [ ] 继续演示
+
+### Blocked
+- (none)
+
+## Key Decisions
+- **用假模型**：演示模式不联网
+
+## Next Steps
+1. 等用户的下一条消息
+
+## Critical Context
+- 这是演示模式生成的摘要，不是模型写的`
 
 // demoRetryPolicy 是演示模式的重试策略：等待时间比默认的短，演示时不用干等。
 var demoRetryPolicy = ai.RetryPolicy{Enabled: true, MaxRetries: 3, BaseDelay: 1500 * time.Millisecond}

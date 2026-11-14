@@ -63,7 +63,23 @@ export type AgentEvent =
   | { type: "agent_settled"; aborted: boolean; errorMessage?: string }
   | { type: "auto_retry_start"; attempt: number; maxAttempts: number; delayMs: number; errorMessage: string }
   | { type: "auto_retry_end"; success: boolean; attempt: number; finalError?: string }
-  | { type: "session_loaded"; sessionId: string; messages: Message[] };
+  | { type: "session_loaded"; sessionId: string; messages: Message[] }
+  | { type: "compaction_start"; reason: CompactionReason }
+  | {
+      type: "compaction_end";
+      reason: CompactionReason;
+      result: CompactionResult | null;
+      aborted: boolean;
+      willRetry: boolean;
+      errorMessage?: string;
+    };
+
+export type CompactionReason = "manual" | "threshold" | "overflow";
+export type CompactionResult = { summary: string; firstKeptEntryId: string; tokensBefore: number };
+
+/** 压缩摘要在上下文里是一条带固定前缀的用户消息（session/messages.go，pi 的 COMPACTION_SUMMARY_PREFIX）。 */
+export const COMPACTION_SUMMARY_PREFIX = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
+export const COMPACTION_SUMMARY_SUFFIX = "\n</summary>";
 
 export type Decision = "once" | "always" | "deny";
 

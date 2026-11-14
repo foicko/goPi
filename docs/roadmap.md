@@ -41,10 +41,11 @@
   完成情况（2026-11-14，Claude 实现）：`session/`（pi 的 v3 格式，树 + 只追加，第一条消息出现时才建文件）、`ai/retry.go`（可重试错误的判断、指数退避）、`coding.AgentSession`（message_end 时写文件；临时性错误自动重试，发 `auto_retry_*`）、server 的 `SessionStore`（列出、按需打开保存过的会话，第一个事件是 `session_loaded`；SSE id 带启动 epoch）、CLI 的 `-c` / `-no-session` / `-session-dir`。浏览器面板里验证了演示模式的模拟 529 → 自动重试成功、重启服务后会话恢复并能接着对话（恢复的流通过 `eventcheck`）。
   做完的标准：刷新浏览器后，用 Last-Event-ID 能把漏掉的事件补回来；重启服务后能恢复会话；provider 遇到 429 / 529 / 网络错误时按退避重试，重试过程在界面上可见。
   用户写：从会话树的路径拼出上下文（属于 Context）。Claude 提供：JSONL 存储、事件补发、重试。
-- [ ] **阶段 5：上下文管理**（AGENTS.md、system prompt、压缩、分支）
+- [x] **阶段 5：上下文管理**（AGENTS.md、system prompt、压缩、分支）
   读：`study/08-context-management`。
   做完的标准：启动时加载工作区的 AGENTS.md；上下文快满时会自动压缩，压缩后对话能继续进行；能从历史中某条消息开一个分支。
-  这一阶段基本都是用户的（Context）。Claude 提供：模型元数据（上下文窗口，A3）。
+  完成情况（2026-11-14，Claude 实现）：`coding/resource_loader.go`（全局目录 + 从根到 cwd 的 AGENTS.md / CLAUDE.md，`-no-context-files` 关掉）；`coding/compaction/`（pi 的 compaction.ts + utils.ts：估算 token、找切点、拆开的回合单独总结、文件清单、摘要提示词原文）；`session` 的 `compaction` 条目和 `ContextEntries`；`coding.AgentSession` 的运行前 / 运行后检查、上下文超长时压缩后重跑一次、手动 `Compact` 和 `Branch`；`ai/overflow.go`（pi 的 `isContextOverflow`）；`POST …/compact`、`POST …/branch`；设置页的"上下文窗口"；界面上的"压缩"按钮、摘要提示和用户消息上的"重新编辑"。浏览器面板里验证了手动压缩、超过阈值自动压缩（12153 → 8254 token）、分支、重启后恢复出摘要，两段流都通过 `eventcheck`。没有移植：回合之间的检查、`branch_summary`（分支时总结被放弃的那条路线）、分支树的浏览界面。
+  模型元数据：goPi 没有模型目录，上下文窗口由设置页填写（默认 200000）。
 - [ ] **阶段 6：插话、追加、并行执行工具**（`agent/`、`server/`）
   读：重读 `study/03-agent-loop` 里的 steering / follow-up 部分和 `executeToolCallsParallel`。
   做完的标准：运行中发的消息能作为插话（当前轮结束后马上生效）或追加（全部做完后再处理）；同一轮的多个只读工具调用并行执行，结果按原顺序记录。

@@ -14,10 +14,13 @@ export function Thread({
   view,
   model,
   onDecide,
+  onBranch,
 }: {
   view: SessionView;
   model: string;
   onDecide: (toolCallId: string, d: Decision) => void;
+  /** 从这条用户消息重新开始（分支）。 */
+  onBranch: (timestamp: number) => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const [follow, setFollow] = useState(true);
@@ -41,12 +44,16 @@ export function Thread({
           {view.items.length === 0 && <Welcome model={model} />}
           {view.items.map((item) =>
             item.kind === "user" ? (
-              <div key={item.key} className="msg-user">{item.text}</div>
-            ) : item.kind === "notice" ? (
-              <div key={item.key} className={`notice ${item.tone}`} role="status">
-                <Icon name={item.tone === "ok" ? "check" : item.tone === "error" ? "x" : "alert"} />
-                <span>{item.text}</span>
+              <div key={item.key} className="msg-user-wrap">
+                <div className="msg-user">{item.text}</div>
+                {!view.running && (
+                  <button className="icon-btn branch-btn" type="button" title="从这条消息重新开始：它和之后的内容不再发给模型（仍保存在会话文件里），文字放回输入框" onClick={() => onBranch(item.timestamp)}>
+                    <Icon name="pencil" />重新编辑
+                  </button>
+                )}
               </div>
+            ) : item.kind === "notice" ? (
+              <Notice key={item.key} tone={item.tone} text={item.text} detail={item.detail} />
             ) : (
               <Turn key={item.key} item={item} view={view} onDecide={onDecide} />
             ),
@@ -62,6 +69,20 @@ export function Thread({
         </button>
       )}
     </>
+  );
+}
+
+/** 提示行。有 detail（压缩摘要）时可以展开看全文。 */
+function Notice({ tone, text, detail }: { tone: string; text: string; detail?: string }) {
+  const icon = <Icon name={tone === "ok" ? "check" : tone === "error" ? "x" : "alert"} />;
+  if (!detail) {
+    return <div className={`notice ${tone}`} role="status">{icon}<span>{text}</span></div>;
+  }
+  return (
+    <details className={`notice ${tone} notice-detail`}>
+      <summary>{icon}<span>{text}</span></summary>
+      <div className="notice-body"><Markdown>{detail}</Markdown></div>
+    </details>
   );
 }
 

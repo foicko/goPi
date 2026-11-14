@@ -73,7 +73,11 @@ func webMode(ctx context.Context, c options, store *config.Store) int {
 		// Info 每次请求时现算：设置页面改了模型，界面上显示的也跟着变。
 		Info: func() map[string]any {
 			model, thinking := displayModel(c, store)
-			return map[string]any{"model": model, "cwd": cwd, "thinkingLevel": thinking, "demo": c.demo, "hasApiKey": c.demo || store.Get().APIKey != ""}
+			var files []string
+			for _, f := range contextFiles(c) {
+				files = append(files, f.Path)
+			}
+			return map[string]any{"model": model, "cwd": cwd, "thinkingLevel": thinking, "demo": c.demo, "hasApiKey": c.demo || store.Get().APIKey != "", "contextFiles": files}
 		},
 	})
 
@@ -95,6 +99,9 @@ func webMode(ctx context.Context, c options, store *config.Store) int {
 		where = dir
 	}
 	fmt.Fprintf(os.Stderr, "goPi Web 已启动（模型 %s，工作目录 %s）\n设置文件：%s\n会话目录：%s\n在浏览器里打开：\n\n  http://%s/api/auth?token=%s\n\n", model, cwd, c.settingsPath, where, ln.Addr(), srv.Token())
+	for _, f := range contextFiles(c) {
+		fmt.Fprintln(os.Stderr, "项目说明："+f.Path)
+	}
 	if !c.demo && store.Get().APIKey == "" {
 		fmt.Fprintln(os.Stderr, "还没有 API key：打开页面后点左下角的「设置」填写。")
 	}

@@ -106,6 +106,18 @@ export function App() {
     }
   };
   const abort = () => current && api.abort(current).catch(fail);
+  const compact = () => current && api.compact(current).catch(fail);
+  // 分支：服务器把会话退回到这条消息之前（发 session_loaded，界面随之重建），文字放回输入框。
+  const [draft, setDraft] = useState<{ text: string; n: number }>({ text: "", n: 0 });
+  const branch = async (timestamp: number) => {
+    if (!current) return;
+    try {
+      const { text } = await api.branch(current, timestamp);
+      setDraft((d) => ({ text, n: d.n + 1 }));
+    } catch (e) {
+      fail(e);
+    }
+  };
   const decide = (toolCallId: string, d: Decision) => current && api.approve(current, toolCallId, d).catch(fail);
 
   if (unauthorized) {
@@ -177,11 +189,14 @@ export function App() {
           />
         ) : (
           <>
-            <Thread view={view} model={info.model ?? ""} onDecide={decide} />
+            <Thread view={view} model={info.model ?? ""} onDecide={decide} onBranch={branch} />
             <Composer
               running={view.running}
+              draft={draft}
               onSend={send}
               onAbort={abort}
+              onCompact={compact}
+              canCompact={view.items.some((i) => i.kind === "assistant")}
               onOpenSettings={() => setPage("settings")}
               model={info.model}
               thinking={info.thinkingLevel}
@@ -223,7 +238,9 @@ function Progress({ view }: { view: SessionView }) {
   const waiting = tools.some((t) => t.approval === "pending");
   const runningTool = tools.find((t) => t.status === "running");
   const retryLeft = view.retry ? Math.max(0, Math.ceil((view.retry.until - now) / 1000)) : 0;
-  const verb = view.retry
+  const verb = view.compacting
+    ? "压缩上下文中"
+    : view.retry
     ? `等待重试 ${retryLeft} 秒（第 ${view.retry.attempt}/${view.retry.maxAttempts} 次）`
     : waiting
     ? "等待你的审批"
@@ -249,16 +266,23 @@ function Progress({ view }: { view: SessionView }) {
 
 function Composer({
   running,
+  draft,
   onSend,
   onAbort,
+  onCompact,
+  canCompact,
   onOpenSettings,
   model,
   thinking,
   error,
 }: {
   running: boolean;
+  /** 外部放进输入框的文字（分支时）；n 变了才替换，用户正在输入的内容不会被覆盖两次。 */
+  draft: { text: string; n: number };
   onSend: (text: string) => void;
   onAbort: () => void;
+  onCompact: () => void;
+  canCompact: boolean;
   onOpenSettings: () => void;
   model?: string;
   thinking?: string;
@@ -266,6 +290,12 @@ function Composer({
 }) {
   const [text, setText] = useState("");
   const ref = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    if (draft.n === 0) return;
+    setText(draft.text);
+    ref.current?.focus();
+  }, [draft]);
 
   // 输入框随内容长高，最多 220px。
   useEffect(() => {
@@ -312,6 +342,9 @@ function Composer({
           {/* 模型和思考强度的小标签：点一下打开设置页修改。 */}
           <button className="pill" type="button" title="模型（点击修改）" onClick={onOpenSettings}><Icon name="cpu" /><span>{model ?? "…"}</span></button>
           {thinking && <button className="pill" type="button" title="思考强度（点击修改）" onClick={onOpenSettings}><span>思考 {thinking}</span></button>}
+          <button className="pill" type="button" title="把较早的对话总结成一段摘要，腾出上下文空间" disabled={running || !canCompact} onClick={onCompact}>
+            <span>压缩</span>
+          </button>
           <span className="spacer" />
           {running ? (
             <button className="send" type="submit" data-mode="stop" aria-label="中断"><Icon name="stop" /></button>

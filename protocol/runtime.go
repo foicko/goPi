@@ -121,6 +121,40 @@ func (e SessionLoadedEvent) MarshalJSON() ([]byte, error) {
 	}{SessionLoaded, e.SessionID, msgs})
 }
 
+// CompactionStartEvent：开始压缩（pi 的 compaction_start）。
+type CompactionStartEvent struct {
+	Reason string
+}
+
+func (e CompactionStartEvent) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Type   string `json:"type"`
+		Reason string `json:"reason"`
+	}{CompactionStart, e.Reason})
+}
+
+// CompactionEndEvent：压缩结束（pi 的 compaction_end）。成功时 Result 是压缩的结果（摘要、firstKeptEntryId、
+// tokensBefore……）；失败时 Result 为 nil，ErrorMessage 说明原因；被中断时 Aborted 为 true。
+// WillRetry 为 true 表示接下来会重试刚才因为上下文超长而失败的回合（紧跟着一次 agent_start）。
+type CompactionEndEvent struct {
+	Reason       string
+	Result       any
+	Aborted      bool
+	WillRetry    bool
+	ErrorMessage string
+}
+
+func (e CompactionEndEvent) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Type         string `json:"type"`
+		Reason       string `json:"reason"`
+		Result       any    `json:"result"`
+		Aborted      bool   `json:"aborted"`
+		WillRetry    bool   `json:"willRetry"`
+		ErrorMessage string `json:"errorMessage,omitempty"`
+	}{CompactionEnd, e.Reason, e.Result, e.Aborted, e.WillRetry, e.ErrorMessage})
+}
+
 // ApprovalGate 实现 RunIO.Approve 的通用部分：
 //
 //  1. Needs 说不用问的工具（例如 read），直接允许，不发事件；

@@ -1,6 +1,6 @@
 package coding
 
-// AgentSession：agent + 会话文件 + 自动重试。
+// AgentSession：agent + 会话文件 + 自动重试 + 压缩 + 分支。
 // 对应 pi 的 packages/coding-agent/src/core/agent-session.ts 的 AgentSession 类里的一部分：
 //
 //	AgentSession / NewAgentSession ← AgentSession 类和 sdk.ts 的 createAgentSession（从会话恢复历史）
@@ -11,9 +11,10 @@ package coding
 //	prepareRetry                    ← _prepareRetry
 //	finishCancelledRetry            ← _finishCancelledRetry
 //	isRetryableError                ← _isRetryableError
+//	（压缩和分支在 agent_session_context.go）
 //
 // pi 的 AgentSession 是个大类（三千多行），把扩展、压缩、分支摘要、bash 命令、队列显示……都放在一起。
-// goPi 目前只移植两件事：消息写进会话文件，以及临时性错误的自动重试。压缩等阶段 5 再加到这里。
+// goPi 移植了其中四件事：消息写进会话文件、临时性错误的自动重试、上下文压缩、从某条消息开分支。
 //
 // 分层：agent 包只管循环，不知道文件，也不知道重试；server 和 CLI 只知道 protocol.Runner。
 // AgentSession 夹在中间，它本身也是一个 protocol.Runner，所以 server 和 CLI 不用改就能用上这两件事。
@@ -26,6 +27,7 @@ import (
 
 	"gopi/agent"
 	"gopi/ai"
+	"gopi/coding/compaction"
 	"gopi/protocol"
 	"gopi/session"
 )
@@ -33,9 +35,11 @@ import (
 // AgentSession 包住一个 agent.Agent 和一个 session.Manager，实现 protocol.Runner。
 // 和 agent.Agent 一样，同一时刻只能有一次 Run。
 type AgentSession struct {
-	agent   *agent.Agent
-	session *session.Manager
-	retry   ai.RetryPolicy
+	agent      *agent.Agent
+	session    *session.Manager
+	retry      ai.RetryPolicy
+	provider   ai.Provider // 压缩时生成摘要用（和 agent 用同一个）
+	compaction compaction.Settings
 
 	mu sync.Mutex
 	// retryAttempt 是当前这一轮重试已经重试了几次（pi 的 _retryAttempt）；0 表示没在重试。
@@ -47,6 +51,11 @@ type AgentSession struct {
 	recordedThinking string
 	// persistErr 是这次运行里第一次写会话文件失败的错误。
 	persistErr error
+	// overflowRecoveryAttempted：已经因为上下文超长压缩并重试过一次（pi 的 _overflowRecoveryAttempted）。
+	// 再超长就不再试了，免得"压缩 → 还是超长 → 再压缩"无限循环。拿到一条正常的回复后清零。
+	overflowRecoveryAttempted bool
+	// busy：Run 或 Compact 正在进行。server 已经保证同一时刻只有一个，这里再防一次（Branch 要检查它）。
+	busy bool
 }
 
 var _ protocol.Runner = (*AgentSession)(nil)
@@ -64,7 +73,7 @@ func NewSession(o Options, sm *session.Manager, retry ai.RetryPolicy) (*AgentSes
 	if err != nil {
 		return nil, err
 	}
-	s := &AgentSession{agent: a, session: sm, retry: retry, recordedThinking: ctx.ThinkingLevel}
+	s := &AgentSession{agent: a, session: sm, retry: retry, provider: o.Provider, compaction: compaction.DefaultSettings, recordedThinking: ctx.ThinkingLevel}
 	if ctx.Model != nil {
 		s.recordedModel = *ctx.Model
 	}
@@ -86,6 +95,10 @@ func (s *AgentSession) Session() *session.Manager { return s.session }
 // 事件顺序（docs/event-contract.md 规则 25–27）：失败的运行照常 agent_end，然后 auto_retry_start，
 // 然后重试的那次运行 agent_start … agent_end；所有重试都在同一次 Run 里，运行时最后只发一个 agent_settled。
 func (s *AgentSession) Run(ctx context.Context, req protocol.RunRequest, io protocol.RunIO) error {
+	if !s.begin() {
+		return agent.ErrAlreadyRunning
+	}
+	defer s.end()
 	s.mu.Lock()
 	s.lastAssistant, s.persistErr = nil, nil
 	s.mu.Unlock()
@@ -97,6 +110,9 @@ func (s *AgentSession) Run(ctx context.Context, req protocol.RunRequest, io prot
 	// 所以这里补发的 auto_retry_end 一定排在触发它的 message_end 后面。
 	unsubscribe := s.agent.Subscribe(func(ev agent.Event) { s.handleEvent(ev, io) })
 	defer unsubscribe()
+
+	// 发新消息之前先看一眼：上下文已经超过阈值的话，先压缩再发（pi 在 prompt 之前也检查一次）。
+	s.checkBeforePrompt(ctx, io)
 
 	if err := s.agent.Run(ctx, req, io); err != nil {
 		return err
@@ -136,6 +152,9 @@ func (s *AgentSession) handleEvent(ev agent.Event, io protocol.RunIO) {
 	}
 	s.mu.Lock()
 	s.lastAssistant = a
+	if a.StopReason != ai.StopReasonError && a.StopReason != ai.StopReasonLength {
+		s.overflowRecoveryAttempted = false
+	}
 	// pi 的条件是 stopReason !== "error"，被中断（aborted）的也算成功。goPi 不算：中断之后
 	// handlePostAgentRun 会发 "Retry cancelled"，界面上看到的是"重试被取消"，而不是"重试成功"。
 	succeeded := a.StopReason != ai.StopReasonError && a.StopReason != ai.StopReasonAborted && s.retryAttempt > 0
@@ -172,7 +191,8 @@ func (s *AgentSession) recordSettings() error {
 	return nil
 }
 
-// handlePostAgentRun 在一次运行结束后决定要不要再跑一次（pi 的 _handlePostAgentRun）。返回 true 表示重试。
+// handlePostAgentRun 在一次运行结束后决定要不要再跑一次（pi 的 _handlePostAgentRun）。返回 true 表示重试：
+// 临时性错误的退避重试，或者上下文超长时压缩之后的重试。
 func (s *AgentSession) handlePostAgentRun(ctx context.Context, io protocol.RunIO) bool {
 	s.mu.Lock()
 	msg := s.lastAssistant
@@ -203,12 +223,15 @@ func (s *AgentSession) handlePostAgentRun(ctx context.Context, io protocol.RunIO
 	if failed {
 		emit(io, protocol.AutoRetryEndEvent{Success: false, Attempt: attempt, FinalError: msg.ErrorMessage})
 	}
-	return false
+	return s.checkCompaction(ctx, io, msg)
 }
 
-// isRetryableError 判断要不要重试（pi 的 _isRetryableError）。pi 在这里先排除"上下文超长"（要压缩，不是重试），
-// 那一步等阶段 5 有了上下文窗口和压缩再加；超长的错误一般是 400，本来也不在可重试的模式里。
+// isRetryableError 判断要不要退避重试（pi 的 _isRetryableError）。上下文超长不算：它要压缩，
+// 同样的请求再发一次还是超长（checkCompaction 处理它）。
 func (s *AgentSession) isRetryableError(m *ai.AssistantMessage) bool {
+	if ai.IsContextOverflow(m, s.agent.State().Model.ContextWindow) {
+		return false
+	}
 	return ai.IsRetryableAssistantError(m)
 }
 

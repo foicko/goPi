@@ -21,10 +21,10 @@ const BASE_URL_SUGGESTIONS = ["https://api.anthropic.com", "https://api.deepseek
 
 const KEY_SOURCE: Record<string, string> = { file: "设置文件", env: "环境变量 ANTHROPIC_API_KEY", flag: "命令行" };
 
-type Form = { model: string; baseUrl: string; apiKey: string; thinkingLevel: ThinkingLevel; maxTokens: string };
+type Form = { model: string; baseUrl: string; apiKey: string; thinkingLevel: ThinkingLevel; maxTokens: string; contextWindow: string };
 
 function toForm(s: Settings): Form {
-  return { model: s.model, baseUrl: s.baseUrl, apiKey: "", thinkingLevel: s.thinkingLevel, maxTokens: String(s.maxTokens) };
+  return { model: s.model, baseUrl: s.baseUrl, apiKey: "", thinkingLevel: s.thinkingLevel, maxTokens: String(s.maxTokens), contextWindow: String(s.contextWindow) };
 }
 
 export function SettingsPage({ demo, onSaved, onClose }: { demo?: boolean; onSaved: () => void; onClose: () => void }) {
@@ -63,6 +63,7 @@ export function SettingsPage({ demo, onSaved, onClose }: { demo?: boolean; onSav
     if (form.baseUrl.trim() !== saved.baseUrl) u.baseUrl = form.baseUrl;
     if (form.thinkingLevel !== saved.thinkingLevel) u.thinkingLevel = form.thinkingLevel;
     if (Number(form.maxTokens) !== saved.maxTokens) u.maxTokens = Number(form.maxTokens);
+    if (Number(form.contextWindow) !== saved.contextWindow) u.contextWindow = Number(form.contextWindow);
     if (form.apiKey.trim()) u.apiKey = form.apiKey;
     return u;
   };
@@ -149,6 +150,14 @@ export function SettingsPage({ demo, onSaved, onClose }: { demo?: boolean; onSav
             <label htmlFor="set-max">最大输出 token</label>
             <input id="set-max" type="number" min={256} max={1000000} value={form.maxTokens} onChange={(e) => set("maxTokens", e.target.value)} />
           </div>
+        </div>
+
+        <div className="field">
+          <label htmlFor="set-window">上下文窗口（token）</label>
+          <input id="set-window" type="number" min={4096} value={form.contextWindow} onChange={(e) => set("contextWindow", e.target.value)} />
+          <span className="field-help">
+            空闲的上下文少于 16384 token 时自动压缩：较早的对话由模型总结成一段摘要。Claude 是 200000，DeepSeek 等模型的窗口更大，按服务商的文档填写。
+          </span>
         </div>
 
         <div className="settings-actions">

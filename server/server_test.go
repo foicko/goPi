@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -469,4 +470,60 @@ func (s *testServer) eventsWithID(id, lastEventID string) *stream {
 	st.sc.Buffer(make([]byte, 1<<20), 1<<20)
 	s.t.Cleanup(func() { resp.Body.Close() })
 	return st
+}
+
+// ctxRunner 是一个支持压缩和分支的假 Runner。
+type ctxRunner struct{ protocol.Runner }
+
+func (ctxRunner) Compact(ctx context.Context, instructions string, io protocol.RunIO) error {
+	io.Emit(protocol.CompactionStartEvent{Reason: protocol.CompactionManual})
+	io.Emit(protocol.CompactionEndEvent{Reason: protocol.CompactionManual, Result: map[string]string{"summary": instructions}})
+	return nil
+}
+
+func (ctxRunner) Branch(ts int64) (protocol.BranchResult, error) {
+	if ts != 42 {
+		return protocol.BranchResult{}, errors.New("no such message")
+	}
+	return protocol.BranchResult{Text: "edit me", Messages: savedHistory[:1]}, nil
+}
+
+func TestCompactAndBranchOverHTTP(t *testing.T) {
+	p := faux.New()
+	srv := New(Options{Token: "secret", NewRunner: func() (protocol.Runner, error) {
+		return ctxRunner{agent.New(agent.Options{Model: ai.Model{ID: "m", API: faux.API}, Provider: p})}, nil
+	}})
+	ts := httptest.NewServer(srv.Handler())
+	srv.opts.Addr = strings.TrimPrefix(ts.URL, "http://")
+	t.Cleanup(ts.Close)
+	s := &testServer{t: t, ts: ts, srv: srv, p: p}
+
+	id := s.createSession()
+	st := s.events(id, 0)
+	if resp := s.do("POST", "/api/sessions/"+id+"/compact", map[string]string{"instructions": "focus"}); resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("compact: %d", resp.StatusCode)
+	}
+	st.until(protocol.AgentSettled)
+
+	resp := s.do("POST", "/api/sessions/"+id+"/branch", map[string]int64{"timestamp": 42})
+	var body map[string]string
+	json.NewDecoder(resp.Body).Decode(&body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || body["text"] != "edit me" {
+		t.Fatalf("branch: %d %v", resp.StatusCode, body)
+	}
+	if env := st.next(); protocol.TypeOf(env.Event) != protocol.SessionLoaded {
+		t.Fatalf("after branch: %s", env.Event)
+	}
+	st.check()
+	if resp := s.do("POST", "/api/sessions/"+id+"/branch", map[string]int64{"timestamp": 7}); resp.StatusCode != http.StatusNotFound {
+		t.Errorf("unknown message: %d", resp.StatusCode)
+	}
+
+	// 普通的 agent 不支持压缩：501。
+	plain := newTestServer(t)
+	pid := plain.createSession()
+	if resp := plain.do("POST", "/api/sessions/"+pid+"/compact", nil); resp.StatusCode != http.StatusNotImplemented {
+		t.Errorf("compact on a plain runner: %d", resp.StatusCode)
+	}
 }

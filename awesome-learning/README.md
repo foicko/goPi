@@ -21,7 +21,8 @@
 | [go-design.md](go-design.md) | pi 的概念在 Go 里怎么写：联合类型、事件流、goroutine 泄漏、Runner 接口、Myers diff、代码注释索引 |
 | [windows-go-pitfalls.md](windows-go-pitfalls.md) | 在 Windows 上用 Go 写编码工具会遇到的坑 |
 | [webui-design.md](webui-design.md) | Web UI 的设计原则：事件驱动、SSE + POST、本地服务的安全问题、工作区 |
-| [pi-source-tour.md](pi-source-tour.md) | pi 源码带读：一课一课读 `study/` 里的代码，配图 |
+| [gopi-tour.md](gopi-tour.md) | goPi 源码带读（Go 版）的目录：2026-11-14 起全部代码由 Claude 按 pi 移植，用户读 Go 代码学习；每课一个文件，在 [gopi-tour/](gopi-tour/) |
+| [pi-source-tour.md](pi-source-tour.md) | pi 源码带读（TS 版，已暂停）的目录：一课一课读 `study/` 里的代码，配图；每课一个文件，在 [pi-source-tour/](pi-source-tour/) |
 | [open-questions.md](open-questions.md) | 还没解决的问题 |
 
 ## 条目格式

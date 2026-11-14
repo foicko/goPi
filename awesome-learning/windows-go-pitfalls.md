@@ -76,3 +76,9 @@ cmd 和部分程序在中文系统上按 CP936（GBK）输出，直接当 UTF-8 
 原计划直接调 Windows API（`MultiByteToWideChar`），实际改用 `golang.org/x/text`：它本来就是 JSON Schema 库的间接依赖，而且在 Linux 上也能测。代码页用 `GetACP()` 读，测试里可以替换。
 
 相关：[tools/shell/shell.go](../tools/shell/shell.go) 的 `Decode`
+
+## Go 源代码里不能直接出现 BOM 字符
+
+> 2026-11-14 · 来源：写 edit 工具的 `splitBom` 时编译失败
+
+Go 编译器只允许文件开头有 BOM（U+FEFF），出现在中间会报 `invalid BOM in the middle of the file`。要在字符串里表示它，写成转义：`"\xEF\xBB\xBF"`（UTF-8 字节）或 `"\uFEFF"`。看不见的字符（各种 Unicode 空格、弯引号）也最好写成 `\u` 转义，读代码的人才知道那里有什么（`tools/edit_diff.go` 的 `utf8BOM` 和宽松匹配的几个正则）。

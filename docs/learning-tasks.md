@@ -10,6 +10,7 @@
 - 2026-11-13 调整了阶段顺序（审批提前到 2、3，上下文管理提前到 5，Inspector 和 Responses 放到最后），理由见 [roadmap.md](roadmap.md) 开头。
 - 阶段 0、1 已完成（2026-11-13，用户要求后由 Claude 实现），实现说明见 [notes/01-anthropic-provider.md](notes/01-anthropic-provider.md)。
 - 2026-11-13 起按 [harness-plan.md](harness-plan.md) 分工：**用户只写 Agent Loop、Event、Tool Use、Context 四块**，基础设施由 Claude 提供。下面标着"Claude 提供"的任务不用自己写，但"读"和"思考题"仍然值得看；它们的代码就是参考答案。
+- **2026-11-14 起全部由 Claude 实现**（用户想直接学 Go 版，不读 TS）。阶段 2、3 的任务改为阅读材料：每个任务的"做完的标准"就是 Claude 的验收标准，"思考题"在 [awesome-learning/gopi-tour.md](../awesome-learning/gopi-tour.md) 对应的课里回答。
 
 ---
 

@@ -71,6 +71,19 @@ pi 的 edit 工具用 npm 包 `diff`（jsdiff）生成展示用的 diff。goPi �
 
 相关：[tools/diff/diff.go](../tools/diff/diff.go)、`study/04-tools/edit-diff.ts` 的 `generateDiffString`
 
+## agent 循环移植时和 pi 不一样的四处
+
+> 2026-11-14 · 来源：Claude 按 pi 的 agent-loop.ts / agent.ts 写 `agent/` 包时
+
+1. **钩子出错不让整个运行失败**。pi 的 transformContext 等钩子抛异常时，运行直接中止，由 Agent 的 `handleRunFailure` 补一串收尾事件。如果钩子是在回合中间失败的，补出来的序列可能不满足事件契约。Go 里钩子返回 error，循环就地把它变成一条 stopReason 为 error 的 assistant 消息，走正常的"出错退出"路径（`agent/loop.go` 的 `emitFailedResponse`）。`handleRunFailure` 只在 panic 时用。
+2. **中断后不 break，剩下的工具调用当轮补齐结果**。`prepareToolCall` 一开头就检查 `ctx.Err()`，剩下的调用立刻得到 "Operation aborted"。工具执行期间被中断时，这一回合收尾后直接 `agent_end`，不再像 pi 那样多请求一次模型、拿回一条空的 aborted 消息（`runLoop` 的"退出条件 2"，契约规则 15）。
+3. **并行工具的事件要加锁排队**。pi 是单线程，`await emit(...)` 天然有序。Go 里并行执行的工具会在多个 goroutine 里同时 emit，所以 `Agent.processEvent` 用 `emitMu` 串行化：状态更新和通知订阅者按同一个顺序发生。
+4. **工具返回后的迟到 update 用一把锁挡住**。pi 用 `acceptingUpdates` 标志，再 `await` 已经发出的 update。Go 里 `executePreparedToolCall` 的 update 回调在锁里检查标志并发事件，Execute 返回后在锁里关掉标志，所以 `tool_execution_update` 不会排在 `tool_execution_end` 后面（测试：`TestUpdatesNeverFollowEnd`）。
+
+另外两处小差别：`durationMs` 至少记 1 毫秒，因为 0 在契约里表示"没执行"；pi 的 finishTurn / prepareNextTurn / prepareRequest 三个钩子暂时没有移植，阶段 5 需要时再加。
+
+相关：`agent/loop.go`、`agent/tool_execution.go`、`agent/agent.go`、[docs/event-contract.md](../docs/event-contract.md)
+
 ## 代码注释里讲到的 Go 细节（读代码时的索引）
 
 > 2026-11-13 · 来源：用户要求"更新代码注释，没有注释的添加易懂的讲解性注释"

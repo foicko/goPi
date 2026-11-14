@@ -149,3 +149,18 @@ pi 本身**没有给 agent 用的 Web 服务**（`chord` 里的 HTTP/WebSocket �
   - Markdown 用 react-markdown（加 remark-gfm 和代码高亮插件），它生成 React 元素而不是 HTML 字符串，原型里 `innerHTML` 的 XSS 风险自然没有了。
   - 线上事件的 TypeScript 类型可以照着 pi 的 `AgentEvent`、`AssistantMessageEvent` 写，和 `docs/event-contract.md` 保持一致。
   - 依赖版本固定在 `package-lock.json` 里，不从 CDN 加载。
+
+## 实现时的四个细节：token 换 cookie、settled 和 running 同锁、慢订阅者直接断开、只认事件
+
+> 2026-11-14 · 来源：Claude 实现 `server/` 和 `web/` 时
+
+- **token 怎么交给浏览器**：`EventSource` 不能自定义请求头，token 没法放进 `Authorization`。终端打印 `/api/auth?token=…`，服务器验证后设一个 HttpOnly、SameSite=Strict 的 cookie，再 303 跳转到 `/`，地址栏里就不留 token 了。`/api/` 下其余接口都要 cookie 或请求头里有 token（`server/security.go`）。
+- **`agent_settled` 必须和 `running = false` 在同一把锁里**：先改 `running` 再发 settled，新一次运行的 `agent_start` 可能插到上一次的 settled 前面，违反契约规则 23。反过来先发 settled 再改，前端收到 settled 立刻发下一条 prompt 时又会被 409 拒绝（`server/session.go` 的 `Prompt`）。
+- **慢订阅者直接断开**：每个 SSE 连接一个缓冲 1024 的 channel，`emit` 用非阻塞发送，满了就关掉这个 channel。浏览器会带着 `Last-Event-ID` 自动重连，从内存日志补齐。agent 永远不会因为某个卡住的标签页而变慢（测试：`TestSlowSubscriberIsDropped`）。
+- **刷新页面 = 从第 1 个事件重放**：前端不向服务器要"当前状态"。会话列表之外的一切都由 `reduce(事件)` 算出来，reducer 忽略已经见过的 id，所以重连时收到重复的事件也没关系（`web/src/state/reducer.ts`，测试回放 `protocol/testdata` 的 golden 流）。
+
+## 坑：滚动容器里的 `position: absolute` 元素撑出了整页滚动条
+
+> 2026-11-14 · 来源：在浏览器面板里验证 Web UI 时
+
+工具卡片里有给读屏器用的 `.sr-only` 文字（`position: absolute`，没写 top/left）。对话区 `.thread` 是滚动容器，但它自己不是定位元素，这些元素就相对外层的 `.main` 定位。它们的"原本位置"在很长的对话内容里面，于是跑到了 `.main` 的下方，把整个页面撑出了滚动条，点按钮时整页会往上跳。修法：给滚动容器加 `position: relative`（`web/src/app.css`）。排查办法：比较 `document.scrollingElement.scrollHeight` 和 `innerHeight`。

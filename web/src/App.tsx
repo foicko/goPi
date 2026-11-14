@@ -1,0 +1,274 @@
+// 整个页面：侧栏（会话列表）| 主区（顶栏、对话、输入框）。
+//
+// 数据流只有一条：SSE 事件 → reduce → view → 渲染。用户的操作（发消息、中断、审批）只发 POST，
+// 不直接改 view；它们的效果会以事件的形式从 SSE 回来。
+
+import { useCallback, useEffect, useReducer, useRef, useState } from "react";
+import { api, subscribe, UnauthorizedError, type ServerInfo, type SessionInfo } from "./api";
+import { Icon } from "./components/Icon";
+import { Thread } from "./components/Thread";
+import type { Decision, Envelope } from "./state/events";
+import { initialView, reduce, type SessionView } from "./state/reducer";
+
+type Action = { type: "reset" } | { type: "event"; env: Envelope };
+
+function viewReducer(s: SessionView, a: Action): SessionView {
+  return a.type === "reset" ? initialView : reduce(s, a.env);
+}
+
+export function App() {
+  const [info, setInfo] = useState<ServerInfo>({});
+  const [sessions, setSessions] = useState<SessionInfo[]>([]);
+  const [current, setCurrent] = useState<string>();
+  const [view, dispatch] = useReducer(viewReducer, initialView);
+  const [connected, setConnected] = useState(false);
+  const [error, setError] = useState<string>();
+  const [unauthorized, setUnauthorized] = useState(false);
+
+  const fail = useCallback((e: unknown) => {
+    if (e instanceof UnauthorizedError) setUnauthorized(true);
+    else setError(e instanceof Error ? e.message : String(e));
+  }, []);
+
+  const refreshSessions = useCallback(async () => {
+    try {
+      setSessions(await api.sessions());
+    } catch (e) {
+      fail(e);
+    }
+  }, [fail]);
+
+  // 启动：取服务器信息和会话列表；一个会话都没有时新建一个。
+  useEffect(() => {
+    (async () => {
+      try {
+        setInfo(await api.info());
+        let list = await api.sessions();
+        if (list.length === 0) list = [await api.createSession()];
+        setSessions(list);
+        setCurrent(list[0].id);
+      } catch (e) {
+        fail(e);
+      }
+    })();
+  }, [fail]);
+
+  // 切换会话：清空 view，从第 1 个事件开始重新订阅（服务器会把历史全部补发，reduce 一遍就还原了对话）。
+  useEffect(() => {
+    if (!current) return;
+    dispatch({ type: "reset" });
+    return subscribe(
+      current,
+      (env) => {
+        dispatch({ type: "event", env });
+        if (env.event.type === "agent_settled") refreshSessions();
+      },
+      setConnected,
+    );
+  }, [current, refreshSessions]);
+
+  const newSession = async () => {
+    try {
+      const s = await api.createSession();
+      setSessions((list) => [s, ...list]);
+      setCurrent(s.id);
+    } catch (e) {
+      fail(e);
+    }
+  };
+
+  const send = async (text: string) => {
+    if (!current) return;
+    setError(undefined);
+    try {
+      await api.prompt(current, text);
+      refreshSessions();
+    } catch (e) {
+      fail(e);
+    }
+  };
+  const abort = () => current && api.abort(current).catch(fail);
+  const decide = (toolCallId: string, d: Decision) => current && api.approve(current, toolCallId, d).catch(fail);
+
+  if (unauthorized) {
+    return (
+      <div className="auth-gate">
+        <h2>需要启动 token</h2>
+        <p>请打开 gopi 启动时在终端里打印的网址（形如 <code>http://127.0.0.1:8787/api/auth?token=…</code>）。</p>
+      </div>
+    );
+  }
+
+  const title = sessions.find((s) => s.id === current)?.title || "新会话";
+  return (
+    <div className="app" data-inspector="closed">
+      <aside className="sidebar" aria-label="会话">
+        <div className="brand">
+          <span className="brand-mark" aria-hidden="true">π</span> goPi
+          {info.demo && <span className="demo-badge">演示</span>}
+        </div>
+        <div className="ws-switch" title={info.cwd}>
+          <span className="ws-icon" aria-hidden="true"><Icon name="folder" /></span>
+          <span className="ws-text">
+            <span className="ws-name">{baseName(info.cwd)}</span>
+            <span className="ws-path">{info.cwd}</span>
+          </span>
+        </div>
+        <button className="new-session" type="button" onClick={newSession}>
+          <Icon name="plus" /> 新会话
+        </button>
+        <ul className="session-list">
+          {sessions.map((s) => (
+            <li key={s.id} className="session-item" aria-current={s.id === current}>
+              <button type="button" onClick={() => setCurrent(s.id)}>
+                <span className="session-title">{s.title || "新会话"}</span>
+                <span className="session-meta">
+                  {s.running && <span className="dot live" aria-hidden="true" />}
+                  {new Date(s.createdAt).toLocaleTimeString()}
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+        <div className="sidebar-foot">
+          <span className={`dot${connected ? " live" : ""}`} aria-hidden="true" />
+          <span>{connected ? "SSE 已连接" : "连接中…"}</span>
+          <span className="foot-addr">{location.host}</span>
+        </div>
+      </aside>
+
+      <main className="main">
+        <header className="topbar">
+          <div className="title-wrap">
+            <h1>{title}</h1>
+            <span className="crumb">{info.model}</span>
+          </div>
+          <Progress view={view} />
+          <span className="spacer" />
+        </header>
+
+        <Thread view={view} model={info.model ?? ""} onDecide={decide} />
+
+        <Composer running={view.running} onSend={send} onAbort={abort} model={info.model} thinking={info.thinkingLevel} error={error} />
+      </main>
+    </div>
+  );
+}
+
+function baseName(p?: string) {
+  if (!p) return "goPi";
+  const parts = p.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] ?? p;
+}
+
+/** 进度指示：只在真实的运行期间出现（agent_start … agent_settled），等审批时如实显示在等你。 */
+function Progress({ view }: { view: SessionView }) {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    if (!view.running) return;
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [view.running]);
+  if (!view.running) return null;
+
+  const tools = Object.values(view.tools);
+  const waiting = tools.some((t) => t.approval === "pending");
+  const runningTool = tools.find((t) => t.status === "running");
+  const verb = waiting
+    ? "等待你的审批"
+    : view.streaming === "thinking"
+      ? "思考中"
+      : view.streaming === "text"
+        ? "回复中"
+        : view.streaming === "tool"
+          ? "准备调用工具"
+          : runningTool
+            ? `运行 ${runningTool.name}`
+            : "等待模型";
+  const secs = Math.max(0, Math.floor((now - (view.startedAt ?? now)) / 1000));
+  return (
+    <div className={`progress${waiting ? " waiting" : ""}`} role="status" aria-live="polite">
+      <span className="glyph" aria-hidden="true"><i /><i /><i /><i /><i /><i /></span>
+      <span className="verb">{verb}</span>
+      {view.turn > 0 && <span className="turn-no">第 {view.turn} 轮</span>}
+      <span className="elapsed">{Math.floor(secs / 60)}:{String(secs % 60).padStart(2, "0")}</span>
+    </div>
+  );
+}
+
+function Composer({
+  running,
+  onSend,
+  onAbort,
+  model,
+  thinking,
+  error,
+}: {
+  running: boolean;
+  onSend: (text: string) => void;
+  onAbort: () => void;
+  model?: string;
+  thinking?: string;
+  error?: string;
+}) {
+  const [text, setText] = useState("");
+  const ref = useRef<HTMLTextAreaElement>(null);
+
+  // 输入框随内容长高，最多 220px。
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 220)}px`;
+  }, [text]);
+
+  const submit = () => {
+    const t = text.trim();
+    if (!t || running) return;
+    onSend(t);
+    setText("");
+  };
+
+  return (
+    <div className="composer-wrap">
+      <form
+        className="composer"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (running) onAbort();
+          else submit();
+        }}
+      >
+        <label className="sr-only" htmlFor="prompt">消息</label>
+        <textarea
+          id="prompt"
+          ref={ref}
+          rows={1}
+          value={text}
+          placeholder={running ? "运行中…（插话和追加在阶段 6 实现）" : "让 goPi 做点什么…"}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => {
+            // Enter 发送，Shift+Enter 换行；输入法正在组字时（isComposing）不算。
+            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              submit();
+            }
+          }}
+        />
+        <div className="composer-bar">
+          <span className="pill" title="模型"><Icon name="cpu" /><span>{model ?? "…"}</span></span>
+          {thinking && <span className="pill" title="思考强度"><span>思考 {thinking}</span></span>}
+          <span className="spacer" />
+          {running ? (
+            <button className="send" type="submit" data-mode="stop" aria-label="中断"><Icon name="stop" /></button>
+          ) : (
+            <button className="send" type="submit" aria-label="发送" disabled={!text.trim()}><Icon name="arrow-up" /></button>
+          )}
+        </div>
+      </form>
+      <div className="composer-foot">
+        {error ? <span className="composer-error">{error}</span> : <span><kbd>Enter</kbd> 发送 · <kbd>Shift+Enter</kbd> 换行</span>}
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,110 @@
+package server
+
+// SSE（Server-Sent Events）事件流：一个一直不结束的 HTTP 响应，服务器往里写一条条事件：
+//
+//	id: 12
+//	data: {"id":12,"at":1763000000084,"event":{"type":"message_update",...}}
+//	（空行表示一条事件结束）
+//
+// 浏览器的 EventSource 断线后会自动重连，并在请求头 Last-Event-ID 里带上最后收到的 id，
+// 服务器从日志里把之后的事件补发给它，所以刷新页面、网络抖动都不会丢事件。
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strconv"
+	"time"
+
+	"gopi/protocol"
+)
+
+// mustMarshal 序列化一个 Envelope。它的字段都是已经序列化好的 JSON 或数字，不会失败。
+func mustMarshal(env protocol.Envelope) []byte {
+	b, err := json.Marshal(env)
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+// heartbeatInterval：没有事件时也定期写一行注释，防止代理或浏览器把空闲连接断掉，
+// 也让服务器能及时发现客户端已经走了（写失败）。
+const heartbeatInterval = 15 * time.Second
+
+func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, sess *Session) {
+	// http.ResponseWriter 默认会缓冲输出；SSE 需要每条事件立刻发出去，所以要能 Flush。
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, "streaming not supported")
+		return
+	}
+
+	// 从哪里开始：重连时浏览器带 Last-Event-ID；第一次连接时前端也可以用 ?after= 指定。
+	after := int64(0)
+	if v := r.Header.Get("Last-Event-ID"); v != "" {
+		after, _ = strconv.ParseInt(v, 10, 64)
+	} else if v := r.URL.Query().Get("after"); v != "" {
+		after, _ = strconv.ParseInt(v, 10, 64)
+	}
+
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream; charset=utf-8")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("Connection", "keep-alive")
+	h.Set("X-Accel-Buffering", "no") // 告诉 nginx 之类的反向代理不要缓冲
+	w.WriteHeader(http.StatusOK)
+
+	backlog, events, unsubscribe := sess.Subscribe(after)
+	defer unsubscribe()
+
+	write := func(id int64, data []byte) error {
+		_, err := fmt.Fprintf(w, "id: %d\ndata: %s\n\n", id, data)
+		return err
+	}
+	// 让浏览器断线后 1 秒重连（默认大约 3 秒）。
+	fmt.Fprint(w, "retry: 1000\n\n")
+	for _, env := range backlog {
+		if write(env.ID, mustMarshal(env)) != nil {
+			return
+		}
+	}
+	flusher.Flush()
+
+	ticker := time.NewTicker(heartbeatInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-r.Context().Done(): // 客户端断开
+			return
+		case env, ok := <-events:
+			if !ok {
+				return // 订阅者太慢被断开了；浏览器会带着 Last-Event-ID 重连
+			}
+			if write(env.ID, mustMarshal(env)) != nil {
+				return
+			}
+			// 一次把 channel 里已经排着的事件都写掉再 Flush，减少系统调用。
+			for drained := false; !drained; {
+				select {
+				case env, ok := <-events:
+					if !ok {
+						flusher.Flush()
+						return
+					}
+					if write(env.ID, mustMarshal(env)) != nil {
+						return
+					}
+				default:
+					drained = true
+				}
+			}
+			flusher.Flush()
+		case <-ticker.C:
+			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
+}

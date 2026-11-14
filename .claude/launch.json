@@ -6,6 +6,18 @@
       "runtimeExecutable": "python",
       "runtimeArgs": ["-m", "http.server", "5190", "--bind", "127.0.0.1", "-d", "web/prototype"],
       "port": 5190
+    },
+    {
+      "name": "gopi-web",
+      "runtimeExecutable": "go",
+      "runtimeArgs": ["run", "./cmd/gopi", "-web", "-demo", "-addr", "127.0.0.1:8787"],
+      "port": 8787
+    },
+    {
+      "name": "web-dev",
+      "runtimeExecutable": "npm.cmd",
+      "runtimeArgs": ["--prefix", "web", "run", "dev"],
+      "port": 5173
     }
   ]
 }

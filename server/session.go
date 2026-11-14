@@ -1,0 +1,230 @@
+package server
+
+// 会话运行时：一个会话 = 一个 protocol.Runner + 一份事件日志 + 若干订阅者。
+//
+// 对应 pi 的哪些部分：
+//   - Agent 类（agent.ts）里"运行生命周期"的那一半：一次只跑一次（running）、中断（取消 ctx）、
+//     运行结束后发 agent_settled；
+//   - rpc-mode.ts 的命令分派：prompt 不等运行结束就返回（这里是 202），运行中再 prompt 报错（409）；
+//   - permission-gate 扩展的审批：发出请求事件，挂起，等同一个 id 的回复（这里是 POST /approve）。
+// 下面这些 pi 没有（pi 一个进程只服务一个 stdio 客户端），是 goPi 为 Web 加的：
+//   - 事件日志：每个事件编号（Envelope.ID 从 1 开始），断线重连时按 Last-Event-ID 补发；
+//   - 扇出：一个会话可以有多个订阅者（多个浏览器标签页），每个订阅者一个带缓冲的 channel；
+//     订阅者读得太慢、缓冲满了，就断开它（它会带着 Last-Event-ID 重连，从日志里补齐）。
+//     这样一个卡住的浏览器标签页永远拖不慢 agent。
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"sync"
+	"time"
+
+	"gopi/ai"
+	"gopi/protocol"
+)
+
+// subscriberBuffer 是每个订阅者的缓冲事件数。流式输出时每秒可能有几百个 message_update。
+const subscriberBuffer = 1024
+
+var (
+	errRunning   = errors.New("session is already running; wait for it to finish or abort it")
+	errNoPending = errors.New("no pending approval with this toolCallId")
+)
+
+// Session 是一个会话。所有方法都可以在多个 goroutine 里调用。
+type Session struct {
+	ID        string
+	CreatedAt time.Time
+
+	runner protocol.Runner
+	gate   *protocol.ApprovalGate
+
+	mu      sync.Mutex
+	title   string
+	log     []protocol.Envelope
+	subs    map[chan protocol.Envelope]struct{}
+	running bool
+	cancel  context.CancelFunc
+	// pending 是正在等用户决定的审批：toolCallId → 接收决定的 channel。
+	pending map[string]chan protocol.Decision
+	lastAt  int64
+}
+
+func newSession(id string, runner protocol.Runner, needs func(string) bool) *Session {
+	s := &Session{
+		ID:        id,
+		CreatedAt: time.Now(),
+		runner:    runner,
+		subs:      map[chan protocol.Envelope]struct{}{},
+		pending:   map[string]chan protocol.Decision{},
+	}
+	s.gate = &protocol.ApprovalGate{Needs: needs, Ask: s.ask}
+	return s
+}
+
+// SessionInfo 是会话列表和 GET /api/sessions/{id} 返回的摘要。
+type SessionInfo struct {
+	ID          string `json:"id"`
+	Title       string `json:"title"`
+	CreatedAt   int64  `json:"createdAt"`
+	Running     bool   `json:"running"`
+	LastEventID int64  `json:"lastEventId"`
+}
+
+// Info 返回会话的摘要。
+func (s *Session) Info() SessionInfo {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return SessionInfo{ID: s.ID, Title: s.title, CreatedAt: s.CreatedAt.UnixMilli(), Running: s.running, LastEventID: int64(len(s.log))}
+}
+
+// Prompt 开始一次运行并立即返回；运行在自己的 goroutine 里进行，和发起请求的 HTTP 连接无关。
+// 已经在运行时返回 errRunning（pi 的 RPC 模式在这种情况下也报错，要求明确说是插话还是追加）。
+func (s *Session) Prompt(text string) error {
+	s.mu.Lock()
+	if s.running {
+		s.mu.Unlock()
+		return errRunning
+	}
+	s.running = true
+	if s.title == "" {
+		s.title = clipTitle(text)
+	}
+	// 运行的 ctx 不从 HTTP 请求派生：请求很快就返回了，运行还要继续。只有 Abort 能取消它。
+	ctx, cancel := context.WithCancel(context.Background())
+	s.cancel = cancel
+	s.mu.Unlock()
+
+	prompt := &ai.UserMessage{Content: []ai.Content{ai.TextContent{Text: text}}, Timestamp: time.Now().UnixMilli()}
+	go func() {
+		defer cancel()
+		err := s.runner.Run(ctx, protocol.RunRequest{Prompt: prompt}, protocol.RunIO{Emit: s.emit, Approve: s.gate.Approve(s.emit)})
+		settled := protocol.AgentSettledEvent{Aborted: ctx.Err() != nil}
+		if err != nil {
+			settled.ErrorMessage = err.Error()
+		}
+		// 在同一把锁里把 running 置回 false 并发出 agent_settled：
+		//   - 前端收到 settled 立刻发下一条 prompt，不会被 409 拒绝；
+		//   - 新一次运行的 agent_start 也不可能插到这个 settled 前面（契约规则 23）。
+		s.mu.Lock()
+		s.running = false
+		s.cancel = nil
+		s.emitLocked(settled)
+		s.mu.Unlock()
+	}()
+	return nil
+}
+
+// Abort 中断当前的运行（取消它的 ctx）。没有在运行时什么都不做。
+// 和 pi 的 abort 一样只是"发出信号"：agent 会把事件序列收尾，最后发 agent_settled {aborted: true}。
+func (s *Session) Abort() {
+	s.mu.Lock()
+	cancel := s.cancel
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// Resolve 把用户对某个工具调用的审批决定交给正在等待的 agent。
+func (s *Session) Resolve(toolCallID string, d protocol.Decision) error {
+	switch d {
+	case protocol.DecisionOnce, protocol.DecisionAlways, protocol.DecisionDeny:
+	default:
+		return errors.New("decision must be once, always or deny")
+	}
+	s.mu.Lock()
+	ch, ok := s.pending[toolCallID]
+	if ok {
+		delete(s.pending, toolCallID)
+	}
+	s.mu.Unlock()
+	if !ok {
+		return errNoPending
+	}
+	ch <- d // 带 1 个缓冲，不会阻塞
+	return nil
+}
+
+// ask 是 ApprovalGate 的 Ask：登记一个等待中的审批，阻塞到用户 POST /approve 或运行被中断。
+func (s *Session) ask(ctx context.Context, req protocol.ApprovalRequest) (protocol.Decision, error) {
+	ch := make(chan protocol.Decision, 1)
+	s.mu.Lock()
+	s.pending[req.ToolCallID] = ch
+	s.mu.Unlock()
+	select {
+	case d := <-ch:
+		return d, nil
+	case <-ctx.Done():
+		s.mu.Lock()
+		delete(s.pending, req.ToolCallID)
+		s.mu.Unlock()
+		return "", ctx.Err()
+	}
+}
+
+// emit 给事件编号、记进日志、发给每个订阅者。它是 RunIO.Emit，agent 和审批都通过它发事件。
+func (s *Session) emit(ev any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.emitLocked(ev)
+}
+
+// emitLocked 是 emit 的实现，调用时必须持有 s.mu。
+func (s *Session) emitLocked(ev any) {
+	data, err := json.Marshal(ev)
+	if err != nil {
+		// 序列化失败说明代码有 bug；丢掉这个事件比让整个运行崩溃好，但要让人看见。
+		data, _ = json.Marshal(map[string]string{"type": "marshal_error", "error": err.Error()})
+	}
+	// at 不能倒退（契约规则 22）：系统时钟被往回调时，沿用上一个时间。
+	at := max(time.Now().UnixMilli(), s.lastAt)
+	s.lastAt = at
+	env := protocol.Envelope{ID: int64(len(s.log)) + 1, At: at, Event: data}
+	s.log = append(s.log, env)
+	for ch := range s.subs {
+		select {
+		case ch <- env:
+		default:
+			// 缓冲满了：断开这个订阅者。关闭 channel 让 SSE 处理函数结束响应，浏览器会自动重连。
+			delete(s.subs, ch)
+			close(ch)
+		}
+	}
+}
+
+// Subscribe 返回 ID 大于 after 的历史事件，以及之后新事件的 channel。
+// 取历史和登记订阅在同一把锁里完成，所以既不会漏掉事件，也不会重复。
+// unsubscribe 可以多次调用。
+func (s *Session) Subscribe(after int64) (backlog []protocol.Envelope, events <-chan protocol.Envelope, unsubscribe func()) {
+	ch := make(chan protocol.Envelope, subscriberBuffer)
+	s.mu.Lock()
+	if after < 0 {
+		after = 0
+	}
+	if after < int64(len(s.log)) {
+		backlog = append([]protocol.Envelope(nil), s.log[after:]...)
+	}
+	s.subs[ch] = struct{}{}
+	s.mu.Unlock()
+	return backlog, ch, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if _, ok := s.subs[ch]; ok {
+			delete(s.subs, ch)
+			close(ch)
+		}
+	}
+}
+
+// clipTitle 用第一条消息的第一行（最多 60 个字符）当会话标题。
+func clipTitle(text string) string {
+	line, _, _ := strings.Cut(strings.TrimSpace(text), "\n")
+	r := []rune(line)
+	if len(r) > 60 {
+		return string(r[:60]) + "…"
+	}
+	return line
+}

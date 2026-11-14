@@ -1,19 +1,24 @@
-// Command gopi 启动 goPi。各阶段完成后在这里把 ai、agent、tools、session、server 组装起来。
+// Command gopi 启动 goPi：命令行的打印模式（-p），或者本地的 Web 服务（-web）。
 //
-// 目前（阶段 1）只有打印模式：发一条消息，流式打印回复，不执行工具。
+//	main.go     读参数、选模型，分派到打印模式或 Web 模式
+//	print.go    打印模式：跑一次 agent，把事件打印成人能读的样子，或者按 JSONL 输出（-json）
+//	approve.go  终端里的工具审批
+//	web.go      Web 模式：启动 server，打印带 token 的网址
+//	demo.go     -demo：用 faux 假模型演示，不联网
+//
+// 对应 pi 的 packages/coding-agent/src/main.ts 和 modes/print-mode.ts（goPi 没有 TUI，交互用 Web）。
 //
 //	export ANTHROPIC_API_KEY=...
-//	go run ./cmd/gopi -p "你好"
+//	go run ./cmd/gopi -p "把 README 里的错别字改掉"
 //
 // 用兼容端点（例如 DeepSeek）：
 //
 //	export ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic
-//	go run ./cmd/gopi -model deepseek-flash -p "现在几点"
+//	go run ./cmd/gopi -model deepseek-flash -p "列出这个目录里的 Go 文件"
 package main
 
 import (
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"net/url"
@@ -21,9 +26,30 @@ import (
 	"os/signal"
 	"strings"
 
+	"gopi/agent"
 	"gopi/ai"
 	"gopi/ai/providers/anthropic"
+	"gopi/coding"
 )
+
+// config 是命令行参数。
+type config struct {
+	prompt    string
+	model     string
+	baseURL   string
+	effort    string
+	maxTokens int
+	cwd       string
+	yes       bool
+	jsonOut   bool
+	noColor   bool
+	showRaw   bool
+
+	web       bool
+	addr      string
+	devOrigin string
+	demo      bool
+}
 
 func main() {
 	// 真正的逻辑放在 run() 里并返回退出码：os.Exit 会跳过所有 defer，
@@ -32,141 +58,88 @@ func main() {
 }
 
 func run() int {
-	// flag.String 等函数返回指针，flag.Parse() 之后才填入命令行给的值，所以下面用 *prompt 读取。
+	// flag.String 等函数把命令行的值写进指针指向的变量，flag.Parse() 之后才有值。
 	// 默认值先看环境变量，再用写死的值（envOr）。
-	var (
-		prompt    = flag.String("p", "", "打印模式：发送这条消息并流式打印回复")
-		model     = flag.String("model", envOr("GOPI_MODEL", "claude-opus-5-5"), "模型名（环境变量 GOPI_MODEL）")
-		baseURL   = flag.String("base-url", envOr("ANTHROPIC_BASE_URL", anthropic.DefaultBaseURL), "Anthropic Messages 端点（环境变量 ANTHROPIC_BASE_URL）")
-		effort    = flag.String("effort", "low", "思考强度：off / low / medium / high / xhigh")
-		maxTokens = flag.Int("max-tokens", 4096, "最大输出 token 数")
-		noColor   = flag.Bool("no-color", os.Getenv("NO_COLOR") != "", "不用 ANSI 颜色")
-		showRaw   = flag.Bool("raw", false, "把实际发出的请求体打印到 stderr")
-	)
+	var c config
+	flag.StringVar(&c.prompt, "p", "", "打印模式：发送这条消息，agent 做完后退出")
+	flag.StringVar(&c.model, "model", envOr("GOPI_MODEL", "claude-opus-5-5"), "模型名（环境变量 GOPI_MODEL）")
+	flag.StringVar(&c.baseURL, "base-url", envOr("ANTHROPIC_BASE_URL", anthropic.DefaultBaseURL), "Anthropic Messages 端点（环境变量 ANTHROPIC_BASE_URL）")
+	flag.StringVar(&c.effort, "effort", "low", "思考强度：off / low / medium / high / xhigh")
+	flag.IntVar(&c.maxTokens, "max-tokens", 16384, "每次回复的最大输出 token 数")
+	flag.StringVar(&c.cwd, "cwd", "", "工作目录（默认是当前目录）")
+	flag.BoolVar(&c.yes, "yes", false, "不询问，自动允许所有工具调用")
+	flag.BoolVar(&c.jsonOut, "json", false, "按 JSONL 输出线上事件（每行一个 Envelope，格式见 docs/event-contract.md）")
+	flag.BoolVar(&c.noColor, "no-color", os.Getenv("NO_COLOR") != "", "不用 ANSI 颜色")
+	flag.BoolVar(&c.showRaw, "raw", false, "把实际发出的请求体打印到 stderr")
+	flag.BoolVar(&c.web, "web", false, "启动本地 Web 服务，在浏览器里对话")
+	flag.StringVar(&c.addr, "addr", "127.0.0.1:8787", "Web 服务的监听地址（只允许回环地址）")
+	flag.StringVar(&c.devOrigin, "dev-origin", "", "开发时额外允许的 Origin，例如 Vite 的 http://localhost:5173")
+	flag.BoolVar(&c.demo, "demo", false, "用内置的假模型演示（不联网，不需要 API key）")
 	flag.Parse()
 
-	if *prompt == "" {
-		fmt.Fprintln(os.Stderr, "gopi: 目前只有打印模式，用法：gopi -p \"你好\"（Web 服务在阶段 3 实现，见 docs/roadmap.md）")
+	if c.prompt == "" && !c.web {
+		fmt.Fprintln(os.Stderr, "gopi: 用法：gopi -p \"你的要求\"，或者 gopi -web 启动 Web 界面")
 		flag.PrintDefaults()
 		return 2
 	}
 	apiKey := os.Getenv("ANTHROPIC_API_KEY")
-	if apiKey == "" {
-		fmt.Fprintln(os.Stderr, "gopi: 请先设置环境变量 ANTHROPIC_API_KEY")
+	if apiKey == "" && !c.demo {
+		fmt.Fprintln(os.Stderr, "gopi: 请先设置环境变量 ANTHROPIC_API_KEY（或者加 -demo 用假模型试一试）")
 		return 2
 	}
 
-	// Ctrl+C 取消 ctx：provider 会以 aborted 结束，并保留已经收到的内容。
-	// signal.NotifyContext：收到 Ctrl+C 时取消返回的 ctx。stop 恢复默认的信号处理，
-	// 之后再按一次 Ctrl+C 就会直接结束进程。
+	// Ctrl+C 取消 ctx：agent 会中断当前的模型请求或工具，并且仍然把事件序列收尾。
+	// stop 恢复默认的信号处理，之后再按一次 Ctrl+C 就会直接结束进程。
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	m := ai.Model{
-		ID:        *model,
-		API:       ai.APIAnthropicMessages,
-		Provider:  providerName(*baseURL),
-		BaseURL:   *baseURL,
-		Reasoning: true,
-		MaxTokens: *maxTokens,
+	if c.web {
+		return webMode(ctx, c, apiKey)
 	}
-	conv := ai.Context{
-		SystemPrompt: "You are goPi, a helpful assistant. Answer in the user's language.",
-		Messages:     []ai.Message{&ai.UserMessage{Content: []ai.Content{ai.TextContent{Text: *prompt}}}},
-		Tools: []ai.Tool{{
-			// 假工具：阶段 1 只展示模型怎么调用工具，不执行（执行是阶段 2 的事）。
-			Name:        "get_time",
-			Description: "Get the current local time in the given IANA time zone.",
-			Parameters:  json.RawMessage(`{"type":"object","properties":{"timezone":{"type":"string","description":"IANA time zone, e.g. Asia/Shanghai"}},"required":["timezone"]}`),
-		}},
-	}
-	opts := ai.StreamOptions{Reasoning: ai.ThinkingLevel(*effort)}
-	if *showRaw {
-		opts.OnRequest = func(body []byte) {
-			fmt.Fprintf(os.Stderr, "→ POST %s/v1/messages\n%s\n\n", strings.TrimRight(*baseURL, "/"), body)
-		}
-	}
-
-	p := newPrinter(!*noColor)
-	client := &anthropic.Client{APIKey: apiKey}
-	s := client.Stream(ctx, m, conv, opts)
-	// 消费事件流：边收边打印，就是"打字机效果"。最终的完整消息从 Result() 取。
-	for ev := range s.All() {
-		p.handle(ev)
-	}
-	final := s.Result()
-	p.summary(final)
-	if final.StopReason == ai.StopReasonError || final.StopReason == ai.StopReasonAborted {
+	a, err := newAgent(c, apiKey)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "gopi:", err)
 		return 1
 	}
-	return 0
+	return printMode(ctx, c, a)
 }
 
-// printer 把事件打印到终端：思考是灰色（或带 "[thinking]" 前缀），文本照常输出，工具调用单独一行。
-//
-// 它不保存消息内容，只靠事件里的增量（delta）往终端追加文字：
-// 这和 Web 前端的做法一样，都是"界面 = 按顺序处理事件"。
-type printer struct {
-	color  bool
-	inLine bool // 当前行是否还没换行
-}
-
-func newPrinter(color bool) *printer { return &printer{color: color} }
-
-// style 用 ANSI 转义序列给文字上色："\x1b[" + 代码 + "m" 开始，"\x1b[0m" 恢复默认。
-func (p *printer) style(code, s string) string {
-	if !p.color {
-		return s
+// newAgent 按参数创建编码 agent：模型 + 按协议分派的 provider 注册表 + 四个工具。
+func newAgent(c config, apiKey string) (*agent.Agent, error) {
+	if c.demo {
+		return coding.New(coding.Options{Model: demoModel, Provider: demoProvider(), Cwd: c.cwd, ThinkingLevel: ai.ThinkingLow})
 	}
-	return "\x1b[" + code + "m" + s + "\x1b[0m"
-}
-
-func (p *printer) newline() {
-	if p.inLine {
-		fmt.Println()
-		p.inLine = false
+	m := ai.Model{
+		ID:        c.model,
+		API:       ai.APIAnthropicMessages,
+		Provider:  providerName(c.baseURL),
+		BaseURL:   c.baseURL,
+		Reasoning: true,
+		MaxTokens: c.maxTokens,
 	}
-}
-
-func (p *printer) handle(ev ai.Event) {
-	switch ev.Type {
-	case ai.EventThinkingStart:
-		p.newline()
-		if !p.color {
-			fmt.Print("[thinking] ")
-			p.inLine = true
-		}
-	case ai.EventThinkingDelta:
-		fmt.Print(p.style("2", ev.Delta)) // 2 = 暗淡
-		p.inLine = true
-	case ai.EventThinkingEnd, ai.EventTextEnd:
-		p.newline()
-	case ai.EventTextStart:
-		p.newline()
-	case ai.EventTextDelta:
-		fmt.Print(ev.Delta)
-		p.inLine = true
-	case ai.EventToolCallStart:
-		p.newline()
-	case ai.EventToolCallEnd:
-		tc := ev.ToolCall
-		line := fmt.Sprintf("→ 工具调用 %s(%s)  id=%s", tc.Name, tc.Arguments, tc.ID)
-		if tc.ArgumentsError != "" {
-			line += "  参数错误: " + tc.ArgumentsError
-		}
-		fmt.Println(p.style("36", line)) // 36 = 青色
+	registry := ai.Registry{ai.APIAnthropicMessages: &anthropic.Client{APIKey: apiKey}}
+	var provider ai.Provider = registry
+	if c.showRaw {
+		// 包一层 provider：在原来的 OnRequest 之外，再把请求体打印到 stderr。
+		// ai.ProviderFunc 让一个普通函数满足 ai.Provider 接口（和 http.HandlerFunc 是同一个技巧）。
+		provider = ai.ProviderFunc(func(ctx context.Context, m ai.Model, conv ai.Context, opts ai.StreamOptions) *ai.EventStream {
+			prev := opts.OnRequest
+			opts.OnRequest = func(body []byte) {
+				fmt.Fprintf(os.Stderr, "→ POST %s/v1/messages\n%s\n\n", strings.TrimRight(c.baseURL, "/"), body)
+				if prev != nil {
+					prev(body)
+				}
+			}
+			return registry.Stream(ctx, m, conv, opts)
+		})
 	}
-}
-
-func (p *printer) summary(m *ai.AssistantMessage) {
-	p.newline()
-	u := m.Usage
-	line := fmt.Sprintf("[%s] stopReason=%s  input=%d output=%d (reasoning=%d) cacheRead=%d cacheWrite=%d",
-		m.Model, m.StopReason, u.Input, u.Output, u.Reasoning, u.CacheRead, u.CacheWrite)
-	fmt.Fprintln(os.Stderr, p.style("2", line))
-	if m.ErrorMessage != "" {
-		fmt.Fprintln(os.Stderr, p.style("31", "错误: "+m.ErrorMessage))
-	}
+	return coding.New(coding.Options{
+		Model:         m,
+		Provider:      provider,
+		Cwd:           c.cwd,
+		ThinkingLevel: ai.ThinkingLevel(c.effort),
+		MaxTokens:     c.maxTokens,
+	})
 }
 
 // providerName 用端点的主机名当 provider 名（例如 api.deepseek.com → deepseek），

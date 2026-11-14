@@ -4,6 +4,7 @@
 //	print.go    打印模式：跑一次 agent，把事件打印成人能读的样子，或者按 JSONL 输出（-json）
 //	approve.go  终端里的工具审批
 //	web.go      Web 模式：启动 server，打印带 token 的网址
+//	settings.go 从设置（gopi/config）创建模型和 provider；Web 模式下每次运行前重新读取设置
 //	demo.go     -demo：用 faux 假模型演示，不联网
 //
 // 对应 pi 的 packages/coding-agent/src/main.ts 和 modes/print-mode.ts（goPi 没有 TUI，交互用 Web）。
@@ -15,35 +16,37 @@
 //
 //	export ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic
 //	go run ./cmd/gopi -model deepseek-flash -p "列出这个目录里的 Go 文件"
+//
+// 模型、端点、key、思考强度和最大输出也可以在 Web 的设置页面里改，保存在 <用户配置目录>/gopi/settings.json。
+// 优先级：命令行上明确写出的参数 > 设置文件 > 环境变量 > 默认值（见 gopi/config）。
 package main
 
 import (
 	"context"
 	"flag"
 	"fmt"
-	"net/url"
 	"os"
 	"os/signal"
-	"strings"
 
 	"gopi/agent"
 	"gopi/ai"
-	"gopi/ai/providers/anthropic"
 	"gopi/coding"
+	"gopi/config"
 )
 
-// config 是命令行参数。
-type config struct {
-	prompt    string
-	model     string
-	baseURL   string
-	effort    string
-	maxTokens int
-	cwd       string
-	yes       bool
-	jsonOut   bool
-	noColor   bool
-	showRaw   bool
+// options 是命令行参数。model、baseURL、effort、maxTokens 只在命令行上明确写出时才覆盖设置（零值表示没写）。
+type options struct {
+	prompt       string
+	model        string
+	baseURL      string
+	effort       string
+	maxTokens    int
+	settingsPath string
+	cwd          string
+	yes          bool
+	jsonOut      bool
+	noColor      bool
+	showRaw      bool
 
 	web       bool
 	addr      string
@@ -59,13 +62,15 @@ func main() {
 
 func run() int {
 	// flag.String 等函数把命令行的值写进指针指向的变量，flag.Parse() 之后才有值。
-	// 默认值先看环境变量，再用写死的值（envOr）。
-	var c config
+	// 模型相关的参数默认值都是零值：没写就用设置文件、环境变量或默认值（config.Load 按优先级合并）。
+	var c options
+	defaultPath, _ := config.DefaultPath()
 	flag.StringVar(&c.prompt, "p", "", "打印模式：发送这条消息，agent 做完后退出")
-	flag.StringVar(&c.model, "model", envOr("GOPI_MODEL", "claude-opus-5-5"), "模型名（环境变量 GOPI_MODEL）")
-	flag.StringVar(&c.baseURL, "base-url", envOr("ANTHROPIC_BASE_URL", anthropic.DefaultBaseURL), "Anthropic Messages 端点（环境变量 ANTHROPIC_BASE_URL）")
-	flag.StringVar(&c.effort, "effort", "low", "思考强度：off / low / medium / high / xhigh")
-	flag.IntVar(&c.maxTokens, "max-tokens", 16384, "每次回复的最大输出 token 数")
+	flag.StringVar(&c.model, "model", "", "模型名（默认看设置，再看环境变量 GOPI_MODEL，最后是 claude-opus-5-5）")
+	flag.StringVar(&c.baseURL, "base-url", "", "Anthropic Messages 端点（默认看设置，再看环境变量 ANTHROPIC_BASE_URL）")
+	flag.StringVar(&c.effort, "effort", "", "思考强度：off / low / medium / high / xhigh（默认看设置，最后是 low）")
+	flag.IntVar(&c.maxTokens, "max-tokens", 0, "每次回复的最大输出 token 数（默认看设置，最后是 16384）")
+	flag.StringVar(&c.settingsPath, "settings", defaultPath, "设置文件的位置（Web 的设置页面保存到这里）")
 	flag.StringVar(&c.cwd, "cwd", "", "工作目录（默认是当前目录）")
 	flag.BoolVar(&c.yes, "yes", false, "不询问，自动允许所有工具调用")
 	flag.BoolVar(&c.jsonOut, "json", false, "按 JSONL 输出线上事件（每行一个 Envelope，格式见 docs/event-contract.md）")
@@ -82,9 +87,20 @@ func run() int {
 		flag.PrintDefaults()
 		return 2
 	}
-	apiKey := os.Getenv("ANTHROPIC_API_KEY")
-	if apiKey == "" && !c.demo {
-		fmt.Fprintln(os.Stderr, "gopi: 请先设置环境变量 ANTHROPIC_API_KEY（或者加 -demo 用假模型试一试）")
+	store, err := config.Load(c.settingsPath, config.Settings{
+		Model: c.model, BaseURL: c.baseURL, ThinkingLevel: ai.ThinkingLevel(c.effort), MaxTokens: c.maxTokens,
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "gopi:", err)
+		return 2
+	}
+	if err := store.Get().Validate(); err != nil {
+		fmt.Fprintf(os.Stderr, "gopi: 设置不对：%v\n", err)
+		return 2
+	}
+	// 打印模式没有别的办法补上 key，所以缺 key 直接退出；Web 模式照常启动，在设置页面里填。
+	if store.Get().APIKey == "" && !c.demo && !c.web {
+		fmt.Fprintln(os.Stderr, "gopi: 还没有 API key：设置环境变量 ANTHROPIC_API_KEY，或者在 Web 的设置页面里填写（或者加 -demo 用假模型试一试）")
 		return 2
 	}
 
@@ -94,9 +110,9 @@ func run() int {
 	defer stop()
 
 	if c.web {
-		return webMode(ctx, c, apiKey)
+		return webMode(ctx, c, store)
 	}
-	a, err := newAgent(c, apiKey)
+	a, err := newAgent(c, store)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gopi:", err)
 		return 1
@@ -104,62 +120,17 @@ func run() int {
 	return printMode(ctx, c, a)
 }
 
-// newAgent 按参数创建编码 agent：模型 + 按协议分派的 provider 注册表 + 四个工具。
-func newAgent(c config, apiKey string) (*agent.Agent, error) {
+// newAgent 按参数和当前设置创建编码 agent：模型 + provider + 四个工具。
+func newAgent(c options, store *config.Store) (*agent.Agent, error) {
 	if c.demo {
 		return coding.New(coding.Options{Model: demoModel, Provider: demoProvider(), Cwd: c.cwd, ThinkingLevel: ai.ThinkingLow})
 	}
-	m := ai.Model{
-		ID:        c.model,
-		API:       ai.APIAnthropicMessages,
-		Provider:  providerName(c.baseURL),
-		BaseURL:   c.baseURL,
-		Reasoning: true,
-		MaxTokens: c.maxTokens,
-	}
-	registry := ai.Registry{ai.APIAnthropicMessages: &anthropic.Client{APIKey: apiKey}}
-	var provider ai.Provider = registry
-	if c.showRaw {
-		// 包一层 provider：在原来的 OnRequest 之外，再把请求体打印到 stderr。
-		// ai.ProviderFunc 让一个普通函数满足 ai.Provider 接口（和 http.HandlerFunc 是同一个技巧）。
-		provider = ai.ProviderFunc(func(ctx context.Context, m ai.Model, conv ai.Context, opts ai.StreamOptions) *ai.EventStream {
-			prev := opts.OnRequest
-			opts.OnRequest = func(body []byte) {
-				fmt.Fprintf(os.Stderr, "→ POST %s/v1/messages\n%s\n\n", strings.TrimRight(c.baseURL, "/"), body)
-				if prev != nil {
-					prev(body)
-				}
-			}
-			return registry.Stream(ctx, m, conv, opts)
-		})
-	}
+	s := store.Get()
 	return coding.New(coding.Options{
-		Model:         m,
-		Provider:      provider,
+		Model:         modelFor(s),
+		Provider:      settingsProvider(store, c.showRaw),
 		Cwd:           c.cwd,
-		ThinkingLevel: ai.ThinkingLevel(c.effort),
-		MaxTokens:     c.maxTokens,
+		ThinkingLevel: s.ThinkingLevel,
+		// MaxTokens 不在这里给：留空时 provider 用 Model.MaxTokens，这样改设置时只要换模型（见 settings.go）。
 	})
-}
-
-// providerName 用端点的主机名当 provider 名（例如 api.deepseek.com → deepseek），
-// 用来判断历史消息是不是同一个模型产生的。
-func providerName(baseURL string) string {
-	u, err := url.Parse(baseURL)
-	if err != nil || u.Hostname() == "" {
-		return "anthropic"
-	}
-	parts := strings.Split(u.Hostname(), ".")
-	if len(parts) >= 2 {
-		return parts[len(parts)-2]
-	}
-	return u.Hostname()
-}
-
-// envOr 返回环境变量的值；没设置或为空时返回 def。
-func envOr(key, def string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return def
 }

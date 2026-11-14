@@ -2,6 +2,8 @@
 // 不认识 agent 包的任何类型，所以 agent 换了实现，这里不用改。
 //
 //	GET  /api/info                    模型、工作目录等（界面顶部显示）
+//	GET  /api/settings                当前设置（不含 API key 本身）
+//	PUT  /api/settings                修改设置，对之后发出的消息生效
 //	GET  /api/auth?token=…            用启动 token 换 cookie，然后跳转到首页
 //	POST /api/sessions                新建会话
 //	GET  /api/sessions                会话列表
@@ -30,6 +32,7 @@ import (
 	"strings"
 	"sync"
 
+	"gopi/config"
 	"gopi/protocol"
 )
 
@@ -47,8 +50,17 @@ type Options struct {
 	DevOrigins []string
 	// Static 是前端的构建产物（web.Dist）；nil 时不提供静态文件。
 	Static fs.FS
-	// Info 原样作为 GET /api/info 的响应（模型名、工作目录……）。
-	Info map[string]any
+	// Info 返回 GET /api/info 的响应（模型名、工作目录……）。每次请求都调用，所以改了设置之后显示的是新模型。
+	Info func() map[string]any
+	// Settings 是设置的存储（*config.Store 满足这个接口）；nil 时设置接口返回 404。
+	Settings SettingsStore
+}
+
+// SettingsStore 是 server 对设置的全部要求：读出给浏览器看的版本，校验并应用一次修改。
+// 写成接口，测试里可以换成别的实现，server 也不用关心设置存在哪里。
+type SettingsStore interface {
+	Public() config.Public
+	Apply(config.Update) error
 }
 
 // Server 管理所有会话，提供 HTTP 接口。
@@ -77,6 +89,8 @@ func (s *Server) Handler() http.Handler {
 	// Go 1.22 起，ServeMux 的模式可以写方法和路径参数：{id} 用 r.PathValue("id") 取。
 	mux.HandleFunc("GET /api/info", s.handleInfo)
 	mux.HandleFunc("GET /api/auth", s.handleAuth)
+	mux.HandleFunc("GET /api/settings", s.handleGetSettings)
+	mux.HandleFunc("PUT /api/settings", s.handlePutSettings)
 	mux.HandleFunc("POST /api/sessions", s.handleCreate)
 	mux.HandleFunc("GET /api/sessions", s.handleList)
 	mux.HandleFunc("GET /api/sessions/{id}", s.withSession(s.handleGet))
@@ -93,10 +107,37 @@ func (s *Server) Handler() http.Handler {
 
 func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	info := map[string]any{}
-	for k, v := range s.opts.Info {
-		info[k] = v
+	if s.opts.Info != nil {
+		info = s.opts.Info()
 	}
 	writeJSON(w, http.StatusOK, info)
+}
+
+func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
+	if s.opts.Settings == nil {
+		writeError(w, http.StatusNotFound, "settings are not available")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.opts.Settings.Public())
+}
+
+// handlePutSettings 应用设置页面的修改，成功时返回修改后的设置（同样不含 key）。
+// 正在运行的会话不受影响：设置在每次运行开始时读取，所以改动从下一条消息起生效。
+func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
+	if s.opts.Settings == nil {
+		writeError(w, http.StatusNotFound, "settings are not available")
+		return
+	}
+	var u config.Update
+	if !readJSON(w, r, &u) {
+		return
+	}
+	if err := s.opts.Settings.Apply(u); err != nil {
+		// 绝大多数是校验失败（字段不合法），错误信息直接显示在设置页面上。
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, s.opts.Settings.Public())
 }
 
 func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {

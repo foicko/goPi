@@ -27,7 +27,7 @@ import (
 // sink 接收事件：agent.Event 或运行时自己的事件（protocol.*Event）。
 type sink interface{ handle(ev any) }
 
-func printMode(ctx context.Context, c config, a *agent.Agent) int {
+func printMode(ctx context.Context, c options, a *agent.Agent) int {
 	var out sink
 	color := !c.noColor && !c.jsonOut
 	if c.jsonOut {

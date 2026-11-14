@@ -23,7 +23,7 @@
 | 10 | edit：精确匹配、宽松匹配、CRLF 和 BOM | 待写 |
 | 11 | bash 和执行环境（`tools/env`、`tools/shell`） | 待写 |
 | 12 | system prompt 和组装（`coding/`） | 待写 |
-| 13 | CLI：打印模式、终端审批、JSON 模式 | 待写 |
+| 13 | CLI：打印模式、终端审批、JSON 模式；设置（`config`、每次运行前读设置的 `settingsRunner`） | 待写 |
 | 14 | 会话运行时：事件日志、扇出、审批转发 | 待写 |
 | 15 | HTTP、SSE、本地服务的安全 | 待写 |
 | 16 | 前端：界面 = reduce(事件)（只讲思路） | 待写 |

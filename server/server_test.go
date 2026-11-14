@@ -6,14 +6,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"gopi/agent"
 	"gopi/ai"
 	"gopi/ai/providers/faux"
+	"gopi/config"
 	"gopi/protocol"
 )
 
@@ -45,7 +48,7 @@ func newTestServer(t *testing.T, steps ...faux.Step) *testServer {
 			return agent.New(agent.Options{Model: ai.Model{ID: "m", API: faux.API}, Provider: p, Tools: []*agent.Tool{echoTool()}}), nil
 		},
 		Token: "secret",
-		Info:  map[string]any{"model": "m"},
+		Info:  func() map[string]any { return map[string]any{"model": "m"} },
 	})
 	ts := httptest.NewServer(srv.Handler())
 	srv.opts.Addr = strings.TrimPrefix(ts.URL, "http://")
@@ -316,5 +319,57 @@ func TestSlowSubscriberIsDropped(t *testing.T) {
 	defer unsub2()
 	if len(backlog) != subscriberBuffer+10 {
 		t.Errorf("backlog has %d events", len(backlog))
+	}
+}
+
+func TestSettingsAPI(t *testing.T) {
+	for _, k := range []string{"ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "GOPI_MODEL"} {
+		t.Setenv(k, "")
+	}
+	s := newTestServer(t)
+	// 没有配置设置存储时是 404。
+	if resp := s.do("GET", "/api/settings", nil); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+
+	store, err := config.Load(filepath.Join(t.TempDir(), "settings.json"), config.Settings{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.srv.opts.Settings = store
+
+	resp := s.do("PUT", "/api/settings", map[string]any{"model": "deepseek-flash", "apiKey": "sk-test-key-for-api-0042", "maxTokens": 8192})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	if strings.Contains(string(body), "for-api") {
+		t.Fatalf("response leaks the key: %s", body)
+	}
+	var pub config.Public
+	json.Unmarshal(body, &pub)
+	if pub.Model != "deepseek-flash" || pub.MaxTokens != 8192 || !pub.HasAPIKey || pub.APIKeyHint != "sk-…0042" {
+		t.Fatalf("public %+v", pub)
+	}
+	if got := store.Get(); got.APIKey != "sk-test-key-for-api-0042" {
+		t.Fatalf("store %+v", got)
+	}
+
+	// 不合法的修改：400，带错误信息，设置不变。
+	resp = s.do("PUT", "/api/settings", map[string]any{"baseUrl": "ftp://x"})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	if store.Get().BaseURL != config.Defaults().BaseURL {
+		t.Fatal("invalid update applied")
+	}
+
+	// 跨站的 PUT 被 Origin 检查拦下。
+	req, _ := http.NewRequest("PUT", s.ts.URL+"/api/settings", strings.NewReader(`{"model":"x"}`))
+	req.Header.Set("X-Gopi-Token", "secret")
+	req.Header.Set("Origin", "https://evil.example")
+	resp, _ = http.DefaultClient.Do(req)
+	if resp.StatusCode != http.StatusForbidden || store.Get().Model != "deepseek-flash" {
+		t.Fatalf("status %d, model %s", resp.StatusCode, store.Get().Model)
 	}
 }

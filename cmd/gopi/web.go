@@ -12,13 +12,15 @@ import (
 	"os"
 	"time"
 
+	"gopi/ai"
 	"gopi/coding"
+	"gopi/config"
 	"gopi/protocol"
 	"gopi/server"
 	"gopi/web"
 )
 
-func webMode(ctx context.Context, c config, apiKey string) int {
+func webMode(ctx context.Context, c options, store *config.Store) int {
 	host, _, err := net.SplitHostPort(c.addr)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gopi: -addr:", err)
@@ -35,10 +37,6 @@ func webMode(ctx context.Context, c config, apiKey string) int {
 		fmt.Fprintln(os.Stderr, "gopi:", err)
 		return 1
 	}
-	model := c.model
-	if c.demo {
-		model = demoModel.ID + "（演示）"
-	}
 	cwd, _ := os.Getwd()
 	if c.cwd != "" {
 		cwd = c.cwd
@@ -49,13 +47,22 @@ func webMode(ctx context.Context, c config, apiKey string) int {
 	}
 	srv := server.New(server.Options{
 		NewRunner: func() (protocol.Runner, error) {
-			return newAgent(c, apiKey)
+			a, err := newAgent(c, store)
+			if err != nil || c.demo {
+				return a, err // 演示模式用固定的假模型，不看设置
+			}
+			return settingsRunner{agent: a, store: store}, nil
 		},
 		NeedsApproval: coding.NeedsApproval,
 		Addr:          c.addr,
 		DevOrigins:    devOrigins,
 		Static:        static,
-		Info:          map[string]any{"model": model, "cwd": cwd, "thinkingLevel": c.effort, "demo": c.demo},
+		Settings:      store,
+		// Info 每次请求时现算：设置页面改了模型，界面上显示的也跟着变。
+		Info: func() map[string]any {
+			model, thinking := displayModel(c, store)
+			return map[string]any{"model": model, "cwd": cwd, "thinkingLevel": thinking, "demo": c.demo, "hasApiKey": c.demo || store.Get().APIKey != ""}
+		},
 	})
 
 	ln, err := net.Listen("tcp", c.addr)
@@ -70,7 +77,11 @@ func webMode(ctx context.Context, c config, apiKey string) int {
 		BaseContext: func(net.Listener) context.Context { return ctx },
 	}
 
-	fmt.Fprintf(os.Stderr, "goPi Web 已启动（模型 %s，工作目录 %s）\n在浏览器里打开：\n\n  http://%s/api/auth?token=%s\n\n", model, cwd, ln.Addr(), srv.Token())
+	model, _ := displayModel(c, store)
+	fmt.Fprintf(os.Stderr, "goPi Web 已启动（模型 %s，工作目录 %s）\n设置文件：%s\n在浏览器里打开：\n\n  http://%s/api/auth?token=%s\n\n", model, cwd, c.settingsPath, ln.Addr(), srv.Token())
+	if !c.demo && store.Get().APIKey == "" {
+		fmt.Fprintln(os.Stderr, "还没有 API key：打开页面后点左下角的「设置」填写。")
+	}
 	if c.devOrigin != "" {
 		fmt.Fprintf(os.Stderr, "开发模式（Vite）：%s/api/auth?token=%s\n\n", c.devOrigin, srv.Token())
 	}
@@ -92,4 +103,13 @@ func webMode(ctx context.Context, c config, apiKey string) int {
 		httpSrv.Shutdown(shutdownCtx)
 	}
 	return 0
+}
+
+// displayModel 返回界面上显示的模型名和思考强度：演示模式是固定的假模型，否则是当前设置。
+func displayModel(c options, store *config.Store) (model, thinking string) {
+	if c.demo {
+		return demoModel.ID + "（演示）", string(ai.ThinkingLow)
+	}
+	s := store.Get()
+	return s.Model, string(s.ThinkingLevel)
 }

@@ -15,3 +15,35 @@
 .auth-gate { max-width: 560px; margin: 18vh auto 0; padding: 0 20px; }
 .auth-gate h2 { font-size: 20px; margin: 0 0 8px; }
 .auth-gate p { color: var(--muted); }
+
+/* ---------- 设置页 ---------- */
+.session-list { overflow-y: auto; min-height: 0; }
+.settings-link { margin-top: auto; margin-bottom: 8px; }
+.settings-link[aria-current="true"] { background: var(--card-2); }
+.settings-warn { margin-left: auto; font-size: 11px; color: var(--danger); background: var(--danger-bg); border-radius: 999px; padding: 0 7px; }
+.settings { flex: 1; overflow-y: auto; }
+.settings-inner { max-width: 640px; margin: 0 auto; padding: 28px 20px 48px; display: flex; flex-direction: column; gap: 18px; }
+.settings-inner h2 { font-size: 18px; margin: 0; }
+.settings-hint { margin: -8px 0 0; color: var(--muted); font-size: 13px; line-height: 1.6; }
+.settings-hint strong { color: var(--warning); font-weight: 500; }
+.field { display: flex; flex-direction: column; gap: 6px; min-width: 0; flex: 1; }
+.field > label { font-size: 13px; font-weight: 600; }
+.field input, .field select {
+  height: 34px; padding: 0 10px; border-radius: var(--radius-sm); border: 1px solid var(--border-strong);
+  background: var(--bg); color: var(--fg); font: inherit; font-size: 13.5px; min-width: 0; width: 100%;
+}
+.field input:focus, .field select:focus { outline: 0; border-color: color-mix(in oklab, var(--primary) 55%, var(--border-strong)); box-shadow: 0 0 0 3px var(--primary-soft); }
+.field input:disabled { background: var(--card); color: var(--muted); }
+.field input::placeholder { color: var(--faint); }
+.field-row { display: flex; gap: 8px; align-items: center; }
+.field-row .btn { height: 34px; }
+.field-pair { display: flex; gap: 16px; flex-wrap: wrap; }
+.field-pair .field { min-width: 200px; }
+.field-help { font-size: 12px; color: var(--muted); line-height: 1.55; }
+.field-help code, .settings-path code { font-size: 11.5px; word-break: break-all; }
+.settings-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding-top: 4px; }
+.settings-actions .btn .ic { width: 15px; height: 15px; }
+.settings-status { font-size: 13px; }
+.settings-status.ok { color: var(--success); }
+.settings-status.error { color: var(--danger); }
+.settings-path { margin: 0; padding-top: 14px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); line-height: 1.7; }

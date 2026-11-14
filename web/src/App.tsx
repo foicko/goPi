@@ -6,6 +6,7 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { api, subscribe, UnauthorizedError, type ServerInfo, type SessionInfo } from "./api";
 import { Icon } from "./components/Icon";
+import { SettingsPage } from "./components/SettingsPage";
 import { Thread } from "./components/Thread";
 import type { Decision, Envelope } from "./state/events";
 import { initialView, reduce, type SessionView } from "./state/reducer";
@@ -24,6 +25,8 @@ export function App() {
   const [connected, setConnected] = useState(false);
   const [error, setError] = useState<string>();
   const [unauthorized, setUnauthorized] = useState(false);
+  // 主区显示对话还是设置页。设置页不影响会话：切回来时对话还在（事件订阅一直开着）。
+  const [page, setPage] = useState<"chat" | "settings">("chat");
 
   const fail = useCallback((e: unknown) => {
     if (e instanceof UnauthorizedError) setUnauthorized(true);
@@ -38,11 +41,13 @@ export function App() {
     }
   }, [fail]);
 
-  // 启动：取服务器信息和会话列表；一个会话都没有时新建一个。
+  // 启动：取服务器信息和会话列表；一个会话都没有时新建一个。还没有 API key 时先打开设置页。
   useEffect(() => {
     (async () => {
       try {
-        setInfo(await api.info());
+        const i = await api.info();
+        setInfo(i);
+        if (i.hasApiKey === false) setPage("settings");
         let list = await api.sessions();
         if (list.length === 0) list = [await api.createSession()];
         setSessions(list);
@@ -72,6 +77,7 @@ export function App() {
       const s = await api.createSession();
       setSessions((list) => [s, ...list]);
       setCurrent(s.id);
+      setPage("chat");
     } catch (e) {
       fail(e);
     }
@@ -120,7 +126,7 @@ export function App() {
         <ul className="session-list">
           {sessions.map((s) => (
             <li key={s.id} className="session-item" aria-current={s.id === current}>
-              <button type="button" onClick={() => setCurrent(s.id)}>
+              <button type="button" onClick={() => { setCurrent(s.id); setPage("chat"); }}>
                 <span className="session-title">{s.title || "新会话"}</span>
                 <span className="session-meta">
                   {s.running && <span className="dot live" aria-hidden="true" />}
@@ -130,6 +136,10 @@ export function App() {
             </li>
           ))}
         </ul>
+        <button className="new-session settings-link" type="button" aria-current={page === "settings"} onClick={() => setPage(page === "settings" ? "chat" : "settings")}>
+          <Icon name="settings" /> 设置
+          {info.hasApiKey === false && <span className="settings-warn">缺 API key</span>}
+        </button>
         <div className="sidebar-foot">
           <span className={`dot${connected ? " live" : ""}`} aria-hidden="true" />
           <span>{connected ? "SSE 已连接" : "连接中…"}</span>
@@ -140,16 +150,33 @@ export function App() {
       <main className="main">
         <header className="topbar">
           <div className="title-wrap">
-            <h1>{title}</h1>
+            <h1>{page === "settings" ? "设置" : title}</h1>
             <span className="crumb">{info.model}</span>
           </div>
           <Progress view={view} />
           <span className="spacer" />
         </header>
 
-        <Thread view={view} model={info.model ?? ""} onDecide={decide} />
-
-        <Composer running={view.running} onSend={send} onAbort={abort} model={info.model} thinking={info.thinkingLevel} error={error} />
+        {page === "settings" ? (
+          <SettingsPage
+            demo={info.demo}
+            onSaved={() => api.info().then(setInfo).catch(fail)}
+            onClose={() => setPage("chat")}
+          />
+        ) : (
+          <>
+            <Thread view={view} model={info.model ?? ""} onDecide={decide} />
+            <Composer
+              running={view.running}
+              onSend={send}
+              onAbort={abort}
+              onOpenSettings={() => setPage("settings")}
+              model={info.model}
+              thinking={info.thinkingLevel}
+              error={error}
+            />
+          </>
+        )}
       </main>
     </div>
   );
@@ -200,6 +227,7 @@ function Composer({
   running,
   onSend,
   onAbort,
+  onOpenSettings,
   model,
   thinking,
   error,
@@ -207,6 +235,7 @@ function Composer({
   running: boolean;
   onSend: (text: string) => void;
   onAbort: () => void;
+  onOpenSettings: () => void;
   model?: string;
   thinking?: string;
   error?: string;
@@ -256,8 +285,9 @@ function Composer({
           }}
         />
         <div className="composer-bar">
-          <span className="pill" title="模型"><Icon name="cpu" /><span>{model ?? "…"}</span></span>
-          {thinking && <span className="pill" title="思考强度"><span>思考 {thinking}</span></span>}
+          {/* 模型和思考强度的小标签：点一下打开设置页修改。 */}
+          <button className="pill" type="button" title="模型（点击修改）" onClick={onOpenSettings}><Icon name="cpu" /><span>{model ?? "…"}</span></button>
+          {thinking && <button className="pill" type="button" title="思考强度（点击修改）" onClick={onOpenSettings}><span>思考 {thinking}</span></button>}
           <span className="spacer" />
           {running ? (
             <button className="send" type="submit" data-mode="stop" aria-label="中断"><Icon name="stop" /></button>

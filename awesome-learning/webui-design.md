@@ -164,3 +164,28 @@ pi 本身**没有给 agent 用的 Web 服务**（`chord` 里的 HTTP/WebSocket �
 > 2026-11-14 · 来源：在浏览器面板里验证 Web UI 时
 
 工具卡片里有给读屏器用的 `.sr-only` 文字（`position: absolute`，没写 top/left）。对话区 `.thread` 是滚动容器，但它自己不是定位元素，这些元素就相对外层的 `.main` 定位。它们的"原本位置"在很长的对话内容里面，于是跑到了 `.main` 的下方，把整个页面撑出了滚动条，点按钮时整页会往上跳。修法：给滚动容器加 `position: relative`（`web/src/app.css`）。排查办法：比较 `document.scrollingElement.scrollHeight` 和 `innerHeight`。
+
+## 设置页面：key 只进不出，设置在每次运行开始时读
+
+> 2026-11-14 · 来源：用户要求"给 Web 端添加设置页面，用来配置模型等"
+
+代码：[config/config.go](../config/config.go)、[cmd/gopi/settings.go](../cmd/gopi/settings.go)、[server/server.go](../server/server.go) 的 `handlePutSettings`、[web/src/components/SettingsPage.tsx](../web/src/components/SettingsPage.tsx)。
+
+- **存在哪里**：`os.UserConfigDir()/gopi/settings.json`（Windows 是 `%AppData%\gopi\settings.json`），在仓库外面，key 不会被误提交。pi 把设置和 key 分成 `~/.pi/agent/settings.json` 和 `auth.json` 两个文件；goPi 只有一个。写文件先写 `.tmp` 再改名，中途出错不会留下半个文件。
+- **优先级**：命令行上明确写出的参数 > 设置文件 > 环境变量 > 默认值。为了分辨"用户写了 `-model`"和"用的是默认值"，模型相关的 flag 默认值都改成零值，零值就表示没写。保存时只把用户改过的字段写进文件，其余字段继续跟随环境变量。
+- **key 只进不出**：`GET /api/settings` 返回的是 `config.Public`，只有 `hasApiKey`、首尾几位（`sk-…b679`）和来源（设置文件 / 环境变量）。key 一旦到了浏览器，页面上的任何脚本都能读到。输入框留空表示"不修改"，删除要单独发 `clearApiKey`。
+- **设置怎样到达已有的会话**：设置是全局的，会话各有一个 agent。没有在保存时去改每个 agent，而是用 `settingsRunner` 包住 agent：每次 `Run` 开始前读一次当前设置，调用 `SetModel` / `SetThinkingLevel`。provider 则在每次请求时才取 key。效果是"改完从下一条消息起生效，正在运行的回复不受影响"，也不需要任何锁之外的同步：server 保证一个会话同一时刻只有一次运行。对应 pi 的 `AgentSession.setModel`（换模型改的也是 agent 的状态，下一次请求生效）。
+- **换模型后的历史**：`modelFor` 用端点主机名当 `Provider`。`ai.TransformMessages` 按 Provider + 模型 ID 判断历史里的思考块是不是同一个模型产生的，换了模型就不再把旧模型带签名的思考块发出去，避免 400。
+- **没有 key 也能启动 Web**：以前缺 `ANTHROPIC_API_KEY` 直接退出；现在 Web 模式照常启动，首页自动打开设置页，侧栏显示"缺 API key"。这时发消息，`Run` 立刻返回错误，server 把它放进 `agent_settled.errorMessage`，对话区显示"没能开始"，不用为这种情况新增事件类型。
+- **坑：`<input type="number" step={1024}>`**：默认值 16384 不是 `min(256) + 1024 × n`，浏览器认为表单不合法，静默拦下了提交（没有网络请求，也没有看到提示气泡）。改成表单加 `noValidate`、去掉 `step`，校验统一交给服务器的 `Settings.Validate`，错误信息显示在保存按钮旁边。排查办法：`form.checkValidity()`。
+
+## 第一次用真实模型跑 Web 端
+
+> 2026-11-14 · 来源：用户要求用 DeepSeek 测试"生成一个SVG，内容是鹈鹕骑自行车"
+
+条件：`deepseek-flash`，接口 `https://api.deepseek.com/anthropic`，思考强度 low。key 写在 scratchpad 里的临时设置文件中（`-settings`），工作目录也指向 scratchpad（`-cwd`），测完删掉。
+
+- 过程：一共 4 轮工具调用，都经过审批：`write` 写出 pelican-bicycle.svg，`bash` 用 `ls` 检查文件并找 SVG 转换工具，`bash` 试图用 python 的 cairosvg 渲染预览图（本机没装，没有生成图片），`edit` 微调一段路径，最后用文字总结。模型会自己找办法检查产物，所以只读的工具（read）不审批、其余都审批的策略下，一个小任务也会弹好几次审批。
+- 事件流：从 `/api/sessions/{id}/events` 抓下 2986 个事件，`go run ./cmd/eventcheck` 校验通过。其中 2278 个是 `toolcall_delta`：写文件时整段 SVG 作为工具参数逐字流过来。
+- 用量：最后一轮显示输入 4277、输出 148、缓存命中 4096，说明 DeepSeek 的前缀缓存对 system prompt 加历史生效了。
+- 可以改进的地方：等审批时，工具卡片直接显示参数的 JSON，`write` 的 `content` 和 `edit` 的 `oldText`/`newText` 里的换行显示成 `\n`，长内容很难看清。之后可以按工具渲染：`write` 显示文件内容，`edit` 显示 diff 预览。

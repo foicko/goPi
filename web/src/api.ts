@@ -4,7 +4,32 @@
 import type { Decision, Envelope } from "./state/events";
 
 export type SessionInfo = { id: string; title: string; createdAt: number; running: boolean; lastEventId: number };
-export type ServerInfo = { model?: string; cwd?: string; thinkingLevel?: string; demo?: boolean };
+export type ServerInfo = { model?: string; cwd?: string; thinkingLevel?: string; demo?: boolean; hasApiKey?: boolean };
+
+export type ThinkingLevel = "off" | "low" | "medium" | "high" | "xhigh";
+
+/** GET /api/settings 的响应：服务器永远不回传 key 本身，只有 hasApiKey 和首尾几位（apiKeyHint）。 */
+export type Settings = {
+  model: string;
+  api: string;
+  baseUrl: string;
+  thinkingLevel: ThinkingLevel;
+  maxTokens: number;
+  hasApiKey: boolean;
+  apiKeyHint?: string;
+  apiKeySource?: "env" | "file" | "flag";
+  path: string;
+};
+
+/** PUT /api/settings 的请求体：没写的字段不改；apiKey 为空字符串也不改，clearApiKey 才删除。 */
+export type SettingsUpdate = {
+  model?: string;
+  baseUrl?: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  thinkingLevel?: ThinkingLevel;
+  maxTokens?: number;
+};
 
 export class UnauthorizedError extends Error {}
 
@@ -30,6 +55,8 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
 
 export const api = {
   info: () => call<ServerInfo>("GET", "/api/info"),
+  settings: () => call<Settings>("GET", "/api/settings"),
+  saveSettings: (u: SettingsUpdate) => call<Settings>("PUT", "/api/settings", u),
   sessions: () => call<SessionInfo[]>("GET", "/api/sessions"),
   createSession: () => call<SessionInfo>("POST", "/api/sessions"),
   prompt: (id: string, text: string) => call<SessionInfo>("POST", `/api/sessions/${id}/prompt`, { text }),

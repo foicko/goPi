@@ -188,4 +188,16 @@ pi 本身**没有给 agent 用的 Web 服务**（`chord` 里的 HTTP/WebSocket �
 - 过程：一共 4 轮工具调用，都经过审批：`write` 写出 pelican-bicycle.svg，`bash` 用 `ls` 检查文件并找 SVG 转换工具，`bash` 试图用 python 的 cairosvg 渲染预览图（本机没装，没有生成图片），`edit` 微调一段路径，最后用文字总结。模型会自己找办法检查产物，所以只读的工具（read）不审批、其余都审批的策略下，一个小任务也会弹好几次审批。
 - 事件流：从 `/api/sessions/{id}/events` 抓下 2986 个事件，`go run ./cmd/eventcheck` 校验通过。其中 2278 个是 `toolcall_delta`：写文件时整段 SVG 作为工具参数逐字流过来。
 - 用量：最后一轮显示输入 4277、输出 148、缓存命中 4096，说明 DeepSeek 的前缀缓存对 system prompt 加历史生效了。
-- 可以改进的地方：等审批时，工具卡片直接显示参数的 JSON，`write` 的 `content` 和 `edit` 的 `oldText`/`newText` 里的换行显示成 `\n`，长内容很难看清。之后可以按工具渲染：`write` 显示文件内容，`edit` 显示 diff 预览。
+- 可以改进的地方：等审批时，工具卡片直接显示参数的 JSON，`write` 的 `content` 和 `edit` 的 `oldText`/`newText` 里的换行显示成 `\n`，长内容很难看清。已在同一天改掉，见下一节。
+
+## 审批卡片按工具显示参数
+
+> 2026-11-14 · 来源：上一节的真实测试暴露的问题，用户说"改审批卡片"
+
+代码：[web/src/components/ToolArgs.tsx](../web/src/components/ToolArgs.tsx)，测试在旁边的 `ToolArgs.test.tsx`。
+
+- **原则**：审批的意义在于用户看清"到底要做什么"再决定，所以卡片里不放 JSON，而是按工具渲染。bash / powershell 显示终端样式的 `$ 命令` 和超时；write 显示路径、行数、大小和带行号的内容；edit 显示每处修改的删除行和新增行；read 显示路径和读取范围。
+- **edit 的预览没有行号**：模型给的只是要替换的原文片段，要等工具执行、在文件里找到它之后才知道在第几行。执行成功后，结果里有 `tools/diff.Display` 生成的带行号的 diff，这时就不再重复显示预览，只显示真正的 diff。
+- **流式阶段和兜底**：参数还在 `toolcall_delta` 里一段段到达时，`tool.args` 还没有，只能显示拼到一半的原文；`toolcall_end` 之后才换成结构化视图。审批发生在参数完整之后，所以审批时一定能看到结构化视图。参数不符合工具的格式（模型偶尔给错字段）或者是不认识的工具时，退回格式化的 JSON：宁可难看，也不能漏掉信息。
+- **长内容折叠**：超过 20 行先只显示前 20 行，下面有"展开全部 N 行"。展开后的高度上限是 60vh，在框内滚动。
+- **测试方法**：组件测试不装 jsdom，直接用 `react-dom/server` 的 `renderToStaticMarkup` 把组件渲染成 HTML 字符串，再检查里面的内容。vitest 的环境仍然是 node。

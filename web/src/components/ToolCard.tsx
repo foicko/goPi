@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import type { Decision } from "../state/events";
 import { resultText, type ToolView } from "../state/reducer";
 import { Icon } from "./Icon";
+import { ToolArgs } from "./ToolArgs";
 
 const TOOL_ICON: Record<string, string> = { read: "eye", edit: "pencil", write: "file-plus", bash: "terminal", powershell: "terminal" };
 const TOOL_RISK: Record<string, string> = {
@@ -61,7 +62,7 @@ export function ToolCard({ tool, onDecide }: { tool: ToolView; onDecide: (d: Dec
         <Icon name="chevron-right" className="chev" />
       </button>
       <div className="tool-body">
-        <pre className="args">{tool.argsText}</pre>
+        <ToolArgs tool={tool} />
         {shown && <div className="tool-output"><ToolOutput tool={tool} /></div>}
       </div>
       {tool.approval === "pending" && <Approval name={tool.name} onDecide={onDecide} />}

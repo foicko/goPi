@@ -151,3 +151,24 @@ pi 提供的是**三层可选手段**，都不在核心里：
 - **`Check` 拒绝未登记的事件类型**：加新事件必须先改契约文档，避免前后端各自加字段。
 
 相关：[protocol/check.go](../protocol/check.go)、[protocol/check_test.go](../protocol/check_test.go)
+
+## 插话和追加：两个检查点，两层队列
+
+> 2026-11-14 · 来源：实现阶段 6（pi 的 agent-loop.ts `runLoop`、agent.ts `continue`、agent-session.ts `_queueSteer` / `_queueFollowUp`）。三者的区别见上面的"插话、追加、中断的区别"，Web 界面的按键和原型一样（Enter / Alt+Enter / Esc）。
+
+**送进对话的时机**由 agent 循环决定（[agent/loop.go](../agent/loop.go) 的 `runLoop`）：
+
+| | 检查点 | 送进去之后 |
+|---|---|---|
+| 插话（steer） | 循环开头一次，之后每个回合的工具都执行完之后 | 作为用户消息开始下一回合：模型先看到工具结果，再看到插话 |
+| 追加（follow-up） | 内层循环本来要结束时（模型不再调工具、也没有插话） | 外层循环再转一圈，就像用户在 agent 停下后马上又发了一条 |
+
+插话不会打断正在执行的工具，也不会打断正在流式输出的回复：这一回合照常做完，所以不会留下没有结果的工具调用。想立刻停下要用"中断"。
+
+**两层队列**：`agent.Agent` 里的 `pendingMessageQueue` 是真正会被循环取走的消息；`AgentSession.queued` 只是给界面看的文字列表。消息被循环送进对话时 agent 发出它的 `message_start`，`AgentSession` 看到这条用户消息就把它从显示列表里去掉，发 `queue_update`。pi 用 `indexOf(text)` 认消息；goPi 用消息指针，两条文字一样的插话也不会认错。
+
+**最容易漏的竞态：消息到得太晚**。循环过了最后一个检查点、正在发 `agent_end` 时到来的插话，会一直留在 agent 的队列里。pi 把它留给下一次 prompt；goPi 在 `AgentSession.Run` 返回之前再看一次（`closeQueue`），还有就 `Continue` 一次（`Agent.Continue` 在最后一条是 assistant 时取队列，对应 pi 的 `continue` 的同名分支），并且"检查还有没有"和"关上队列"放在同一把锁里，之后再来的消息会收到 `ErrNotRunning`。server 收到 `ErrNotRunning` 时等这次操作结束（`Session.done`）再把消息当作新的 prompt 发出，所以不管多晚到，消息都不会丢。
+
+**中断时**：排着队的消息不送了（pi 的循环在中断后也不看队列），`AgentSession` 清空两层队列，`queue_update.discarded` 带回它们的文字，界面上出现一行提示和"放回输入框"按钮。没有直接改输入框，是因为打开页面时事件会整段重放，自动改输入框会把很久以前丢掉的消息又塞回来。
+
+相关：[coding/agent_session_queue.go](../coding/agent_session_queue.go)、[server/session.go](../server/session.go) 的 `Queue`、[docs/event-contract.md](../docs/event-contract.md) 规则 30

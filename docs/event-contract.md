@@ -33,6 +33,7 @@ err := myAgent.Run(ctx, protocol.RunRequest{Prompt: prompt}, protocol.RunIO{Emit
 | 运行结束 | `agent_end` 后 `agent_settled` | 相同；goPi 的 `agent_settled` 多一个可选的 `errorMessage` |
 | 自动重试 | `auto_retry_start` / `auto_retry_end`；被中断的回复（aborted）也算"重试成功" | 同名同字段，由 `coding.AgentSession` 发出；被中断的不算成功，发 `auto_retry_end {success: false, finalError: "Retry cancelled"}` |
 | 压缩 | `compaction_start` / `compaction_end`；除了运行前后，回合之间也检查阈值（`prepareNextTurn`）；摘要是单独的 `compactionSummary` 消息角色 | 同名同字段，只在运行前和运行结束后检查；超长重跑已经试过一次又失败时，pi 只发一个 `compaction_end`，goPi 成对发 `compaction_start` / `compaction_end`（规则 28）；摘要是一条带固定前缀的 user 消息，会话文件里仍然是 pi 的 `compaction` 条目 |
+| 插话和追加 | `queue_update {steering, followUp}`；按文字匹配哪条被送出了；运行结束后还留在队列里的消息等下一次 prompt；中断时由 TUI 把它们放回编辑器 | 同名同字段，按消息指针匹配；留在队列里的消息在 `Run` 返回前用一次新的运行送出（规则 30）；中断或出错时清空队列，`discarded` 带着文字，前端提供"放回输入框" |
 | 恢复会话 | 没有这个事件（TUI 启动时直接读会话文件画出历史；RPC 客户端用 `get_messages` 命令取） | `session_loaded`：从磁盘打开的会话，事件日志的第一个事件，带着恢复出来的全部消息 |
 | 中断后剩下的工具调用 | `executeToolCallsSequential` / `Parallel` 在中断后 `break`，剩下的调用没有任何事件和结果；下一轮请求立刻以 aborted 结束，缺的结果等下次请求时由 `transformMessages` 合成 "No result provided" | 当轮补齐：剩下的每个调用也发 `tool_execution_start` / `end`（`isError: true`）和 toolResult 消息（规则 15，见 `abort.jsonl`）。会话文件和界面上不会留下没有结局的调用，`TransformMessages` 只是最后一道保险 |
 
@@ -66,9 +67,9 @@ type RunIO struct {
 - 一个 Runner 对应一个会话，自己保存消息历史；同一时刻最多一个 `Run`。
 - **中断 = 取消 ctx**。`Run` 必须尽快返回，并且仍然发完整的事件序列（见下文"中断"）。
 - 模型出错**不是** `Run` 的错误：它表现为 `stopReason: "error"` 的 assistant 消息，`Run` 返回 nil。`Run` 只在根本没法开始时返回 error，这时一个事件都不发。
-- `Emit` 同步返回，顺序即调用顺序，可以并发调用（阶段 6 并行工具）。
+- `Emit` 同步返回，顺序即调用顺序，可以并发调用（并行执行的工具、运行中到来的插话都会从别的 goroutine 发事件）。
 - `agent_settled` 和审批事件由运行时发，agent 不发。
-- 阶段 6 会给 `RunIO` 加插话 / 追加消息的回调（pi 的 `getSteeringMessages` / `getFollowUpMessages`）。
+- 插话和追加不经过 `RunIO`：Runner 另外实现 `protocol.Queuer`（`Steer` / `FollowUp`），运行时在 `Run` 进行中调用它；不在运行时它返回 `ErrNotRunning`，运行时把消息当作新的 prompt。
 
 ## 事件
 
@@ -125,9 +126,17 @@ type RunIO struct {
 
 摘要在上下文里是一条 user 消息，文字以 `The conversation history before this point was compacted into the following summary:` 开头、摘要包在 `<summary>` 里（pi 的 `compactionSummary` 角色，goPi 没有新增消息角色，见 `session.SummaryOf`）。前端用同样的前缀认出它，显示成一条提示而不是用户消息。
 
+### 由 `coding.AgentSession` 发出的（插话和追加，pi 的同名事件）
+
+| 事件 | 字段 | 说明 |
+|---|---|---|
+| `queue_update` | `steering`, `followUp`, `discarded?` | 插话 / 追加队列变了：消息进队列、被送进对话（它的用户消息 `message_start` 之后）、或者被丢掉时各发一次，带着两个队列现在的全部文字。`discarded` 是 goPi 加的：运行被中断或出错结束时，还没送出的消息从队列里清掉，它们的文字放在这里，前端提供"放回输入框" |
+
+插话（`POST …/steer`）在当前回合的工具执行完之后、下一次请求模型之前作为用户消息进入对话；追加（`POST …/follow_up`）在 agent 本来要停下时进入。两者在同一次运行里，所以通常不会多出 `agent_start`；只有消息到得太晚（循环已经过了最后一个检查点），`AgentSession` 才在 `agent_end` 之后直接开始下一次运行把它送进去（规则 30）。
+
 ### 以后的阶段会加的（保留名字，尚未定义字段）
 
-`queue_update`（阶段 6）、`context_usage`、`model_change`、`thinking_level_change`。名字取自 pi 的 `AgentSessionEvent` 和 [`docs/webui-prototype.md`](webui-prototype.md) 的草案。加入时先改本文和 `protocol`，`Check` 会拒绝未登记的事件类型。
+`context_usage`、`model_change`、`thinking_level_change`。名字取自 pi 的 `AgentSessionEvent` 和 [`docs/webui-prototype.md`](webui-prototype.md) 的草案。加入时先改本文和 `protocol`，`Check` 会拒绝未登记的事件类型。
 
 ## 顺序规则
 
@@ -186,6 +195,10 @@ type RunIO struct {
 28. `compaction_start` / `compaction_end` 成对、不嵌套，`reason` 是 `manual` / `threshold` / `overflow` 之一，两者相同；`compaction_end` 带 `aborted`。`compaction_start` 只能在一次运行的 `agent_end` 之后（不在一轮重试中间），或者两次操作之间（手动压缩是一次单独的操作，结束后同样发 `agent_settled`）。压缩必须在 `agent_settled` 之前结束。（`compactions do not nest`、`must come after agent_end or between runs`、`compaction_end missing`）
 29. `willRetry: true` 要求压缩成功（`result` 不为 `null`）并且在 `agent_end` 之后；它后面紧跟重跑的那次运行的 `agent_start`。（`willRetry needs a successful compaction`、`expected agent_start after compaction_end with willRetry`）
 
+**队列**
+
+30. `queue_update` 可以出现在任何位置（运行中、压缩中、两次运行之间），必须带 `steering` 和 `followUp` 数组。一次运行（或它之后的压缩）结束后，如果最近一个 `queue_update` 里还有排队的消息，下一个事件可以直接是 `agent_start`（把它们送进去的那次运行），不必先 `agent_settled`。（`missing steering or followUp`、`expected agent_settled`）
+
 ## 中断
 
 取消 ctx 之后：
@@ -207,6 +220,7 @@ type RunIO struct {
 | `errors.jsonl` | `length` 截断导致工具不执行、继续下一回合；模型请求 429 出错；`Run` 没开始就失败 |
 | `retry.jsonl` | 两次 529 后第三次成功；失败后在等待重试时被中断 |
 | `session.jsonl` | 从磁盘恢复的会话：`session_loaded`（带一次 read 工具调用的历史），然后接着对话 |
+| `queue.jsonl` | 一次运行里先插话、再追加；插话到得太晚，`agent_end` 之后直接开始第二次运行；排着队时被中断，`discarded` 带回没送出的消息 |
 | `compaction.jsonl` | 运行结束后超过阈值的压缩；上下文超长 → 压缩 → `willRetry` 重跑；手动压缩但已经压缩过（失败）；分支后的 `session_loaded` 和接着的对话 |
 
 它们由 [`protocol/golden_test.go`](../protocol/golden_test.go) 生成，消息 JSON 直接来自 `ai` 包的序列化，所以和真实 agent 发出的一致。Web 前端的 reducer 测试也回放这些文件。

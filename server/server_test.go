@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -525,5 +527,106 @@ func TestCompactAndBranchOverHTTP(t *testing.T) {
 	pid := plain.createSession()
 	if resp := plain.do("POST", "/api/sessions/"+pid+"/compact", nil); resp.StatusCode != http.StatusNotImplemented {
 		t.Errorf("compact on a plain runner: %d", resp.StatusCode)
+	}
+}
+
+// queueRunner 是一个支持插话 / 追加的假 Runner：Run 一直阻塞到 release 收到值。
+// closing 为 true 时模拟"运行快结束、队列已经关上"：Steer 返回 ErrNotRunning，同时让 Run 返回。
+type queueRunner struct {
+	mu                         sync.Mutex
+	prompts, steers, followUps []string
+	closing                    bool
+	release                    chan struct{}
+}
+
+func (r *queueRunner) Run(ctx context.Context, req protocol.RunRequest, io protocol.RunIO) error {
+	r.mu.Lock()
+	r.prompts = append(r.prompts, req.Prompt.Content[0].(ai.TextContent).Text)
+	r.closing = false
+	r.mu.Unlock()
+	select {
+	case <-r.release:
+	case <-ctx.Done():
+	}
+	return nil
+}
+
+func (r *queueRunner) Steer(text string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closing {
+		go func() { r.release <- struct{}{} }()
+		return protocol.ErrNotRunning
+	}
+	r.steers = append(r.steers, text)
+	return nil
+}
+
+func (r *queueRunner) FollowUp(text string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.followUps = append(r.followUps, text)
+	return nil
+}
+
+func (r *queueRunner) snapshot() (prompts, steers, followUps []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.prompts), slices.Clone(r.steers), slices.Clone(r.followUps)
+}
+
+// 插话 / 追加：没在运行时等于 prompt；运行中进队列；运行刚好在结束时等它结束，再当作 prompt。
+func TestSteerAndFollowUpOverHTTP(t *testing.T) {
+	r := &queueRunner{release: make(chan struct{})}
+	srv := New(Options{Token: "secret", NewRunner: func() (protocol.Runner, error) { return r, nil }})
+	ts := httptest.NewServer(srv.Handler())
+	srv.opts.Addr = strings.TrimPrefix(ts.URL, "http://")
+	t.Cleanup(ts.Close)
+	s := &testServer{t: t, ts: ts, srv: srv}
+	id := s.createSession()
+	t.Cleanup(func() { s.do("POST", "/api/sessions/"+id+"/abort", nil) })
+
+	queue := func(kind, text string) bool {
+		t.Helper()
+		resp := s.do("POST", "/api/sessions/"+id+"/"+kind, map[string]string{"text": text})
+		defer resp.Body.Close()
+		var body map[string]bool
+		json.NewDecoder(resp.Body).Decode(&body)
+		if resp.StatusCode != http.StatusAccepted {
+			t.Fatalf("%s %q: %d", kind, text, resp.StatusCode)
+		}
+		return body["queued"]
+	}
+	waitPrompts := func(n int) {
+		t.Helper()
+		for range 200 {
+			if p, _, _ := r.snapshot(); len(p) == n {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("Run was not called %d times", n)
+	}
+
+	if queue("steer", "first") {
+		t.Fatal("steer while idle should start a run, not queue")
+	}
+	waitPrompts(1)
+	if !queue("steer", "a") || !queue("follow_up", "b") {
+		t.Fatal("messages while running should be queued")
+	}
+	r.mu.Lock()
+	r.closing = true
+	r.mu.Unlock()
+	if queue("steer", "c") {
+		t.Fatal("steer while the run is closing should become a prompt")
+	}
+	waitPrompts(2)
+	prompts, steers, followUps := r.snapshot()
+	if !slices.Equal(prompts, []string{"first", "c"}) || !slices.Equal(steers, []string{"a"}) || !slices.Equal(followUps, []string{"b"}) {
+		t.Fatalf("prompts %v, steers %v, follow-ups %v", prompts, steers, followUps)
+	}
+	if resp := s.do("POST", "/api/sessions/"+id+"/steer", map[string]string{"text": " "}); resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("empty steer: %d", resp.StatusCode)
 	}
 }

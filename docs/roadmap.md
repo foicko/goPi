@@ -46,9 +46,10 @@
   做完的标准：启动时加载工作区的 AGENTS.md；上下文快满时会自动压缩，压缩后对话能继续进行；能从历史中某条消息开一个分支。
   完成情况（2026-11-14，Claude 实现）：`coding/resource_loader.go`（全局目录 + 从根到 cwd 的 AGENTS.md / CLAUDE.md，`-no-context-files` 关掉）；`coding/compaction/`（pi 的 compaction.ts + utils.ts：估算 token、找切点、拆开的回合单独总结、文件清单、摘要提示词原文）；`session` 的 `compaction` 条目和 `ContextEntries`；`coding.AgentSession` 的运行前 / 运行后检查、上下文超长时压缩后重跑一次、手动 `Compact` 和 `Branch`；`ai/overflow.go`（pi 的 `isContextOverflow`）；`POST …/compact`、`POST …/branch`；设置页的"上下文窗口"；界面上的"压缩"按钮、摘要提示和用户消息上的"重新编辑"。浏览器面板里验证了手动压缩、超过阈值自动压缩（12153 → 8254 token）、分支、重启后恢复出摘要，两段流都通过 `eventcheck`。没有移植：回合之间的检查、`branch_summary`（分支时总结被放弃的那条路线）、分支树的浏览界面。
   模型元数据：goPi 没有模型目录，上下文窗口由设置页填写（默认 200000）。
-- [ ] **阶段 6：插话、追加、并行执行工具**（`agent/`、`server/`）
+- [x] **阶段 6：插话、追加、并行执行工具**（`agent/`、`server/`）
   读：重读 `study/03-agent-loop` 里的 steering / follow-up 部分和 `executeToolCallsParallel`。
   做完的标准：运行中发的消息能作为插话（当前轮结束后马上生效）或追加（全部做完后再处理）；同一轮的多个只读工具调用并行执行，结果按原顺序记录。
+  完成情况（2026-11-14，Claude 实现）：并行执行在阶段 2 就做了（`agent/tool_execution.go`，默认并行）。这一阶段补上：`agent.Agent.Continue` 的队列分支和 `ClearAllQueues`（pi 的 `continue` / `clearAllQueues`）；`coding/agent_session_queue.go`（`Steer` / `FollowUp`、`queue_update`、运行快结束时才到的消息用 `Continue` 再送一次、中断时清空并带回 `discarded`）；`protocol.Queuer` 和契约规则 30；`POST …/steer`、`POST …/follow_up`（没在运行时等于 prompt；运行刚好在结束时等它结束再发）；输入框上方的排队提示、运行中 Enter 插话 / Alt+Enter 追加、"放回输入框"。浏览器面板里验证了等审批时插话和追加、两条都按顺序送进对话、中断后放回输入框，流通过 `eventcheck`。
 - [ ] **阶段 7：Inspector 面板**（`web/`）
   做完的标准：能看到每一轮实际发出的请求、原始 SSE 数据，以及 token 和缓存用量。（数据从阶段 1 起就由 `StreamOptions.OnRequest` / `OnRawEvent` 保留着；在这之前可以用 `gopi -raw` 看请求体。）
 - [ ] **阶段 8：OpenAI Responses + 重构 ai 抽象**（`ai/providers/openai`）

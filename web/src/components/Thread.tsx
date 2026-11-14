@@ -15,12 +15,15 @@ export function Thread({
   model,
   onDecide,
   onBranch,
+  onRestore,
 }: {
   view: SessionView;
   model: string;
   onDecide: (toolCallId: string, d: Decision) => void;
   /** 从这条用户消息重新开始（分支）。 */
   onBranch: (timestamp: number) => void;
+  /** 把文字放回输入框（没送出去的排队消息）。 */
+  onRestore: (text: string) => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const [follow, setFollow] = useState(true);
@@ -53,7 +56,7 @@ export function Thread({
                 )}
               </div>
             ) : item.kind === "notice" ? (
-              <Notice key={item.key} tone={item.tone} text={item.text} detail={item.detail} />
+              <Notice key={item.key} tone={item.tone} text={item.text} detail={item.detail} restore={item.restore} onRestore={onRestore} />
             ) : (
               <Turn key={item.key} item={item} view={view} onDecide={onDecide} />
             ),
@@ -73,10 +76,15 @@ export function Thread({
 }
 
 /** 提示行。有 detail（压缩摘要）时可以展开看全文。 */
-function Notice({ tone, text, detail }: { tone: string; text: string; detail?: string }) {
+function Notice({ tone, text, detail, restore, onRestore }: { tone: string; text: string; detail?: string; restore?: string; onRestore: (text: string) => void }) {
   const icon = <Icon name={tone === "ok" ? "check" : tone === "error" ? "x" : "alert"} />;
   if (!detail) {
-    return <div className={`notice ${tone}`} role="status">{icon}<span>{text}</span></div>;
+    return (
+      <div className={`notice ${tone}`} role="status">
+        {icon}<span>{text}</span>
+        {restore && <button className="notice-action" type="button" title={restore} onClick={() => onRestore(restore)}>放回输入框</button>}
+      </div>
+    );
   }
   return (
     <details className={`notice ${tone} notice-detail`}>

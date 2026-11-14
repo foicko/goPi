@@ -9,6 +9,8 @@
 //	GET  /api/sessions                会话列表：这次启动后打开过的，加上保存在磁盘上的（最近活动的在前）
 //	GET  /api/sessions/{id}           会话摘要（是否在运行、最后一个事件的编号）；保存过的会话第一次访问时从磁盘打开
 //	POST /api/sessions/{id}/prompt    发送用户消息（不等运行结束，202）
+//	POST /api/sessions/{id}/steer     运行中插话（当前回合结束后送进对话）；没在运行时等于 prompt
+//	POST /api/sessions/{id}/follow_up 运行中追加（agent 本来要停下时送进对话）；没在运行时等于 prompt
 //	POST /api/sessions/{id}/abort     中断
 //	POST /api/sessions/{id}/approve   工具审批（once / always / deny）
 //	POST /api/sessions/{id}/compact   手动压缩上下文（不等结束，202）
@@ -108,6 +110,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/sessions", s.handleList)
 	mux.HandleFunc("GET /api/sessions/{id}", s.withSession(s.handleGet))
 	mux.HandleFunc("POST /api/sessions/{id}/prompt", s.withSession(s.handlePrompt))
+	mux.HandleFunc("POST /api/sessions/{id}/steer", s.withSession(s.handleQueue(false)))
+	mux.HandleFunc("POST /api/sessions/{id}/follow_up", s.withSession(s.handleQueue(true)))
 	mux.HandleFunc("POST /api/sessions/{id}/abort", s.withSession(s.handleAbort))
 	mux.HandleFunc("POST /api/sessions/{id}/approve", s.withSession(s.handleApprove))
 	mux.HandleFunc("POST /api/sessions/{id}/compact", s.withSession(s.handleCompact))
@@ -264,6 +268,28 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request, sess *Sess
 	}
 	// 202 Accepted：已经开始，但还没做完。结果通过事件流送达（和 pi 的 RPC 模式一样，prompt 不等运行结束）。
 	writeJSON(w, http.StatusAccepted, sess.Info())
+}
+
+// handleQueue：{"text": …} → 202 {"queued": true}（进了队列）或 {"queued": false}（没在运行，当作 prompt 开始了一次运行）。
+func (s *Server) handleQueue(followUp bool) func(http.ResponseWriter, *http.Request, *Session) {
+	return func(w http.ResponseWriter, r *http.Request, sess *Session) {
+		var body struct {
+			Text string `json:"text"`
+		}
+		if !readJSON(w, r, &body) {
+			return
+		}
+		if strings.TrimSpace(body.Text) == "" {
+			writeError(w, http.StatusBadRequest, "text is empty")
+			return
+		}
+		queued, err := sess.Queue(r.Context(), followUp, body.Text)
+		if err != nil {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]bool{"queued": queued})
+	}
 }
 
 func (s *Server) handleAbort(w http.ResponseWriter, r *http.Request, sess *Session) {

@@ -80,3 +80,10 @@
 .branch-btn { opacity: 0; transition: opacity .15s; font-size: 12px; }
 .msg-user-wrap:hover .branch-btn, .branch-btn:focus-visible { opacity: 1; }
 .pill:disabled { opacity: .5; cursor: default; }
+
+/* 提示行里的按钮（"放回输入框"） */
+.notice-action { margin-left: auto; font: inherit; font-size: 12px; padding: 2px 8px; border-radius: var(--radius-sm); border: 1px solid var(--border); background: var(--card); color: var(--text); cursor: pointer; }
+.notice-action:hover { background: var(--card-2); }
+
+/* 输入框上方：等待送出的插话和追加（原型的 .chip，没有删除按钮：pi 也不能单独撤回一条） */
+.queue .chip { padding-right: 10px; }

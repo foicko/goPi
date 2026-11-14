@@ -133,6 +133,16 @@ describe("reducer: compaction and branching", () => {
     expect(s.items[0].kind === "user" && s.items[0].timestamp).toBeGreaterThan(0);
   });
 
+  it("queue: steers and follow-ups show up as user messages, discarded ones can be restored", () => {
+    const s = replay("queue");
+    const users = s.items.filter((i) => i.kind === "user").map((i) => (i.kind === "user" ? i.text : ""));
+    expect(users).toEqual(["看看 agent 目录有什么", "顺便看看测试", "最后总结一下", "go.mod 里是什么模块？", "还有 Go 版本", "解释一下 runLoop"]);
+    expect(s.queue).toEqual({ steering: [], followUp: [] });
+    const last = s.items[s.items.length - 1];
+    expect(last.kind === "notice" && last.restore).toBe("再画个图");
+    expect(s.running).toBe(false);
+  });
+
   it("a restored compaction summary is shown as a notice, not as something the user said", () => {
     const text = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n## Goal\nx\n</summary>";
     const env: Envelope = { id: 1, at: 1, event: { type: "session_loaded", sessionId: "s", messages: [{ role: "user", content: [{ type: "text", text }], timestamp: 1 }] } };

@@ -66,6 +66,10 @@ export const api = {
   approve: (id: string, toolCallId: string, decision: Decision) =>
     call<void>("POST", `/api/sessions/${id}/approve`, { toolCallId, decision }),
   compact: (id: string, instructions = "") => call<SessionInfo>("POST", `/api/sessions/${id}/compact`, { instructions }),
+  /** 运行中插话（这一轮的工具做完后送给模型）；没在运行时等于 prompt（queued 为 false）。 */
+  steer: (id: string, text: string) => call<{ queued: boolean }>("POST", `/api/sessions/${id}/steer`, { text }),
+  /** 运行中追加（agent 全部做完后再处理）；没在运行时等于 prompt。 */
+  followUp: (id: string, text: string) => call<{ queued: boolean }>("POST", `/api/sessions/${id}/follow_up`, { text }),
   /** 从某条用户消息重新开始；返回那条消息的文字（放回输入框）。 */
   branch: (id: string, timestamp: number) => call<{ text: string }>("POST", `/api/sessions/${id}/branch`, { timestamp }),
 };

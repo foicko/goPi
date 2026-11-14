@@ -200,7 +200,7 @@ func streamEvents(t *testing.T, scenario string) []json.RawMessage {
 	return out
 }
 
-// session_loaded、自动重试和压缩的位置规则（24–29）。
+// session_loaded、自动重试、压缩和队列的位置规则（24–30）。
 func TestCheckStreamRetryAndSessionRules(t *testing.T) {
 	index := func(evs []json.RawMessage, typ string, nth int) int {
 		for i, e := range evs {
@@ -257,6 +257,18 @@ func TestCheckStreamRetryAndSessionRules(t *testing.T) {
 		events []json.RawMessage
 		want   string
 	}{insert(comp, 2, json.RawMessage(`{"type":"compaction_start","reason":"threshold"}`)), "after agent_end or between runs"}
+	queue := streamEvents(t, "queue")
+	cases["second run without a queued message"] = struct {
+		events []json.RawMessage
+		want   string
+	}{without(queue, index(queue, QueueUpdate, 4)), "expected agent_settled"}
+	cases["queue_update without followUp"] = struct {
+		events []json.RawMessage
+		want   string
+	}{insert(queue, 3, json.RawMessage(`{"type":"queue_update","steering":[]}`)), "missing steering or followUp"}
+	if err := CheckStream(strings.NewReader(restream(queue))); err != nil {
+		t.Fatalf("queue stream: %v", err)
+	}
 	if err := CheckStream(strings.NewReader(restream(comp))); err != nil {
 		t.Fatalf("compaction stream: %v", err)
 	}

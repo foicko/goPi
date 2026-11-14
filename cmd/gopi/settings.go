@@ -97,6 +97,10 @@ func (r settingsRunner) Compact(ctx context.Context, instructions string, io pro
 // Branch 实现 protocol.Brancher（不需要模型）。
 func (r settingsRunner) Branch(ts int64) (protocol.BranchResult, error) { return r.sess.Branch(ts) }
 
+// Steer、FollowUp 实现 protocol.Queuer：只在运行中有效，用的是这次运行已经设好的模型。
+func (r settingsRunner) Steer(text string) error    { return r.sess.Steer(text) }
+func (r settingsRunner) FollowUp(text string) error { return r.sess.FollowUp(text) }
+
 // providerName 用端点的主机名当 provider 名（例如 api.deepseek.com → deepseek）。
 func providerName(baseURL string) string {
 	u, err := url.Parse(baseURL)

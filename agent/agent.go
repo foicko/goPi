@@ -6,8 +6,9 @@ package agent
 //	State                     ← AgentState
 //	pendingMessageQueue       ← PendingMessageQueue（插话 / 追加队列）
 //	Run（protocol.Runner）     ← prompt()（goPi 的入口：前端都通过 protocol.Runner 驱动 agent）
-//	Continue                  ← continue()（不带队列分支的简化版）
+//	Continue                  ← continue()（最后一条是 assistant 时取队列里的消息接着跑）
 //	Steer / FollowUp          ← steer() / followUp()
+//	ClearAllQueues            ← clearAllQueues()
 //	runWithLifecycle          ← runWithLifecycle（一次只跑一次、收尾）
 //	createLoopConfig          ← createLoopConfig（把 Agent 的字段和队列交给循环）
 //	processEvent              ← processEvents（先更新状态，再按顺序通知订阅者）
@@ -224,6 +225,9 @@ func (a *Agent) Steer(m ai.Message) { a.steering.enqueue(m) }
 // FollowUp 把一条追加消息放进队列：agent 本来要停下时注入（pi 的 followUp）。
 func (a *Agent) FollowUp(m ai.Message) { a.followUps.enqueue(m) }
 
+// ClearAllQueues 清空插话和追加两个队列（pi 的 clearAllQueues）。中断之后调用，免得没送出去的消息留到下一次运行。
+func (a *Agent) ClearAllQueues() { a.steering.clear(); a.followUps.clear() }
+
 // HasQueuedMessages 报告两个队列里是否还有消息。
 func (a *Agent) HasQueuedMessages() bool { return a.steering.hasItems() || a.followUps.hasItems() }
 
@@ -239,15 +243,38 @@ func (a *Agent) Run(ctx context.Context, req protocol.RunRequest, io protocol.Ru
 	if prompt.Timestamp == 0 {
 		prompt.Timestamp = time.Now().UnixMilli()
 	}
-	return a.runWithLifecycle(ctx, io, func(ctx context.Context, c Context, cfg LoopConfig, emit EmitFunc) error {
-		RunAgentLoop(ctx, []ai.Message{&prompt}, c, cfg, emit)
+	return a.runPromptMessages(ctx, io, []ai.Message{&prompt}, false)
+}
+
+// runPromptMessages 带着新消息跑一次循环（pi 的 runPromptMessages）。skipInitialSteeringPoll 为 true 时，
+// 循环开头那次"先看一眼插话队列"跳过：这些消息本身就是刚从插话队列里取出来的，再取一次会把下一条也一起带进来。
+func (a *Agent) runPromptMessages(ctx context.Context, io protocol.RunIO, msgs []ai.Message, skipInitialSteeringPoll bool) error {
+	return a.runWithLifecycle(ctx, io, skipInitialSteeringPoll, func(ctx context.Context, c Context, cfg LoopConfig, emit EmitFunc) error {
+		RunAgentLoop(ctx, msgs, c, cfg, emit)
 		return nil
 	})
 }
 
-// Continue 不加新消息，从现有历史继续（pi 的 continue，用于重试）。最后一条消息不能是 assistant。
+// Continue 不加新消息，从现有历史继续（pi 的 continue）。
+//
+// 最后一条消息是 user 或 toolResult 时（重试），直接接着请求模型。最后一条是 assistant 时，模型已经说完了，
+// 只有队列里还有消息才能继续：先取插话，没有再取追加，把它们当作新消息跑一次（AgentSession 用它处理
+// "运行刚结束时才到的插话"）；队列也是空的就报错。
 func (a *Agent) Continue(ctx context.Context, io protocol.RunIO) error {
-	return a.runWithLifecycle(ctx, io, func(ctx context.Context, c Context, cfg LoopConfig, emit EmitFunc) error {
+	a.mu.Lock()
+	msgs := a.state.Messages
+	lastIsAssistant := len(msgs) > 0 && msgs[len(msgs)-1].Role() == ai.RoleAssistant
+	a.mu.Unlock()
+	if lastIsAssistant {
+		if queued := a.steering.drain(); len(queued) > 0 {
+			return a.runPromptMessages(ctx, io, queued, true)
+		}
+		if queued := a.followUps.drain(); len(queued) > 0 {
+			return a.runPromptMessages(ctx, io, queued, false)
+		}
+		return errors.New("Cannot continue from message role: assistant")
+	}
+	return a.runWithLifecycle(ctx, io, false, func(ctx context.Context, c Context, cfg LoopConfig, emit EmitFunc) error {
 		_, err := RunAgentLoopContinue(ctx, c, cfg, emit)
 		return err
 	})
@@ -259,7 +286,7 @@ type runRecord struct {
 }
 
 // runWithLifecycle 保证同一时刻只有一次运行，并在结束时恢复状态（pi 的 runWithLifecycle）。
-func (a *Agent) runWithLifecycle(ctx context.Context, io protocol.RunIO, run func(context.Context, Context, LoopConfig, EmitFunc) error) (err error) {
+func (a *Agent) runWithLifecycle(ctx context.Context, io protocol.RunIO, skipInitialSteeringPoll bool, run func(context.Context, Context, LoopConfig, EmitFunc) error) (err error) {
 	a.mu.Lock()
 	if a.running {
 		a.mu.Unlock()
@@ -273,7 +300,7 @@ func (a *Agent) runWithLifecycle(ctx context.Context, io protocol.RunIO, run fun
 		Messages:     slices.Clone(a.state.Messages),
 		Tools:        slices.Clone(a.state.Tools),
 	}
-	cfg := a.createLoopConfig(io)
+	cfg := a.createLoopConfig(io, skipInitialSteeringPoll)
 	a.mu.Unlock()
 
 	defer a.finishRun()
@@ -293,7 +320,20 @@ func (a *Agent) runWithLifecycle(ctx context.Context, io protocol.RunIO, run fun
 }
 
 // createLoopConfig 把 Agent 的配置和两个队列交给循环（pi 的 createLoopConfig）。调用时持有 a.mu。
-func (a *Agent) createLoopConfig(io protocol.RunIO) LoopConfig {
+func (a *Agent) createLoopConfig(io protocol.RunIO, skipInitialSteeringPoll bool) LoopConfig {
+	steering := a.steering.drain
+	if skipInitialSteeringPoll {
+		// 只跳过第一次：循环只在开头和每个回合之后取插话，第一次调用就是开头那次。
+		// 这个闭包只在运行循环的 goroutine 里调用，不需要锁。
+		skip := true
+		steering = func() []ai.Message {
+			if skip {
+				skip = false
+				return nil
+			}
+			return a.steering.drain()
+		}
+	}
 	opts := a.opts.StreamOptions
 	opts.Reasoning = a.state.ThinkingLevel
 	return LoopConfig{
@@ -303,7 +343,7 @@ func (a *Agent) createLoopConfig(io protocol.RunIO) LoopConfig {
 		EmitRequestSent:     a.opts.EmitRequestSent,
 		ConvertToLLM:        a.opts.ConvertToLLM,
 		TransformContext:    a.opts.TransformContext,
-		GetSteeringMessages: a.steering.drain,
+		GetSteeringMessages: steering,
 		GetFollowUpMessages: a.followUps.drain,
 		ToolExecution:       a.opts.ToolExecution,
 		BeforeToolCall:      a.beforeToolCall(io.Approve),

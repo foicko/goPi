@@ -14,6 +14,7 @@ package protocol
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 
 	"gopi/ai"
@@ -54,6 +55,10 @@ const (
 	// 压缩上下文（pi 的 AgentSessionEvent 里的同名事件），由 coding.AgentSession 发出。
 	CompactionStart = "compaction_start"
 	CompactionEnd   = "compaction_end"
+
+	// 插话 / 追加队列变了（pi 的 queue_update），由 coding.AgentSession 发出：消息进队列、被送进对话、
+	// 或者因为中断被丢掉时各发一次，带着两个队列现在的全部内容，界面据此显示"等待送出"的消息。
+	QueueUpdate = "queue_update"
 )
 
 // 压缩的原因（pi 的 reason）。
@@ -113,6 +118,21 @@ type Compactor interface {
 type Brancher interface {
 	Branch(userMessageTimestamp int64) (BranchResult, error)
 }
+
+// Queuer 是运行中可以插话、追加消息的 Runner（coding.AgentSession 实现它；pi 的 steer / followUp）。
+//
+//   - Steer（插话）：当前回合的工具执行完之后、下一次请求模型之前送进对话；
+//   - FollowUp（追加）：agent 本来要停下时送进对话，让它接着处理。
+//
+// 只在 Run 进行中可以调用；不在运行（还没开始，或者刚刚结束）时返回 ErrNotRunning，
+// 调用方应该把它当作一条普通的 prompt 再发。
+type Queuer interface {
+	Steer(text string) error
+	FollowUp(text string) error
+}
+
+// ErrNotRunning 是 Queuer 在没有运行时返回的错误。
+var ErrNotRunning = errors.New("not running")
 
 // BranchResult 是分支的结果。
 type BranchResult struct {

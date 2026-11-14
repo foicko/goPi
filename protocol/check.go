@@ -31,7 +31,7 @@ func Check(events []json.RawMessage) error {
 
 // CheckStream 检查运行时写到 SSE 的完整事件流：一行一个 Envelope（JSONL）。
 // 除了每次运行内部的规则，还检查 id 连续、时间戳不倒退、每次运行后紧跟一个 agent_settled（规则 22–23），
-// session_loaded 的位置（规则 24）、自动重试事件的位置（规则 25–27）和压缩事件的位置（规则 28–29）。
+// session_loaded 的位置（规则 24）、自动重试事件的位置（规则 25–27）、压缩事件的位置（规则 28–29）和队列（规则 30）。
 func CheckStream(r io.Reader) error {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
@@ -57,6 +57,10 @@ func CheckStream(r io.Reader) error {
 		compacting          bool
 		compactReason       string
 		waitingCompactRetry bool
+
+		// queued：最近一个 queue_update 里还有排队的消息。这时一次运行结束后可以直接开始下一次运行
+		// （插话 / 追加在上一次运行快结束时才到，AgentSession 用 Continue 把它们送进去）。
+		queued bool
 	)
 	fail := func(id int64, typ, format string, args ...any) error {
 		return fmt.Errorf("line %d (id %d, %s): %s", line, id, typ, fmt.Sprintf(format, args...))
@@ -99,6 +103,18 @@ func CheckStream(r io.Reader) error {
 			case ev.Messages == nil:
 				return fail(env.ID, typ, "missing messages")
 			}
+			continue
+
+		case QueueUpdate:
+			var ev struct {
+				Steering *[]string `json:"steering"`
+				FollowUp *[]string `json:"followUp"`
+			}
+			json.Unmarshal(env.Event, &ev)
+			if ev.Steering == nil || ev.FollowUp == nil {
+				return fail(env.ID, typ, "missing steering or followUp")
+			}
+			queued = len(*ev.Steering)+len(*ev.FollowUp) > 0
 			continue
 
 		case CompactionStart:
@@ -225,7 +241,7 @@ func CheckStream(r io.Reader) error {
 			return fail(env.ID, typ, "expected agent_start after compaction_end with willRetry")
 		}
 		if ended {
-			if typ != AgentStart || !(waitingRetry || waitingCompactRetry) {
+			if typ != AgentStart || !(waitingRetry || waitingCompactRetry || queued) {
 				return fail(env.ID, typ, "expected agent_settled after agent_end")
 			}
 			run, ended, waitingRetry, waitingCompactRetry = nil, false, false, false // 重试的那次运行开始了

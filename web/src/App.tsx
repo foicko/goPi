@@ -95,11 +95,14 @@ export function App() {
     }
   };
 
-  const send = async (text: string) => {
+  // mode：没在运行时是普通的 prompt；运行中按 Enter 是插话（steer），Alt+Enter 是追加（followUp）。
+  const send = async (text: string, mode?: "steer" | "followUp") => {
     if (!current) return;
     setError(undefined);
     try {
-      await api.prompt(current, text);
+      if (mode === "steer") await api.steer(current, text);
+      else if (mode === "followUp") await api.followUp(current, text);
+      else await api.prompt(current, text);
       refreshSessions();
     } catch (e) {
       fail(e);
@@ -189,9 +192,11 @@ export function App() {
           />
         ) : (
           <>
-            <Thread view={view} model={info.model ?? ""} onDecide={decide} onBranch={branch} />
+            <Thread view={view} model={info.model ?? ""} onDecide={decide} onBranch={branch} onRestore={(text) => setDraft((d) => ({ text, n: d.n + 1 }))} />
             <Composer
               running={view.running}
+              compacting={!!view.compacting}
+              queue={view.queue}
               draft={draft}
               onSend={send}
               onAbort={abort}
@@ -266,6 +271,8 @@ function Progress({ view }: { view: SessionView }) {
 
 function Composer({
   running,
+  compacting,
+  queue,
   draft,
   onSend,
   onAbort,
@@ -277,9 +284,11 @@ function Composer({
   error,
 }: {
   running: boolean;
-  /** 外部放进输入框的文字（分支时）；n 变了才替换，用户正在输入的内容不会被覆盖两次。 */
+  compacting: boolean;
+  queue: { steering: string[]; followUp: string[] };
+  /** 外部放进输入框的文字（分支、放回没送出的消息时）；n 变了才替换，用户正在输入的内容不会被覆盖两次。 */
   draft: { text: string; n: number };
-  onSend: (text: string) => void;
+  onSend: (text: string, mode?: "steer" | "followUp") => void;
   onAbort: () => void;
   onCompact: () => void;
   canCompact: boolean;
@@ -305,21 +314,33 @@ function Composer({
     el.style.height = `${Math.min(el.scrollHeight, 220)}px`;
   }, [text]);
 
-  const submit = () => {
+  // 运行中发的消息进队列：Enter 插话，Alt+Enter 追加（和 pi 的终端界面一样）。
+  // 手动压缩时也可以发：服务器等压缩结束后把它当作普通的消息发出。
+  const submit = (followUp = false) => {
     const t = text.trim();
-    if (!t || running) return;
-    onSend(t);
+    if (!t) return;
+    onSend(t, running ? (followUp ? "followUp" : "steer") : undefined);
     setText("");
   };
+  const queued = [
+    ...queue.steering.map((t) => ({ kind: "插话", t })),
+    ...queue.followUp.map((t) => ({ kind: "追加", t })),
+  ];
 
   return (
     <div className="composer-wrap">
+      {queued.length > 0 && (
+        <div className="queue" aria-label="等待送出的消息">
+          {queued.map((q, i) => (
+            <span className="chip" key={i} title={q.t}><b>{q.kind}</b><span>{q.t}</span></span>
+          ))}
+        </div>
+      )}
       <form
         className="composer"
         onSubmit={(e) => {
           e.preventDefault();
-          if (running) onAbort();
-          else submit();
+          submit();
         }}
       >
         <label className="sr-only" htmlFor="prompt">消息</label>
@@ -328,13 +349,20 @@ function Composer({
           ref={ref}
           rows={1}
           value={text}
-          placeholder={running ? "运行中…（插话和追加在阶段 6 实现）" : "让 goPi 做点什么…"}
+          placeholder={
+            compacting ? "正在压缩上下文…（现在发的消息会在压缩结束后发出）"
+            : running ? "运行中…可以接着打字：Enter 插话（这一轮做完就交给它），Alt+Enter 追加（全部做完再处理）"
+            : "让 goPi 做点什么…"
+          }
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => {
-            // Enter 发送，Shift+Enter 换行；输入法正在组字时（isComposing）不算。
+            // Enter 发送（运行中是插话，Alt+Enter 追加），Shift+Enter 换行；输入法正在组字时（isComposing）不算。
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault();
-              submit();
+              submit(e.altKey);
+            } else if (e.key === "Escape" && running && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              onAbort(); // Esc 中断（和原型、pi 的终端界面一样）
             }
           }}
         />
@@ -346,15 +374,22 @@ function Composer({
             <span>压缩</span>
           </button>
           <span className="spacer" />
-          {running ? (
-            <button className="send" type="submit" data-mode="stop" aria-label="中断"><Icon name="stop" /></button>
-          ) : (
-            <button className="send" type="submit" aria-label="发送" disabled={!text.trim()}><Icon name="arrow-up" /></button>
+          {running && (
+            <button className="send" type="button" data-mode="stop" aria-label="中断" title="中断" onClick={onAbort}><Icon name="stop" /></button>
+          )}
+          {(!running || text.trim()) && (
+            <button className="send" type="submit" aria-label={running ? "插话" : "发送"} title={running ? "插话（Alt+Enter 追加）" : "发送"} disabled={!text.trim()}><Icon name="arrow-up" /></button>
           )}
         </div>
       </form>
       <div className="composer-foot">
-        {error ? <span className="composer-error">{error}</span> : <span><kbd>Enter</kbd> 发送 · <kbd>Shift+Enter</kbd> 换行</span>}
+        {error ? (
+          <span className="composer-error">{error}</span>
+        ) : running ? (
+          <span><kbd>Enter</kbd> 插话 · <kbd>Alt+Enter</kbd> 追加 · <kbd>Esc</kbd> 中断</span>
+        ) : (
+          <span><kbd>Enter</kbd> 发送 · <kbd>Shift+Enter</kbd> 换行</span>
+        )}
       </div>
     </div>
   );

@@ -397,6 +397,74 @@ var scenarios = map[string]func(g *gen){
 		g.settled(false, "")
 	},
 
+	// 插话和追加（由 coding.AgentSession 发出 queue_update）：
+	//  1. 模型回答时用户插了一句：回合结束后它作为用户消息进入下一回合，queue_update 清空；
+	//     又追加了一条：agent 本来要停下时送进去，再跑一回合。都在同一次运行里；
+	//  2. 插话在运行快结束时才到：agent_end 之后不发 agent_settled，直接开始下一次运行把它送进去；
+	//  3. 排着队的时候被中断：没送出去的消息在 queue_update 的 discarded 里（前端放回输入框）。
+	"queue": func(g *gen) {
+		queue := func(steering, followUp []string, discarded ...string) {
+			ev := map[string]any{"type": QueueUpdate, "steering": steering, "followUp": followUp}
+			if len(discarded) > 0 {
+				ev["discarded"] = discarded
+			}
+			g.emit(ev)
+		}
+		none := []string{}
+		g.emit(map[string]any{"type": AgentStart})
+		g.emit(map[string]any{"type": TurnStart})
+		u1 := g.userPrompt("看看 agent 目录有什么")
+		queue([]string{"顺便看看测试"}, none)
+		a1 := g.assistantMsg(ai.StopReasonStop, ai.TextContent{Text: "agent 目录里是循环和工具执行。"})
+		g.assistant(a1, false)
+		g.turnEnd(a1)
+		g.emit(map[string]any{"type": TurnStart})
+		s1 := g.userPrompt("顺便看看测试")
+		queue(none, none)
+		queue(none, []string{"最后总结一下"})
+		a2 := g.assistantMsg(ai.StopReasonStop, ai.TextContent{Text: "测试用 faux 回放每个场景。"})
+		g.assistant(a2, false)
+		g.turnEnd(a2)
+		g.emit(map[string]any{"type": TurnStart})
+		f1 := g.userPrompt("最后总结一下")
+		queue(none, none)
+		a3 := g.assistantMsg(ai.StopReasonStop, ai.TextContent{Text: "总结：循环、工具、测试。"})
+		g.assistant(a3, false)
+		g.turnEnd(a3)
+		g.agentEnd(u1, a1, s1, a2, f1, a3)
+		g.settled(false, "")
+
+		g.emit(map[string]any{"type": AgentStart})
+		g.emit(map[string]any{"type": TurnStart})
+		u2 := g.userPrompt("go.mod 里是什么模块？")
+		a4 := g.assistantMsg(ai.StopReasonStop, ai.TextContent{Text: "模块名是 gopi。"})
+		g.assistant(a4, false)
+		g.turnEnd(a4)
+		g.agentEnd(u2, a4)
+		queue([]string{"还有 Go 版本"}, none)
+		g.emit(map[string]any{"type": AgentStart})
+		g.emit(map[string]any{"type": TurnStart})
+		s2 := g.userPrompt("还有 Go 版本")
+		queue(none, none)
+		a5 := g.assistantMsg(ai.StopReasonStop, ai.TextContent{Text: "go 1.27。"})
+		g.assistant(a5, false)
+		g.turnEnd(a5)
+		g.agentEnd(s2, a5)
+		g.settled(false, "")
+
+		g.emit(map[string]any{"type": AgentStart})
+		g.emit(map[string]any{"type": TurnStart})
+		u3 := g.userPrompt("解释一下 runLoop")
+		queue(none, []string{"再画个图"})
+		a6 := g.assistantMsg(ai.StopReasonAborted, ai.TextContent{Text: "runLoop 有两层循环"})
+		a6.ErrorMessage = "Request was aborted"
+		g.assistant(a6, true)
+		g.turnEnd(a6)
+		g.agentEnd(u3, a6)
+		queue(none, none, "再画个图")
+		g.settled(true, "")
+	},
+
 	// 从磁盘恢复的会话（server 打开会话文件时）：第一个事件是 session_loaded，带着恢复出来的消息，
 	// 之后和普通会话一样。
 	"session": func(g *gen) {

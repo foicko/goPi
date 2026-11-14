@@ -11,10 +11,10 @@ package coding
 //	prepareRetry                    ← _prepareRetry
 //	finishCancelledRetry            ← _finishCancelledRetry
 //	isRetryableError                ← _isRetryableError
-//	（压缩和分支在 agent_session_context.go）
+//	（压缩和分支在 agent_session_context.go，插话和追加在 agent_session_queue.go）
 //
 // pi 的 AgentSession 是个大类（三千多行），把扩展、压缩、分支摘要、bash 命令、队列显示……都放在一起。
-// goPi 移植了其中四件事：消息写进会话文件、临时性错误的自动重试、上下文压缩、从某条消息开分支。
+// goPi 移植了其中五件事：消息写进会话文件、临时性错误的自动重试、上下文压缩、从某条消息开分支、插话和追加的队列。
 //
 // 分层：agent 包只管循环，不知道文件，也不知道重试；server 和 CLI 只知道 protocol.Runner。
 // AgentSession 夹在中间，它本身也是一个 protocol.Runner，所以 server 和 CLI 不用改就能用上这两件事。
@@ -56,6 +56,12 @@ type AgentSession struct {
 	overflowRecoveryAttempted bool
 	// busy：Run 或 Compact 正在进行。server 已经保证同一时刻只有一个，这里再防一次（Branch 要检查它）。
 	busy bool
+
+	// 插话 / 追加（agent_session_queue.go）。runIO 是当前这次 Run 的 RunIO，nil 表示不在运行，
+	// 这时 Steer / FollowUp 返回 ErrNotRunning。queued 是界面上显示的排队消息。
+	queueMu sync.Mutex
+	runIO   *protocol.RunIO
+	queued  []queuedMessage
 }
 
 var _ protocol.Runner = (*AgentSession)(nil)
@@ -110,6 +116,9 @@ func (s *AgentSession) Run(ctx context.Context, req protocol.RunRequest, io prot
 	// 所以这里补发的 auto_retry_end 一定排在触发它的 message_end 后面。
 	unsubscribe := s.agent.Subscribe(func(ev agent.Event) { s.handleEvent(ev, io) })
 	defer unsubscribe()
+	// 从这里起可以插话和追加；Run 返回前一定关上（出错提前返回时强制关上，丢掉的消息告诉前端）。
+	s.openQueue(io)
+	defer s.closeQueue(ctx, true)
 
 	// 发新消息之前先看一眼：上下文已经超过阈值的话，先压缩再发（pi 在 prompt 之前也检查一次）。
 	s.checkBeforePrompt(ctx, io)
@@ -117,7 +126,16 @@ func (s *AgentSession) Run(ctx context.Context, req protocol.RunRequest, io prot
 	if err := s.agent.Run(ctx, req, io); err != nil {
 		return err
 	}
-	for s.handlePostAgentRun(ctx, io) {
+	for {
+		for s.handlePostAgentRun(ctx, io) {
+			if err := s.agent.Continue(ctx, io); err != nil {
+				return err
+			}
+		}
+		// 运行结束了，但队列里还有消息（插话在最后一个检查点之后才到）：接着跑一次把它们送进去。
+		if s.closeQueue(ctx, false) {
+			break
+		}
 		if err := s.agent.Continue(ctx, io); err != nil {
 			return err
 		}
@@ -132,9 +150,14 @@ func (s *AgentSession) Run(ctx context.Context, req protocol.RunRequest, io prot
 }
 
 // handleEvent 处理 agent 的每个事件（pi 的 _handleAgentEvent 里和这里相关的部分）：
+//   - 用户消息的 message_start：如果是排队的插话 / 追加，从显示的队列里去掉（dequeue）；
 //   - message_end：把消息写进会话文件。只在 message_end 写，流式的半截消息从不落盘，和 agent 的历史一致；
 //   - assistant 消息正常结束、而且正在重试：这一轮重试成功了，发 auto_retry_end，计数归零。
 func (s *AgentSession) handleEvent(ev agent.Event, io protocol.RunIO) {
+	if start, ok := ev.(agent.MessageStart); ok {
+		s.dequeue(start.Message, io)
+		return
+	}
 	end, ok := ev.(agent.MessageEnd)
 	if !ok {
 		return

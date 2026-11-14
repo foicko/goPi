@@ -121,6 +121,30 @@ func (e SessionLoadedEvent) MarshalJSON() ([]byte, error) {
 	}{SessionLoaded, e.SessionID, msgs})
 }
 
+// QueueUpdateEvent：插话 / 追加队列的当前内容（pi 的 queue_update，字段相同）。
+// Discarded 是 goPi 加的：这次从队列里去掉、但没有送进对话的消息（运行被中断或出错结束时清空队列），
+// 前端把它们放回输入框，和 pi 的 TUI 在中断时把排队的消息放回编辑器一样（restoreQueuedMessagesToEditor）。
+type QueueUpdateEvent struct {
+	Steering  []string
+	FollowUp  []string
+	Discarded []string
+}
+
+func (e QueueUpdateEvent) MarshalJSON() ([]byte, error) {
+	nonNil := func(s []string) []string {
+		if s == nil {
+			return []string{}
+		}
+		return s
+	}
+	return json.Marshal(struct {
+		Type      string   `json:"type"`
+		Steering  []string `json:"steering"`
+		FollowUp  []string `json:"followUp"`
+		Discarded []string `json:"discarded,omitempty"`
+	}{QueueUpdate, nonNil(e.Steering), nonNil(e.FollowUp), e.Discarded})
+}
+
 // CompactionStartEvent：开始压缩（pi 的 compaction_start）。
 type CompactionStartEvent struct {
 	Reason string

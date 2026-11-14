@@ -65,6 +65,8 @@ export type AgentEvent =
   | { type: "auto_retry_end"; success: boolean; attempt: number; finalError?: string }
   | { type: "session_loaded"; sessionId: string; messages: Message[] }
   | { type: "compaction_start"; reason: CompactionReason }
+  // 插话 / 追加队列的当前内容。discarded：这次从队列里去掉、没有送进对话的消息（中断或出错时）。
+  | { type: "queue_update"; steering: string[]; followUp: string[]; discarded?: string[] }
   | {
       type: "compaction_end";
       reason: CompactionReason;

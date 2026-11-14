@@ -42,7 +42,8 @@ export type AssistantItem = {
   usage?: AssistantMessage["usage"];
 };
 /** 对话里的一行提示（目前只有自动重试用）。 */
-export type NoticeItem = { kind: "notice"; key: string; tone: "warn" | "ok" | "error"; text: string; detail?: string };
+/** detail：可以展开看的全文（压缩摘要）；restore：可以放回输入框的文字（没送出去的排队消息）。 */
+export type NoticeItem = { kind: "notice"; key: string; tone: "warn" | "ok" | "error"; text: string; detail?: string; restore?: string };
 export type Item = UserItem | AssistantItem | NoticeItem;
 
 /** 正在等待的自动重试（auto_retry_start 之后、重试的那次运行开始之前）。 */
@@ -59,9 +60,10 @@ export type SessionView = {
   lastSettled?: { aborted: boolean; errorMessage?: string };
   retry?: RetryView; // 正在等待重试
   compacting?: string; // 正在压缩（值是原因）
+  queue: { steering: string[]; followUp: string[] }; // 等着送进对话的插话和追加（输入框上方显示）
 };
 
-export const initialView: SessionView = { items: [], tools: {}, running: false, turn: 0, lastEventId: 0 };
+export const initialView: SessionView = { items: [], tools: {}, running: false, turn: 0, lastEventId: 0, queue: { steering: [], followUp: [] } };
 
 const textOf = (content: Content[]) =>
   content.map((c) => (c.type === "text" ? c.text : "")).join("");
@@ -292,6 +294,14 @@ function reduceEvent(s: SessionView, ev: AgentEvent, at: number, key: string): S
           : `重试 ${ev.attempt} 次后仍然失败：${ev.finalError ?? ""}`;
       const tone = ev.success ? "ok" : "error";
       return { ...s, items: [...s.items, { kind: "notice", key, tone, text }], retry: undefined };
+    }
+    case "queue_update": {
+      const queue = { steering: ev.steering, followUp: ev.followUp };
+      if (!ev.discarded?.length) return { ...s, queue };
+      // 没送出去的消息：加一行提示，带"放回输入框"按钮（重放事件时不会自动改输入框）。
+      const restore = ev.discarded.join("\n\n");
+      const text = `${ev.discarded.length} 条排队的消息没有送出（运行被中断或出错）`;
+      return { ...s, queue, items: [...s.items, { kind: "notice", key, tone: "warn", text, restore }] };
     }
     case "turn_end":
     case "request_sent":

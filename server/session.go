@@ -52,6 +52,8 @@ type Session struct {
 	subs      map[chan protocol.Envelope]struct{}
 	running   bool
 	cancel    context.CancelFunc
+	// done 在当前操作结束（running 变回 false、agent_settled 发出）时关闭。Queue 用它等"刚好在结束"的那次运行。
+	done chan struct{}
 	// pending 是正在等用户决定的审批：toolCallId → 接收决定的 channel。
 	pending map[string]chan protocol.Decision
 	lastAt  int64
@@ -112,9 +114,7 @@ func (s *Session) Prompt(text string) error {
 	if s.title == "" {
 		s.title = clipTitle(text)
 	}
-	// 运行的 ctx 不从 HTTP 请求派生：请求很快就返回了，运行还要继续。只有 Abort 能取消它。
-	ctx, cancel := context.WithCancel(context.Background())
-	s.cancel = cancel
+	ctx, cancel := s.startLocked()
 	s.mu.Unlock()
 
 	prompt := &ai.UserMessage{Content: []ai.Content{ai.TextContent{Text: text}}, Timestamp: time.Now().UnixMilli()}
@@ -136,14 +136,60 @@ func (s *Session) Compact(instructions string) error {
 		s.mu.Unlock()
 		return errRunning
 	}
-	s.running = true
-	ctx, cancel := context.WithCancel(context.Background())
-	s.cancel = cancel
+	ctx, cancel := s.startLocked()
 	s.mu.Unlock()
 	go s.operate(ctx, cancel, func(ctx context.Context, io protocol.RunIO) error {
 		return c.Compact(ctx, instructions, io)
 	})
 	return nil
+}
+
+// startLocked 标记一次操作开始，返回它的 ctx。调用时持有 s.mu，并且 running 为 false。
+// ctx 不从 HTTP 请求派生：请求很快就返回了，运行还要继续。只有 Abort 能取消它。
+func (s *Session) startLocked() (context.Context, context.CancelFunc) {
+	s.running = true
+	s.done = make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	s.cancel = cancel
+	return ctx, cancel
+}
+
+// Queue 在运行中插话（followUp 为 false）或追加（为 true）一条消息（pi 的 RPC 命令 steer / follow_up）。
+// 返回 queued 表示消息进了队列；没有在运行时它就是一条普通的 prompt，开始一次新的运行（queued 为 false）。
+//
+// 运行"刚好在结束"时（AgentSession 已经关上了队列，但 operate 还没把 running 置回 false），Runner 返回
+// ErrNotRunning：等这次操作结束（done 关闭）再来一遍，那时就会走 prompt。手动压缩进行中也是这样，
+// 消息等压缩结束后作为 prompt 发出。ctx 是 HTTP 请求的 ctx，客户端断开就不等了。
+func (s *Session) Queue(ctx context.Context, followUp bool, text string) (queued bool, err error) {
+	q, ok := s.runner.(protocol.Queuer)
+	for {
+		s.mu.Lock()
+		running, done := s.running, s.done
+		s.mu.Unlock()
+		if !running {
+			err := s.Prompt(text)
+			if errors.Is(err, errRunning) {
+				continue // 另一个请求抢先开始了一次运行：这次就排进它的队列
+			}
+			return false, err
+		}
+		if !ok {
+			return false, errRunning
+		}
+		if followUp {
+			err = q.FollowUp(text)
+		} else {
+			err = q.Steer(text)
+		}
+		if !errors.Is(err, protocol.ErrNotRunning) {
+			return err == nil, err
+		}
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+	}
 }
 
 // Branch 从某条用户消息重新开始（见 protocol.Brancher），返回那条消息的文字。
@@ -182,6 +228,7 @@ func (s *Session) operate(ctx context.Context, cancel context.CancelFunc, op fun
 	s.running = false
 	s.cancel = nil
 	s.emitLocked(settled)
+	close(s.done)
 	s.mu.Unlock()
 }
 

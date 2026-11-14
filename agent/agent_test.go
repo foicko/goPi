@@ -402,6 +402,9 @@ func TestParallelKeepsOrder(t *testing.T) {
 	secondDone := make(chan struct{})
 	first := funcTool("first", func(ctx context.Context, _ json.RawMessage, _ ToolUpdateFunc) (ToolResult, error) {
 		<-secondDone
+		// secondDone 在 second 的 Execute 返回前关闭，它的 tool_execution_end 还要过一小会儿才发出；
+		// 不等这一下，偶尔 first 会抢先结束，测试就时过时不过（-race 下更明显）。
+		time.Sleep(50 * time.Millisecond)
 		return text("1"), nil
 	})
 	second := funcTool("second", func(ctx context.Context, _ json.RawMessage, _ ToolUpdateFunc) (ToolResult, error) {

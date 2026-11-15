@@ -7,7 +7,7 @@
 - 上下文管理（AGENTS.md、压缩）提前到会话持久化之后：会话一能存下来，就会越来越长。
 - Inspector 和第二种协议不影响能不能用，放到最后。
 
-**分工**（2026-11-14 改，见 [harness-plan.md](harness-plan.md) 开头）：全部代码由 Claude 写，按 pi 的结构和行为一一移植；用户读 Go 代码学习，讲解在 [awesome-learning/gopi-tour.md](../awesome-learning/gopi-tour.md)。先一口气做完阶段 2 和 3，再开始讲。下面各阶段里"用户写 / Claude 提供"的说法是 2026-11-13 的分工，留作记录。
+**分工**（2026-11-14 改，见 [harness-plan.md](harness-plan.md) 开头）：全部代码由 Claude 写，按 pi 的结构和行为一一移植；用户读 Go 代码学习，讲解在 [awesome-learning/gopi-tour.md](../awesome-learning/gopi-tour.md)。8 个阶段已经全部完成（2026-11-14），接下来是带读。下面各阶段里"用户写 / Claude 提供"的说法是 2026-11-13 的分工，留作记录。
 
 | 阶段 | 做完后能干什么 |
 |---|---|
@@ -15,10 +15,10 @@
 | 2 ✅ | **命令行可用**：`gopi -p "..."` 能自己读文件、改代码、跑命令，危险操作前会问你 |
 | 3 ✅ | **浏览器可用且安全**：Web 里对话、看工具卡片、审批、中断；刷新不丢事件（内存日志补发），但重启会丢会话 |
 | 4 ✅ | **日常可用**：会话能保存、恢复，刷新不丢内容，遇到 429 / 529 会自动重试 |
-| 5 | **长任务可用**：读项目的 AGENTS.md，上下文快满时自动压缩 |
-| 6 | **好用**：运行中插话纠偏、排队追加，工具并行执行 |
-| 7 | 能看到每轮实际发出的请求和用量（学习、调试用） |
-| 8 | 能接 OpenAI Responses 协议的模型，并在会话中途切换 |
+| 5 ✅ | **长任务可用**：读项目的 AGENTS.md，上下文快满时自动压缩 |
+| 6 ✅ | **好用**：运行中插话纠偏、排队追加，工具并行执行 |
+| 7 ✅ | 能看到每轮实际发出的请求和用量（学习、调试用） |
+| 8 ✅ | 能接 OpenAI Responses 协议的模型，并在会话中途切换 |
 
 ---
 
@@ -52,7 +52,7 @@
   完成情况（2026-11-14，Claude 实现）：并行执行在阶段 2 就做了（`agent/tool_execution.go`，默认并行）。这一阶段补上：`agent.Agent.Continue` 的队列分支和 `ClearAllQueues`（pi 的 `continue` / `clearAllQueues`）；`coding/agent_session_queue.go`（`Steer` / `FollowUp`、`queue_update`、运行快结束时才到的消息用 `Continue` 再送一次、中断时清空并带回 `discarded`）；`protocol.Queuer` 和契约规则 30；`POST …/steer`、`POST …/follow_up`（没在运行时等于 prompt；运行刚好在结束时等它结束再发）；输入框上方的排队提示、运行中 Enter 插话 / Alt+Enter 追加、"放回输入框"。浏览器面板里验证了等审批时插话和追加、两条都按顺序送进对话、中断后放回输入框，流通过 `eventcheck`。
 - [x] **阶段 7：Inspector 面板**（`web/`）
   做完的标准：能看到每一轮实际发出的请求、原始 SSE 数据，以及 token 和缓存用量。（数据从阶段 1 起就由 `StreamOptions.OnRequest` / `OnRawEvent` 保留着；在这之前可以用 `gopi -raw` 看请求体。）
-  完成情况（2026-11-14，Claude 实现）：agent 的 `response_raw` 事件（`EmitResponseRaw`，和 `request_sent` 一样默认关闭，Web 模式打开）；faux 把自己的事件当作原始流交出；`web/src/components/Inspector.tsx`（原型的四个页签：事件筛选和 delta 折叠、请求体、原始响应、用量和缓存命中率），顶栏按钮和 Alt+I。没有费用：goPi 没有价格表。浏览器面板里用演示模式验证了四个页签，流通过 `eventcheck`。
+  完成情况（2026-11-14，Claude 实现）：agent 的 `response_raw` 事件（`EmitResponseRaw`，和 `request_sent` 一样默认关闭，Web 模式打开）；faux 把自己的事件当作原始流交出；`web/src/components/Inspector.tsx`（原型的四个页签：事件筛选和 delta 折叠、请求体、原始响应、用量和缓存命中率），顶栏按钮和 Alt+I。（同一天按 UI Hub 原型重做前端后，Inspector 成了右栏的第三页，顶栏按钮和 Alt+I 直接跳过去。）没有费用：goPi 没有价格表。浏览器面板里用演示模式验证了四个页签，流通过 `eventcheck`。
 - [x] **阶段 8：OpenAI Responses + 重构 ai 抽象**（`ai/providers/openai`）
   goPi 只支持两种线上协议：Anthropic Messages（阶段 1）和 OpenAI Responses。Chat Completions 暂不实现（没有块边界，各家兼容差异太多），以后需要再加。不做厂商目录，任何兼容端点都通过配置 baseUrl + key + 协议类型接入，但它必须支持这两种协议之一。
   读：`study/07-openai-provider` 的 `openai-responses.ts`、`openai-responses-shared.ts` 和 `transform-messages.ts`（`openai-completions.ts` 选读）。

@@ -131,24 +131,19 @@ pi 本身**没有给 agent 用的 Web 服务**（`chord` 里的 HTTP/WebSocket �
 
 相关：[docs/learning-tasks.md](../docs/learning-tasks.md) 阶段 3 开头的"和 pi 的对应"、`study/05-event-protocol/`
 
-## 前端技术栈：原生 HTML + ES modules + CSS 变量，不要构建步骤
+## 前端技术栈：React + TypeScript + Vite，构建产物打进可执行文件
 
-> 2026-11-13 · 来源：用户问"前端你打算使用什么技术栈"
+> 2026-11-13 · 来源：用户问"前端你打算使用什么技术栈"，随后说"我想使用 React 技术栈"。2026-11-14 按 UI Hub 原型重做后加上了 Tailwind 4 和 beUI 组件（版本见 CLAUDE.md 的 `web/` 一条）。
 
-- **沿用原型的做法**：原生 HTML、ES modules、CSS 自定义属性（设计 token），没有 npm、没有打包，`go:embed` 打进二进制。理由：单个可执行文件就能跑；改一个文件刷新就生效；"界面 = reduce(事件)" 用一个 `handle(event)` 函数就能表达，不需要框架的状态管理。
-- **第三方库只放进仓库，不走 CDN**：Markdown 渲染（例如 `marked`）和代码高亮（例如 `highlight.js`），以固定版本的 ESM 文件放在 `web/static/vendor/`，附上许可证。原因：本地工具要能离线用，并且可以设置 CSP `script-src 'self'`。
-- **原型里要补的两处**：①手写的 `markdown()` 把模型输出经 `innerHTML` 插入页面，必须保证先转义 HTML，否则模型输出（或被提示注入的文件内容）就能往页面里塞脚本，而这个页面能调用 bash；②每个 `text_delta` 都整段重新渲染 Markdown，长回复是 O(n²)，要用 `requestAnimationFrame` 合并，每帧最多渲染一次。
-- **测试**：reducer 等纯函数用 Node 自带的 `node:test` 测（不引入依赖）；端到端靠浏览器手动检查。
-- **什么时候换**：如果 `app.js` 涨到两三千行、组件之间开始互相读状态，可以换成 Preact + htm，它同样不需要构建步骤。不选 React + Vite，因为要引入 Node 工具链和构建产物，违背单文件分发。
+最初的方案是沿用第一版原型（`web/prototype/`）的原生 HTML + ES modules、不要构建步骤，用户选了 React 后作废，原型只保留作参照。现在的做法和代价：
 
-相关：`web/prototype/app.js` 的 `markdown`、`handle`；[docs/harness-plan.md](../docs/harness-plan.md) 的 A7
-- **更新（2026-11-13，来源：用户说"我想使用 React 技术栈"）**：正式前端改用 **React + TypeScript + Vite**，上面"不要构建步骤"的方案作废，原型保留作参照。做法和代价：
-  - 构建产物 `web/dist/` 用 `go:embed` 打进二进制，所以仍然是单个可执行文件；但 `go build` 之前要先 `npm run build`。`dist/` 不进 git，只提交一个占位文件，让没有构建过的 `go build` 也能通过，运行时提示"先构建前端"。
-  - 开发时跑 Vite 的开发服务器（热更新），把 `/api` 代理到 Go 服务；token 和 Origin 校验要把开发服务器的源也考虑进去。
-  - "界面 = reduce(事件)"正好对应 `useReducer`：reducer 是纯函数，用 Vitest 单独测。每条消息用 `React.memo` 包起来，流式输出时只有正在更新的那条重新渲染；React 18 起状态更新会自动批处理，逐 delta 全量重渲染的问题基本消失。
-  - Markdown 用 react-markdown（加 remark-gfm 和代码高亮插件），它生成 React 元素而不是 HTML 字符串，原型里 `innerHTML` 的 XSS 风险自然没有了。
-  - 线上事件的 TypeScript 类型可以照着 pi 的 `AgentEvent`、`AssistantMessageEvent` 写，和 `docs/event-contract.md` 保持一致。
-  - 依赖版本固定在 `package-lock.json` 里，不从 CDN 加载。
+- **仍然是单个可执行文件**：`web/dist/` 用 `go:embed` 打进二进制，但 `go build` 之前要先 `npm run build`。`dist/` 不进 git，只提交一个占位文件，让没有构建过的 `go build` 也能通过，运行时提示"先构建前端"。
+- **开发时**跑 Vite 的开发服务器（热更新），把 `/api` 代理到 Go 服务；token 和 Origin 校验要把开发服务器的源也考虑进去（`-dev-origin`）。
+- **"界面 = reduce(事件)"对应一个纯函数 reducer**，用 Vitest 单独测；流式输出时按动画帧合并更新，每帧最多渲染一次。
+- **不要用 `innerHTML` 插入模型输出**：模型输出（或被提示注入的文件内容）就能往页面里塞脚本，而这个页面能调用 bash。Markdown 用 react-markdown，它生成 React 元素而不是 HTML 字符串，默认不渲染原始 HTML。
+- **依赖固定版本，不走 CDN**：本地工具要能离线用；字体也打包进来（`@fontsource-variable`）。
+
+相关：[docs/harness-plan.md](../docs/harness-plan.md) 的 A7
 
 ## 实现时的四个细节：token 换 cookie、settled 和 running 同锁、慢订阅者直接断开、只认事件
 
@@ -163,7 +158,7 @@ pi 本身**没有给 agent 用的 Web 服务**（`chord` 里的 HTTP/WebSocket �
 
 > 2026-11-14 · 来源：在浏览器面板里验证 Web UI 时
 
-工具卡片里有给读屏器用的 `.sr-only` 文字（`position: absolute`，没写 top/left）。对话区 `.thread` 是滚动容器，但它自己不是定位元素，这些元素就相对外层的 `.main` 定位。它们的"原本位置"在很长的对话内容里面，于是跑到了 `.main` 的下方，把整个页面撑出了滚动条，点按钮时整页会往上跳。修法：给滚动容器加 `position: relative`（`web/src/app.css`）。排查办法：比较 `document.scrollingElement.scrollHeight` 和 `innerHeight`。
+工具卡片里有给读屏器用的 `.sr-only` 文字（`position: absolute`，没写 top/left）。对话区 `.thread` 是滚动容器，但它自己不是定位元素，这些元素就相对外层的 `.main` 定位。它们的"原本位置"在很长的对话内容里面，于是跑到了 `.main` 的下方，把整个页面撑出了滚动条，点按钮时整页会往上跳。修法：给滚动容器加 `position: relative`。排查办法：比较 `document.scrollingElement.scrollHeight` 和 `innerHeight`。（当时的 `.thread` 和 `app.css` 属于第一版 React 前端，已经删掉；现在的对话区是 beUI 的 `message-scroller`，规律仍然适用。）
 
 ## 设置页面：key 只进不出，设置在每次运行开始时读
 
@@ -217,3 +212,65 @@ pi 本身**没有给 agent 用的 Web 服务**（`chord` 里的 HTTP/WebSocket �
 **没有费用**：原型的"用量"页有费用卡片，但 goPi 没有模型价格表（`ai.Usage.Cost` 一直是 0，见 open-questions.md 的"模型元数据从哪来"），所以换成"输入 / 缓存命中 / 输出"三张卡片。
 
 相关：[web/src/components/Inspector.tsx](../web/src/components/Inspector.tsx)、[agent/loop.go](../agent/loop.go) 的 `rawCollector`、[docs/event-contract.md](../docs/event-contract.md) 的 `response_raw`
+
+## 用 UI Hub 的真组件搭第二版原型
+
+> 2026-11-14 · 来源：用户说"我的 UI hub mcp 中有很多 agent 可以使用的组件，参考借鉴和使用，在当前 web 端 UI 的基础上设计一个新的原型"。结果在 `web/prototype-hub/`，过程和取舍见 [docs/webui-prototype.md 的"第二版原型"](../docs/webui-prototype.md#第二版原型webprototype-hub2026-11-14)。
+
+![第二版原型，浅色](images/gopi-prototype-hub-light.png)
+
+- **"借鉴"和"使用"的区别**：第一版原型照着 UI Hub 的设计用原生 JS 重写；第二版用 `ui_hub_scaffold` 把 React 源码拷进来直接用。直接用的好处是交互细节（测量高度的动画、减少动效、焦点管理）都是现成的；代价是多了一套依赖（React 19、Tailwind 4、motion），而且组件里写死的英文改不了，除非改源码。
+- **数据层不动，只换画法**：原型 import 正式前端的 `api.ts` 和 `reducer.ts`。这再次验证了"界面 = reduce(事件)"的好处：换一整套界面，状态的来源一行都不用重写，golden 事件流的测试照样覆盖。
+- **映射集中在一个文件**：组件说的是 running / success / pending，goPi 说的是 pending / waiting / approval。`adapters.ts` 是唯一翻译的地方，读它就知道两套概念怎么对应。
+- **组件状态不够用时，宁可少画也不要画错**：`tool-result` 没有"排队中"，用 running 会让排队的工具看起来在跑。这是 UI Hub 自己写下的反例 `fake-loading`。
+- **demo 是参考，不是模板**：UI Hub 的记录里 `demo.tuning` 列出官方预览为了自己的容器写死的值，`demo.omitted` 列出它没传的可选 prop。照抄 tuning 的值，在别的容器里会坏。
+- **坑**：Vite 的 `localhost` 在这台机器上只绑 IPv6 `[::1]`，浏览器面板和 curl 都连不上；改成 `host: '127.0.0.1'`。
+
+## 按原型重做正式前端时踩到的坑
+
+> 2026-11-14 · 来源：用户说"按照原型来设计当前的 Web 端"。结果见 `web/src`，架构说明在 CLAUDE.md 的 `web/` 一条。
+
+- **自己写的 CSS 盖过了 Tailwind 工具类**：`layout.css` 没有放进任何 layer，而 Tailwind 4 的工具类在 `@layer utilities` 里；不在 layer 里的样式优先级永远更高，所以元素上写的 `justify-start` 不生效（"设置"按钮的文字居中了）。解决：`@import './layout.css' layer(components);`。
+- **shiki 把 11 MB 打进了 dist**：组件写的是 `import { createHighlighter } from "shiki"`，完整包带两百多种语言。dist 要 go:embed 进可执行文件，所以在 Vite 里把裸的 `shiki` 别名到一个只带 5 种语言、用 JS 正则引擎的小模块（`src/shiki-lite.ts`），dist 降到 1.5 MB。组件源码不用改。
+- **React 19 去掉了全局的 `JSX` 命名空间**：`JSX.Element` 要改成 `ReactElement`（或 `React.JSX.Element`）。
+- **升级时 npm 的 peer 冲突**：Vite 8 要求 `@types/node` ≥ 22.12；旧的 lockfile 还钉着 `@vitejs/plugin-react` 4，要删掉 lockfile 重新解析。
+- **审批卡的 Allow once / Approval required 还是英文**：这是组件源码里写死的，UI Hub 的约定是不改组件，要中文得给组件加文案 props。记在待办里。（2026-11-14 已解决，见下一节。）
+
+## 打磨：原生控件、滚动条和中英混排
+
+> 2026-11-14 · 来源：用户截图指出接口地址框右边的粗三角、带上下箭头的滚动条，说"UI 还有很多地方很粗糙"。改动在 `web/src/components/SettingsPage.tsx`、`web/src/layout.css`、`web/src/App.tsx`、`web/src/components/SidePanel.tsx`。
+
+**粗糙感大多来自浏览器自己画的东西。** 页面别处都已经换成了 beUI 的样式，剩下的原生控件就特别显眼，而且没法换肤：
+
+| 原来 | 问题 | 换成 |
+|---|---|---|
+| `<input list>` + `<datalist>`（模型 ID、接口地址） | 右边的三角和弹出的列表是浏览器画的，深色下是一块白色的系统列表 | 手写的 `Combobox`：输入框 + 右侧 chevron + 自己画的候选列表（WAI-ARIA combobox，↓/↑/Enter/Esc），候选带厂商标签 |
+| `<select>`（接口协议、思考强度） | 箭头和展开的菜单是系统样式 | beUI 的 `Select`（`motion/select.tsx`，项目里本来就有） |
+| `<input type="checkbox">` | 系统蓝色方框 | `role="switch"` 的开关 |
+| `<input type="number">` | 悬停时冒出上下小箭头 | CSS 隐藏小箭头，右侧显示约数（`≈ 384K`），省得数零 |
+| Windows 经典滚动条 | 粗、带上下箭头，深色下是灰色的块 | `::-webkit-scrollbar` 细圆滚动条，不要箭头按钮；Firefox 用 `scrollbar-width: thin` |
+
+几个细节：
+
+- **两套滚动条写法要分开**：Chromium 里只要元素上设了标准的 `scrollbar-width`/`scrollbar-color`，`::-webkit-scrollbar` 就全部失效，所以标准属性放进 `@supports not selector(::-webkit-scrollbar)`，只给 Firefox。
+- **`color-scheme` 也要挂在 `html` 上**：beUI 只在 `body.beui-scope.dark` 上设 `color-scheme: dark`，页面级的滚动条、自动填充的底色由根元素决定，所以 `main.tsx` 给 `html` 也加 `.dark`。
+- **圆角和高度对齐**：beUI `Select` 的触发按钮是 12px 圆角，表单里其他输入框原来是 8px，并排时一眼能看出不齐，统一成 `rounded-xl` 和 36px 高。
+- **beUI `Select` 的触发按钮拿不到外部 id**，`<label for>` 连不上，所以 `Field` 组件对这类控件用 `role="group"` + `aria-labelledby`。
+- **保存条贴在底部**（`sticky bottom-0`）：窗口矮时不用滚到底才能保存；没保存的修改会显示"有未保存的修改"。
+
+**中英混排：决定改组件源码里的字符串。** 原来的约定是 beUI 源码一字不改，但审批卡的 Allow once、工具结果的 Completed、活动面板的 Run / Read 都没有 props 可以传，界面上中英混排很显眼。权衡后只做最小的例外：**只换字符串，不动结构、样式和逻辑**，清单写在 `web/src/components/beui/LOCAL-PATCHES.md`，以后从 UI Hub 重新同步时照着补回来。活动面板的工具行原来把 `action` 首字母大写显示，现在查一张 `ACTION_LABELS` 表；图标仍然按英文的 `action` 选，所以适配层（`adapters.ts`）不用动。
+
+**窄屏下右栏关不掉。** 1100px 以下右栏是盖在对话上的浮层，原来只能按 Alt+B 关。现在加了遮罩（点外面关）和右栏标题栏的 × 按钮（宽屏时也有用）。
+
+**欢迎页太空。** 加了三条示例（点一下填进输入框并聚焦，不直接发出去，可以先改），以及模型和工作目录。空的"活动 / 改动"页加了图标。
+
+**还剩的两处原生：悬停提示和密码框的小眼睛（2026-11-14，用户问"是否还存在原生组件"后让换掉）。**
+
+- **悬停提示**：`title` 属性的提示由浏览器画（样式、延迟、位置都管不了），我们自己的代码里有 20 处，beUI 组件里也有几处。没有给每个元素包 `<Tooltip>`，而是写了一个全页共用的 `TooltipLayer`（`web/src/components/TooltipLayer.tsx`，挂在 `main.tsx`）：在 document 上监听 `pointerover`/`focusin`，找到最近的带 `title` 的元素，**把 `title` 挪到 `data-tip`**（原生提示就不会出来），再用 portal 画一个反色小框。好处是大家照常写 `title`，beUI 组件里的也一起换掉，组件源码不用改。React 只在 prop 变化时才写 DOM 属性，所以挪走的 `title` 不会被立刻写回来；值变了 React 会重新写上，下次悬停再挪一次。
+  - 行为：悬停 450ms 后出现，刚有提示消失不到 300ms 就立即出现（在一排按钮上划过时不用每个都等）；Tab 聚焦（`:focus-visible`）立即出现，鼠标点出来的焦点不算；按下鼠标、Esc、滚动、改窗口大小都会关；默认放在元素下方，放不下放上方，左右夹在视口里；触屏不显示。
+  - 读屏：`title` 原本会成为元素的描述，挪走后提示显示期间用 `aria-describedby` 指向提示框；元素没有 `aria-label` 又没有文字时，把提示文字补成 `aria-label`，不让纯图标按钮变成没名字的按钮。
+- **密码框的小眼睛**：Edge 会在 `type="password"` 里自己加一个"显示密码"按钮（`::-ms-reveal`），Chrome 没有。CSS 把它隐藏，换成设置页自己的 `SecretInput`：有内容时右侧出现 Eye / EyeOff 按钮（`aria-pressed`），输入框清空（保存或还原后）自动回到隐藏，新粘贴的 key 不会直接明文显示。能显示的只有刚粘贴、还没保存的 key，已保存的 key 服务器根本不发给浏览器。
+
+现在页面上浏览器自己画的只剩输入框本身（原生 `<input>`/`<textarea>`/`<button>`，套了样式，有意保留：输入法、键盘、读屏、自动填充都最可靠）、Firefox 的滚动条（只能调粗细和颜色）和自动填充时的底色。
+
+另一个踩到的坑：Vite 的热更新在**一次保存里先用到、后 import** 的情况下（这次是先写了用 `FolderTree` 的代码，再补 import）可能卡在旧版本，页面报 `FolderTree is not defined` 白屏，刷新也没用；重启 Vite 就好。

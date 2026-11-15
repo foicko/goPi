@@ -48,7 +48,7 @@ goPi 的扩展事件，pi 里没有：
 | `tool_approval_request { toolCallId, toolName, args }` | agent 在 `beforeToolCall` 钩子里阻塞，等待用户决定 |
 | `tool_approval_resolved { toolCallId, decision }` | 用户的决定：`once`、`always`、`deny`，或者 `aborted`（中断） |
 
-关于 `message_update`：pi 每个事件都带着完整的 `partial` 消息，原型里去掉了，只保留 `assistantMessageEvent`，因为通过 SSE 传输时，每个 delta 都附带一份完整快照太浪费带宽。但这也带来一个问题：浏览器断线重连后，怎么得到当前的完整状态？这一点留到阶段 4 再解决。
+关于 `message_update`：pi 每个事件都带着完整的 `partial` 消息，原型里去掉了，只保留 `assistantMessageEvent`，因为通过 SSE 传输时，每个 delta 都附带一份完整快照太浪费带宽。但这也带来一个问题：浏览器断线重连后，怎么得到当前的完整状态？（已解决：服务端在内存里保留整段事件日志，重连时按 `Last-Event-ID` 补发；恢复保存过的会话时，第一个事件 `session_loaded` 带上全部消息。见 [event-contract.md](event-contract.md)。）
 
 ## 从 ui-hub-mcp 借鉴了什么
 
@@ -122,3 +122,34 @@ goPi 的扩展事件，pi 里没有：
 - **插话（Enter）**：在当前这一轮结束后注入对话。**追加（Alt+Enter）**：等 agent 把活全部做完后再注入。两种都会先显示在输入框上方的队列里，可以撤回。
 - **中断（Esc 或停止按钮）**：部分输出保留，消息的 `stopReason` 记为 `aborted`；每个还没有结果的工具调用都会补上一条错误结果；还在排队的消息退回输入框。
 - **错误和中断也是消息**：在对话里显示为一行说明，而不是弹窗。
+
+## 第二版原型：`web/prototype-hub/`（2026-11-14）
+
+第一版只借鉴 UI Hub 的设计、用原生 JS 重写；第二版直接**使用** UI Hub 的 React 组件，并且连真实的 gopi 后端。运行方式和文件结构见 [web/prototype-hub/README.md](../web/prototype-hub/README.md)。
+
+**怎么用 UI Hub 搭出来的**（五个工具依次调用，结果都在仓库外的草稿里，没有提交）：
+
+1. `ui_hub_map`：286 个组件、24 个能力域；配方 `agent-workspace`（"答案旁边展示工作、证据和改动"）最接近 goPi。
+2. `ui_hub_retrieve`：按"思考""工具结果""输入区""对话视口""运行状态""会话侧栏""面板切换"分别取候选，再用 `id` 模式拿完整记录（props、坑、demo 里写死的值）。
+3. `ui_hub_compose`：配方给出 nav / main / approval 三个区域和槽位；去掉 goPi 用不上的 `todo-list`（pi 没有计划工具）和 `citations`（没有检索）。
+4. `ui_hub_scaffold`：把 11 个组件和依赖闭包拷进 `web/prototype-hub/src/components/beui`，import 全部改成相对路径；`theme.css` 的主色用正式前端的蓝色。
+5. `ui_hub_verify`（无头 Edge）：浅色、深色、手机三种视口，页面加载、控制台、横向溢出、焦点环、组件渲染全部通过，无障碍树里没有无名控件。
+
+**布局**：左栏 `ai-sidebar`（会话 + 本会话读过 R / 改过 M 的文件）；中栏标题栏（`agent-progress`）、对话（`message-scroller`）、输入区（`prompt-input`）；右栏 `tabs` 三页：活动（`agent-activity`，每次运行一段）、改动（`file-diff`，本会话所有 write / edit）、事件（线上事件流）。对话里：思考用 `reasoning-text`，审批用 `tool-approval`，read / bash 用 `tool-result`，write / edit 用 `file-diff`；短暂确认用 `animated-toast-stack`。
+
+**和正式前端的关系**：数据层一行没重写。`useGopi` 直接 import `web/src/api.ts` 和 `web/src/state/reducer.ts`，原型只换"怎么画"。goPi 概念到组件 props 的映射全部集中在 `src/gopi/adapters.ts`，组件源码不改（UI Hub 的约定：换肤只改 `theme.css`）。
+
+**几处取舍**：
+
+| 问题 | 做法 | 依据 |
+|---|---|---|
+| `tool-result` 只有 running / success / error / cancelled，没有"排队中" | 还没开始执行的工具画一行虚线占位"排队中 / 生成参数中…"，不用 running | hub 反例 `fake-loading` |
+| 配方把审批放在 overlay 区 | 仍然放在对话里工具的位置 | 第一版的结论：参数就在卡片里，决定后收起；hub 反例 `nested-card` |
+| `ai-sidebar` 默认的行菜单是重命名 / 移动 | `renderMenu` 换成 goPi 的操作（打开、复制会话 ID、新会话） | goPi 的会话不支持重命名和移动 |
+| `prompt-input` 运行中不让提交 | 输入框有字时 `loading=false`（发送 = 插话或追加），空的时候才是停止按钮；`leadingAction` 放"插话 / 追加"切换，Alt+Enter 总是追加 | 第一版的"发送和停止共用一个按钮" |
+| 右栏在窄屏会盖住对话 | 只在宽于 1100px 时默认打开，Alt+B 开关 | verify 的手机截图 |
+| Vite 默认只绑 IPv6 `[::1]` | `server.host: '127.0.0.1'`，`-dev-origin` 跟着改 | 浏览器面板连不上 `[::1]` |
+
+**原型本身没做的**：组件里写死的英文（Allow once、Completed、Run / Read）没有翻译；没有设置页；右栏没有请求 / 原始响应 / 用量页。这三点在正式前端 `web/` 里都已补上（英文的翻译清单见 `web/src/components/beui/LOCAL-PATCHES.md`），原型保持原样。
+
+**采用**（2026-11-14）：用户确认后，正式前端 `web/` 按这个原型重做，原型保留作参照。和原型相比，正式版多了这些：设置页（同样的逻辑，换成 beui 的 token）、Inspector 作为右栏的第三页（Alt+I 直接跳过去，事件 / 请求 / 响应 / 用量四个小页照旧）、每个会话一份草稿、运行中 Esc 中断、重试倒计时、缺 API key 时先打开设置页。审批卡里 write / edit / read 的参数沿用原来的 `ToolArgs`（带行号、每处修改的增删行）。依赖从 React 18 升到 React 19 + Vite 8 + Tailwind 4 + Vitest 4；`dist` 用精简版 shiki 控制在 1.5 MB 左右（见 `web/src/shiki-lite.ts`）。之后的打磨（原生控件换成自绘、悬停提示、中文化、窄屏右栏）见 awesome-learning/webui-design.md 的"打磨：原生控件、滚动条和中英混排"。

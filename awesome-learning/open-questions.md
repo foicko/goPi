@@ -32,3 +32,27 @@
 - [ ] 不做模型目录后，`contextWindow`、`maxTokens`、单价、是否支持推理/图像输入这些元数据从哪里来？用户在配置文件里写？内置几个常用模型的默认值？还是启动时调用各端点的 `/models` 接口（大多不返回窗口大小和价格）？压缩阈值（阶段 5）和费用统计（阶段 7 的 Inspector）都依赖它。
   - （2026-11-13 补充，来源：T0.4 调用 DeepSeek 时）一条线索：DeepSeek 的 `GET /models` 除了 id，还返回 `context_window`（1048576）、`max_output_tokens`、`input_modalities`、`effort.supported_levels`（low/high/max）和 `default_level`，但**没有单价**。OpenAI 官方的 `/models` 只有 id。所以可以考虑：启动时尝试读 `/models` 里的这些扩展字段，配置文件可以覆盖，读不到再用保守的默认值。仍未决定。
   - （2026-11-14 部分解决，来源：阶段 5）压缩需要的 `contextWindow` 和已有的 `maxTokens` 一样，放进设置页由用户填写，默认 200000（Claude 的窗口；DeepSeek 等要自己改大）。单价、能力标志（Inspector 的费用统计要用）仍未决定，`/models` 的扩展字段这条路还没试。见 [context-management.md](context-management.md)。
+
+## 未提交的一批修复，和 pi 对不上的地方
+
+> 2026-11-14 · 来源：用户问"项目还有很多问题，pi 有没有这些问题，能不能借鉴 pi 修"。审查的是 7effc15/e2bec3b 之后工作区里未提交的约 30 处改动，逐条对照 `reference/pi-mono`。
+
+和 pi 一致、建议保留：`context_edit` 条目排除失败回复（pi 的 `_omitRecoveryAttempt`，agent-session.ts）、用户消息开始时清 `overflowRecoveryAttempted`（pi 的 `_handleAgentEvent`）、read 流式选行（read.ts 的 `selectLinesFromStream`）、bash 输出只留尾部并溢出到临时文件（output-accumulator.ts 的 `OutputAccumulator`）、Retry-After（pi 在 provider 层做，provider-retry.ts 的 `getRetryDelayMs`，goPi 放在会话层，效果相近）、`reasoning` 能力开关（pi 来自模型目录）、按条目 ID 分支、手动重载 AGENTS.md（pi 的 `/reload`）。
+
+pi 没有、而且会造成退化的（**已解决**，2026-11-14 按建议修复：改回 pi 的做法，文件锁保留；结论见 [go-design.md](go-design.md#一批健壮性修复哪些照-pi-做哪些是-gopi-多做的)）：
+- [x] `agent/loop.go` 一次运行最多 50 次模型请求：pi 没有上限，长任务会被截断。
+- [x] `ai.NewStreamClient` 的 `http.Client.Timeout = 5min` 包括读响应体：长的流式回复会在 5 分钟时被切断。pi 只在调用方给了 `timeoutMs` 时才设超时。
+- [x] bash 默认 120 秒超时，并改了 pi 原文的参数说明：pi 是"no default timeout"。
+- [x] `checkCompaction` 删掉了"回复早于最新压缩就跳过"：pi 保留着（`assistantIsFromBeforeCompaction`）。
+- [x] API key 绑定到 base URL：`-base-url` 加环境变量的 key 不再生效（CLAUDE.md 里的 Responses 示例命令因此跑不通）。pi 按 provider 取 key，不看 URL。
+- [x] `Branch` 追加一条 pi 不认识的 `branch` 条目：pi 的 `branch` 只移动内存里的叶子。
+- [x] 给 `ai.UserMessage` 加了 `EntryID` 字段：pi 用一张 `消息 → 条目 ID` 的旁表（`_entryIdsByMessage`），不改消息类型。
+- [x] write/edit/bash 改成顺序执行、写文件后不再检查中断、`WriteFile` 改成临时文件 + 改名、会话文件中间有坏行就拒绝打开、压缩参数按窗口大小钳制：都和 pi 不同（pi 并行执行、写完检查 `signal.aborted`、直接 `writeFile`、跳过坏行、不钳制）。
+- [x] 新文件（`session/lock_*.go`、`tools/env/replace_*.go`）和新函数缺少"对应 pi 哪个文件/函数"的注释，有些注释是英文。
+
+## Web 界面里组件写死的英文
+
+> 2026-11-14 · 来源：按 UI Hub 原型重做 Web 端
+
+- [x] beUI 组件里写死的英文没有翻译：审批卡的 Allow once / Always allow / Deny / Approval required / View details，工具结果的 Completed / Running，活动面板的 Run / Read。UI Hub 的约定是不改组件源码。可选的做法：在 UI Hub 里给这些组件加文案 props（labels），再重新 scaffold；或者在 goPi 里接受英文。
+  - 2026-11-14 已解决：直接把组件里的字符串换成中文，只换字符串，清单在 `web/src/components/beui/LOCAL-PATCHES.md`。理由见 [webui-design.md](webui-design.md) 的"打磨：原生控件、滚动条和中英混排"。以后如果 UI Hub 给组件加了文案 props，可以改回不动源码的做法。

@@ -136,9 +136,9 @@ type RunIO struct {
 
 插话（`POST …/steer`）在当前回合的工具执行完之后、下一次请求模型之前作为用户消息进入对话；追加（`POST …/follow_up`）在 agent 本来要停下时进入。两者在同一次运行里，所以通常不会多出 `agent_start`；只有消息到得太晚（循环已经过了最后一个检查点），`AgentSession` 才在 `agent_end` 之后直接开始下一次运行把它送进去（规则 30）。
 
-### 以后的阶段会加的（保留名字，尚未定义字段）
+### 保留了名字、没有实现的
 
-`context_usage`、`model_change`、`thinking_level_change`。名字取自 pi 的 `AgentSessionEvent` 和 [`docs/webui-prototype.md`](webui-prototype.md) 的草案。加入时先改本文和 `protocol`，`Check` 会拒绝未登记的事件类型。
+`context_usage`、`model_change`、`thinking_level_change`。名字取自 pi 的 `AgentSessionEvent` 和 [`docs/webui-prototype.md`](webui-prototype.md) 的草案。8 个阶段做完后仍然没有用到：模型和思考强度的变化只作为条目写进会话文件（`coding.AgentSession` 在运行前记录），不作为线上事件发出；界面上也没有上下文用量的圆环。要加时先改本文和 `protocol`，`Check` 会拒绝未登记的事件类型。
 
 ## 顺序规则
 

@@ -378,7 +378,9 @@ export function App() {
               busy={view.running}
               label="对话"
               className="min-h-0 flex-1"
-              viewportClassName="px-6 py-6"
+              // relative：让对话里绝对定位的元素（比如 file-diff 里给读屏用的 sr-only 文字）以滚动区域为参照、被它裁掉。
+              // 不加的话它们以 body 为参照，停在长对话的末尾，把整个页面撑高，浏览器出现页面级滚动条，整页会偏移。
+              viewportClassName="relative px-6 py-6"
               contentClassName="min-h-full"
               data-hub-component="beui:message-scroller"
             >

@@ -160,6 +160,8 @@ pi 本身**没有给 agent 用的 Web 服务**（`chord` 里的 HTTP/WebSocket �
 
 工具卡片里有给读屏器用的 `.sr-only` 文字（`position: absolute`，没写 top/left）。对话区 `.thread` 是滚动容器，但它自己不是定位元素，这些元素就相对外层的 `.main` 定位。它们的"原本位置"在很长的对话内容里面，于是跑到了 `.main` 的下方，把整个页面撑出了滚动条，点按钮时整页会往上跳。修法：给滚动容器加 `position: relative`。排查办法：比较 `document.scrollingElement.scrollHeight` 和 `innerHeight`。（当时的 `.thread` 和 `app.css` 属于第一版 React 前端，已经删掉；现在的对话区是 beUI 的 `message-scroller`，规律仍然适用。）
 
+> 2026-11-15 又遇到一次（用户截图：浏览器自带的滚动条出现，整页往上偏）。这次是 beUI `file-diff` 里的 `<span class="sr-only">文件改动</span>`，从它到 body 的祖先全是 `position: static`，包括 `message-scroller` 的滚动区域。用户那段 37 条的对话把页面撑到 6378px 高。修法有两层：给对话滚动区加 `relative`（[App.tsx](../web/src/App.tsx) 的 `viewportClassName`）；再给 `#root` 加 `position: relative; overflow: clip` 兜底（[layout.css](../web/src/layout.css)），这样以后再有漏网的也撑不高页面。用 `clip` 而不是 `hidden`，因为 `overflow: hidden` 的元素仍然能被 `scrollIntoView` / `focus()` 滚动。演示对话短，复现不出来；复制一份用户的会话文件到临时目录，用 `-demo -cwd <那个目录> -session-dir <临时目录>` 打开，就复现了。
+
 ## 设置页面：key 只进不出，设置在每次运行开始时读
 
 > 2026-11-14 · 来源：用户要求"给 Web 端添加设置页面，用来配置模型等"

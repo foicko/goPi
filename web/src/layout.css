@@ -2,6 +2,10 @@
    区域语义沿用 UI Hub 配方 agent-workspace：nav（左）、main（中）、work（右）。原型见 web/prototype-hub。 */
 
 html, body, #root { height: 100%; }
+/* 页面本身永远不滚动：滚动只发生在各栏自己的滚动区域里。#root 设成定位元素并 overflow: clip，
+   里面哪个绝对定位的元素没找到更近的参照（sr-only 之类），也只会被这里裁掉，不会把页面撑高、出现浏览器自带的滚动条。
+   用 clip 而不是 hidden：hidden 的元素仍然可以被 scrollIntoView / focus() 滚动，整页照样会偏移。 */
+#root { position: relative; overflow: clip; }
 body { background: var(--background); color: var(--foreground); }
 
 /* 根元素也跟着深浅色走（main.tsx 给 html 加 .dark）：页面级的滚动条、自动填充底色不再是浅色的。 */

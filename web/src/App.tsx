@@ -24,7 +24,8 @@ import { cn } from "./components/beui/lib/utils";
 import { useGopi } from "./useGopi";
 import { Thread } from "./components/Thread";
 import { SidePanel, type PanelTab } from "./components/SidePanel";
-import { SettingsPage } from "./components/SettingsPage";
+import { SettingsPage, useModelOptions } from "./components/SettingsPage";
+import type { ThinkingLevel } from "./api";
 import type { InspectorTab } from "./components/Inspector";
 import { progressLabel, touchedFiles } from "./components/adapters";
 import type { ToolView } from "./state/reducer";
@@ -32,6 +33,7 @@ import type { Decision } from "./state/events";
 
 const DECISION_TEXT: Record<Decision, string> = { once: "已允许一次", always: "本会话总是允许", deny: "已拒绝" };
 const OPEN_SETTINGS = "__settings";
+const THINKING_CYCLE: ThinkingLevel[] = ["off", "low", "medium", "high", "xhigh"];
 
 /** 右栏开没开、在哪一页，记在 localStorage（只是这个浏览器的偏好；隐私模式下读写会失败，就用默认值）。 */
 function loadPref<T extends string>(key: string, fallback: T): T {
@@ -125,6 +127,7 @@ export function App() {
 
   // 左栏：会话 + 本会话读过（R）/ 改过（M）的文件。树由宿主拥有（选中和展开状态放在这里，不放在组件里）。
   const files = useMemo(() => touchedFiles(view), [view]);
+  const modelOptions = useModelOptions(g.settings);
   const sidebarItems = useMemo<SidebarResource[]>(
     () => [
       {
@@ -192,13 +195,37 @@ export function App() {
     }
   };
 
-  // 模型选择器：goPi 只有一个当前模型（在设置里改），所以列表里是它加一个"更换模型…"入口。
-  const models: PromptModel[] = g.info.model
-    ? [
-        { value: g.info.model, label: g.info.model },
-        { value: OPEN_SETTINGS, label: "更换模型…" },
-      ]
-    : [];
+  // 模型选择器：所有服务商下的模型，选中的只改这个会话（同时存成新会话的默认值，pi 的 setModel + persist）。
+  // 服务商没有 key 的模型不能选；最后一项打开设置页。演示模式用的是固定的假模型，只显示它。
+  const session = g.sessions.find((s) => s.id === g.current);
+  const sessionModel = session?.model;
+  const selected = modelOptions.find((m) => sessionModel && m.provider === sessionModel.provider && m.model === sessionModel.model);
+  const models: PromptModel[] =
+    g.info.demo || !modelOptions.length
+      ? g.info.model
+        ? [{ value: g.info.model, label: g.info.model }, { value: OPEN_SETTINGS, label: "管理模型…" }]
+        : [{ value: OPEN_SETTINGS, label: "添加模型…" }]
+      : [
+          ...modelOptions.map((m) => ({
+            value: m.value,
+            disabled: !m.usable,
+            label: (
+              <span className="flex min-w-0 items-baseline gap-1.5" title={m.usable ? undefined : `${m.providerName} 还没有 API key`}>
+                <span className="truncate">{m.label}</span>
+                <span className="flex-none text-[11px] text-muted-foreground">{m.usable ? m.providerName : "缺 key"}</span>
+              </span>
+            ),
+          })),
+          { value: OPEN_SETTINGS, label: "管理模型…" },
+        ];
+  const modelValue = g.info.demo ? g.info.model : selected?.value;
+  // 思考强度：这个会话的。点一下换到下一档（pi 的 Shift+Tab 循环）；模型不支持思考时不显示。
+  const thinking = g.info.demo ? g.info.thinkingLevel : sessionModel?.thinkingLevel;
+  const canThink = !g.info.demo && (selected?.reasoning ?? false);
+  const cycleThinking = () => {
+    const i = THINKING_CYCLE.indexOf((thinking ?? "off") as ThinkingLevel);
+    g.selectModel({ thinkingLevel: THINKING_CYCLE[(i + 1) % THINKING_CYCLE.length] });
+  };
 
   // 键盘：运行中 Alt+Enter 追加、Esc 中断；输入法组字时都不算。
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -317,8 +344,8 @@ export function App() {
           <div className="min-w-0">
             <h1 className="truncate text-sm font-semibold">{page === "settings" ? "设置" : current?.title || "新会话"}</h1>
             <p className="truncate font-mono text-[11px] text-muted-foreground">
-              {g.info.model ?? "…"}
-              {g.info.thinkingLevel ? ` · 思考 ${g.info.thinkingLevel}` : ""}
+              {(page === "chat" && current?.model?.label) || g.info.model || "…"}
+              {page === "chat" && thinking ? ` · 思考 ${thinking}` : ""}
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -344,7 +371,7 @@ export function App() {
         </header>
 
         {page === "settings" ? (
-          <SettingsPage demo={g.info.demo} onSaved={g.refreshInfo} onClose={() => setPage("chat")} />
+          <SettingsPage demo={g.info.demo} onSaved={g.settingsChanged} onClose={() => setPage("chat")} />
         ) : (
           <>
             <MessageScroller
@@ -357,7 +384,7 @@ export function App() {
             >
               {view.items.length === 0 && !view.running ? (
                 <Welcome
-                  model={g.info.model}
+                  model={current?.model?.label ?? g.info.model}
                   cwd={g.info.cwd}
                   onPick={(text) => {
                     setDraft(text);
@@ -399,8 +426,12 @@ export function App() {
                 value={draft}
                 onValueChange={setDraft}
                 models={models}
-                model={g.info.model}
-                onModelChange={(m) => m === OPEN_SETTINGS && setPage("settings")}
+                model={modelValue}
+                onModelChange={(m) => {
+                  if (m === OPEN_SETTINGS) return setPage("settings");
+                  const opt = modelOptions.find((x) => x.value === m);
+                  if (opt) g.selectModel({ provider: opt.provider, model: opt.model });
+                }}
                 actions={actions}
                 onAction={onAction}
                 onSubmit={(text) => send(text)}
@@ -425,10 +456,17 @@ export function App() {
                         </button>
                       ))}
                     </div>
-                  ) : g.info.thinkingLevel ? (
-                    <button type="button" onClick={() => setPage("settings")} title="思考强度（点击修改）" className="rounded-md px-2 py-1 text-xs text-muted-foreground outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring">
-                      思考 {g.info.thinkingLevel}
+                  ) : canThink && thinking ? (
+                    <button
+                      type="button"
+                      onClick={cycleThinking}
+                      title="这个会话的思考强度：点一下换到下一档"
+                      className="rounded-md px-2 py-1 text-xs text-muted-foreground outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      思考 {thinking}
                     </button>
+                  ) : g.info.demo && thinking ? (
+                    <span className="px-2 py-1 text-xs text-muted-foreground">思考 {thinking}</span>
                   ) : undefined
                 }
               />

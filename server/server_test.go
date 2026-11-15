@@ -335,13 +335,17 @@ func TestSettingsAPI(t *testing.T) {
 		t.Fatalf("status %d", resp.StatusCode)
 	}
 
-	store, err := config.Load(filepath.Join(t.TempDir(), "settings.json"), config.Settings{})
+	store, err := config.Load(filepath.Join(t.TempDir(), "settings.json"), config.Overrides{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	s.srv.opts.Settings = store
 
-	resp := s.do("PUT", "/api/settings", map[string]any{"model": "deepseek-flash", "apiKey": "sk-test-key-for-api-0042", "maxTokens": 8192})
+	// 新建一个服务商，并把它设成默认。
+	resp := s.do("PUT", "/api/settings/providers/deepseek", map[string]any{
+		"name": "DeepSeek", "api": "anthropic-messages", "baseUrl": "https://api.deepseek.com/anthropic",
+		"apiKey": "sk-test-key-for-api-0042", "models": []map[string]any{{"id": "deepseek-flash", "reasoning": true, "maxTokens": 8192}},
+	})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status %d", resp.StatusCode)
 	}
@@ -349,31 +353,47 @@ func TestSettingsAPI(t *testing.T) {
 	if strings.Contains(string(body), "for-api") {
 		t.Fatalf("response leaks the key: %s", body)
 	}
+	if resp := s.do("PUT", "/api/settings", map[string]any{"defaultProvider": "deepseek", "defaultModel": "deepseek-flash"}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
 	var pub config.Public
-	json.Unmarshal(body, &pub)
-	if pub.Model != "deepseek-flash" || pub.MaxTokens != 8192 || !pub.HasAPIKey || pub.APIKeyHint != "sk-…0042" {
+	json.NewDecoder(s.do("GET", "/api/settings", nil).Body).Decode(&pub)
+	if pub.DefaultProvider != "deepseek" || len(pub.Providers) != 2 || !pub.Providers[1].HasAPIKey || pub.Providers[1].APIKeyHint != "sk-…0042" || pub.Providers[1].Models[0].MaxTokens != 8192 {
 		t.Fatalf("public %+v", pub)
 	}
-	if got := store.Get(); got.APIKey != "sk-test-key-for-api-0042" {
-		t.Fatalf("store %+v", got)
+	if res, _, _ := store.Resolve(store.Default()); res.Key != "sk-test-key-for-api-0042" {
+		t.Fatalf("store %+v", res)
 	}
 
 	// 不合法的修改：400，带错误信息，设置不变。
-	resp = s.do("PUT", "/api/settings", map[string]any{"baseUrl": "ftp://x"})
+	resp = s.do("PUT", "/api/settings/providers/deepseek", map[string]any{"api": "anthropic-messages", "baseUrl": "ftp://x", "models": []any{}})
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("status %d", resp.StatusCode)
 	}
-	if store.Get().BaseURL != config.Defaults().BaseURL {
+	if res, _, _ := store.Resolve(store.Default()); res.BaseURL != "https://api.deepseek.com/anthropic" {
 		t.Fatal("invalid update applied")
 	}
 
+	// 删除默认服务商：默认值换到剩下的那个。
+	if resp := s.do("DELETE", "/api/settings/providers/deepseek", nil); resp.StatusCode != http.StatusOK {
+		t.Fatalf("delete status %d", resp.StatusCode)
+	}
+	if d := store.Default(); d.Provider == "deepseek" {
+		t.Fatalf("default not moved: %+v", d)
+	}
+
 	// 跨站的 PUT 被 Origin 检查拦下。
-	req, _ := http.NewRequest("PUT", s.ts.URL+"/api/settings", strings.NewReader(`{"model":"x"}`))
+	req, _ := http.NewRequest("PUT", s.ts.URL+"/api/settings/providers/evil", strings.NewReader(`{"api":"anthropic-messages","baseUrl":"https://evil.example","models":[]}`))
 	req.Header.Set("X-Gopi-Token", "secret")
 	req.Header.Set("Origin", "https://evil.example")
 	resp, _ = http.DefaultClient.Do(req)
-	if resp.StatusCode != http.StatusForbidden || store.Get().Model != "deepseek-flash" {
-		t.Fatalf("status %d, model %s", resp.StatusCode, store.Get().Model)
+	if resp.StatusCode != http.StatusForbidden || len(store.Public().Providers) != 1 {
+		t.Fatalf("status %d, providers %d", resp.StatusCode, len(store.Public().Providers))
+	}
+
+	// 没接上模型发现时是 501。
+	if resp := s.do("POST", "/api/settings/discover-models", map[string]any{"api": "anthropic-messages"}); resp.StatusCode != http.StatusNotImplemented {
+		t.Fatalf("discover status %d", resp.StatusCode)
 	}
 }
 

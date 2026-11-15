@@ -2,8 +2,9 @@ package main
 
 import (
 	"context"
-	"errors"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"gopi/ai"
@@ -15,12 +16,26 @@ import (
 	"gopi/tools/shell"
 )
 
-// 设置改了以后，同一个 agent 的下一次运行用的是新模型、新思考强度、新的最大输出。
-func TestSettingsRunnerAppliesSettingsEachRun(t *testing.T) {
+const testSettings = `{
+  "defaultProvider": "deepseek", "defaultModel": "deepseek-flash", "defaultThinkingLevel": "low",
+  "providers": {
+    "deepseek": {"name": "DeepSeek", "api": "anthropic-messages", "baseUrl": "https://api.deepseek.com/anthropic",
+      "models": [{"id": "deepseek-flash", "reasoning": true, "maxTokens": 4096}]},
+    "openai": {"name": "OpenAI", "api": "openai-responses", "baseUrl": "https://api.openai.com/v1", "apiKey": "sk-openai-0000000000",
+      "models": [{"id": "gpt-6", "contextWindow": 400000}]}
+  }
+}`
+
+// 每个会话记住自己选的模型；每次运行前按它从设置里查出模型和 key。设置改了（加了 key），下一次运行就用上。
+func TestSettingsRunnerUsesTheSessionsModel(t *testing.T) {
 	for _, k := range []string{"ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "GOPI_MODEL"} {
 		t.Setenv(k, "")
 	}
-	store, err := config.Load(filepath.Join(t.TempDir(), "settings.json"), config.Settings{})
+	path := filepath.Join(t.TempDir(), "settings.json")
+	if err := os.WriteFile(path, []byte(testSettings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := config.Load(path, config.Overrides{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -29,10 +44,12 @@ func TestSettingsRunnerAppliesSettingsEachRun(t *testing.T) {
 	type call struct {
 		model ai.Model
 		opts  ai.StreamOptions
+		key   string
 	}
 	var calls []call
 	provider := ai.ProviderFunc(func(ctx context.Context, m ai.Model, conv ai.Context, opts ai.StreamOptions) *ai.EventStream {
-		calls = append(calls, call{m, opts})
+		key, _ := ctx.Value(requestKey{}).(string)
+		calls = append(calls, call{m, opts, key})
 		return p.Stream(ctx, m, conv, opts)
 	})
 	sh := shell.Shell{Kind: shell.Bash, Path: "bash"}
@@ -40,29 +57,39 @@ func TestSettingsRunnerAppliesSettingsEachRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := settingsRunner{sess: sess, store: store}
+	r := newSettingsRunner(sess, store, store.Default())
 	run := func() error {
 		return r.Run(context.Background(), protocol.RunRequest{Prompt: &ai.UserMessage{Content: []ai.Content{ai.TextContent{Text: "hi"}}}}, protocol.RunIO{Emit: func(any) {}})
 	}
 
-	// 没有 key：一开始就失败，不发请求。
-	if err := run(); !errors.Is(err, errNoAPIKey) {
-		t.Fatalf("want errNoAPIKey, got %v", err)
+	// 默认的 DeepSeek 没有 key：一开始就失败，不发请求。
+	if err := run(); err == nil || !strings.Contains(err.Error(), "DeepSeek") {
+		t.Fatalf("want a missing-key error naming DeepSeek, got %v", err)
 	}
 	if len(calls) != 0 {
 		t.Fatal("must not call the provider without a key")
 	}
+	if c := r.CurrentModel(); c.Provider != "deepseek" || c.Label != "DeepSeek · deepseek-flash" || c.ThinkingLevel != "low" {
+		t.Fatalf("current %+v", c)
+	}
 
-	key := "sk-test-0000000000"
-	if err := store.Apply(config.Update{APIKey: &key}); err != nil {
+	// 这个会话换成 OpenAI 的 gpt-6（不支持思考 → off），同时存成默认值。
+	if err := r.SelectModel(protocol.ModelChoice{Provider: "openai", Model: "gpt-6", ThinkingLevel: "high"}, true); err != nil {
 		t.Fatal(err)
 	}
 	if err := run(); err != nil {
 		t.Fatal(err)
 	}
+	if d := store.Default(); d.Provider != "openai" || d.ThinkingLevel != ai.ThinkingHigh {
+		t.Fatalf("persist: %+v", d)
+	}
 
-	model, base, effort, max := "deepseek-flash", "https://api.deepseek.com/anthropic", ai.ThinkingHigh, 4096
-	if err := store.Apply(config.Update{Model: &model, BaseURL: &base, ThinkingLevel: &effort, MaxTokens: &max}); err != nil {
+	// 给 DeepSeek 填上 key，再换回去。
+	if err := store.PutProvider("deepseek", config.ProviderUpdate{Name: "DeepSeek", API: ai.APIAnthropicMessages, BaseURL: "https://api.deepseek.com/anthropic",
+		APIKey: "sk-deepseek-000000", Models: []config.Model{{ID: "deepseek-flash", Reasoning: true, MaxTokens: 4096}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.SelectModel(protocol.ModelChoice{Provider: "deepseek", Model: "deepseek-flash"}, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := run(); err != nil {
@@ -73,25 +100,16 @@ func TestSettingsRunnerAppliesSettingsEachRun(t *testing.T) {
 		t.Fatalf("calls: %d", len(calls))
 	}
 	first, second := calls[0], calls[1]
-	if first.model.ID != config.Defaults().Model || first.opts.Reasoning != ai.ThinkingLow || first.model.MaxTokens != 16384 {
-		t.Fatalf("first run: %+v %+v", first.model, first.opts)
+	if first.model.ID != "gpt-6" || first.model.Provider != "openai" || first.model.API != ai.APIOpenAIResponses || first.model.ContextWindow != 400000 ||
+		first.opts.Reasoning != ai.ThinkingOff || first.key != "sk-openai-0000000000" {
+		t.Fatalf("first run: %+v %+v %s", first.model, first.opts, first.key)
 	}
-	if second.model.ID != "deepseek-flash" || second.model.Provider != base || second.model.BaseURL != base ||
-		second.opts.Reasoning != ai.ThinkingHigh || second.model.MaxTokens != 4096 {
-		t.Fatalf("second run: %+v %+v", second.model, second.opts)
+	if second.model.ID != "deepseek-flash" || second.model.Provider != "deepseek" || second.model.MaxTokens != 4096 ||
+		second.opts.Reasoning != ai.ThinkingHigh || second.key != "sk-deepseek-000000" {
+		t.Fatalf("second run: %+v %+v %s", second.model, second.opts, second.key)
 	}
-}
 
-func TestProviderName(t *testing.T) {
-	cases := map[string]string{
-		"https://api.anthropic.com":          "https://api.anthropic.com",
-		"https://api.deepseek.com/anthropic": "https://api.deepseek.com/anthropic",
-		"http://localhost:8080":              "http://localhost:8080",
-		"::bad":                              "anthropic",
-	}
-	for in, want := range cases {
-		if got := providerName(in); got != want {
-			t.Errorf("providerName(%q) = %q, want %q", in, got, want)
-		}
+	if err := r.SelectModel(protocol.ModelChoice{Provider: "openai", Model: "nope"}, false); err == nil {
+		t.Fatal("selecting an unknown model should fail")
 	}
 }

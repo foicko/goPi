@@ -1,16 +1,36 @@
-// Package config 保存 goPi 的用户设置：模型、接口地址、API key、思考强度、最大输出。
+// Package config 保存 goPi 的用户设置：可以配置多个模型服务商（provider），每个服务商有自己的接口协议、地址、
+// API key 和模型列表；另外记住默认用哪个模型、默认的思考强度。
 //
-// 对应 pi 的 ~/.pi/agent/ 下的 settings.json 和 auth.json（pi 把 key 单独放在 auth.json 里）。
-// goPi 只有一个文件：<用户配置目录>/gopi/settings.json（Windows 上是 %AppData%\gopi\settings.json），
-// 在仓库之外，所以 key 不会被提交。
+// 对应 pi 的两个文件：~/.pi/agent/models.json 里的自定义 provider（baseUrl、api、apiKey、models，
+// 见 docs/models-configuration.md）和 settings.json 里的 defaultProvider / defaultModel / defaultThinkingLevel
+// （pi 另外把登录得到的 key 放在 auth.json）。goPi 合在一个文件 <用户配置目录>/gopi/settings.json 里
+// （Windows 上是 %AppData%\gopi\settings.json），字段名沿用 pi 的；文件在仓库之外，key 不会被提交。
+// goPi 没有内置的模型目录，所有服务商都由用户添加，相当于 pi 的 models.json 里的自定义 provider。
 //
-// 设置从三个地方来，后面的覆盖前面的：
+//	{
+//	  "defaultProvider": "deepseek",
+//	  "defaultModel": "deepseek-flash",
+//	  "defaultThinkingLevel": "medium",
+//	  "providers": {
+//	    "deepseek": {
+//	      "name": "DeepSeek",
+//	      "api": "openai-responses",
+//	      "baseUrl": "https://api.deepseek.com",
+//	      "apiKey": "$DEEPSEEK_API_KEY",
+//	      "models": [{ "id": "deepseek-flash", "reasoning": true, "contextWindow": 1000000, "maxTokens": 384000 }]
+//	    }
+//	  }
+//	}
 //
-//  1. 默认值和环境变量（ANTHROPIC_API_KEY、ANTHROPIC_BASE_URL、GOPI_MODEL）；
-//  2. 设置文件（Web 的设置页面保存到这里）；
-//  3. 启动时在命令行上明确写出的参数（-model、-base-url……）。
+// 设置从三个地方来：
 //
-// Store 在内存里保存当前设置，可以在运行中修改（设置页面），每次运行 agent 之前读一次，
+//  1. 设置文件（Web 的设置页面保存到这里）。旧版本的单模型格式（model、baseUrl、apiKey……）读入时转换成一个服务商，
+//     下次保存时写成新格式。
+//  2. 环境变量：设置文件里还没有服务商时，用 ANTHROPIC_BASE_URL、ANTHROPIC_API_KEY、GOPI_MODEL 组成第一个服务商；
+//     key 也可以写成 "$变量名"，用的时候才读环境变量（pi 的写法）。
+//  3. 启动时在命令行上写的参数（-model、-api、-base-url、-effort、-max-tokens）：只影响这次启动，不写进文件。
+//
+// Store 在内存里保存当前设置，可以在运行中修改（设置页面）。每个会话在每次运行开始时按自己选的模型读一次，
 // 所以改完对所有会话的下一条消息生效。
 package config
 
@@ -19,104 +39,66 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
 	"gopi/ai"
 )
 
-// Settings 是全部设置。JSON 字段名就是设置文件里的字段名；文件里没写的字段（零值）用下层的值。
+// Settings 是设置文件的内容（JSON 字段名就是文件里的字段名）。
 type Settings struct {
-	Model         string           `json:"model,omitempty"`
-	API           string           `json:"api,omitempty"`     // 线上协议：anthropic-messages 或 openai-responses
-	BaseURL       string           `json:"baseUrl,omitempty"` // 例如 https://api.deepseek.com/anthropic（Messages）或 https://api.deepseek.com（Responses）
-	APIKey        string           `json:"apiKey,omitempty"`
-	Reasoning     *bool            `json:"reasoning,omitempty"`
-	ThinkingLevel ai.ThinkingLevel `json:"thinkingLevel,omitempty"`
-	MaxTokens     int              `json:"maxTokens,omitempty"`
-	// ContextWindow 是模型的上下文窗口（token 数），决定什么时候自动压缩。goPi 没有模型目录，由用户填写。
-	ContextWindow int `json:"contextWindow,omitempty"`
+	DefaultProvider      string           `json:"defaultProvider,omitempty"`
+	DefaultModel         string           `json:"defaultModel,omitempty"`
+	DefaultThinkingLevel ai.ThinkingLevel `json:"defaultThinkingLevel,omitempty"`
+	Providers            Providers        `json:"providers,omitempty"`
 }
+
+// Choice 是"用哪个模型、什么思考强度"：设置里的默认值，或者某个会话自己选的。
+type Choice struct {
+	Provider      string
+	Model         string
+	ThinkingLevel ai.ThinkingLevel
+}
+
+// Resolved 是查好的一个模型：它属于哪个服务商、请求发到哪里、用哪个 key。
+type Resolved struct {
+	ProviderID   string
+	ProviderName string
+	API          string
+	BaseURL      string
+	Key          string // 已经展开 "$变量名" 的 key；没有 key 时为空
+	Model        Model
+}
+
+// Overrides 是命令行上明确写出的参数（零值表示没写），只影响这次启动。
+type Overrides struct {
+	Model         string // "模型 ID" 或 "服务商 ID/模型 ID"
+	API           string
+	BaseURL       string
+	ThinkingLevel ai.ThinkingLevel
+	MaxTokens     int
+}
+
+// cliProviderID 是 -base-url / -api 临时组成的服务商，只在这次启动里存在，不写进文件。
+const cliProviderID = "cli"
 
 // ThinkingLevels 是可选的思考强度。
 var ThinkingLevels = []ai.ThinkingLevel{ai.ThinkingOff, ai.ThinkingLow, ai.ThinkingMedium, ai.ThinkingHigh, ai.ThinkingXHigh}
 
-// Validate 检查设置是否可用，错误信息直接显示给用户。
-func (s Settings) Validate() error {
-	if strings.TrimSpace(s.Model) == "" {
-		return errors.New("模型 ID 不能为空")
-	}
-	if s.API != ai.APIAnthropicMessages && s.API != ai.APIOpenAIResponses {
-		return fmt.Errorf("不认识的接口协议 %q（只支持 %s 和 %s）", s.API, ai.APIAnthropicMessages, ai.APIOpenAIResponses)
-	}
-	u, err := url.Parse(s.BaseURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
-		u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
-		return errors.New("接口地址需要有效的 HTTP 或 HTTPS 主机与路径")
-	}
-	known := false
-	for _, l := range ThinkingLevels {
-		known = known || l == s.ThinkingLevel
-	}
-	if !known {
-		return fmt.Errorf("不认识的思考强度 %q", s.ThinkingLevel)
-	}
-	if s.MaxTokens < 256 || s.MaxTokens > 1_000_000 {
-		return errors.New("最大输出 token 数要在 256 到 1000000 之间")
-	}
-	if s.ContextWindow < 4096 || s.ContextWindow > 100_000_000 {
-		return errors.New("上下文窗口要在 4096 到 100000000 之间")
-	}
-	if s.MaxTokens >= s.ContextWindow {
-		return errors.New("最大输出 token 数要小于上下文窗口")
-	}
-	return nil
-}
-
-// Public 是给浏览器看的设置：不含 key 本身，只告诉它有没有 key、key 的首尾几位（方便确认是哪一个）。
-// key 一旦交给浏览器，页面上的任何脚本都能读到，所以永远不回传。
-type Public struct {
-	Overrides     []string         `json:"overrides,omitempty"`
-	Model         string           `json:"model"`
-	API           string           `json:"api"`
-	BaseURL       string           `json:"baseUrl"`
-	ThinkingLevel ai.ThinkingLevel `json:"thinkingLevel"`
-	Reasoning     bool             `json:"reasoning"`
-	MaxTokens     int              `json:"maxTokens"`
-	ContextWindow int              `json:"contextWindow"`
-	HasAPIKey     bool             `json:"hasApiKey"`
-	APIKeyHint    string           `json:"apiKeyHint,omitempty"`
-	// APIKeySource 说明 key 从哪里来："file"（设置文件）、"env"（环境变量）或 ""（没有）。
-	APIKeySource string `json:"apiKeySource,omitempty"`
-	// Path 是设置文件的位置。
-	Path string `json:"path"`
-}
-
-// Update 是设置页面提交的修改。指针字段为 nil 表示不改；APIKey 为空字符串表示不改，ClearAPIKey 才是删除。
-type Update struct {
-	Model         *string           `json:"model"`
-	API           *string           `json:"api"`
-	BaseURL       *string           `json:"baseUrl"`
-	APIKey        *string           `json:"apiKey"`
-	ClearAPIKey   bool              `json:"clearApiKey"`
-	ThinkingLevel *ai.ThinkingLevel `json:"thinkingLevel"`
-	Reasoning     *bool             `json:"reasoning"`
-	MaxTokens     *int              `json:"maxTokens"`
-	ContextWindow *int              `json:"contextWindow"`
-}
+func validThinking(l ai.ThinkingLevel) bool { return slices.Contains(ThinkingLevels, l) }
 
 // Store 是内存里的当前设置，加上它对应的文件。可以在多个 goroutine 里使用。
 type Store struct {
 	path      string
-	overrides []string
+	ov        Overrides
+	overrides []string // 这次启动用到的命令行参数（显示在设置页面上）
 
-	mu        sync.Mutex
-	current   Settings
-	keySource string
-	saved     Settings // 设置文件里已有的字段（保存时只写用户在设置页面里改过的值）
+	mu    sync.Mutex
+	saved Settings  // 设置文件的内容（迁移后的新格式）
+	cli   *Provider // -base-url / -api 临时组成的服务商
 }
 
 // DefaultPath 返回设置文件的默认位置：<用户配置目录>/gopi/settings.json。
@@ -128,36 +110,18 @@ func DefaultPath() (string, error) {
 	return filepath.Join(dir, "gopi", "settings.json"), nil
 }
 
-// Defaults 返回只看默认值和环境变量时的设置。
-func Defaults() Settings {
-	return Settings{
-		Model:         envOr("GOPI_MODEL", "claude-opus-5-5"),
-		API:           ai.APIAnthropicMessages,
-		BaseURL:       envOr("ANTHROPIC_BASE_URL", "https://api.anthropic.com"),
-		APIKey:        os.Getenv("ANTHROPIC_API_KEY"),
-		ThinkingLevel: ai.ThinkingLow,
-		MaxTokens:     16384,
-		ContextWindow: 200000, // Claude 模型的窗口；DeepSeek 等更大的要在设置页面里改
-	}
-}
-
-// Load 读取设置：默认值和环境变量 ← 设置文件 ← overrides（命令行上明确给出的参数，零值字段不覆盖）。
-// 设置文件不存在不算错误。
-func Load(path string, overrides Settings) (*Store, error) {
-	s := &Store{path: path, current: Defaults()}
-	if s.current.APIKey != "" {
-		s.keySource = "env"
-	}
-	for _, field := range []struct {
+// Load 读取设置文件（不存在不算错误），再叠加命令行参数。
+func Load(path string, ov Overrides) (*Store, error) {
+	s := &Store{path: path, ov: ov}
+	for _, f := range []struct {
 		flag string
 		set  bool
 	}{
-		{"-model", overrides.Model != ""}, {"-api", overrides.API != ""},
-		{"-base-url", overrides.BaseURL != ""}, {"-effort", overrides.ThinkingLevel != ""},
-		{"-max-tokens", overrides.MaxTokens != 0},
+		{"-model", ov.Model != ""}, {"-api", ov.API != ""}, {"-base-url", ov.BaseURL != ""},
+		{"-effort", ov.ThinkingLevel != ""}, {"-max-tokens", ov.MaxTokens != 0},
 	} {
-		if field.set {
-			s.overrides = append(s.overrides, field.flag)
+		if f.set {
+			s.overrides = append(s.overrides, f.flag)
 		}
 	}
 
@@ -167,72 +131,258 @@ func Load(path string, overrides Settings) (*Store, error) {
 	case err != nil:
 		return nil, err
 	default:
-		if err := json.Unmarshal(data, &s.saved); err != nil {
+		if s.saved, err = parseFile(data); err != nil {
 			return nil, fmt.Errorf("设置文件 %s 格式不对：%w", path, err)
 		}
-		overlay(&s.current, s.saved)
-		if s.saved.APIKey != "" {
-			s.keySource = "file"
+	}
+	// 文件里还没有服务商：用环境变量组成第一个（第一次保存时一起写进文件）。
+	if len(s.saved.Providers) == 0 {
+		p := envProvider()
+		s.saved.Providers = Providers{p}
+		if s.saved.DefaultProvider == "" {
+			s.saved.DefaultProvider, s.saved.DefaultModel = p.ID, p.Models[0].ID
 		}
 	}
 
-	overlay(&s.current, overrides)
-	if overrides.APIKey != "" {
-		s.keySource = "flag"
+	if ov.ThinkingLevel != "" && !validThinking(ov.ThinkingLevel) {
+		return nil, fmt.Errorf("不认识的思考强度 %q", ov.ThinkingLevel)
+	}
+	if ov.API != "" || ov.BaseURL != "" {
+		p, err := s.cliProvider()
+		if err != nil {
+			return nil, err
+		}
+		s.cli = &p
+	}
+	if ov.Model != "" && s.cli == nil {
+		if _, _, ok := s.findLocked(ov.Model); !ok {
+			return nil, fmt.Errorf("-model %s：设置里没有这个模型（可以写成 服务商ID/模型ID，或者同时给 -base-url 临时指定接口）", ov.Model)
+		}
 	}
 	return s, nil
 }
 
-// SupportsReasoning 报告模型是否接受思考参数（pi 的 Model.reasoning，pi 从模型目录读，goPi 由用户在设置里勾选）。
-// 没写过这个字段的旧设置文件按支持处理，和以前写死 Reasoning: true 的行为一样。
-func (s Settings) SupportsReasoning() bool { return s.Reasoning == nil || *s.Reasoning }
+// cliProvider 用 -api / -base-url / -model 临时组成一个服务商。key 借用设置里接口地址相同的服务商的，
+// 没有的话读环境变量 ANTHROPIC_API_KEY（和以前的单模型设置一样）。
+func (s *Store) cliProvider() (Provider, error) {
+	api := s.ov.API
+	if api == "" {
+		api = ai.APIAnthropicMessages
+	}
+	base := strings.TrimRight(s.ov.BaseURL, "/")
+	if base == "" {
+		base = defaultBaseURL(api)
+	}
+	p := Provider{ID: cliProviderID, Name: "命令行参数", API: api, BaseURL: base, APIKey: "$ANTHROPIC_API_KEY"}
+	model := Model{ID: s.ov.Model, Reasoning: true}
+	for _, q := range s.saved.Providers {
+		if strings.TrimRight(q.BaseURL, "/") != base {
+			continue
+		}
+		p.APIKey = q.APIKey
+		if m, ok := q.Model(model.ID); ok {
+			model = m
+		}
+		break
+	}
+	if model.ID == "" {
+		model.ID = s.saved.DefaultModel
+	}
+	if model.ID == "" {
+		model.ID = "claude-opus-5-5"
+	}
+	p.Models = []Model{model}
+	return p, p.validate()
+}
 
-// overlay 把 src 里非零值的字段覆盖到 dst 上。
-func overlay(dst *Settings, src Settings) {
-	if src.Model != "" {
-		dst.Model = src.Model
-	}
-	if src.API != "" {
-		dst.API = src.API
-	}
-	if src.BaseURL != "" {
-		dst.BaseURL = src.BaseURL
-	}
-	if src.APIKey != "" {
-		dst.APIKey = src.APIKey
-	}
-	if src.ThinkingLevel != "" {
-		dst.ThinkingLevel = src.ThinkingLevel
-	}
-	if src.Reasoning != nil {
-		dst.Reasoning = src.Reasoning
-	}
-	if src.MaxTokens != 0 {
-		dst.MaxTokens = src.MaxTokens
-	}
-	if src.ContextWindow != 0 {
-		dst.ContextWindow = src.ContextWindow
+// envProvider 是设置文件里还没有服务商时的起点：ANTHROPIC_BASE_URL、ANTHROPIC_API_KEY、GOPI_MODEL。
+func envProvider() Provider {
+	base := strings.TrimRight(envOr("ANTHROPIC_BASE_URL", "https://api.anthropic.com"), "/")
+	id := idFromURL(base)
+	return Provider{
+		ID: id, Name: nameFor(id), API: ai.APIAnthropicMessages, BaseURL: base, APIKey: "$ANTHROPIC_API_KEY",
+		Models: []Model{{ID: envOr("GOPI_MODEL", "claude-opus-5-5"), Reasoning: true, ContextWindow: 200000, MaxTokens: DefaultMaxTokens}},
 	}
 }
 
-// Get 返回当前设置（值拷贝）。
-func (s *Store) Get() Settings {
+func defaultBaseURL(api string) string {
+	if api == ai.APIOpenAIResponses {
+		return "https://api.openai.com/v1"
+	}
+	return strings.TrimRight(envOr("ANTHROPIC_BASE_URL", "https://api.anthropic.com"), "/")
+}
+
+// providersLocked 是当前可用的全部服务商：文件里的，加上命令行临时组成的。
+func (s *Store) providersLocked() Providers {
+	ps := slices.Clone(s.saved.Providers)
+	if s.cli != nil {
+		ps = append(ps, *s.cli)
+	}
+	return ps
+}
+
+// findLocked 按 "服务商ID/模型ID" 或单独的模型 ID 找模型（模型 ID 本身可以带 /，所以先试前一种）。
+func (s *Store) findLocked(ref string) (Provider, Model, bool) {
+	ps := s.providersLocked()
+	if pid, mid, ok := strings.Cut(ref, "/"); ok {
+		if p, ok := ps.Get(pid); ok {
+			if m, ok := p.Model(mid); ok {
+				return p, m, true
+			}
+		}
+	}
+	for _, p := range ps {
+		if m, ok := p.Model(ref); ok {
+			return p, m, true
+		}
+	}
+	return Provider{}, Model{}, false
+}
+
+// defaultLocked 返回默认的模型和思考强度。优先级：命令行 > 设置文件 > 第一个有模型的服务商。
+func (s *Store) defaultLocked() Choice {
+	c := Choice{Provider: s.saved.DefaultProvider, Model: s.saved.DefaultModel, ThinkingLevel: s.saved.DefaultThinkingLevel}
+	if s.cli != nil {
+		c.Provider, c.Model = cliProviderID, s.cli.Models[0].ID
+	} else if s.ov.Model != "" {
+		if p, m, ok := s.findLocked(s.ov.Model); ok {
+			c.Provider, c.Model = p.ID, m.ID
+		}
+	}
+	if s.ov.ThinkingLevel != "" {
+		c.ThinkingLevel = s.ov.ThinkingLevel
+	}
+	if !validThinking(c.ThinkingLevel) {
+		c.ThinkingLevel = ai.ThinkingLow
+	}
+	if !s.existsLocked(c) {
+		c.Provider, c.Model = "", ""
+		for _, p := range s.providersLocked() {
+			if len(p.Models) > 0 {
+				c.Provider, c.Model = p.ID, p.Models[0].ID
+				break
+			}
+		}
+	}
+	return c
+}
+
+func (s *Store) existsLocked(c Choice) bool {
+	p, ok := s.providersLocked().Get(c.Provider)
+	if !ok {
+		return false
+	}
+	_, ok = p.Model(c.Model)
+	return ok
+}
+
+// Default 返回默认的模型和思考强度（新会话用它）。
+func (s *Store) Default() Choice {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.current
+	return s.defaultLocked()
+}
+
+// Exists 报告 c 指的模型现在还在不在设置里。
+func (s *Store) Exists(c Choice) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.existsLocked(c)
+}
+
+// ErrNoModel 表示设置里一个模型都没有。
+var ErrNoModel = errors.New("还没有配置任何模型：打开「设置」添加一个模型服务商")
+
+// Resolve 查出 c 指的模型；c 的模型不存在（被删了、或者是空的）时用默认模型。
+// 返回的思考强度已经按模型能力调整过：不支持思考的模型一律 off（pi 的 clamp）。
+func (s *Store) Resolve(c Choice) (Resolved, ai.ThinkingLevel, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	def := s.defaultLocked()
+	if !s.existsLocked(c) {
+		c.Provider, c.Model = def.Provider, def.Model
+	}
+	if !validThinking(c.ThinkingLevel) {
+		c.ThinkingLevel = def.ThinkingLevel
+	}
+	p, ok := s.providersLocked().Get(c.Provider)
+	if !ok {
+		return Resolved{}, "", ErrNoModel
+	}
+	m, _ := p.Model(c.Model)
+	if s.ov.MaxTokens > 0 {
+		m.MaxTokens = s.ov.MaxTokens
+	}
+	key, err := resolveKey(p.APIKey)
+	if err != nil {
+		return Resolved{}, "", fmt.Errorf("服务商 %s 的 API key：%w", p.DisplayName(), err)
+	}
+	level := c.ThinkingLevel
+	if !m.Reasoning {
+		level = ai.ThinkingOff
+	}
+	return Resolved{ProviderID: p.ID, ProviderName: p.DisplayName(), API: p.API, BaseURL: p.BaseURL, Key: key, Model: m}, level, nil
+}
+
+// ProviderKey 返回某个服务商展开后的 key（Web 设置页面"从接口获取模型列表"用）。
+func (s *Store) ProviderKey(id string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := s.providersLocked().Get(id)
+	if !ok {
+		return "", nil
+	}
+	return resolveKey(p.APIKey)
+}
+
+// Public 是给浏览器看的设置：不含 key 本身，只告诉它有没有 key、key 的首尾几位（方便确认是哪一个）、
+// key 是不是从环境变量来的。key 一旦交给浏览器，页面上的任何脚本都能读到，所以永远不回传。
+type Public struct {
+	Path                 string           `json:"path"`
+	Overrides            []string         `json:"overrides,omitempty"`
+	DefaultProvider      string           `json:"defaultProvider"`
+	DefaultModel         string           `json:"defaultModel"`
+	DefaultThinkingLevel ai.ThinkingLevel `json:"defaultThinkingLevel"`
+	Providers            []PublicProvider `json:"providers"`
+}
+
+// PublicProvider 是一个服务商给浏览器看的样子。Models 里的上下文窗口和最大输出已经填上默认值。
+type PublicProvider struct {
+	ID         string  `json:"id"`
+	Name       string  `json:"name"`
+	API        string  `json:"api"`
+	BaseURL    string  `json:"baseUrl"`
+	Models     []Model `json:"models"`
+	HasAPIKey  bool    `json:"hasApiKey"`
+	APIKeyHint string  `json:"apiKeyHint,omitempty"`
+	APIKeyEnv  string  `json:"apiKeyEnv,omitempty"` // key 写成 "$变量名" 时的变量名（不是秘密）
+	KeyError   string  `json:"keyError,omitempty"`
+	Transient  bool    `json:"transient,omitempty"` // 命令行临时组成的，不能在页面上修改
 }
 
 // Public 返回给浏览器看的设置。
 func (s *Store) Public() Public {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	c := s.current
-	return Public{
-		Overrides: s.overrides,
-		Model:     c.Model, API: c.API, BaseURL: c.BaseURL, ThinkingLevel: c.ThinkingLevel, MaxTokens: c.MaxTokens, ContextWindow: c.ContextWindow,
-		Reasoning: c.SupportsReasoning(),
-		HasAPIKey: c.APIKey != "", APIKeyHint: keyHint(c.APIKey), APIKeySource: s.keySource, Path: s.path,
+	def := s.defaultLocked()
+	out := Public{Path: s.path, Overrides: s.overrides, DefaultProvider: def.Provider, DefaultModel: def.Model, DefaultThinkingLevel: def.ThinkingLevel}
+	for _, p := range s.providersLocked() {
+		pp := PublicProvider{ID: p.ID, Name: p.DisplayName(), API: p.API, BaseURL: p.BaseURL, Transient: p.ID == cliProviderID, APIKeyEnv: envName(p.APIKey)}
+		for _, m := range p.Models {
+			m.ContextWindow, m.MaxTokens = m.Window(), m.OutputLimit()
+			pp.Models = append(pp.Models, m)
+		}
+		if pp.Models == nil {
+			pp.Models = []Model{}
+		}
+		key, err := resolveKey(p.APIKey)
+		if err != nil {
+			pp.KeyError = err.Error()
+		}
+		pp.HasAPIKey, pp.APIKeyHint = key != "", keyHint(key)
+		out.Providers = append(out.Providers, pp)
 	}
+	return out
 }
 
 // CheckWritable 检查 Web 设置所在目录能否创建用于替换的临时文件。
@@ -248,60 +398,156 @@ func (s *Store) CheckWritable() error {
 	return errors.Join(f.Close(), os.Remove(f.Name()))
 }
 
-// Apply 校验并应用一次修改，写回设置文件。校验失败时什么都不改。
-func (s *Store) Apply(u Update) error {
+// DefaultsUpdate 修改默认模型和思考强度；nil 字段不改。
+type DefaultsUpdate struct {
+	DefaultProvider      *string           `json:"defaultProvider"`
+	DefaultModel         *string           `json:"defaultModel"`
+	DefaultThinkingLevel *ai.ThinkingLevel `json:"defaultThinkingLevel"`
+}
+
+// SetDefaults 改默认模型和思考强度（pi 的 setDefaultModelAndProvider / setDefaultThinkingLevel）。
+func (s *Store) SetDefaults(u DefaultsUpdate) error {
+	return s.update(func(next *Settings) error {
+		if u.DefaultProvider != nil {
+			next.DefaultProvider = *u.DefaultProvider
+		}
+		if u.DefaultModel != nil {
+			next.DefaultModel = *u.DefaultModel
+		}
+		if u.DefaultThinkingLevel != nil {
+			next.DefaultThinkingLevel = *u.DefaultThinkingLevel
+		}
+		// 明确指定的默认模型必须存在（update 里的 fixDefaults 只为删除服务商之类的情况兜底，不能把写错的值悄悄换掉）。
+		if u.DefaultProvider != nil || u.DefaultModel != nil {
+			p, ok := next.Providers.Get(next.DefaultProvider)
+			if !ok {
+				return fmt.Errorf("没有 ID 为 %q 的服务商", next.DefaultProvider)
+			}
+			if _, ok := p.Model(next.DefaultModel); !ok {
+				return fmt.Errorf("服务商 %s 下面没有模型 %q", p.DisplayName(), next.DefaultModel)
+			}
+		}
+		return nil
+	})
+}
+
+// ProviderUpdate 是设置页面提交的一个服务商。APIKey 为空表示不改（新建时表示没有 key），ClearAPIKey 才是删除。
+type ProviderUpdate struct {
+	Name        string  `json:"name"`
+	API         string  `json:"api"`
+	BaseURL     string  `json:"baseUrl"`
+	APIKey      string  `json:"apiKey"`
+	ClearAPIKey bool    `json:"clearApiKey"`
+	Models      []Model `json:"models"`
+}
+
+// PutProvider 新建或整个替换一个服务商（服务商 ID 创建后不能改）。
+func (s *Store) PutProvider(id string, u ProviderUpdate) error {
+	if id == cliProviderID {
+		return errors.New(`"cli" 是命令行参数临时组成的服务商，换一个 ID`)
+	}
+	return s.update(func(next *Settings) error {
+		p := Provider{ID: id, Name: strings.TrimSpace(u.Name), API: strings.TrimSpace(u.API), BaseURL: strings.TrimRight(strings.TrimSpace(u.BaseURL), "/")}
+		for _, m := range u.Models {
+			m.ID, m.Name = strings.TrimSpace(m.ID), strings.TrimSpace(m.Name)
+			p.Models = append(p.Models, m)
+		}
+		i := slices.IndexFunc(next.Providers, func(q Provider) bool { return q.ID == id })
+		if i >= 0 {
+			p.APIKey = next.Providers[i].APIKey
+		}
+		switch {
+		case u.ClearAPIKey:
+			p.APIKey = ""
+		case strings.TrimSpace(u.APIKey) != "":
+			p.APIKey = strings.TrimSpace(u.APIKey)
+		}
+		if i >= 0 {
+			next.Providers[i] = p
+		} else {
+			next.Providers = append(next.Providers, p)
+		}
+		return nil
+	})
+}
+
+// DeleteProvider 删除一个服务商。默认模型在它下面时，默认值换成剩下的第一个模型。
+func (s *Store) DeleteProvider(id string) error {
+	return s.update(func(next *Settings) error {
+		i := slices.IndexFunc(next.Providers, func(q Provider) bool { return q.ID == id })
+		if i < 0 {
+			return fmt.Errorf("没有 ID 为 %q 的服务商", id)
+		}
+		next.Providers = slices.Delete(next.Providers, i, i+1)
+		return nil
+	})
+}
+
+// update 在 saved 的副本上做修改，校验，写文件，成功后才换上新值：校验或写文件失败时什么都不改。
+func (s *Store) update(change func(next *Settings) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	next, saved := s.current, s.saved
-	if u.Model != nil {
-		next.Model = strings.TrimSpace(*u.Model)
-		saved.Model = next.Model
+	next := s.saved
+	next.Providers = slices.Clone(s.saved.Providers)
+	if err := change(&next); err != nil {
+		return err
 	}
-	if u.API != nil {
-		next.API = strings.TrimSpace(*u.API)
-		saved.API = next.API
-	}
-	if u.BaseURL != nil {
-		next.BaseURL = strings.TrimRight(strings.TrimSpace(*u.BaseURL), "/")
-		saved.BaseURL = next.BaseURL
-	}
-	if u.ThinkingLevel != nil {
-		next.ThinkingLevel = *u.ThinkingLevel
-		saved.ThinkingLevel = next.ThinkingLevel
-	}
-	if u.Reasoning != nil {
-		reasoning := *u.Reasoning
-		next.Reasoning, saved.Reasoning = &reasoning, &reasoning
-	}
-	if u.MaxTokens != nil {
-		next.MaxTokens = *u.MaxTokens
-		saved.MaxTokens = next.MaxTokens
-	}
-	if u.ContextWindow != nil {
-		next.ContextWindow = *u.ContextWindow
-		saved.ContextWindow = next.ContextWindow
-	}
-	keySource := s.keySource
-	if u.ClearAPIKey {
-		saved.APIKey = ""
-		next.APIKey = os.Getenv("ANTHROPIC_API_KEY") // 删掉文件里的 key 后，退回环境变量（如果有）
-		keySource = ""
-		if next.APIKey != "" {
-			keySource = "env"
-		}
-	} else if u.APIKey != nil && strings.TrimSpace(*u.APIKey) != "" {
-		next.APIKey = strings.TrimSpace(*u.APIKey)
-		saved.APIKey = next.APIKey
-		keySource = "file"
-	}
+	fixDefaults(&next)
 	if err := next.Validate(); err != nil {
 		return err
 	}
-	if err := writeFile(s.path, saved); err != nil {
+	if err := writeFile(s.path, next); err != nil {
 		return fmt.Errorf("保存设置文件失败：%w", err)
 	}
-	s.current, s.saved, s.keySource = next, saved, keySource
+	s.saved = next
+	if s.cli != nil { // 命令行的临时服务商借用的 key 可能变了
+		if p, err := s.cliProvider(); err == nil {
+			s.cli = &p
+		}
+	}
+	return nil
+}
+
+// fixDefaults：默认模型被删掉了（或者从来没设过）时，换成第一个有模型的服务商的第一个模型。
+func fixDefaults(st *Settings) {
+	if p, ok := st.Providers.Get(st.DefaultProvider); ok {
+		if _, ok := p.Model(st.DefaultModel); ok {
+			return
+		}
+	}
+	st.DefaultProvider, st.DefaultModel = "", ""
+	for _, p := range st.Providers {
+		if len(p.Models) > 0 {
+			st.DefaultProvider, st.DefaultModel = p.ID, p.Models[0].ID
+			return
+		}
+	}
+}
+
+// Validate 检查设置是否可用，错误信息直接显示给用户。
+func (st Settings) Validate() error {
+	seen := map[string]bool{}
+	for _, p := range st.Providers {
+		if seen[p.ID] {
+			return fmt.Errorf("服务商 ID %q 重复了", p.ID)
+		}
+		seen[p.ID] = true
+		if err := p.validate(); err != nil {
+			return err
+		}
+	}
+	if st.DefaultThinkingLevel != "" && !validThinking(st.DefaultThinkingLevel) {
+		return fmt.Errorf("不认识的思考强度 %q", st.DefaultThinkingLevel)
+	}
+	if st.DefaultProvider != "" {
+		p, ok := st.Providers.Get(st.DefaultProvider)
+		if !ok {
+			return fmt.Errorf("默认模型所在的服务商 %q 不存在", st.DefaultProvider)
+		}
+		if _, ok := p.Model(st.DefaultModel); !ok {
+			return fmt.Errorf("服务商 %s 下面没有模型 %q", p.DisplayName(), st.DefaultModel)
+		}
+	}
 	return nil
 }
 

@@ -110,13 +110,30 @@ type SessionInfo struct {
 	UpdatedAt   int64  `json:"updatedAt"`
 	Running     bool   `json:"running"`
 	LastEventID int64  `json:"lastEventId"`
+	// Model 是这个会话下一次运行会用的模型（runner 实现 protocol.ModelSelector 时才有）。
+	Model *protocol.ModelChoice `json:"model,omitempty"`
 }
 
 // Info 返回会话的摘要。
 func (s *Session) Info() SessionInfo {
+	var model *protocol.ModelChoice
+	if sel, ok := s.runner.(protocol.ModelSelector); ok { // runner 有自己的锁，不在 s.mu 里调用
+		if c := sel.CurrentModel(); c.Model != "" {
+			model = &c
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return SessionInfo{ID: s.ID, Title: s.title, CreatedAt: s.CreatedAt.UnixMilli(), UpdatedAt: s.updatedAt.UnixMilli(), Running: s.running, LastEventID: s.lastEventID}
+	return SessionInfo{ID: s.ID, Title: s.title, CreatedAt: s.CreatedAt.UnixMilli(), UpdatedAt: s.updatedAt.UnixMilli(), Running: s.running, LastEventID: s.lastEventID, Model: model}
+}
+
+// SelectModel 让这个会话改用别的模型或思考强度（见 protocol.ModelSelector），运行中也可以改，下一次运行生效。
+func (s *Session) SelectModel(c protocol.ModelChoice, persist bool) error {
+	sel, ok := s.runner.(protocol.ModelSelector)
+	if !ok {
+		return errNotSupported
+	}
+	return sel.SelectModel(c, persist)
 }
 
 // Prompt 开始一次运行并立即返回；运行在自己的 goroutine 里进行，和发起请求的 HTTP 连接无关。

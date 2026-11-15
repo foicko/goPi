@@ -19,169 +19,239 @@ func clearEnv(t *testing.T) {
 
 func ptr[T any](v T) *T { return &v }
 
-func TestLoadPrecedence(t *testing.T) {
-	clearEnv(t)
-	t.Setenv("GOPI_MODEL", "env-model")
-	t.Setenv("ANTHROPIC_API_KEY", "env-key-1234567890")
+func load(t *testing.T, content string, ov Overrides) (*Store, string) {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "settings.json")
-	os.WriteFile(path, []byte(`{"model":"file-model","baseUrl":"https://file.example","maxTokens":4096}`), 0o600)
-
-	s, err := Load(path, Settings{BaseURL: "https://flag.example"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := s.Get()
-	if got.Model != "file-model" || got.BaseURL != "https://flag.example" || got.MaxTokens != 4096 || got.ThinkingLevel != ai.ThinkingLow {
-		t.Fatalf("got %+v", got)
-	}
-	if got.APIKey != "env-key-1234567890" || s.Public().APIKeySource != "env" {
-		t.Fatalf("key should come from env: %+v", s.Public())
-	}
-}
-
-func TestLoadMissingFile(t *testing.T) {
-	clearEnv(t)
-	s, err := Load(filepath.Join(t.TempDir(), "nope", "settings.json"), Settings{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if s.Get() != Defaults() {
-		t.Fatalf("got %+v", s.Get())
-	}
-	if p := s.Public(); p.HasAPIKey || p.APIKeyHint != "" {
-		t.Fatalf("no key expected: %+v", p)
-	}
-}
-
-func TestLoadBadFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "settings.json")
-	os.WriteFile(path, []byte(`{`), 0o600)
-	if _, err := Load(path, Settings{}); err == nil {
-		t.Fatal("want error")
-	}
-}
-
-func TestApplySavesOnlyChangedFields(t *testing.T) {
-	clearEnv(t)
-	t.Setenv("ANTHROPIC_BASE_URL", "https://env.example")
-	path := filepath.Join(t.TempDir(), "gopi", "settings.json")
-	s, _ := Load(path, Settings{})
-
-	err := s.Apply(Update{Model: ptr(" deepseek-flash "), APIKey: ptr("sk-test-abcdefgh9876"), ThinkingLevel: ptr(ai.ThinkingHigh)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := s.Get()
-	if got.Model != "deepseek-flash" || got.APIKey != "sk-test-abcdefgh9876" || got.ThinkingLevel != ai.ThinkingHigh {
-		t.Fatalf("got %+v", got)
-	}
-
-	// 文件里只有改过的字段：baseUrl 来自环境变量，不应该被"冻结"进文件。
-	var onDisk map[string]any
-	data, _ := os.ReadFile(path)
-	json.Unmarshal(data, &onDisk)
-	if onDisk["baseUrl"] != nil || onDisk["model"] != "deepseek-flash" || onDisk["apiKey"] != "sk-test-abcdefgh9876" {
-		t.Fatalf("file: %s", data)
-	}
-
-	// 重新加载得到同样的设置。
-	again, _ := Load(path, Settings{})
-	if again.Get() != got {
-		t.Fatalf("reload %+v != %+v", again.Get(), got)
-	}
-	if p := again.Public(); p.APIKeyHint != "sk-…9876" || p.APIKeySource != "file" {
-		t.Fatalf("public %+v", p)
-	}
-}
-
-func TestApplyEmptyKeyKeepsKey(t *testing.T) {
-	clearEnv(t)
-	s, _ := Load(filepath.Join(t.TempDir(), "settings.json"), Settings{})
-	s.Apply(Update{APIKey: ptr("sk-first-key-0001")})
-	if err := s.Apply(Update{APIKey: ptr(""), MaxTokens: ptr(2048)}); err != nil {
-		t.Fatal(err)
-	}
-	if got := s.Get(); got.APIKey != "sk-first-key-0001" || got.MaxTokens != 2048 {
-		t.Fatalf("got %+v", got)
-	}
-}
-
-func TestApplyClearKeyFallsBackToEnv(t *testing.T) {
-	clearEnv(t)
-	t.Setenv("ANTHROPIC_API_KEY", "env-key-1234567890")
-	s, _ := Load(filepath.Join(t.TempDir(), "settings.json"), Settings{})
-	s.Apply(Update{APIKey: ptr("sk-file-key-0001")})
-	if s.Public().APIKeySource != "file" {
-		t.Fatal("want file")
-	}
-	if err := s.Apply(Update{ClearAPIKey: true}); err != nil {
-		t.Fatal(err)
-	}
-	if got := s.Get().APIKey; got != "env-key-1234567890" || s.Public().APIKeySource != "env" {
-		t.Fatalf("got %q %+v", got, s.Public())
-	}
-}
-
-func TestApplyInvalidChangesNothing(t *testing.T) {
-	clearEnv(t)
-	path := filepath.Join(t.TempDir(), "settings.json")
-	s, _ := Load(path, Settings{})
-	before := s.Get()
-	cases := []Update{
-		{Model: ptr("  ")},
-		{BaseURL: ptr("api.deepseek.com")},
-		{ThinkingLevel: ptr(ai.ThinkingLevel("max"))},
-		{MaxTokens: ptr(10)},
-		{Model: ptr("ok"), MaxTokens: ptr(0)},
-	}
-	for _, u := range cases {
-		if err := s.Apply(u); err == nil {
-			t.Errorf("%+v: want error", u)
+	if content != "" {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if s.Get() != before {
-		t.Fatalf("changed: %+v", s.Get())
+	s, err := Load(path, ov)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(path); err == nil {
-		t.Fatal("invalid update must not write the file")
+	return s, path
+}
+
+const twoProviders = `{
+  "defaultProvider": "deepseek",
+  "defaultModel": "deepseek-flash",
+  "defaultThinkingLevel": "high",
+  "providers": {
+    "deepseek": {"name": "DeepSeek", "api": "openai-responses", "baseUrl": "https://api.deepseek.com", "apiKey": "sk-deepseek-1234567890",
+      "models": [{"id": "deepseek-flash", "reasoning": true, "contextWindow": 1000000, "maxTokens": 384000}, {"id": "deepseek-chat"}]},
+    "anthropic": {"api": "anthropic-messages", "baseUrl": "https://api.anthropic.com", "apiKey": "$TEST_ANTHROPIC_KEY",
+      "models": [{"id": "claude-opus-5-5", "reasoning": true}]}
+  }
+}`
+
+func TestNoFileStartsFromEnv(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("ANTHROPIC_BASE_URL", "https://api.deepseek.com/anthropic")
+	t.Setenv("ANTHROPIC_API_KEY", "env-key-1234567890")
+	t.Setenv("GOPI_MODEL", "deepseek-flash")
+	s, _ := load(t, "", Overrides{})
+	res, level, err := s.Resolve(s.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.ProviderID != "deepseek" || res.ProviderName != "DeepSeek" || res.Model.ID != "deepseek-flash" || res.Key != "env-key-1234567890" || level != ai.ThinkingLow {
+		t.Fatalf("got %+v %s", res, level)
+	}
+	if p := s.Public().Providers[0]; p.APIKeyEnv != "ANTHROPIC_API_KEY" || !p.HasAPIKey {
+		t.Fatalf("public: %+v", p)
 	}
 }
 
-func TestBaseURLTrailingSlash(t *testing.T) {
+func TestLoadKeepsProviderOrderAndResolves(t *testing.T) {
 	clearEnv(t)
-	s, _ := Load(filepath.Join(t.TempDir(), "settings.json"), Settings{})
-	s.Apply(Update{BaseURL: ptr("https://api.deepseek.com/anthropic/ ")})
-	if got := s.Get().BaseURL; got != "https://api.deepseek.com/anthropic" {
-		t.Fatalf("got %q", got)
+	t.Setenv("TEST_ANTHROPIC_KEY", "sk-ant-abcdefghijkl")
+	s, _ := load(t, twoProviders, Overrides{})
+	pub := s.Public()
+	if len(pub.Providers) != 2 || pub.Providers[0].ID != "deepseek" || pub.Providers[1].ID != "anthropic" || pub.Providers[1].Name != "anthropic" {
+		t.Fatalf("order/name: %+v", pub.Providers)
+	}
+	// 默认值填进 Public；没写的上下文窗口和最大输出用 pi 的默认值。
+	if m := pub.Providers[0].Models[1]; m.ContextWindow != DefaultContextWindow || m.MaxTokens != DefaultMaxTokens {
+		t.Fatalf("defaults: %+v", m)
+	}
+	res, level, err := s.Resolve(Choice{Provider: "anthropic", Model: "claude-opus-5-5", ThinkingLevel: ai.ThinkingMedium})
+	if err != nil || res.Key != "sk-ant-abcdefghijkl" || res.API != ai.APIAnthropicMessages || level != ai.ThinkingMedium {
+		t.Fatalf("got %+v %s %v", res, level, err)
+	}
+	// 不支持思考的模型：思考强度一律 off。
+	if _, level, _ := s.Resolve(Choice{Provider: "deepseek", Model: "deepseek-chat", ThinkingLevel: ai.ThinkingHigh}); level != ai.ThinkingOff {
+		t.Fatalf("non-reasoning model got %s", level)
+	}
+	// 不存在的模型：退回默认模型。
+	if res, level, _ := s.Resolve(Choice{Provider: "gone", Model: "x"}); res.Model.ID != "deepseek-flash" || level != ai.ThinkingHigh {
+		t.Fatalf("fallback: %+v %s", res, level)
+	}
+}
+
+func TestMigrateLegacyFile(t *testing.T) {
+	clearEnv(t)
+	s, path := load(t, `{"model":"deepseek-flash","api":"openai-responses","baseUrl":"https://api.deepseek.com/","apiKey":"sk-legacy-1234567890",
+		"reasoning":true,"thinkingLevel":"medium","maxTokens":384000,"contextWindow":1000000}`, Overrides{})
+	res, level, err := s.Resolve(s.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.ProviderID != "deepseek" || res.BaseURL != "https://api.deepseek.com" || res.Key != "sk-legacy-1234567890" ||
+		res.Model.Window() != 1000000 || res.Model.OutputLimit() != 384000 || !res.Model.Reasoning || level != ai.ThinkingMedium {
+		t.Fatalf("got %+v %s", res, level)
+	}
+	// 读入时不改文件；第一次保存时写成新格式，旧字段消失，key 还在。
+	if data, _ := os.ReadFile(path); !strings.Contains(string(data), `"model":"deepseek-flash"`) {
+		t.Fatalf("file rewritten on load: %s", data)
+	}
+	if err := s.SetDefaults(DefaultsUpdate{DefaultThinkingLevel: ptr(ai.ThinkingHigh)}); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(path)
+	var raw map[string]json.RawMessage
+	json.Unmarshal(data, &raw)
+	if _, ok := raw["model"]; ok || raw["providers"] == nil || !strings.Contains(string(data), "sk-legacy-1234567890") {
+		t.Fatalf("saved: %s", data)
+	}
+}
+
+func TestPutProviderKeepsKeyAndOrder(t *testing.T) {
+	clearEnv(t)
+	s, path := load(t, twoProviders, Overrides{})
+	u := ProviderUpdate{Name: "DeepSeek 2", API: ai.APIAnthropicMessages, BaseURL: "https://api.deepseek.com/anthropic/", Models: []Model{{ID: "deepseek-flash", Reasoning: true}}}
+	if err := s.PutProvider("deepseek", u); err != nil {
+		t.Fatal(err)
+	}
+	res, _, _ := s.Resolve(s.Default())
+	if res.Key != "sk-deepseek-1234567890" || res.BaseURL != "https://api.deepseek.com/anthropic" || res.ProviderName != "DeepSeek 2" {
+		t.Fatalf("empty apiKey should keep the old key: %+v", res)
+	}
+	if err := s.PutProvider("local", ProviderUpdate{API: ai.APIOpenAIResponses, BaseURL: "http://127.0.0.1:11434/v1", APIKey: "ollama", Models: []Model{{ID: "qwen"}}}); err != nil {
+		t.Fatal(err)
+	}
+	s2, err := Load(path, Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := []string{}
+	for _, p := range s2.Public().Providers {
+		ids = append(ids, p.ID)
+	}
+	if strings.Join(ids, ",") != "deepseek,anthropic,local" {
+		t.Fatalf("order after save: %v", ids)
+	}
+	if err := s.PutProvider("deepseek", ProviderUpdate{API: ai.APIAnthropicMessages, BaseURL: "https://api.deepseek.com/anthropic", ClearAPIKey: true, Models: []Model{{ID: "deepseek-flash"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if res, _, _ := s.Resolve(s.Default()); res.Key != "" {
+		t.Fatalf("key should be cleared: %+v", res)
+	}
+}
+
+func TestDeleteDefaultProviderMovesDefault(t *testing.T) {
+	clearEnv(t)
+	s, _ := load(t, twoProviders, Overrides{})
+	if err := s.DeleteProvider("deepseek"); err != nil {
+		t.Fatal(err)
+	}
+	if d := s.Default(); d.Provider != "anthropic" || d.Model != "claude-opus-5-5" || d.ThinkingLevel != ai.ThinkingHigh {
+		t.Fatalf("default after delete: %+v", d)
+	}
+	if err := s.DeleteProvider("nope"); err == nil {
+		t.Fatal("deleting an unknown provider should fail")
+	}
+}
+
+func TestInvalidChangesNothing(t *testing.T) {
+	clearEnv(t)
+	s, path := load(t, twoProviders, Overrides{})
+	before, _ := os.ReadFile(path)
+	bad := []ProviderUpdate{
+		{API: "openai-completions", BaseURL: "https://x.example", Models: []Model{{ID: "m"}}},
+		{API: ai.APIAnthropicMessages, BaseURL: "ftp://x.example", Models: []Model{{ID: "m"}}},
+		{API: ai.APIAnthropicMessages, BaseURL: "https://x.example", Models: []Model{{ID: "m"}, {ID: "m"}}},
+		{API: ai.APIAnthropicMessages, BaseURL: "https://x.example", Models: []Model{{ID: "m", ContextWindow: 8000, MaxTokens: 9000}}},
+		{API: ai.APIAnthropicMessages, BaseURL: "https://x.example", APIKey: "!cat key.txt", Models: []Model{{ID: "m"}}},
+	}
+	for i, u := range bad {
+		if err := s.PutProvider("x", u); err == nil {
+			t.Fatalf("case %d should fail", i)
+		}
+	}
+	if err := s.PutProvider("Bad ID", ProviderUpdate{API: ai.APIAnthropicMessages, BaseURL: "https://x.example"}); err == nil {
+		t.Fatal("bad id should fail")
+	}
+	if err := s.SetDefaults(DefaultsUpdate{DefaultModel: ptr("nope")}); err == nil {
+		t.Fatal("unknown default model should fail")
+	}
+	if after, _ := os.ReadFile(path); string(after) != string(before) {
+		t.Fatalf("file changed:\n%s", after)
+	}
+}
+
+func TestResolveKey(t *testing.T) {
+	t.Setenv("MY_KEY", "from-env")
+	for raw, want := range map[string]string{"": "", "plain": "plain", "$MY_KEY": "from-env", "${MY_KEY}": "from-env", "$$abc": "$abc", "$!abc": "!abc", "$not a var": "$not a var"} {
+		if got, err := resolveKey(raw); err != nil || got != want {
+			t.Errorf("resolveKey(%q) = %q, %v; want %q", raw, got, err, want)
+		}
+	}
+	if _, err := resolveKey("!echo hi"); err == nil {
+		t.Error("!command should be rejected")
+	}
+}
+
+func TestCommandLineOverrides(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("ANTHROPIC_API_KEY", "env-key-1234567890")
+	// -model 选设置里已有的模型（可以写 服务商ID/模型ID），-effort / -max-tokens 只影响这次启动。
+	s, path := load(t, twoProviders, Overrides{Model: "anthropic/claude-opus-5-5", ThinkingLevel: ai.ThinkingLow, MaxTokens: 2048})
+	res, level, _ := s.Resolve(s.Default())
+	if res.ProviderID != "anthropic" || level != ai.ThinkingLow || res.Model.OutputLimit() != 2048 {
+		t.Fatalf("got %+v %s", res, level)
+	}
+	if strings.Join(s.Public().Overrides, " ") != "-model -effort -max-tokens" {
+		t.Fatalf("overrides: %v", s.Public().Overrides)
+	}
+	// -base-url 组成临时服务商：key 借用接口地址相同的服务商的，不写进文件。
+	s, _ = load(t, twoProviders, Overrides{BaseURL: "https://api.deepseek.com/", API: ai.APIOpenAIResponses, Model: "deepseek-flash"})
+	res, _, _ = s.Resolve(s.Default())
+	if res.ProviderID != "cli" || res.Key != "sk-deepseek-1234567890" || res.Model.Window() != 1000000 {
+		t.Fatalf("cli provider: %+v", res)
+	}
+	if err := s.PutProvider("other", ProviderUpdate{API: ai.APIAnthropicMessages, BaseURL: "https://o.example", Models: []Model{{ID: "m"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := os.ReadFile(path); strings.Contains(string(data), `"cli"`) {
+		t.Fatalf("cli provider written to file: %s", data)
+	}
+	if _, err := Load(path, Overrides{Model: "no-such-model"}); err == nil {
+		t.Fatal("unknown -model without -base-url should fail")
 	}
 }
 
 func TestPublicNeverContainsKey(t *testing.T) {
 	clearEnv(t)
-	s, _ := Load(filepath.Join(t.TempDir(), "settings.json"), Settings{})
-	s.Apply(Update{APIKey: ptr("sk-secret-value-777")})
+	s, _ := load(t, twoProviders, Overrides{})
 	data, _ := json.Marshal(s.Public())
-	if strings.Contains(string(data), "secret-value") {
+	if strings.Contains(string(data), "sk-deepseek-1234567890") {
 		t.Fatalf("key leaked: %s", data)
+	}
+	if !strings.Contains(string(data), `"apiKeyHint":"sk-…7890"`) {
+		t.Fatalf("hint missing: %s", data)
 	}
 }
 
-// 接口协议可以换成 OpenAI Responses（阶段 8），不认识的协议被拒绝；换协议会写进设置文件。
-func TestApplyAPI(t *testing.T) {
-	clearEnv(t)
-	path := filepath.Join(t.TempDir(), "settings.json")
-	s, _ := Load(path, Settings{})
-	if err := s.Apply(Update{API: ptr("openai-chat")}); err == nil {
-		t.Fatal("unknown API accepted")
-	}
-	if err := s.Apply(Update{API: ptr(ai.APIOpenAIResponses), BaseURL: ptr("https://api.deepseek.com/")}); err != nil {
-		t.Fatal(err)
-	}
-	if got := s.Get(); got.API != ai.APIOpenAIResponses || got.BaseURL != "https://api.deepseek.com" {
-		t.Fatalf("settings = %+v", got)
-	}
-	data, _ := os.ReadFile(path)
-	if !strings.Contains(string(data), `"api": "openai-responses"`) {
-		t.Fatalf("file = %s", data)
+func TestIDFromURL(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://api.deepseek.com/anthropic": "deepseek", "https://api.anthropic.com": "anthropic",
+		"https://api.openai.com/v1": "openai", "http://127.0.0.1:11434/v1": "local", "http://localhost:8080": "local",
+		"https://gateway.example.co.uk": "gateway",
+	} {
+		if got := idFromURL(in); got != want {
+			t.Errorf("idFromURL(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

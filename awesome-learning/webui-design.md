@@ -166,6 +166,8 @@ pi 本身**没有给 agent 用的 Web 服务**（`chord` 里的 HTTP/WebSocket �
 
 代码：[config/config.go](../config/config.go)、[cmd/gopi/settings.go](../cmd/gopi/settings.go)、[server/server.go](../server/server.go) 的 `handlePutSettings`、[web/src/components/SettingsPage.tsx](../web/src/components/SettingsPage.tsx)。
 
+> 当天晚些时候改成了多个服务商，下面"优先级"和"换模型后的历史"两条已经过时，以下一节"多个模型服务商"为准；其余几条（key 只进不出、每次运行开始时读、没有 key 也能启动）仍然成立。
+
 - **存在哪里**：`os.UserConfigDir()/gopi/settings.json`（Windows 是 `%AppData%\gopi\settings.json`），在仓库外面，key 不会被误提交。pi 把设置和 key 分成 `~/.pi/agent/settings.json` 和 `auth.json` 两个文件；goPi 只有一个。写文件先写 `.tmp` 再改名，中途出错不会留下半个文件。
 - **优先级**：命令行上明确写出的参数 > 设置文件 > 环境变量 > 默认值。为了分辨"用户写了 `-model`"和"用的是默认值"，模型相关的 flag 默认值都改成零值，零值就表示没写。保存时只把用户改过的字段写进文件，其余字段继续跟随环境变量。
 - **key 只进不出**：`GET /api/settings` 返回的是 `config.Public`，只有 `hasApiKey`、首尾几位（`sk-…b679`）和来源（设置文件 / 环境变量）。key 一旦到了浏览器，页面上的任何脚本都能读到。输入框留空表示"不修改"，删除要单独发 `clearApiKey`。
@@ -173,6 +175,23 @@ pi 本身**没有给 agent 用的 Web 服务**（`chord` 里的 HTTP/WebSocket �
 - **换模型后的历史**：`modelFor` 用端点主机名当 `Provider`。`ai.TransformMessages` 按 Provider + 模型 ID 判断历史里的思考块是不是同一个模型产生的，换了模型就不再把旧模型带签名的思考块发出去，避免 400。
 - **没有 key 也能启动 Web**：以前缺 `ANTHROPIC_API_KEY` 直接退出；现在 Web 模式照常启动，首页自动打开设置页，侧栏显示"缺 API key"。这时发消息，`Run` 立刻返回错误，server 把它放进 `agent_settled.errorMessage`，对话区显示"没能开始"，不用为这种情况新增事件类型。
 - **坑：`<input type="number" step={1024}>`**：默认值 16384 不是 `min(256) + 1024 × n`，浏览器认为表单不合法，静默拦下了提交（没有网络请求，也没有看到提示气泡）。改成表单加 `noValidate`、去掉 `step`，校验统一交给服务器的 `Settings.Validate`，错误信息显示在保存按钮旁边。排查办法：`form.checkValidity()`。
+
+## 多个模型服务商：照搬 pi 的 models.json，每个会话自己选模型
+
+> 2026-11-14 · 来源：用户给了一张"模型服务商列表"的截图，要求"能够配置和使用不同的模型……重新设计一下设置页面"
+
+代码：[config/providers.go](../config/providers.go)（服务商、模型、key 的写法、旧格式迁移）、[config/config.go](../config/config.go)（`Store`、`Resolve`、`Overrides`）、[cmd/gopi/settings.go](../cmd/gopi/settings.go)（`settingsRunner`、`discoverModels`）、[ai/model_list.go](../ai/model_list.go)、[web/src/components/SettingsPage.tsx](../web/src/components/SettingsPage.tsx)、[web/src/App.tsx](../web/src/App.tsx) 的模型菜单。
+
+- **数据形状照 pi**：pi 把自定义服务商放在 `~/.pi/agent/models.json`（`providers.<id>{name, api, baseUrl, apiKey, models[]}`），默认模型放在 settings.json（`defaultProvider`、`defaultModel`、`defaultThinkingLevel`）。goPi 合进一个文件，字段名不变。模型没写 `contextWindow` / `maxTokens` 时用 pi 的默认值 128000 / 16384。goPi 没有内置模型目录（pi 有 pi.dev/models），所以每个服务商都是"自定义"的。
+- **key 的写法照 pi**：字面值，或者 `$NAME` / `${NAME}`，用的时候才读环境变量，这样 key 可以不落在文件里。`$$` 和 `$!` 是转义。pi 还支持 `!命令`（拿命令输出当 key），goPi 直接拒绝：设置页面能改这个字段，等于让浏览器能指定一条在本机执行的命令。
+- **服务商的顺序**：JSON 对象在 Go 的 `map` 里没有顺序，设置页面上的卡片会乱跳。`Providers` 自己实现了 `MarshalJSON` / `UnmarshalJSON`，用 `json.Decoder.Token` 逐个读键，保持文件里的顺序。
+- **旧格式迁移**：之前的扁平格式（`model`、`api`、`baseUrl`、`apiKey`……）读入时变成一个服务商，ID 从地址推出来（`api.deepseek.com` → `deepseek`，`localhost` / IP → `local`），下次保存时写成新格式。文件里一个服务商都没有时，环境变量 `ANTHROPIC_BASE_URL` / `ANTHROPIC_API_KEY` / `GOPI_MODEL` 组成第一个。
+- **命令行参数不写进文件**：`-model`（`模型ID` 或 `服务商ID/模型ID`）选已有的模型；再加 `-api` / `-base-url` 就组成一个 ID 为 `cli` 的临时服务商；`-effort` / `-max-tokens` 只影响这次启动。以前"命令行 > 文件 > 环境变量"的逐字段合并没有了，因为字段现在属于某个服务商，跨服务商合并说不清楚。
+- **每个会话自己的模型**：对应 pi 的 `AgentSession.setModel(model, {persist})`。`settingsRunner` 存的是一个 `config.Choice`（服务商 ID、模型 ID、思考强度），不是解析好的模型；每次 `Run` 前 `Store.Resolve` 一次，所以在设置页面改了地址或 key，已有的会话下一条消息就用上。选择器上换模型会同时存成新会话的默认值（pi 的 persist），会话文件里记 `model_change` / `thinking_level_change`，恢复会话时从文件里最后一条开始。模型被删了，`Resolve` 回退到默认模型，界面上显示的也是这个，所以"显示的"和"实际用的"始终一致。
+- **`ai.Model.Provider` 改成服务商 ID**：以前用的是地址的主机名。`TransformMessages` 拿 Provider + 模型 ID 判断思考块是不是同一个模型产生的；同一个地址配成两个服务商时，ID 更准确。
+- **思考强度按模型能力收窄**：模型没勾"思考"时 `Resolve` 一律给 `off`（pi 的 clamp），输入框里的思考按钮也不显示。
+- **从接口获取模型列表**：两种协议都有 `GET …/models`，返回 `{"data":[{"id":…}]}`；Anthropic 还带 `display_name`、`max_input_tokens`。请求由服务器发（浏览器拿不到已保存的 key，而且大多数端点不允许跨域）。出错时只显示 `error.message` 那一句，不显示整段 JSON（`ai.errorMessage`，和 providers 的 `parseErrorBody` 同一个思路）。pi 没有这个功能，它靠内置目录。
+- **界面**：服务商是卡片（名称、协议、key 状态、地址、模型标签，默认模型标"默认"），编辑就在卡片里展开（模板、模型表格、获取列表），删除要点两次。布局按设置栏自己的宽度变化，不按窗口宽度（Tailwind 4 的容器查询 `@container` / `@xl:`）：右栏打开时设置栏很窄，按窗口宽度会把两列挤在一起。输入框里的模型菜单列出所有服务商的模型，没有 key 的服务商的模型是灰的。
 
 ## 第一次用真实模型跑 Web 端
 

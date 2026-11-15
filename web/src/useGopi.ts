@@ -10,7 +10,7 @@
 // UI Hub 原型（web/prototype-hub/src/gopi/useGopi.ts）就是从这里拆出来的，两边保持一致。
 
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
-import { api, subscribe, NotFoundError, UnauthorizedError, type ServerInfo, type SessionInfo } from "./api";
+import { api, subscribe, NotFoundError, UnauthorizedError, type ModelChoice, type ServerInfo, type SessionInfo, type Settings } from "./api";
 import { initialView, reduce, type SessionView } from "./state/reducer";
 import type { Decision, Envelope } from "./state/events";
 
@@ -82,10 +82,15 @@ export function useGopi() {
 
   const refreshInfo = useCallback(() => api.info().then(setInfo).catch(fail), [fail]);
 
-  // 启动：服务器信息 + 会话列表，一个都没有就新建。
+  // 设置（服务商和模型）：输入框的模型菜单要用。演示模式也有（只是用不上），取不到就当没有。
+  const [settings, setSettings] = useState<Settings>();
+  const refreshSettings = useCallback(() => api.settings().then(setSettings).catch(() => setSettings(undefined)), []);
+
+  // 启动：服务器信息 + 设置 + 会话列表，一个都没有就新建。
   useEffect(() => {
     (async () => {
       try {
+        refreshSettings();
         setInfo(await api.info());
         let list = await api.sessions();
         if (list.length === 0) list = [await api.createSession()];
@@ -95,7 +100,7 @@ export function useGopi() {
         fail(e);
       }
     })();
-  }, [fail]);
+  }, [fail, refreshSettings]);
 
   // 切换会话：清空 view，从第 1 个事件重新订阅。
   useEffect(() => {
@@ -224,6 +229,30 @@ export function useGopi() {
     },
     [current, fail],
   );
+  /** 这个会话改用别的模型或思考强度（下一条消息起生效）。persist：同时存成新会话的默认值。 */
+  const selectModel = useCallback(
+    async (choice: Partial<ModelChoice>, persist = true) => {
+      if (!current) return;
+      try {
+        updateSession(await api.selectModel(current, { ...choice, persist }));
+        if (persist) {
+          refreshInfo();
+          refreshSettings();
+        }
+      } catch (e) {
+        fail(e);
+      }
+    },
+    [current, updateSession, fail, refreshInfo, refreshSettings],
+  );
+
+  /** 设置页面保存后：默认模型、服务商列表变了，当前会话的模型显示名也可能变了（例如改了服务商名字）。 */
+  const settingsChanged = useCallback(() => {
+    refreshInfo();
+    refreshSettings();
+    if (current) api.session(current).then(updateSession).catch(fail);
+  }, [current, refreshInfo, refreshSettings, updateSession, fail]);
+
   const reloadContext = useCallback(async () => {
     if (!current) return undefined;
     try {
@@ -237,6 +266,9 @@ export function useGopi() {
   return {
     info,
     refreshInfo,
+    settings,
+    settingsChanged,
+    selectModel,
     sessions,
     current,
     setCurrent,

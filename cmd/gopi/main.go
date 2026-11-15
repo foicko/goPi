@@ -18,8 +18,8 @@
 //	export ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic
 //	go run ./cmd/gopi -model deepseek-flash -p "列出这个目录里的 Go 文件"
 //
-// 模型、端点、key、思考强度和最大输出也可以在 Web 的设置页面里改，保存在 <用户配置目录>/gopi/settings.json。
-// 优先级：命令行上明确写出的参数 > 设置文件 > 环境变量 > 默认值（见 gopi/config）。
+// 可以配置多个模型服务商（各自的接口地址、协议、key 和模型），在 Web 的设置页面里管理，保存在
+// <用户配置目录>/gopi/settings.json。命令行参数只影响这次启动，环境变量是没有设置文件时的起点（见 gopi/config）。
 //
 // 对话默认存进 <用户配置目录>/gopi/sessions/--<工作目录>--/ 下的 JSONL 文件（和 pi 的格式相同）：
 // -c 接着上一次的会话说，-no-session 不保存。Web 模式重启后，左边的列表里还是原来的会话。
@@ -75,11 +75,11 @@ func run() int {
 	var c options
 	defaultPath, _ := config.DefaultPath()
 	flag.StringVar(&c.prompt, "p", "", "打印模式：发送这条消息，agent 做完后退出")
-	flag.StringVar(&c.model, "model", "", "模型名（默认看设置，再看环境变量 GOPI_MODEL，最后是 claude-opus-5-5）")
-	flag.StringVar(&c.baseURL, "base-url", "", "接口地址（默认看设置，再看环境变量 ANTHROPIC_BASE_URL）")
-	flag.StringVar(&c.api, "api", "", "接口协议：anthropic-messages 或 openai-responses（默认看设置，最后是 anthropic-messages）")
+	flag.StringVar(&c.model, "model", "", "用哪个模型：设置里的 模型ID 或 服务商ID/模型ID（默认是设置里的默认模型）")
+	flag.StringVar(&c.baseURL, "base-url", "", "临时指定接口地址（和 -api、-model 一起组成一个只在这次启动里有效的服务商）")
+	flag.StringVar(&c.api, "api", "", "临时指定接口协议：anthropic-messages 或 openai-responses（同 -base-url）")
 	flag.StringVar(&c.effort, "effort", "", "思考强度：off / low / medium / high / xhigh（默认看设置，最后是 low）")
-	flag.IntVar(&c.maxTokens, "max-tokens", 0, "每次回复的最大输出 token 数（默认看设置，最后是 16384）")
+	flag.IntVar(&c.maxTokens, "max-tokens", 0, "每次回复的最大输出 token 数（默认看设置里模型的值）")
 	flag.StringVar(&c.settingsPath, "settings", defaultPath, "设置文件的位置（Web 的设置页面保存到这里）")
 	flag.StringVar(&c.cwd, "cwd", "", "工作目录（默认是当前目录）")
 	flag.StringVar(&c.sessionDir, "session-dir", "", "会话文件放在哪个目录（默认 <用户配置目录>/gopi/sessions/--<工作目录>--）")
@@ -102,21 +102,23 @@ func run() int {
 		flag.PrintDefaults()
 		return 2
 	}
-	store, err := config.Load(c.settingsPath, config.Settings{
+	store, err := config.Load(c.settingsPath, config.Overrides{
 		Model: c.model, API: c.api, BaseURL: c.baseURL, ThinkingLevel: ai.ThinkingLevel(c.effort), MaxTokens: c.maxTokens,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gopi:", err)
 		return 2
 	}
-	if err := store.Get().Validate(); err != nil {
-		fmt.Fprintf(os.Stderr, "gopi: 设置不对：%v\n", err)
-		return 2
-	}
-	// 打印模式没有别的办法补上 key，所以缺 key 直接退出；Web 模式照常启动，在设置页面里填。
-	if store.Get().APIKey == "" && !c.demo && !c.web {
-		fmt.Fprintln(os.Stderr, "gopi: 还没有 API key：设置环境变量 ANTHROPIC_API_KEY，或者在 Web 的设置页面里填写（或者加 -demo 用假模型试一试）")
-		return 2
+	// 打印模式没有别的办法补上 key，所以缺模型或缺 key 直接退出；Web 模式照常启动，在设置页面里填。
+	if !c.demo && !c.web {
+		res, _, err := store.Resolve(store.Default())
+		if err == nil && res.Key == "" {
+			err = fmt.Errorf("服务商 %s 还没有 API key：在 Web 的设置页面里填写，或者设置环境变量 ANTHROPIC_API_KEY", res.ProviderName)
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "gopi: %v（或者加 -demo 用假模型试一试）\n", err)
+			return 2
+		}
 	}
 
 	// Ctrl+C 取消 ctx：agent 会中断当前的模型请求或工具，并且仍然把事件序列收尾。
@@ -137,7 +139,7 @@ func run() int {
 		fmt.Fprintln(os.Stderr, "gopi:", err)
 		return 1
 	}
-	return printMode(ctx, c, s, runnerFor(c, store, s))
+	return printMode(ctx, c, s, runnerFor(c, store, s, sm))
 }
 
 // printSession 选打印模式的会话（pi 的 main.ts）：-no-session 只在内存里，-c 继续最近的一个，否则新建。

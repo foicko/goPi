@@ -162,6 +162,23 @@ type ContextReloader interface {
 	ReloadContextFiles() ([]string, error)
 }
 
+// ModelChoice 是一个会话用的模型：服务商 ID、模型 ID、思考强度（已经按模型能力调整过）。
+// Label 是显示用的名字（"DeepSeek · deepseek-flash"）。
+type ModelChoice struct {
+	Provider      string `json:"provider"`
+	Model         string `json:"model"`
+	ThinkingLevel string `json:"thinkingLevel,omitempty"`
+	Label         string `json:"label,omitempty"`
+}
+
+// ModelSelector 是每个会话可以单独选模型的 Runner（pi 的 AgentSession.setModel / setThinkingLevel）。
+// 选择从下一次运行开始生效，正在进行的运行不受影响。SelectModel 里 Provider 和 Model 为空表示只改思考强度，
+// ThinkingLevel 为空表示不改；persist 为 true 时同时存成新会话的默认值（pi 的 options.persist）。
+type ModelSelector interface {
+	CurrentModel() ModelChoice
+	SelectModel(c ModelChoice, persist bool) error
+}
+
 // Runner 是前端驱动 agent 的唯一入口，用户的 agent 实现它。
 //
 // 一个 Runner 对应一个会话，自己保存消息历史；运行时保证同一时刻最多一个 Run 在跑。

@@ -2,8 +2,11 @@
 // 不认识 agent 包的任何类型，所以 agent 换了实现，这里不用改。
 //
 //	GET  /api/info                    模型、工作目录等（界面顶部显示）
-//	GET  /api/settings                当前设置（不含 API key 本身）
-//	PUT  /api/settings                修改设置，对之后发出的消息生效
+//	GET  /api/settings                当前设置：模型服务商和它们的模型、默认模型（不含 API key 本身）
+//	PUT  /api/settings                修改默认模型和思考强度
+//	PUT  /api/settings/providers/{id} 新建或修改一个模型服务商
+//	DELETE /api/settings/providers/{id} 删除一个模型服务商
+//	POST /api/settings/discover-models 从服务商的接口获取模型列表（GET /v1/models 或 /models）
 //	GET  /api/auth?token=…            用启动 token 换 cookie，然后跳转到首页
 //	POST /api/sessions                新建会话
 //	GET  /api/sessions                会话列表：这次启动后打开过的，加上保存在磁盘上的（最近活动的在前）
@@ -15,6 +18,7 @@
 //	POST /api/sessions/{id}/approve   工具审批（once / always / deny）
 //	POST /api/sessions/{id}/compact   手动压缩上下文（不等结束，202）
 //	POST /api/sessions/{id}/branch    从某条用户消息重新开始，返回那条消息的文字
+//	POST /api/sessions/{id}/model     这个会话改用别的模型或思考强度（下一条消息起生效）
 //	GET  /api/sessions/{id}/events    SSE 事件流，支持 Last-Event-ID 补发
 //	其他路径                           前端静态文件（找不到的路径回退到 index.html）
 //
@@ -27,6 +31,7 @@ package server
 
 import (
 	"cmp"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -62,13 +67,26 @@ type Options struct {
 	Info func() map[string]any
 	// Settings 是设置的存储（*config.Store 满足这个接口）；nil 时设置接口返回 404。
 	Settings SettingsStore
+	// DiscoverModels 去服务商的接口上查模型列表；nil 时那个接口返回 501。
+	DiscoverModels func(ctx context.Context, req DiscoverRequest) ([]config.Model, error)
 }
 
-// SettingsStore 是 server 对设置的全部要求：读出给浏览器看的版本，校验并应用一次修改。
+// SettingsStore 是 server 对设置的全部要求：读出给浏览器看的版本，校验并应用修改。
 // 写成接口，测试里可以换成别的实现，server 也不用关心设置存在哪里。
 type SettingsStore interface {
 	Public() config.Public
-	Apply(config.Update) error
+	SetDefaults(config.DefaultsUpdate) error
+	PutProvider(id string, u config.ProviderUpdate) error
+	DeleteProvider(id string) error
+}
+
+// DiscoverRequest 是"从接口获取模型列表"的参数：表单里当前的协议、地址，以及新填的 key
+// （没填时用 ProviderID 这个服务商已经保存的 key）。
+type DiscoverRequest struct {
+	ProviderID string `json:"providerId"`
+	API        string `json:"api"`
+	BaseURL    string `json:"baseUrl"`
+	APIKey     string `json:"apiKey"`
 }
 
 // Server 管理所有会话，提供 HTTP 接口。
@@ -106,6 +124,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/auth", s.handleAuth)
 	mux.HandleFunc("GET /api/settings", s.handleGetSettings)
 	mux.HandleFunc("PUT /api/settings", s.handlePutSettings)
+	mux.HandleFunc("PUT /api/settings/providers/{pid}", s.handlePutProvider)
+	mux.HandleFunc("DELETE /api/settings/providers/{pid}", s.handleDeleteProvider)
+	mux.HandleFunc("POST /api/settings/discover-models", s.handleDiscoverModels)
 	mux.HandleFunc("POST /api/sessions", s.handleCreate)
 	mux.HandleFunc("GET /api/sessions", s.handleList)
 	mux.HandleFunc("GET /api/sessions/{id}", s.withSession(s.handleGet))
@@ -117,6 +138,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/sessions/{id}/compact", s.withSession(s.handleCompact))
 	mux.HandleFunc("POST /api/sessions/{id}/branch", s.withSession(s.handleBranch))
 	mux.HandleFunc("POST /api/sessions/{id}/reload_context", s.withSession(s.handleReloadContext))
+	mux.HandleFunc("POST /api/sessions/{id}/model", s.withSession(s.handleSelectModel))
 	mux.HandleFunc("GET /api/sessions/{id}/events", s.withSession(s.handleEvents))
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) { writeError(w, http.StatusNotFound, "no such API") })
 	if s.opts.Static != nil {
@@ -141,23 +163,82 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.opts.Settings.Public())
 }
 
-// handlePutSettings 应用设置页面的修改，成功时返回修改后的设置（同样不含 key）。
+// handlePutSettings 修改默认模型和思考强度，成功时返回修改后的设置（同样不含 key）。
 // 正在运行的会话不受影响：设置在每次运行开始时读取，所以改动从下一条消息起生效。
 func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
+	var u config.DefaultsUpdate
+	s.applySettings(w, r, &u, func(st SettingsStore) error { return st.SetDefaults(u) })
+}
+
+// handlePutProvider 新建或整个替换一个服务商（请求体是 config.ProviderUpdate）。
+func (s *Server) handlePutProvider(w http.ResponseWriter, r *http.Request) {
+	var u config.ProviderUpdate
+	id := r.PathValue("pid")
+	s.applySettings(w, r, &u, func(st SettingsStore) error { return st.PutProvider(id, u) })
+}
+
+func (s *Server) handleDeleteProvider(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("pid")
+	s.applySettings(w, r, nil, func(st SettingsStore) error { return st.DeleteProvider(id) })
+}
+
+// applySettings 读请求体（body 为 nil 时不读），做修改，返回修改后的设置。
+// 失败绝大多数是校验不通过（字段不合法），错误信息直接显示在设置页面上，所以是 400。
+func (s *Server) applySettings(w http.ResponseWriter, r *http.Request, body any, apply func(SettingsStore) error) {
 	if s.opts.Settings == nil {
 		writeError(w, http.StatusNotFound, "settings are not available")
 		return
 	}
-	var u config.Update
-	if !readJSON(w, r, &u) {
+	if body != nil && !readJSON(w, r, body) {
 		return
 	}
-	if err := s.opts.Settings.Apply(u); err != nil {
-		// 绝大多数是校验失败（字段不合法），错误信息直接显示在设置页面上。
+	if err := apply(s.opts.Settings); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, s.opts.Settings.Public())
+}
+
+// handleDiscoverModels：{providerId, api, baseUrl, apiKey} → {"models": [...]}。请求是服务端发的
+// （浏览器直接请求别的域名会被 CORS 拦下，而且 key 不该经过页面脚本以外的地方）。最多等 20 秒。
+func (s *Server) handleDiscoverModels(w http.ResponseWriter, r *http.Request) {
+	if s.opts.DiscoverModels == nil {
+		writeError(w, http.StatusNotImplemented, "model discovery is not available")
+		return
+	}
+	var req DiscoverRequest
+	if !readJSON(w, r, &req) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	models, err := s.opts.DiscoverModels(ctx, req)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"models": models})
+}
+
+// handleSelectModel：{provider, model, thinkingLevel, persist} → 会话摘要（里面有新的 model）。
+// runner 不支持换模型（例如演示模式的假模型）时 501。
+func (s *Server) handleSelectModel(w http.ResponseWriter, r *http.Request, sess *Session) {
+	var body struct {
+		protocol.ModelChoice
+		Persist bool `json:"persist"`
+	}
+	if !readJSON(w, r, &body) {
+		return
+	}
+	if err := sess.SelectModel(body.ModelChoice, body.Persist); err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, errNotSupported) {
+			status = http.StatusNotImplemented
+		}
+		writeError(w, status, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, sess.Info())
 }
 
 func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {

@@ -75,25 +75,27 @@ func webMode(ctx context.Context, c options, store *config.Store) int {
 	srv := server.New(server.Options{
 		Store: sessions,
 		NewRunner: func() (protocol.Runner, error) {
-			s, err := newSession(c, store, session.InMemory(cwd))
+			sm := session.InMemory(cwd)
+			s, err := newSession(c, store, sm)
 			if err != nil {
 				return nil, err
 			}
-			return runnerFor(c, store, s), nil
+			return runnerFor(c, store, s, sm), nil
 		},
 		NeedsApproval: coding.NeedsApproval,
 		Addr:          ln.Addr().String(),
 		DevOrigins:    devOrigins,
 		Static:        static,
-		Settings:      store,
-		// Info 每次请求时现算：设置页面改了模型，界面上显示的也跟着变。
+		Settings:       store,
+		DiscoverModels: discoverModels(store),
+		// Info 每次请求时现算：设置页面改了默认模型，界面上显示的也跟着变。每个会话自己的模型在会话摘要里（SessionInfo.model）。
 		Info: func() map[string]any {
-			model, thinking := displayModel(c, store)
+			model, thinking, hasKey := displayModel(c, store)
 			var files []string
 			for _, f := range contextFiles(c) {
 				files = append(files, f.Path)
 			}
-			return map[string]any{"model": model, "cwd": cwd, "thinkingLevel": thinking, "demo": c.demo, "hasApiKey": c.demo || store.Get().APIKey != "", "contextFiles": files}
+			return map[string]any{"model": model, "cwd": cwd, "thinkingLevel": thinking, "demo": c.demo, "hasApiKey": hasKey, "contextFiles": files}
 		},
 	})
 
@@ -104,7 +106,7 @@ func webMode(ctx context.Context, c options, store *config.Store) int {
 		BaseContext: func(net.Listener) context.Context { return ctx },
 	}
 
-	model, _ := displayModel(c, store)
+	model, _, hasKey := displayModel(c, store)
 	where := "不保存（-no-session 或演示模式）"
 	if dir != "" {
 		where = dir
@@ -113,8 +115,8 @@ func webMode(ctx context.Context, c options, store *config.Store) int {
 	for _, f := range contextFiles(c) {
 		fmt.Fprintln(os.Stderr, "项目说明："+f.Path)
 	}
-	if !c.demo && store.Get().APIKey == "" {
-		fmt.Fprintln(os.Stderr, "还没有 API key：打开页面后点左下角的「设置」填写。")
+	if !hasKey {
+		fmt.Fprintln(os.Stderr, "默认模型还不能用（没有配置模型，或者它的服务商没有 API key）：打开页面后点左下角的「设置」填写。")
 	}
 	if c.devOrigin != "" {
 		fmt.Fprintf(os.Stderr, "开发模式（Vite）：%s/api/auth?token=%s\n\n", c.devOrigin, srv.Token())
@@ -139,14 +141,14 @@ func webMode(ctx context.Context, c options, store *config.Store) int {
 	return 0
 }
 
-// displayModel 返回界面上显示的模型名和思考强度：演示模式是固定的假模型，否则是当前设置。
-func displayModel(c options, store *config.Store) (model, thinking string) {
+// displayModel 返回界面上显示的默认模型、思考强度，以及它能不能用（有 key）：演示模式是固定的假模型。
+func displayModel(c options, store *config.Store) (model, thinking string, usable bool) {
 	if c.demo {
-		return demoModel.ID + "（演示）", string(ai.ThinkingLow)
+		return demoModel.ID + "（演示）", string(ai.ThinkingLow), true
 	}
-	s := store.Get()
-	if !s.SupportsReasoning() {
-		return s.Model, string(ai.ThinkingOff)
+	res, level, err := store.Resolve(store.Default())
+	if err != nil {
+		return "", "", false
 	}
-	return s.Model, string(s.ThinkingLevel)
+	return modelLabel(res), string(level), res.Key != ""
 }

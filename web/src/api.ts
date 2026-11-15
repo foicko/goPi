@@ -3,39 +3,47 @@
 
 import type { Decision, Envelope } from "./state/events";
 
-export type SessionInfo = { id: string; title: string; createdAt: number; updatedAt: number; running: boolean; lastEventId: number };
+/** 一个会话用的模型（服务器的 protocol.ModelChoice）。label 是显示用的 "DeepSeek · deepseek-flash"。 */
+export type ModelChoice = { provider: string; model: string; thinkingLevel?: ThinkingLevel; label?: string };
+
+export type SessionInfo = { id: string; title: string; createdAt: number; updatedAt: number; running: boolean; lastEventId: number; model?: ModelChoice };
+/** model / thinkingLevel 是新会话的默认模型；hasApiKey 表示默认模型能用（有模型，它的服务商有 key）。 */
 export type ServerInfo = { model?: string; cwd?: string; thinkingLevel?: string; demo?: boolean; hasApiKey?: boolean; contextFiles?: string[] };
 
 export type ThinkingLevel = "off" | "low" | "medium" | "high" | "xhigh";
 
-/** GET /api/settings 的响应：服务器永远不回传 key 本身，只有 hasApiKey 和首尾几位（apiKeyHint）。 */
-export type Settings = {
-  overrides?: string[];
-  model: string;
+/** 服务商下面的一个模型（config.Model）。GET 时上下文窗口和最大输出已经填好默认值。 */
+export type ModelConfig = { id: string; name?: string; reasoning?: boolean; contextWindow?: number; maxTokens?: number };
+
+/** 一个模型服务商（config.PublicProvider）：服务器永远不回传 key 本身，只有 hasApiKey、首尾几位和环境变量名。 */
+export type ProviderInfo = {
+  id: string;
+  name: string;
   api: string;
   baseUrl: string;
-  thinkingLevel: ThinkingLevel;
-  reasoning: boolean;
-  maxTokens: number;
-  contextWindow: number;
+  models: ModelConfig[];
   hasApiKey: boolean;
   apiKeyHint?: string;
-  apiKeySource?: "env" | "file" | "flag";
-  path: string;
+  apiKeyEnv?: string;
+  keyError?: string;
+  transient?: boolean;
 };
 
-/** PUT /api/settings 的请求体：没写的字段不改；apiKey 为空字符串也不改，clearApiKey 才删除。 */
-export type SettingsUpdate = {
-  model?: string;
-  api?: string;
-  baseUrl?: string;
-  apiKey?: string;
-  clearApiKey?: boolean;
-  thinkingLevel?: ThinkingLevel;
-  reasoning?: boolean;
-  maxTokens?: number;
-  contextWindow?: number;
+/** GET /api/settings 的响应。 */
+export type Settings = {
+  path: string;
+  overrides?: string[];
+  defaultProvider: string;
+  defaultModel: string;
+  defaultThinkingLevel: ThinkingLevel;
+  providers: ProviderInfo[];
 };
+
+/** PUT /api/settings 的请求体：没写的字段不改。 */
+export type DefaultsUpdate = { defaultProvider?: string; defaultModel?: string; defaultThinkingLevel?: ThinkingLevel };
+
+/** PUT /api/settings/providers/{id} 的请求体：apiKey 为空表示不改（新建时表示没有 key），clearApiKey 才删除。 */
+export type ProviderUpdate = { name: string; api: string; baseUrl: string; apiKey?: string; clearApiKey?: boolean; models: ModelConfig[] };
 
 export class UnauthorizedError extends Error {}
 export class NotFoundError extends Error {}
@@ -63,7 +71,14 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
 export const api = {
   info: () => call<ServerInfo>("GET", "/api/info"),
   settings: () => call<Settings>("GET", "/api/settings"),
-  saveSettings: (u: SettingsUpdate) => call<Settings>("PUT", "/api/settings", u),
+  saveDefaults: (u: DefaultsUpdate) => call<Settings>("PUT", "/api/settings", u),
+  putProvider: (id: string, u: ProviderUpdate) => call<Settings>("PUT", `/api/settings/providers/${encodeURIComponent(id)}`, u),
+  deleteProvider: (id: string) => call<Settings>("DELETE", `/api/settings/providers/${encodeURIComponent(id)}`),
+  /** 服务器去服务商的接口上查模型列表；apiKey 没填时用 providerId 已经保存的 key。 */
+  discoverModels: (req: { providerId?: string; api: string; baseUrl: string; apiKey?: string }) =>
+    call<{ models: ModelConfig[] }>("POST", "/api/settings/discover-models", req),
+  /** 这个会话改用别的模型或思考强度；persist 时同时存成新会话的默认值。 */
+  selectModel: (id: string, choice: Partial<ModelChoice> & { persist?: boolean }) => call<SessionInfo>("POST", `/api/sessions/${id}/model`, choice),
   sessions: () => call<SessionInfo[]>("GET", "/api/sessions"),
   session: (id: string) => call<SessionInfo>("GET", `/api/sessions/${id}`),
   createSession: () => call<SessionInfo>("POST", "/api/sessions"),

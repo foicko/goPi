@@ -1,23 +1,18 @@
-// 设置页面：模型、接口协议、接口地址、API key、思考强度、最大输出、上下文窗口。
+// 设置页面：模型服务商的列表（添加、编辑、删除），以及新会话的默认模型和思考强度。
 //
-// 和对话不一样，设置不走事件流：GET /api/settings 读，PUT /api/settings 存，存完用响应刷新表单。
-// API key 只发不收：服务器只告诉我们"有没有 key、首尾几位"，输入框留空表示不改。
+// 对应 pi 的 models.json（自定义 provider：名称、协议、地址、key、模型列表）和 settings.json 的
+// defaultProvider / defaultModel / defaultThinkingLevel，格式见 config/config.go。
+// 每个会话用哪个模型不在这里选，在输入框的模型菜单里选（选的同时也会存成新会话的默认值）。
 //
-// 控件：下拉选择用 beui 的 Select（motion/select.tsx），"可以随便填、也给几个候选"的字段用下面手写的
-// Combobox（原生 <datalist> 的三角和弹层是浏览器画的，深色下很突兀，也没法换肤），开关用 Switch。
+// 设置不走事件流：GET /api/settings 读，PUT/DELETE 改，每次修改的响应就是改完后的完整设置，直接换上。
+// API key 只发不收：服务器只告诉我们"有没有 key、首尾几位、是不是从环境变量来的"，输入框留空表示不改。
 
-import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import { api, type Settings, type SettingsUpdate, type ThinkingLevel } from "../api";
-import { Check, ChevronDown, Eye, EyeOff } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Check, Download, Pencil, Plus, Server, Trash2, X } from "lucide-react";
+import { api, type ModelConfig, type ProviderInfo, type ProviderUpdate, type Settings, type ThinkingLevel } from "../api";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./beui/components/motion/select";
 import { cn } from "./beui/lib/utils";
-
-// 表单控件的样式（beui 的 token）。圆角 12px、高 36px，和 beui Select 的触发按钮对齐。
-const control =
-  "h-9 w-full rounded-xl border border-border bg-background px-3 text-sm text-foreground outline-none transition-colors placeholder:text-muted-foreground/70 hover:border-(--color-border-strong) focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30 disabled:opacity-50";
-const btn =
-  "inline-flex h-9 items-center gap-1.5 rounded-xl border border-border px-3.5 text-sm outline-none transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50";
-const help = "text-xs leading-relaxed text-muted-foreground";
+import { btn, Combobox, Field, help, NumberInput, primaryBtn, SecretInput, Switch, type Option } from "./form";
 
 const THINKING: { value: ThinkingLevel; label: string }[] = [
   { value: "off", label: "关闭" },
@@ -27,13 +22,12 @@ const THINKING: { value: ThinkingLevel; label: string }[] = [
   { value: "xhigh", label: "很高（xhigh）" },
 ];
 
-type Option = { value: string; hint?: string };
-
 // 两种线上协议。goPi 没有厂商目录：任何兼容端点都可以，只要它说这两种协议之一。
 // path 是请求发到的路径（拼在接口地址后面），bases 是接口地址的候选值（只是建议）。
-const APIS: Record<string, { label: string; path: string; bases: Option[] }> = {
+const APIS: Record<string, { label: string; short: string; path: string; bases: Option[] }> = {
   "anthropic-messages": {
     label: "Anthropic Messages",
+    short: "Messages",
     path: "/v1/messages",
     bases: [
       { value: "https://api.anthropic.com", hint: "Anthropic" },
@@ -42,491 +36,642 @@ const APIS: Record<string, { label: string; path: string; bases: Option[] }> = {
   },
   "openai-responses": {
     label: "OpenAI Responses",
+    short: "Responses",
     path: "/responses",
     bases: [
       { value: "https://api.openai.com/v1", hint: "OpenAI" },
       { value: "https://api.deepseek.com", hint: "DeepSeek" },
+      { value: "http://127.0.0.1:11434/v1", hint: "本机 Ollama" },
     ],
   },
 };
 
-// 输入框的候选值：只是建议，可以填任何兼容的模型。
-const MODEL_SUGGESTIONS: Option[] = [
-  { value: "claude-opus-5-5", hint: "Anthropic" },
-  { value: "claude-sonnet-5-5", hint: "Anthropic" },
-  { value: "claude-haiku-5-5", hint: "Anthropic" },
-  { value: "deepseek-flash", hint: "DeepSeek" },
-  { value: "gpt-6", hint: "OpenAI" },
+// 新建服务商时的模板：填好名称、协议、地址和几个常用模型，key 还是要自己填。
+const PRESETS: { id: string; name: string; api: string; baseUrl: string; models: ModelConfig[] }[] = [
+  {
+    id: "anthropic",
+    name: "Anthropic",
+    api: "anthropic-messages",
+    baseUrl: "https://api.anthropic.com",
+    models: [
+      { id: "claude-opus-5-5", reasoning: true, contextWindow: 200000 },
+      { id: "claude-sonnet-5-5", reasoning: true, contextWindow: 200000 },
+      { id: "claude-haiku-5-5", reasoning: true, contextWindow: 200000 },
+    ],
+  },
+  { id: "deepseek", name: "DeepSeek", api: "anthropic-messages", baseUrl: "https://api.deepseek.com/anthropic", models: [{ id: "deepseek-flash", reasoning: true }] },
+  { id: "openai", name: "OpenAI", api: "openai-responses", baseUrl: "https://api.openai.com/v1", models: [{ id: "gpt-6", reasoning: true }] },
+  { id: "local", name: "本机模型", api: "openai-responses", baseUrl: "http://127.0.0.1:11434/v1", models: [] },
 ];
 
-const KEY_SOURCE: Record<string, string> = { file: "设置文件", env: "环境变量 ANTHROPIC_API_KEY", flag: "命令行" };
-
-type Form = { model: string; api: string; baseUrl: string; apiKey: string; reasoning: boolean; thinkingLevel: ThinkingLevel; maxTokens: string; contextWindow: string };
-
-function toForm(s: Settings): Form {
-  return { model: s.model, api: s.api, baseUrl: s.baseUrl, apiKey: "", reasoning: s.reasoning, thinkingLevel: s.thinkingLevel, maxTokens: String(s.maxTokens), contextWindow: String(s.contextWindow) };
-}
-
-/** 384000 → "≈ 384K"，1000000 → "≈ 1M"：数字输入框右侧的读数，省得数零。 */
-function approx(raw: string): string {
-  const n = Number(raw);
-  if (!raw.trim() || !Number.isFinite(n) || n < 1000) return "";
-  if (n >= 1_000_000) return `≈ ${+(n / 1_000_000).toFixed(2)}M`;
-  return `≈ ${+(n / 1000).toFixed(1)}K`;
-}
+const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 export function SettingsPage({ demo, onSaved, onClose }: { demo?: boolean; onSaved: () => void; onClose: () => void }) {
-  const [saved, setSaved] = useState<Settings>();
-  const [form, setForm] = useState<Form>();
-  const [status, setStatus] = useState<{ kind: "ok" | "error"; text: string }>();
-  const [busy, setBusy] = useState(false);
+  const [settings, setSettings] = useState<Settings>();
+  const [loadError, setLoadError] = useState<string>();
+  // 正在编辑的服务商 ID；"new" 是新建。一次只开一个编辑器。
+  const [editing, setEditing] = useState<string>();
+  const [notice, setNotice] = useState<{ kind: "ok" | "error"; text: string }>();
 
   useEffect(() => {
-    api
-      .settings()
-      .then((s) => {
-        setSaved(s);
-        setForm(toForm(s));
-      })
-      .catch((e) => setStatus({ kind: "error", text: e instanceof Error ? e.message : String(e) }));
+    api.settings().then(setSettings).catch((e) => setLoadError(errText(e)));
   }, []);
 
-  if (!form || !saved) {
+  if (!settings) {
     return (
       <div className="min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto max-w-[640px] px-6 py-8">{status ? <p className="text-sm text-destructive">{status.text}</p> : <p className={help}>加载中…</p>}</div>
+        <div className="mx-auto max-w-[760px] px-6 py-8">{loadError ? <p className="text-sm text-destructive">{loadError}</p> : <p className={help}>加载中…</p>}</div>
       </div>
     );
   }
 
-  const set = <K extends keyof Form>(k: K, v: Form[K]) => {
-    setForm({ ...form, [k]: v });
-    setStatus(undefined);
+  const applied = (s: Settings, text: string) => {
+    setSettings(s);
+    setNotice({ kind: "ok", text });
+    onSaved();
   };
 
-  // 只提交和已保存的值不同的字段：没动过的字段继续跟随环境变量或命令行。
-  const changes = (): SettingsUpdate => {
-    const u: SettingsUpdate = {};
-    if (form.model.trim() !== saved.model) u.model = form.model;
-    if (form.api !== saved.api) u.api = form.api;
-    if (form.baseUrl.trim() !== saved.baseUrl) u.baseUrl = form.baseUrl;
-    if (form.thinkingLevel !== saved.thinkingLevel) u.thinkingLevel = form.thinkingLevel;
-    if (form.reasoning !== saved.reasoning) u.reasoning = form.reasoning;
-    if (Number(form.maxTokens) !== saved.maxTokens) u.maxTokens = Number(form.maxTokens);
-    if (Number(form.contextWindow) !== saved.contextWindow) u.contextWindow = Number(form.contextWindow);
-    if (form.apiKey.trim()) u.apiKey = form.apiKey;
-    return u;
-  };
-  const dirty = Object.keys(changes()).length > 0;
+  return (
+    <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className="@container mx-auto flex max-w-[760px] flex-col gap-8 px-6 py-8">
+        <header className="flex flex-col gap-1.5">
+          <h2 className="text-lg font-semibold">模型</h2>
+          <p className={help}>
+            添加模型服务商并填写 API key，就能用它下面的模型。每个会话在输入框的模型菜单里选用哪个模型；改动从下一条消息起生效，正在运行的回复不受影响。
+          </p>
+          {demo && <p className={cn(help, "rounded-xl bg-muted/60 px-3 py-2 text-foreground/80")}>现在是演示模式（-demo），对话用的是内置的假模型，这里的设置要在正常模式下才会用到。</p>}
+          {!!settings.overrides?.length && (
+            <p className={cn(help, "rounded-xl bg-muted/60 px-3 py-2")}>本次启动用了命令行参数 {settings.overrides.join("、")}：它们只影响这次启动，不会写进设置文件。</p>
+          )}
+        </header>
 
-  const save = async (u: SettingsUpdate, okText: string) => {
-    setBusy(true);
+        <DefaultsSection settings={settings} onApplied={applied} onError={(text) => setNotice({ kind: "error", text })} />
+
+        <section className="flex flex-col gap-3" aria-labelledby="providers-title">
+          <div className="flex items-end justify-between gap-3 border-b border-border pb-2">
+            <h3 id="providers-title" className="text-xs font-medium text-muted-foreground">
+              模型服务商
+            </h3>
+            {notice && (
+              <p role="status" className={cn("flex items-center gap-1.5 text-xs", notice.kind === "ok" ? "text-success" : "text-destructive")}>
+                {notice.kind === "ok" && <Check className="size-3.5" aria-hidden />}
+                {notice.text}
+              </p>
+            )}
+          </div>
+
+          {settings.providers.length === 0 && editing !== "new" && <p className={cn(help, "py-2")}>还没有服务商：先添加一个，填上 API key。</p>}
+
+          {settings.providers.map((p) =>
+            editing === p.id ? (
+              <ProviderEditor
+                key={p.id}
+                initial={p}
+                existingIds={settings.providers.map((q) => q.id)}
+                onCancel={() => setEditing(undefined)}
+                onSaved={(s) => {
+                  setEditing(undefined);
+                  applied(s, `已保存 ${p.name}`);
+                }}
+              />
+            ) : (
+              <ProviderCard
+                key={p.id}
+                provider={p}
+                defaultModel={settings.defaultProvider === p.id ? settings.defaultModel : undefined}
+                onEdit={() => {
+                  setEditing(p.id);
+                  setNotice(undefined);
+                }}
+                onDelete={async () => {
+                  try {
+                    applied(await api.deleteProvider(p.id), `已删除 ${p.name}`);
+                  } catch (e) {
+                    setNotice({ kind: "error", text: errText(e) });
+                  }
+                }}
+              />
+            ),
+          )}
+
+          {editing === "new" ? (
+            <ProviderEditor
+              existingIds={settings.providers.map((q) => q.id)}
+              onCancel={() => setEditing(undefined)}
+              onSaved={(s, name) => {
+                setEditing(undefined);
+                applied(s, `已添加 ${name}`);
+              }}
+            />
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                setEditing("new");
+                setNotice(undefined);
+              }}
+              className="flex h-14 items-center justify-center gap-2 rounded-2xl border border-dashed border-(--color-border-strong) text-sm text-muted-foreground outline-none transition-colors hover:border-ring hover:bg-muted/40 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <Plus className="size-4" aria-hidden /> 添加模型服务商
+            </button>
+          )}
+        </section>
+
+        <footer className="flex flex-wrap items-end justify-between gap-3 border-t border-border pt-4">
+          <p className={cn(help, "font-mono text-[11px]")}>
+            <span className="font-sans">设置文件：</span>
+            {settings.path}
+            <br />
+            <span className="font-sans">key 可以直接填，也可以写成 $环境变量名（用的时候才读，不写进文件）。</span>
+          </p>
+          <button className={cn(btn, "border-transparent text-muted-foreground hover:text-foreground")} type="button" onClick={onClose}>
+            返回对话
+          </button>
+        </footer>
+      </div>
+    </div>
+  );
+}
+
+/** 新会话的默认模型和思考强度：选了就保存（PUT /api/settings）。 */
+function DefaultsSection({ settings, onApplied, onError }: { settings: Settings; onApplied: (s: Settings, text: string) => void; onError: (text: string) => void }) {
+  const models = settings.providers.flatMap((p) => p.models.map((m) => ({ value: `${p.id}/${m.id}`, label: `${p.name} · ${m.name || m.id}`, provider: p.id, model: m.id, reasoning: !!m.reasoning })));
+  const current = `${settings.defaultProvider}/${settings.defaultModel}`;
+  const reasoning = models.find((m) => m.value === current)?.reasoning ?? true;
+  const save = async (u: Parameters<typeof api.saveDefaults>[0], text: string) => {
     try {
-      const s = await api.saveSettings(u);
-      setSaved(s);
-      setForm((latest) => {
-        if (!latest) return toForm(s);
-        const next = toForm(s);
-        for (const key of Object.keys(next) as (keyof Form)[]) {
-          if (latest[key] !== form[key]) Object.assign(next, { [key]: latest[key] });
-        }
-        return next;
-      });
-      setStatus({ kind: "ok", text: okText });
-      onSaved();
+      onApplied(await api.saveDefaults(u), text);
     } catch (e) {
-      setStatus({ kind: "error", text: e instanceof Error ? e.message : String(e) });
+      onError(errText(e));
+    }
+  };
+  return (
+    <section className="flex flex-col gap-4" aria-labelledby="defaults-title">
+      <h3 id="defaults-title" className="border-b border-border pb-2 text-xs font-medium text-muted-foreground">
+        新会话的默认值
+      </h3>
+      <div className="grid gap-5 @xl:grid-cols-[minmax(0,1fr)_14rem]">
+        <Field id="set-default-model" label="默认模型" asGroup help="在输入框里给某个会话换模型时，这里也会跟着变成那个模型。">
+          {() =>
+            models.length ? (
+              <Select
+                value={current}
+                onValueChange={(v) => {
+                  const m = models.find((x) => x.value === v);
+                  if (m) save({ defaultProvider: m.provider, defaultModel: m.model }, `默认模型改为 ${m.label}`);
+                }}
+              >
+                <SelectTrigger className="h-9 min-w-0 py-0">
+                  <SelectValue placeholder="选择模型" className="min-w-0 truncate text-left" />
+                </SelectTrigger>
+                <SelectContent className="max-h-72 overflow-y-auto">
+                  {models.map((m) => (
+                    <SelectItem key={m.value} value={m.value}>
+                      {m.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            ) : (
+              <p className={cn(help, "flex h-9 items-center rounded-xl border border-dashed border-border px-3")}>先在下面添加服务商和模型</p>
+            )
+          }
+        </Field>
+        <Field id="set-default-thinking" label="思考强度" asGroup help={reasoning ? "思考越多，回答越慢、用的 token 越多。" : "默认模型不支持思考参数。"}>
+          {() => (
+            <Select
+              value={settings.defaultThinkingLevel}
+              disabled={!reasoning}
+              onValueChange={(v) => save({ defaultThinkingLevel: v as ThinkingLevel }, `默认思考强度改为 ${v}`)}
+            >
+              <SelectTrigger className="h-9 py-0">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {THINKING.map((t) => (
+                  <SelectItem key={t.value} value={t.value}>
+                    {t.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
+        </Field>
+      </div>
+    </section>
+  );
+}
+
+/** 一个服务商的卡片：名字、协议、key 状态，下面是地址和模型；右边是编辑、删除（点两下才删）。 */
+function ProviderCard({ provider: p, defaultModel, onEdit, onDelete }: { provider: ProviderInfo; defaultModel?: string; onEdit: () => void; onDelete: () => void }) {
+  const [confirming, setConfirming] = useState(false);
+  useEffect(() => {
+    if (!confirming) return;
+    const t = window.setTimeout(() => setConfirming(false), 4000);
+    return () => window.clearTimeout(t);
+  }, [confirming]);
+
+  const status = p.keyError
+    ? { ok: false, text: p.keyError }
+    : p.hasApiKey
+      ? { ok: true, text: p.apiKeyEnv ? `key 来自 $${p.apiKeyEnv}` : `已配置 key ${p.apiKeyHint ?? ""}` }
+      : { ok: false, text: p.apiKeyEnv ? `环境变量 $${p.apiKeyEnv} 是空的` : "缺 API key" };
+
+  return (
+    <article className="flex flex-col gap-3 rounded-2xl border border-border px-5 py-4" aria-label={p.name}>
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+        <h4 className="text-[15px] font-semibold">{p.name}</h4>
+        <span className="rounded-md border border-border px-1.5 py-0.5 text-[11px] text-muted-foreground" title={APIS[p.api]?.label ?? p.api}>
+          {APIS[p.api]?.short ?? p.api}
+        </span>
+        {p.transient && <span className="rounded-md bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">命令行参数</span>}
+        <span className={cn("flex min-w-0 items-center gap-1.5 text-xs", status.ok ? "text-success" : "text-destructive")}>
+          <span className={cn("size-2 flex-none rounded-full", status.ok ? "bg-success" : "bg-destructive")} aria-hidden />
+          <span className="truncate font-mono">{status.text}</span>
+        </span>
+        {!p.transient && (
+          <span className="ml-auto flex items-center gap-1">
+            <button type="button" className={cn(btn, "h-8 px-3")} onClick={onEdit}>
+              <Pencil className="size-3.5" aria-hidden /> 编辑
+            </button>
+            <button
+              type="button"
+              className={cn(btn, "h-8 border-transparent px-3", confirming ? "bg-destructive text-white hover:bg-destructive/90" : "text-destructive hover:bg-destructive/10")}
+              onClick={() => (confirming ? onDelete() : setConfirming(true))}
+            >
+              <Trash2 className="size-3.5" aria-hidden /> {confirming ? "确认删除" : "删除"}
+            </button>
+          </span>
+        )}
+      </div>
+      <p className="truncate font-mono text-xs text-muted-foreground" title={p.baseUrl}>
+        {p.baseUrl}
+      </p>
+      {p.models.length ? (
+        <ul className="flex flex-wrap gap-1.5" aria-label="模型">
+          {p.models.map((m) => (
+            <li key={m.id} className={cn("flex items-center gap-1.5 rounded-lg bg-muted/70 px-2 py-1 font-mono text-xs", m.id === defaultModel ? "text-foreground" : "text-muted-foreground")}>
+              {m.name || m.id}
+              {m.id === defaultModel && <span className="rounded bg-primary/15 px-1 font-sans text-[10px] text-primary">默认</span>}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className={help}>还没有模型：点"编辑"添加。</p>
+      )}
+    </article>
+  );
+}
+
+type ModelRow = { key: number; id: string; name: string; reasoning: boolean; contextWindow: string; maxTokens: string };
+
+let rowKey = 0;
+const toRow = (m: ModelConfig): ModelRow => ({
+  key: ++rowKey,
+  id: m.id,
+  name: m.name ?? "",
+  reasoning: !!m.reasoning,
+  contextWindow: m.contextWindow ? String(m.contextWindow) : "",
+  maxTokens: m.maxTokens ? String(m.maxTokens) : "",
+});
+
+/** "DeepSeek 2" → "deepseek-2"：新建服务商时从名字生成 ID（ID 写进设置文件和会话文件，创建后不能改）。 */
+function slug(name: string, taken: string[]) {
+  const base =
+    name
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, "-")
+      .replace(/^[-._]+|[-._]+$/g, "")
+      .slice(0, 32) || "custom";
+  let id = base;
+  for (let i = 2; taken.includes(id); i++) id = `${base}-${i}`;
+  return id;
+}
+
+/** 编辑或新建一个服务商。保存时整个替换（PUT /api/settings/providers/{id}）。 */
+function ProviderEditor({ initial, existingIds, onCancel, onSaved }: { initial?: ProviderInfo; existingIds: string[]; onCancel: () => void; onSaved: (s: Settings, name: string) => void }) {
+  const isNew = !initial;
+  const [name, setName] = useState(initial?.name ?? "");
+  const [id, setId] = useState(initial?.id ?? "");
+  const [idTouched, setIdTouched] = useState(false);
+  const [apiType, setApiType] = useState(initial?.api ?? "anthropic-messages");
+  const [baseUrl, setBaseUrl] = useState(initial?.baseUrl ?? "");
+  const [apiKey, setApiKey] = useState("");
+  const [clearKey, setClearKey] = useState(false);
+  const [rows, setRows] = useState<ModelRow[]>(() => (initial?.models.length ? initial.models.map(toRow) : [toRow({ id: "", reasoning: true })]));
+  const [found, setFound] = useState<ModelConfig[]>();
+  const [discovering, setDiscovering] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  // 获取模型列表的错误单独放在那两个按钮下面，和保存的错误分开：它不影响保存，也不该挤在保存按钮旁边。
+  const [discoverError, setDiscoverError] = useState<string>();
+  const first = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    document.getElementById(isNew ? "pe-name" : "pe-key")?.focus();
+  }, [isNew]);
+
+  const takenIds = existingIds.filter((x) => x !== initial?.id);
+  const effectiveId = isNew && !idTouched ? slug(name, takenIds) : id;
+
+  const applyPreset = (p: (typeof PRESETS)[number]) => {
+    setName(p.name);
+    setIdTouched(false);
+    setApiType(p.api);
+    setBaseUrl(p.baseUrl);
+    setRows(p.models.length ? p.models.map(toRow) : [toRow({ id: "", reasoning: true })]);
+    setFound(undefined);
+    setError(undefined);
+    setDiscoverError(undefined);
+  };
+
+  const setRow = (key: number, patch: Partial<ModelRow>) => setRows((rs) => rs.map((r) => (r.key === key ? { ...r, ...patch } : r)));
+  const addModels = (ms: ModelConfig[]) =>
+    setRows((rs) => {
+      const kept = rs.filter((r) => r.id.trim());
+      const have = new Set(kept.map((r) => r.id.trim()));
+      return [...kept, ...ms.filter((m) => !have.has(m.id)).map((m) => toRow({ reasoning: true, ...m }))];
+    });
+
+  const discover = async () => {
+    setDiscovering(true);
+    setDiscoverError(undefined);
+    try {
+      const { models } = await api.discoverModels({ providerId: initial?.id, api: apiType, baseUrl, apiKey });
+      setFound(models);
+      if (!models.length) setDiscoverError("接口返回的模型列表是空的。");
+    } catch (e) {
+      setFound(undefined);
+      setDiscoverError(errText(e));
+    } finally {
+      setDiscovering(false);
+    }
+  };
+
+  const save = async () => {
+    const models = rows
+      .filter((r) => r.id.trim())
+      .map((r): ModelConfig => ({
+        id: r.id.trim(),
+        name: r.name.trim() || undefined,
+        reasoning: r.reasoning,
+        contextWindow: Number(r.contextWindow) || undefined,
+        maxTokens: Number(r.maxTokens) || undefined,
+      }));
+    const u: ProviderUpdate = { name: name.trim() || effectiveId, api: apiType, baseUrl, models, apiKey: apiKey.trim() || undefined, clearApiKey: clearKey || undefined };
+    setBusy(true);
+    setError(undefined);
+    try {
+      onSaved(await api.putProvider(effectiveId, u), u.name);
+    } catch (e) {
+      setError(errText(e));
     } finally {
       setBusy(false);
     }
   };
 
-  // 换协议时，如果接口地址还是旧协议的某个候选值，顺手换成新协议对应的那个（同一家厂商的放在同一个位置）。
-  const changeApi = (api: string) => {
-    const prev = APIS[form.api]?.bases.findIndex((b) => b.value === form.baseUrl.replace(/\/+$/, "")) ?? -1;
-    const next = APIS[api];
-    setForm({ ...form, api, baseUrl: prev >= 0 && next?.bases[prev] ? next.bases[prev].value : form.baseUrl });
-    setStatus(undefined);
-  };
-
-  const keyPlaceholder = saved.hasApiKey ? `已有 ${saved.apiKeyHint ?? ""}，留空表示不修改` : "还没有 key，粘贴到这里";
+  const keyPlaceholder = clearKey
+    ? "保存后删除已保存的 key"
+    : initial?.hasApiKey
+      ? `已有 ${initial.apiKeyEnv ? "$" + initial.apiKeyEnv : initial.apiKeyHint ?? ""}，留空表示不修改`
+      : "粘贴 API key，或写 $环境变量名";
+  const have = new Set(rows.map((r) => r.id.trim()));
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto">
-      {/* noValidate：不用浏览器自带的校验气泡，统一由服务器校验（config.Settings.Validate），错误显示在保存按钮旁边。 */}
-      <form
-        className="mx-auto flex max-w-[640px] flex-col gap-8 px-6 pt-8"
-        noValidate
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (dirty && !busy) save(changes(), "已保存，从下一条消息起生效。");
-        }}
-      >
-        <header className="flex flex-col gap-1.5">
-          <h2 className="text-lg font-semibold">模型设置</h2>
-          <p className={help}>所有会话共用这一份设置。修改从下一条消息起生效，正在运行的回复不受影响。</p>
-          {demo && <p className={cn(help, "rounded-xl bg-muted/60 px-3 py-2 text-foreground/80")}>现在是演示模式（-demo），对话用的是内置的假模型，这里的设置要在正常模式下才会用到。</p>}
-          {!!saved.overrides?.length && (
-            <p className={cn(help, "rounded-xl bg-muted/60 px-3 py-2")}>
-              本次启动使用了 {saved.overrides.join("、")}。网页保存的值会更新当前会话后续请求和文件默认值。下次启动时，如果继续传入这些参数，仍以命令行参数为准。
-            </p>
-          )}
-        </header>
-
-        <Section title="模型与接口">
-          <Field id="set-model" label="模型 ID" help="发给接口的 model 字段，例如 claude-opus-5-5 或 deepseek-flash。">
-            {(ids) => <Combobox {...ids} value={form.model} onChange={(v) => set("model", v)} options={MODEL_SUGGESTIONS} />}
-          </Field>
-
-          <Field id="set-api" label="接口协议" help="会话中途可以换：旧回复里别的协议、别的模型才认得的部分（思考的签名、推理 item）会在发送前去掉。" asGroup>
-            {() => (
-              <Select value={form.api} onValueChange={changeApi}>
-                <SelectTrigger className="h-9 py-0">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {Object.entries(APIS).map(([id, a]) => (
-                    <SelectItem key={id} value={id}>
-                      {a.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            )}
-          </Field>
-
-          <Field
-            id="set-base"
-            label="接口地址"
-            help={
-              <>
-                请求发到 <code className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground/80">{(form.baseUrl || "…").replace(/\/+$/, "")}{APIS[form.api]?.path ?? ""}</code>
-              </>
-            }
-          >
-            {(ids) => <Combobox {...ids} value={form.baseUrl} onChange={(v) => set("baseUrl", v)} options={APIS[form.api]?.bases ?? []} mono />}
-          </Field>
-
-          <Field
-            id="set-key"
-            label="API key"
-            help={
-              <>
-                {saved.hasApiKey ? <>当前的 key 来自{KEY_SOURCE[saved.apiKeySource ?? ""] ?? "未知来源"}。</> : <>没有 key 时发消息会直接失败。</>}
-                填写后保存在本机的设置文件里，不会显示在页面上，也不会写进仓库。
-              </>
-            }
-          >
-            {(ids) => (
-              <div className="flex gap-2">
-                <SecretInput {...ids} value={form.apiKey} placeholder={keyPlaceholder} onChange={(v) => set("apiKey", v)} />
-                {saved.apiKeySource === "file" && (
-                  <button className={cn(btn, "flex-none text-destructive hover:bg-destructive/10")} type="button" disabled={busy} onClick={() => save({ clearApiKey: true }, "已删除设置文件里的 key。")}>
-                    删除已保存的 key
-                  </button>
-                )}
-              </div>
-            )}
-          </Field>
-        </Section>
-
-        <Section title="生成">
-          <Field
-            id="set-thinking"
-            label="思考强度"
-            asGroup
-            aside={
-              <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
-                模型支持思考参数
-                <Switch checked={form.reasoning} onChange={(v) => set("reasoning", v)} label="模型支持思考参数" />
-              </label>
-            }
-            help={form.reasoning ? "思考越多，回答越慢、用的 token 越多。" : "已关闭：请求里不带思考参数（有些兼容端点不认这个参数）。"}
-          >
-            {() => (
-              <Select value={form.thinkingLevel} onValueChange={(v) => set("thinkingLevel", v as ThinkingLevel)} disabled={!form.reasoning}>
-                <SelectTrigger className="h-9 py-0">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {THINKING.map((t) => (
-                    <SelectItem key={t.value} value={t.value}>
-                      {t.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            )}
-          </Field>
-
-          <div className="grid gap-6 sm:grid-cols-2">
-            <Field id="set-max" label="最大输出 token" help="单条回复最多生成多少 token。">
-              {(ids) => <NumberInput {...ids} value={form.maxTokens} onChange={(v) => set("maxTokens", v)} min={256} max={1000000} />}
-            </Field>
-            <Field id="set-window" label="上下文窗口（token）" help="接近上限时自动压缩。请按服务商文档填写。">
-              {(ids) => <NumberInput {...ids} value={form.contextWindow} onChange={(v) => set("contextWindow", v)} min={4096} />}
-            </Field>
-          </div>
-        </Section>
-
-        <p className={cn(help, "font-mono text-[11px]")}>
-          <span className="font-sans">设置文件：</span>
-          {saved.path}
-          <br />
-          <span className="font-sans">优先级：启动 gopi 时命令行上写的参数 &gt; 设置文件 &gt; 环境变量 &gt; 默认值。</span>
-        </p>
-
-        {/* 操作条贴在底部：表单长、窗口矮的时候也不用滚到底才能保存。 */}
-        <div className="sticky bottom-0 -mx-6 flex flex-wrap items-center gap-2 border-t border-border bg-background/90 px-6 py-3 backdrop-blur">
-          <button
-            className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-primary px-4 text-sm font-medium text-primary-foreground outline-none transition-opacity hover:opacity-90 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-40"
-            type="submit"
-            disabled={!dirty || busy}
-          >
-            <Check className="size-4" aria-hidden /> {busy ? "保存中…" : "保存"}
-          </button>
-          <button className={btn} type="button" onClick={() => { setForm(toForm(saved)); setStatus(undefined); }} disabled={!dirty || busy}>
-            还原
-          </button>
-          <button className={cn(btn, "border-transparent text-muted-foreground hover:text-foreground")} type="button" onClick={onClose}>
-            返回对话
-          </button>
-          <span className={cn("ml-auto text-sm", status?.kind === "error" ? "text-destructive" : status ? "text-success" : "text-muted-foreground")} role="status">
-            {status?.text ?? (dirty ? "有未保存的修改" : "")}
-          </span>
-        </div>
-      </form>
-    </div>
-  );
-}
-
-function Section({ title, children }: { title: string; children: ReactNode }) {
-  return (
-    <section className="flex flex-col gap-6" aria-label={title}>
-      <h3 className="border-b border-border pb-2 text-xs font-medium text-muted-foreground">{title}</h3>
-      {children}
-    </section>
-  );
-}
-
-type FieldIds = { id: string; "aria-describedby"?: string };
-
-/**
- * 一个表单项：标题、控件、说明。控件通过 render 函数拿到 id 和 aria-describedby，说明文字就能被读屏读到。
- * asGroup：控件不是原生输入框（beui Select 的触发按钮拿不到外部 id），标题用 role="group" 关联，不用 <label for>。
- */
-function Field({ id, label, help: helpText, aside, asGroup, children }: { id: string; label: string; help?: ReactNode; aside?: ReactNode; asGroup?: boolean; children: (ids: FieldIds) => ReactNode }) {
-  const helpId = helpText ? `${id}-help` : undefined;
-  const labelId = `${id}-label`;
-  const head = (
-    <div className="flex items-center justify-between gap-3">
-      {asGroup ? (
-        <span id={labelId} className="text-sm font-medium">
-          {label}
-        </span>
-      ) : (
-        <label htmlFor={id} className="text-sm font-medium">
-          {label}
-        </label>
-      )}
-      {aside}
-    </div>
-  );
-  return (
-    <div className="flex flex-col gap-2" role={asGroup ? "group" : undefined} aria-labelledby={asGroup ? labelId : undefined} aria-describedby={asGroup ? helpId : undefined}>
-      {head}
-      {children({ id, "aria-describedby": helpId })}
-      {helpText && (
-        <p id={helpId} className={help}>
-          {helpText}
-        </p>
-      )}
-    </div>
-  );
-}
-
-/** 数字输入框：右侧显示约数（≈ 384K）。浏览器的上下小箭头在 layout.css 里隐藏了，键盘上下键照样能调。 */
-function NumberInput({ value, onChange, min, max, ...ids }: FieldIds & { value: string; onChange: (v: string) => void; min?: number; max?: number }) {
-  const reading = approx(value);
-  return (
-    <div className="relative">
-      <input className={cn(control, "pr-20 font-mono tabular-nums")} {...ids} type="number" inputMode="numeric" min={min} max={max} value={value} onChange={(e) => onChange(e.target.value)} />
-      {reading && <span className="pointer-events-none absolute inset-y-0 right-3 flex items-center font-mono text-xs text-muted-foreground">{reading}</span>}
-    </div>
-  );
-}
-
-/**
- * 密码框 + 自己的"显示 / 隐藏"按钮（Edge 自带的小眼睛在 layout.css 里隐藏了）。
- * 只显示刚粘贴进来、还没保存的 key：已保存的 key 服务器根本不发给浏览器（见 config.Store.Public）。
- */
-function SecretInput({ value, onChange, placeholder, ...ids }: FieldIds & { value: string; onChange: (v: string) => void; placeholder?: string }) {
-  const [shown, setShown] = useState(false);
-  // 保存或还原之后输入框清空了：回到隐藏状态，下次粘贴的新 key 不会直接明文显示。
-  useEffect(() => {
-    if (!value) setShown(false);
-  }, [value]);
-  return (
-    <div className="relative min-w-0 flex-1">
-      <input
-        className={cn(control, "pr-10 font-mono")}
-        {...ids}
-        type={shown ? "text" : "password"}
-        value={value}
-        placeholder={placeholder}
-        onChange={(e) => onChange(e.target.value)}
-        autoComplete="new-password"
-        spellCheck={false}
-        autoCapitalize="off"
-        autoCorrect="off"
-      />
-      {value && (
-        <button
-          type="button"
-          onClick={() => setShown((s) => !s)}
-          aria-pressed={shown}
-          aria-label={shown ? "隐藏 key" : "显示 key"}
-          title={shown ? "隐藏 key" : "显示 key"}
-          className="absolute inset-y-0 right-0 grid w-10 place-items-center rounded-r-xl text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-        >
-          {shown ? <EyeOff className="size-4" aria-hidden /> : <Eye className="size-4" aria-hidden />}
-        </button>
-      )}
-    </div>
-  );
-}
-
-/** 开关（role="switch"）。 */
-function Switch({ checked, onChange, label }: { checked: boolean; onChange: (v: boolean) => void; label: string }) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={label}
-      onClick={() => onChange(!checked)}
-      className={cn(
-        "relative inline-flex h-5 w-9 flex-none items-center rounded-full outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
-        checked ? "bg-primary" : "bg-foreground/20",
-      )}
-    >
-      <span className={cn("size-4 rounded-full bg-white shadow-sm transition-transform", checked ? "translate-x-[18px]" : "translate-x-0.5")} />
-    </button>
-  );
-}
-
-/**
- * 可以随便填、也给几个候选的输入框（WAI-ARIA combobox，列表不过滤：候选只是建议，过滤反而让人以为只能选这些）。
- * 键盘：↓/↑ 打开并移动，Enter 选中，Esc 关闭；点输入框外面或 Tab 走开也会关。
- */
-function Combobox({ id, value, onChange, options, mono, ...rest }: FieldIds & { value: string; onChange: (v: string) => void; options: Option[]; mono?: boolean }) {
-  const [open, setOpen] = useState(false);
-  const [active, setActive] = useState(-1);
-  const rootRef = useRef<HTMLDivElement>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
-  const listId = `${useId()}-list`;
-
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: PointerEvent) => {
-      if (!rootRef.current?.contains(e.target as Node)) setOpen(false);
-    };
-    window.addEventListener("pointerdown", onDown);
-    return () => window.removeEventListener("pointerdown", onDown);
-  }, [open]);
-
-  const show = () => {
-    setOpen(true);
-    setActive(Math.max(0, options.findIndex((o) => o.value === value)));
-  };
-  const pick = (v: string) => {
-    onChange(v);
-    setOpen(false);
-    inputRef.current?.focus();
-  };
-  const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (e.nativeEvent.isComposing || !options.length) return;
-    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-      e.preventDefault();
-      if (!open) return show();
-      const step = e.key === "ArrowDown" ? 1 : -1;
-      setActive((a) => (a + step + options.length) % options.length);
-    } else if (e.key === "Enter" && open && active >= 0) {
-      e.preventDefault(); // 选候选，不提交表单
-      pick(options[active].value);
-    } else if (e.key === "Escape" && open) {
-      e.preventDefault();
-      setOpen(false);
-    }
-  };
-
-  return (
-    <div
-      ref={rootRef}
-      className="relative"
-      onBlur={(e) => {
-        if (!rootRef.current?.contains(e.relatedTarget as Node | null)) setOpen(false);
+    <form
+      className="flex flex-col gap-5 rounded-2xl border border-ring/60 bg-muted/20 px-5 py-5 shadow-sm"
+      aria-label={isNew ? "添加模型服务商" : `编辑 ${initial?.name}`}
+      noValidate
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (!busy) save();
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Escape" && !e.defaultPrevented) onCancel();
       }}
     >
-      <input
-        ref={inputRef}
-        id={id}
-        {...rest}
-        role="combobox"
-        aria-expanded={open}
-        aria-controls={listId}
-        aria-autocomplete="none"
-        aria-activedescendant={open && active >= 0 ? `${listId}-${active}` : undefined}
-        className={cn(control, "pr-9", mono && "font-mono")}
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        onKeyDown={onKeyDown}
-        spellCheck={false}
-        autoComplete="off"
-      />
-      {options.length > 0 && (
-        <button
-          type="button"
-          tabIndex={-1}
-          aria-label="候选值"
-          aria-expanded={open}
-          aria-controls={listId}
-          onClick={() => {
-            if (open) setOpen(false);
-            else show();
-            inputRef.current?.focus();
-          }}
-          className="absolute inset-y-0 right-0 grid w-9 place-items-center rounded-r-xl text-muted-foreground outline-none hover:text-foreground"
-        >
-          <ChevronDown className={cn("size-4 transition-transform duration-200", open && "rotate-180")} aria-hidden />
+      <div className="flex items-center justify-between gap-3">
+        <h4 className="flex items-center gap-2 text-[15px] font-semibold">
+          <Server className="size-4 text-muted-foreground" aria-hidden />
+          {isNew ? "添加模型服务商" : `编辑 ${initial?.name}`}
+        </h4>
+        <button type="button" onClick={onCancel} aria-label="取消" title="取消（Esc）" className="ws-icon-btn">
+          <X className="size-4" aria-hidden />
         </button>
+      </div>
+
+      {isNew && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="mr-1 text-xs text-muted-foreground">从模板开始：</span>
+          {PRESETS.map((p) => (
+            <button key={p.id} type="button" onClick={() => applyPreset(p)} className="rounded-lg border border-border px-2.5 py-1 text-xs outline-none transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring">
+              {p.name}
+            </button>
+          ))}
+        </div>
       )}
-      <ul
-        id={listId}
-        role="listbox"
-        hidden={!open}
-        className="absolute inset-x-0 top-full z-30 mt-2 max-h-64 overflow-auto rounded-xl border border-border bg-background p-1 shadow-lg"
+
+      <div className="grid gap-5 @xl:grid-cols-2">
+        <Field id="pe-name" label="名称">
+          {(ids) => <input ref={first} className={controlCls} {...ids} value={name} onChange={(e) => setName(e.target.value)} placeholder="例如 DeepSeek" autoComplete="off" />}
+        </Field>
+        <Field id="pe-id" label="ID" help={isNew ? "写进设置文件和会话记录，创建后不能改。" : "创建后不能改。"}>
+          {(ids) => (
+            <input
+              className={cn(controlCls, "font-mono")}
+              {...ids}
+              value={effectiveId}
+              disabled={!isNew}
+              onChange={(e) => {
+                setIdTouched(true);
+                setId(e.target.value.toLowerCase());
+              }}
+              spellCheck={false}
+              autoComplete="off"
+            />
+          )}
+        </Field>
+      </div>
+
+      <div className="grid gap-5 @xl:grid-cols-[14rem_minmax(0,1fr)]">
+        <Field id="pe-api" label="接口协议" asGroup>
+          {() => (
+            <Select
+              value={apiType}
+              onValueChange={(v) => {
+                // 地址还是旧协议的某个候选值时，顺手换成新协议对应的那个（同一家厂商的放在同一个位置）。
+                const prev = APIS[apiType]?.bases.findIndex((b) => b.value === baseUrl.replace(/\/+$/, "")) ?? -1;
+                const next = APIS[v]?.bases[prev];
+                setApiType(v);
+                if (prev >= 0 && next) setBaseUrl(next.value);
+              }}
+            >
+              <SelectTrigger className="h-9 py-0">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {Object.entries(APIS).map(([k, a]) => (
+                  <SelectItem key={k} value={k}>
+                    {a.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
+        </Field>
+        <Field
+          id="pe-base"
+          label="接口地址"
+          help={
+            <>
+              请求发到 <code className="break-all rounded-md bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground/80">{(baseUrl || "…").replace(/\/+$/, "")}{APIS[apiType]?.path ?? ""}</code>
+            </>
+          }
+        >
+          {(ids) => <Combobox {...ids} value={baseUrl} onChange={setBaseUrl} options={APIS[apiType]?.bases ?? []} mono placeholder="https://…" />}
+        </Field>
+      </div>
+
+      <Field
+        id="pe-key"
+        label="API key"
+        help={initial?.keyError ?? "保存在本机的设置文件里，不会显示在页面上，也不会写进仓库。"}
+        aside={
+          initial?.hasApiKey && !initial.apiKeyEnv ? (
+            <button type="button" className={cn("text-xs underline-offset-2 hover:underline", clearKey ? "text-foreground" : "text-destructive")} onClick={() => setClearKey((c) => !c)}>
+              {clearKey ? "不删除了" : "删除已保存的 key"}
+            </button>
+          ) : undefined
+        }
       >
-        {options.map((o, i) => (
-          <li
-            key={o.value}
-            id={`${listId}-${i}`}
-            role="option"
-            aria-selected={o.value === value}
-            onPointerDown={(e) => e.preventDefault() /* 不让输入框失焦 */}
-            onPointerEnter={() => setActive(i)}
-            onClick={() => pick(o.value)}
-            className={cn(
-              "flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-sm transition-colors",
-              i === active ? "bg-muted text-foreground" : "text-muted-foreground",
-            )}
-          >
-            <span className={cn("min-w-0 flex-1 truncate", mono && "font-mono text-[13px]")}>{o.value}</span>
-            {o.hint && <span className="flex-none text-xs text-muted-foreground/80">{o.hint}</span>}
-            <Check className={cn("size-3.5 flex-none", o.value === value ? "opacity-100" : "opacity-0")} aria-hidden />
-          </li>
-        ))}
-      </ul>
+        {(ids) => (
+          <SecretInput
+            {...ids}
+            value={apiKey}
+            placeholder={keyPlaceholder}
+            onChange={(v) => {
+              setApiKey(v);
+              if (v) setClearKey(false);
+            }}
+          />
+        )}
+      </Field>
+
+      <ModelsEditor rows={rows} setRow={setRow} setRows={setRows} />
+
+      <div className="flex flex-col gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="button" className={cn(btn, "h-8 px-3")} onClick={() => setRows((rs) => [...rs, toRow({ id: "", reasoning: true })])}>
+            <Plus className="size-3.5" aria-hidden /> 添加模型
+          </button>
+          <button type="button" className={cn(btn, "h-8 px-3")} onClick={discover} disabled={discovering || !baseUrl.trim()} title="用上面的地址和 key 请求模型列表（GET /v1/models 或 /models）">
+            <Download className="size-3.5" aria-hidden /> {discovering ? "获取中…" : "从接口获取模型列表"}
+          </button>
+        </div>
+        {discoverError && (
+          <p role="alert" className="break-words text-sm text-destructive">
+            {discoverError}
+          </p>
+        )}
+        {found && found.length > 0 && (
+          <div className="flex flex-col gap-2 rounded-xl border border-border bg-background px-3 py-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs text-muted-foreground">接口上有 {found.length} 个模型，点一下加入列表：</span>
+              <button type="button" className="text-xs text-primary hover:underline" onClick={() => addModels(found)}>
+                全部加入
+              </button>
+            </div>
+            <ul className="flex max-h-40 flex-wrap gap-1.5 overflow-y-auto">
+              {found.map((m) => (
+                <li key={m.id}>
+                  <button
+                    type="button"
+                    disabled={have.has(m.id)}
+                    onClick={() => addModels([m])}
+                    className="flex items-center gap-1 rounded-lg border border-border px-2 py-1 font-mono text-xs outline-none transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring disabled:border-transparent disabled:bg-muted/60 disabled:text-muted-foreground"
+                  >
+                    {have.has(m.id) ? <Check className="size-3" aria-hidden /> : <Plus className="size-3" aria-hidden />}
+                    {m.id}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2 border-t border-border pt-4">
+        <button className={primaryBtn} type="submit" disabled={busy}>
+          <Check className="size-4" aria-hidden /> {busy ? "保存中…" : isNew ? "添加" : "保存"}
+        </button>
+        <button className={btn} type="button" onClick={onCancel}>
+          取消
+        </button>
+        {error && (
+          <p role="alert" className="min-w-0 flex-1 basis-60 break-words text-sm text-destructive">
+            {error}
+          </p>
+        )}
+      </div>
+    </form>
+  );
+}
+
+const controlCls =
+  "h-9 w-full rounded-xl border border-border bg-background px-3 text-sm text-foreground outline-none transition-colors placeholder:text-muted-foreground/70 hover:border-(--color-border-strong) focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30 disabled:opacity-50";
+
+/** 模型列表：每行一个模型（ID、上下文窗口、最大输出、是否支持思考），空的数字用默认值。 */
+function ModelsEditor({ rows, setRow, setRows }: { rows: ModelRow[]; setRow: (key: number, patch: Partial<ModelRow>) => void; setRows: (f: (rs: ModelRow[]) => ModelRow[]) => void }) {
+  const cols = "grid grid-cols-[minmax(6rem,1fr)_5.25rem_5.25rem_2.75rem_2rem] items-center gap-2";
+  const header: ReactNode[] = ["模型 ID", "上下文窗口", "最大输出", "思考", ""];
+  return (
+    <div className="flex flex-col gap-2" role="group" aria-labelledby="pe-models-label">
+      <span id="pe-models-label" className="text-sm font-medium">
+        模型
+      </span>
+      <div className="overflow-x-auto">
+        <div className="flex min-w-[22rem] flex-col gap-1.5">
+          <div className={cn(cols, "px-0.5 text-[11px] text-muted-foreground")} aria-hidden>
+            {header.map((h, i) => (
+              <span key={i}>{h}</span>
+            ))}
+          </div>
+          {rows.map((r, i) => (
+            <div key={r.key} className={cols}>
+              <input
+                className={cn(controlCls, "px-2.5 font-mono text-[13px]")}
+                aria-label={`第 ${i + 1} 个模型的 ID`}
+                value={r.id}
+                placeholder="例如 deepseek-flash"
+                onChange={(e) => setRow(r.key, { id: e.target.value })}
+                spellCheck={false}
+                autoComplete="off"
+              />
+              <NumberInput aria-label={`${r.id || "这个模型"}的上下文窗口`} value={r.contextWindow} onChange={(v) => setRow(r.key, { contextWindow: v })} placeholder="128000" min={4096} compact />
+              <NumberInput aria-label={`${r.id || "这个模型"}的最大输出`} value={r.maxTokens} onChange={(v) => setRow(r.key, { maxTokens: v })} placeholder="16384" min={256} compact />
+              <span className="flex justify-center">
+                <Switch checked={r.reasoning} onChange={(v) => setRow(r.key, { reasoning: v })} label={`${r.id || "这个模型"}支持思考参数`} />
+              </span>
+              <button type="button" className="ws-icon-btn" aria-label={`删除模型 ${r.id}`} title="删除这个模型" onClick={() => setRows((rs) => rs.filter((x) => x.key !== r.key))}>
+                <X className="size-4" aria-hidden />
+              </button>
+            </div>
+          ))}
+          {rows.length === 0 && <p className={help}>没有模型：这个服务商不会出现在模型菜单里。</p>}
+        </div>
+      </div>
+      <p className={help}>单位都是 token。上下文窗口决定什么时候自动压缩，空着用 128000；最大输出空着用 16384。请按服务商文档填写。</p>
     </div>
+  );
+}
+
+/** 输入框模型菜单要用的列表：所有服务商下的模型。 */
+export function useModelOptions(settings?: Settings) {
+  return useMemo(
+    () =>
+      (settings?.providers ?? []).flatMap((p) =>
+        p.models.map((m) => ({ value: `${p.id}/${m.id}`, provider: p.id, model: m.id, label: m.name || m.id, providerName: p.name, usable: p.hasApiKey, reasoning: !!m.reasoning })),
+      ),
+    [settings],
   );
 }

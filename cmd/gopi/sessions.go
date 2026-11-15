@@ -66,12 +66,14 @@ func newSession(c options, store *config.Store, sm *session.Manager) (*coding.Ag
 		}
 		return s, err
 	}
-	s := store.Get()
+	// 起始的模型：会话文件里记的（恢复的会话），否则是默认模型。key 每次运行前才取（settingsRunner）。
+	// 一个模型都没配置时 res 是零值，Run 会报 config.ErrNoModel。
+	res, level, _ := store.Resolve(sessionChoice(store, sm))
 	return coding.NewSession(coding.Options{
-		Model:            modelFor(s),
+		Model:            modelFor(res),
 		Provider:         settingsProvider(c.showRaw),
 		Cwd:              c.cwd,
-		ThinkingLevel:    s.ThinkingLevel,
+		ThinkingLevel:    level,
 		ContextFiles:     files,
 		LoadContextFiles: loadFiles,
 		// Web 界面的 Inspector 要看每次请求的请求体和原始响应；打印模式不需要（-raw 直接打印请求体）。
@@ -95,13 +97,30 @@ func contextFiles(c options) []coding.ContextFile {
 	return coding.LoadProjectContextFiles(c.cwd, agentDir)
 }
 
-// runnerFor 把 AgentSession 包成交给 server / 打印模式的 Runner：真实模型每次运行前读一次设置（settingsRunner），
-// 演示模式用固定的假模型，不看设置。
-func runnerFor(c options, store *config.Store, s *coding.AgentSession) protocol.Runner {
+// sessionChoice 返回会话一开始用的模型：会话文件里最后记下的模型和思考强度（pi 恢复会话时也这样做），
+// 那个模型已经不在设置里时（被删掉了，或者是旧版本按接口地址记的服务商）用默认模型。
+func sessionChoice(store *config.Store, sm *session.Manager) config.Choice {
+	ctx := sm.BuildSessionContext()
+	c := store.Default()
+	if ctx.Model != nil {
+		recorded := config.Choice{Provider: ctx.Model.Provider, Model: ctx.Model.ModelID, ThinkingLevel: c.ThinkingLevel}
+		if store.Exists(recorded) {
+			c = recorded
+		}
+	}
+	if ctx.ThinkingLevel != "" && ctx.Model != nil {
+		c.ThinkingLevel = ai.ThinkingLevel(ctx.ThinkingLevel)
+	}
+	return c
+}
+
+// runnerFor 把 AgentSession 包成交给 server / 打印模式的 Runner：真实模型每次运行前按这个会话选的模型读一次设置
+// （settingsRunner），演示模式用固定的假模型，不看设置。
+func runnerFor(c options, store *config.Store, s *coding.AgentSession, sm *session.Manager) protocol.Runner {
 	if c.demo {
 		return s
 	}
-	return settingsRunner{sess: s, store: store}
+	return newSettingsRunner(s, store, sessionChoice(store, sm))
 }
 
 // fileStore 实现 server.SessionStore：会话是 dir 里的 JSONL 文件。
@@ -126,7 +145,7 @@ func (f *fileStore) Create() (server.StoredSession, error) {
 		return server.StoredSession{}, err
 	}
 	now := time.Now()
-	return server.StoredSession{ID: sm.ID(), Runner: runnerFor(f.c, f.store, s), CreatedAt: now, UpdatedAt: now}, nil
+	return server.StoredSession{ID: sm.ID(), Runner: runnerFor(f.c, f.store, s, sm), CreatedAt: now, UpdatedAt: now}, nil
 }
 
 // Open 按 id 找到会话文件并打开，历史交给 agent，也交给 server（放进 session_loaded 事件）。
@@ -145,7 +164,7 @@ func (f *fileStore) Open(id string) (server.StoredSession, error) {
 	}
 	info, _ := session.ReadInfo(path)
 	return server.StoredSession{
-		ID: id, Runner: runnerFor(f.c, f.store, s), Title: info.Title(),
+		ID: id, Runner: runnerFor(f.c, f.store, s, sm), Title: info.Title(),
 		CreatedAt: info.Created, UpdatedAt: info.Modified,
 		History: sm.Transcript(),
 	}, nil

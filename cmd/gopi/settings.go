@@ -38,6 +38,7 @@ func modelFor(r config.Resolved) ai.Model {
 		Reasoning:     r.Model.Reasoning,
 		MaxTokens:     r.Model.OutputLimit(),
 		ContextWindow: r.Model.Window(),
+		Input:         r.Model.InputTypes(),
 	}
 }
 
@@ -123,6 +124,9 @@ func (r *settingsRunner) resolve() (config.Resolved, error) {
 	}
 	r.sess.Agent().SetModel(modelFor(res))
 	r.sess.Agent().SetThinkingLevel(level)
+	// 自动压缩和自动重试的开关也在每次运行前从设置里读（pi 的 settingsManager.getCompactionEnabled / getRetryEnabled）。
+	r.sess.SetAutoCompactionEnabled(r.store.AutoCompaction())
+	r.sess.SetAutoRetryEnabled(r.store.AutoRetry())
 	return res, nil
 }
 
@@ -205,8 +209,45 @@ func (r *settingsRunner) Transcript() []ai.Message { return r.sess.Transcript() 
 func (r *settingsRunner) ReloadContextFiles() ([]string, error) { return r.sess.ReloadContextFiles() }
 
 // Steer、FollowUp 实现 protocol.Queuer：只在运行中有效，用的是这次运行已经设好的模型。
-func (r *settingsRunner) Steer(text string) error    { return r.sess.Steer(text) }
-func (r *settingsRunner) FollowUp(text string) error { return r.sess.FollowUp(text) }
+func (r *settingsRunner) Steer(text string, images []ai.ImageContent) error {
+	return r.sess.Steer(text, images)
+}
+func (r *settingsRunner) FollowUp(text string, images []ai.ImageContent) error {
+	return r.sess.FollowUp(text, images)
+}
+
+// 下面这些不需要模型，直接交给 AgentSession。
+func (r *settingsRunner) ClearQueue() (steering, followUp []string) { return r.sess.ClearQueue() }
+func (r *settingsRunner) AbortRetry() bool                          { return r.sess.AbortRetry() }
+func (r *settingsRunner) SessionName() string                       { return r.sess.SessionName() }
+func (r *settingsRunner) SetSessionName(name string) error          { return r.sess.SetSessionName(name) }
+func (r *settingsRunner) Commands() []protocol.Command              { return r.sess.Commands() }
+
+// SessionStats 实现 protocol.StatsReporter。开关显示设置里的值（下一次运行时生效的那个）。
+func (r *settingsRunner) SessionStats() protocol.SessionStats {
+	st := r.sess.SessionStats()
+	st.AutoCompaction, st.AutoRetry = r.store.AutoCompaction(), r.store.AutoRetry()
+	if res, _, err := r.store.Resolve(r.choiceNow()); err == nil {
+		st.ContextWindow = res.Model.Window()
+	}
+	return st
+}
+
+func (r *settingsRunner) choiceNow() config.Choice {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.choice
+}
+
+// Fork 实现 protocol.Forker：新会话同样包一层 settingsRunner，从这个会话现在选的模型开始。
+func (r *settingsRunner) Fork(ts int64, clone bool) (protocol.ForkResult, error) {
+	res, err := r.sess.Fork(ts, clone)
+	if err != nil {
+		return res, err
+	}
+	res.Runner = newSettingsRunner(res.Runner.(*coding.AgentSession), r.store, r.choiceNow())
+	return res, nil
+}
 
 // discoverModels 实现设置页面的"从接口获取模型列表"：按协议调 GET /v1/models（Anthropic）或 GET /models（OpenAI）。
 // 表单里没填新 key 时，用这个服务商已经保存的 key。
@@ -237,7 +278,7 @@ func discoverModels(store *config.Store) func(context.Context, server.DiscoverRe
 		}
 		out := make([]config.Model, 0, len(infos))
 		for _, in := range infos {
-			out = append(out, config.Model{ID: in.ID, Name: in.Name, ContextWindow: in.ContextWindow, MaxTokens: in.MaxTokens})
+			out = append(out, config.Model{ID: in.ID, Name: in.Name, ContextWindow: in.ContextWindow, MaxTokens: in.MaxTokens, Input: in.Input})
 		}
 		return out, nil
 	}

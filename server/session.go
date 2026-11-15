@@ -138,7 +138,8 @@ func (s *Session) SelectModel(c protocol.ModelChoice, persist bool) error {
 
 // Prompt 开始一次运行并立即返回；运行在自己的 goroutine 里进行，和发起请求的 HTTP 连接无关。
 // 已经在运行时返回 errRunning（pi 的 RPC 模式在这种情况下也报错，要求明确说是插话还是追加）。
-func (s *Session) Prompt(text string) error {
+// images 是一起发的图片（可以为 nil），runner 负责缩放。
+func (s *Session) Prompt(text string, images []ai.ImageContent) error {
 	s.mu.Lock()
 	if s.running {
 		s.mu.Unlock()
@@ -152,7 +153,7 @@ func (s *Session) Prompt(text string) error {
 	ctx, cancel := s.startLocked()
 	s.mu.Unlock()
 
-	prompt := &ai.UserMessage{Content: []ai.Content{ai.TextContent{Text: text}}, Timestamp: time.Now().UnixMilli()}
+	prompt := userMessage(text, images)
 	go s.operate(ctx, cancel, func(ctx context.Context, io protocol.RunIO) error {
 		return s.runner.Run(ctx, protocol.RunRequest{Prompt: prompt}, io)
 	})
@@ -195,14 +196,14 @@ func (s *Session) startLocked() (context.Context, context.CancelFunc) {
 // 运行"刚好在结束"时（AgentSession 已经关上了队列，但 operate 还没把 running 置回 false），Runner 返回
 // ErrNotRunning：等这次操作结束（done 关闭）再来一遍，那时就会走 prompt。手动压缩进行中也是这样，
 // 消息等压缩结束后作为 prompt 发出。ctx 是 HTTP 请求的 ctx，客户端断开就不等了。
-func (s *Session) Queue(ctx context.Context, followUp bool, text string) (queued bool, err error) {
+func (s *Session) Queue(ctx context.Context, followUp bool, text string, images []ai.ImageContent) (queued bool, err error) {
 	q, ok := s.runner.(protocol.Queuer)
 	for {
 		s.mu.Lock()
 		running, done := s.running, s.done
 		s.mu.Unlock()
 		if !running {
-			err := s.Prompt(text)
+			err := s.Prompt(text, images)
 			if errors.Is(err, errRunning) {
 				continue // 另一个请求抢先开始了一次运行：这次就排进它的队列
 			}
@@ -212,9 +213,9 @@ func (s *Session) Queue(ctx context.Context, followUp bool, text string) (queued
 			return false, errRunning
 		}
 		if followUp {
-			err = q.FollowUp(text)
+			err = q.FollowUp(text, images)
 		} else {
-			err = q.Steer(text)
+			err = q.Steer(text, images)
 		}
 		if !errors.Is(err, protocol.ErrNotRunning) {
 			return err == nil, err
@@ -225,6 +226,104 @@ func (s *Session) Queue(ctx context.Context, followUp bool, text string) (queued
 			return false, ctx.Err()
 		}
 	}
+}
+
+// userMessage 组成用户消息：文字在前，图片在后（只有图片时不放空的文字块）。
+func userMessage(text string, images []ai.ImageContent) *ai.UserMessage {
+	m := &ai.UserMessage{Timestamp: time.Now().UnixMilli()}
+	if text != "" || len(images) == 0 {
+		m.Content = append(m.Content, ai.TextContent{Text: text})
+	}
+	for _, img := range images {
+		m.Content = append(m.Content, img)
+	}
+	return m
+}
+
+// ClearQueue 清空插话 / 追加队列，返回清掉的文字（pi 的 RPC 命令 clear_queue）。runner 不支持时 errNotSupported。
+func (s *Session) ClearQueue() (steering, followUp []string, err error) {
+	c, ok := s.runner.(protocol.QueueClearer)
+	if !ok {
+		return nil, nil, errNotSupported
+	}
+	steering, followUp = c.ClearQueue()
+	return steering, followUp, nil
+}
+
+// AbortRetry 取消正在等待的自动重试（pi 的 abort_retry）。返回有没有正在等待的重试。
+func (s *Session) AbortRetry() (bool, error) {
+	a, ok := s.runner.(protocol.RetryAborter)
+	if !ok {
+		return false, errNotSupported
+	}
+	return a.AbortRetry(), nil
+}
+
+// SetName 给会话起名字（pi 的 set_session_name）。名字也成为列表里的标题；清除名字时标题回到第一条消息。
+func (s *Session) SetName(name string) error {
+	n, ok := s.runner.(protocol.SessionNamer)
+	if !ok {
+		return errNotSupported
+	}
+	if err := n.SetSessionName(name); err != nil {
+		return err
+	}
+	// 先问 runner、再拿 s.mu（和 Info 一样：不在 s.mu 里调用 runner，免得两边的锁交叉）。
+	title := strings.TrimSpace(n.SessionName())
+	if title == "" {
+		title = s.firstMessageTitle()
+	}
+	s.mu.Lock()
+	s.title = title
+	s.mu.Unlock()
+	return nil
+}
+
+// firstMessageTitle 是没有名字时的标题：第一条用户消息的第一行。
+func (s *Session) firstMessageTitle() string {
+	if r, ok := s.runner.(protocol.TranscriptReader); ok {
+		for _, m := range r.Transcript() {
+			if u, ok := m.(*ai.UserMessage); ok {
+				for _, c := range u.Content {
+					if t, ok := c.(ai.TextContent); ok {
+						return clipTitle(t.Text)
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// Stats 返回会话统计（pi 的 get_session_stats）。
+func (s *Session) Stats() (protocol.SessionStats, error) {
+	r, ok := s.runner.(protocol.StatsReporter)
+	if !ok {
+		return protocol.SessionStats{}, errNotSupported
+	}
+	return r.SessionStats(), nil
+}
+
+// Commands 返回可用的斜杠命令（pi 的 get_commands）；runner 不支持时是空列表。
+func (s *Session) Commands() []protocol.Command {
+	if c, ok := s.runner.(protocol.CommandLister); ok {
+		return c.Commands()
+	}
+	return []protocol.Command{}
+}
+
+// Fork 从这个会话分出一个新会话（见 protocol.Forker）。运行中不行（errRunning）。
+func (s *Session) Fork(userMessageTimestamp int64, clone bool) (protocol.ForkResult, error) {
+	f, ok := s.runner.(protocol.Forker)
+	if !ok {
+		return protocol.ForkResult{}, errNotSupported
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.running {
+		return protocol.ForkResult{}, errRunning
+	}
+	return f.Fork(userMessageTimestamp, clone)
 }
 
 // Branch 从某条用户消息重新开始（见 protocol.Brancher），返回那条消息的文字。

@@ -149,4 +149,25 @@ describe("reducer: compaction and branching", () => {
     const s = reduce(initialView, env);
     expect(s.items).toEqual([{ kind: "notice", key: "h0", tone: "ok", text: "之前的对话已压缩成摘要", detail: "## Goal\nx" }]);
   });
+
+  it("user images are kept on the item, plain text messages have no images field", () => {
+    const img = { type: "image" as const, data: "AAAA", mimeType: "image/png" };
+    const env: Envelope = {
+      id: 1,
+      at: 1,
+      event: {
+        type: "session_loaded",
+        sessionId: "s",
+        messages: [
+          { role: "user", content: [{ type: "text", text: "看图" }, img], timestamp: 1 },
+          { role: "user", content: [{ type: "text", text: "plain" }], timestamp: 2 },
+        ],
+      },
+    };
+    const s = reduce(initialView, env);
+    expect(s.items).toEqual([
+      { kind: "user", key: "h0", text: "看图", timestamp: 1, images: [img] },
+      { kind: "user", key: "h1", text: "plain", timestamp: 2 },
+    ]);
+  });
 });

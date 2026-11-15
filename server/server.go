@@ -11,14 +11,21 @@
 //	POST /api/sessions                新建会话
 //	GET  /api/sessions                会话列表：这次启动后打开过的，加上保存在磁盘上的（最近活动的在前）
 //	GET  /api/sessions/{id}           会话摘要（是否在运行、最后一个事件的编号）；保存过的会话第一次访问时从磁盘打开
-//	POST /api/sessions/{id}/prompt    发送用户消息（不等运行结束，202）
+//	POST /api/sessions/{id}/prompt    发送用户消息（不等运行结束，202）；{text, images?: [{data, mimeType}]}
 //	POST /api/sessions/{id}/steer     运行中插话（当前回合结束后送进对话）；没在运行时等于 prompt
 //	POST /api/sessions/{id}/follow_up 运行中追加（agent 本来要停下时送进对话）；没在运行时等于 prompt
+//	POST /api/sessions/{id}/clear_queue 清空插话和追加的队列，返回清掉的文字
+//	POST /api/sessions/{id}/abort_retry 取消正在等待的自动重试
 //	POST /api/sessions/{id}/abort     中断
 //	POST /api/sessions/{id}/approve   工具审批（once / always / deny）
 //	POST /api/sessions/{id}/compact   手动压缩上下文（不等结束，202）
 //	POST /api/sessions/{id}/branch    从某条用户消息重新开始，返回那条消息的文字
 //	POST /api/sessions/{id}/model     这个会话改用别的模型或思考强度（下一条消息起生效）
+//	POST /api/sessions/{id}/name      给会话起名字（会话列表的标题）
+//	POST /api/sessions/{id}/fork      从某条用户消息分出一个新会话；{"clone": true} 复制整个会话
+//	GET  /api/sessions/{id}/stats     会话统计：消息数、工具调用数、token 用量、上下文大小
+//	GET  /api/sessions/{id}/commands  可用的斜杠命令（提示词模板和技能）
+//	GET  /api/sessions/{id}/export    把会话导出成一个独立的 HTML 文件（下载）
 //	GET  /api/sessions/{id}/events    SSE 事件流，支持 Last-Event-ID 补发
 //	其他路径                           前端静态文件（找不到的路径回退到 index.html）
 //
@@ -43,6 +50,7 @@ import (
 	"sync"
 	"time"
 
+	"gopi/ai"
 	"gopi/config"
 	"gopi/protocol"
 )
@@ -139,6 +147,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/sessions/{id}/branch", s.withSession(s.handleBranch))
 	mux.HandleFunc("POST /api/sessions/{id}/reload_context", s.withSession(s.handleReloadContext))
 	mux.HandleFunc("POST /api/sessions/{id}/model", s.withSession(s.handleSelectModel))
+	mux.HandleFunc("POST /api/sessions/{id}/clear_queue", s.withSession(s.handleClearQueue))
+	mux.HandleFunc("POST /api/sessions/{id}/abort_retry", s.withSession(s.handleAbortRetry))
+	mux.HandleFunc("POST /api/sessions/{id}/name", s.withSession(s.handleName))
+	mux.HandleFunc("POST /api/sessions/{id}/fork", s.withSession(s.handleFork))
+	mux.HandleFunc("GET /api/sessions/{id}/stats", s.withSession(s.handleStats))
+	mux.HandleFunc("GET /api/sessions/{id}/commands", s.withSession(s.handleCommands))
+	mux.HandleFunc("GET /api/sessions/{id}/export", s.withSession(s.handleExport))
 	mux.HandleFunc("GET /api/sessions/{id}/events", s.withSession(s.handleEvents))
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) { writeError(w, http.StatusNotFound, "no such API") })
 	if s.opts.Static != nil {
@@ -333,18 +348,50 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request, sess *Session
 	writeJSON(w, http.StatusOK, sess.Info())
 }
 
-func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request, sess *Session) {
-	var body struct {
-		Text string `json:"text"`
+// messageBody 是 prompt / steer / follow_up 的请求体：文字和可选的图片（base64）。
+type messageBody struct {
+	Text   string            `json:"text"`
+	Images []ai.ImageContent `json:"images"`
+}
+
+// maxImages 是一条消息最多带几张图片；maxMessageBody 是带图片的请求体上限（浏览器把原图编码成 base64 发过来，
+// 缩放在服务端做，所以要比普通请求大得多）。
+const (
+	maxImages      = 20
+	maxMessageBody = 64 << 20
+)
+
+// readMessage 读 messageBody 并校验：文字和图片不能都没有；图片要有数据，类型是 image/*。失败时已经写好了 400。
+func readMessage(w http.ResponseWriter, r *http.Request) (messageBody, bool) {
+	var body messageBody
+	r.Body = http.MaxBytesReader(w, r.Body, maxMessageBody)
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		return body, false
 	}
-	if !readJSON(w, r, &body) {
-		return
-	}
-	if strings.TrimSpace(body.Text) == "" {
+	if strings.TrimSpace(body.Text) == "" && len(body.Images) == 0 {
 		writeError(w, http.StatusBadRequest, "text is empty")
+		return body, false
+	}
+	if len(body.Images) > maxImages {
+		writeError(w, http.StatusBadRequest, "too many images")
+		return body, false
+	}
+	for _, img := range body.Images {
+		if img.Data == "" || !strings.HasPrefix(img.MimeType, "image/") {
+			writeError(w, http.StatusBadRequest, "each image needs data and an image/* mimeType")
+			return body, false
+		}
+	}
+	return body, true
+}
+
+func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request, sess *Session) {
+	body, ok := readMessage(w, r)
+	if !ok {
 		return
 	}
-	if err := sess.Prompt(body.Text); err != nil {
+	if err := sess.Prompt(body.Text, body.Images); err != nil {
 		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
@@ -355,17 +402,11 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request, sess *Sess
 // handleQueue：{"text": …} → 202 {"queued": true}（进了队列）或 {"queued": false}（没在运行，当作 prompt 开始了一次运行）。
 func (s *Server) handleQueue(followUp bool) func(http.ResponseWriter, *http.Request, *Session) {
 	return func(w http.ResponseWriter, r *http.Request, sess *Session) {
-		var body struct {
-			Text string `json:"text"`
-		}
-		if !readJSON(w, r, &body) {
+		body, ok := readMessage(w, r)
+		if !ok {
 			return
 		}
-		if strings.TrimSpace(body.Text) == "" {
-			writeError(w, http.StatusBadRequest, "text is empty")
-			return
-		}
-		queued, err := sess.Queue(r.Context(), followUp, body.Text)
+		queued, err := sess.Queue(r.Context(), followUp, body.Text, body.Images)
 		if err != nil {
 			writeError(w, http.StatusConflict, err.Error())
 			return
@@ -454,6 +495,90 @@ func (s *Server) handleBranch(w http.ResponseWriter, r *http.Request, sess *Sess
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"text": text})
+}
+
+// handleClearQueue → {"steering": [...], "followUp": [...]}：清掉的文字，前端放回输入框。
+func (s *Server) handleClearQueue(w http.ResponseWriter, r *http.Request, sess *Session) {
+	steering, followUp, err := sess.ClearQueue()
+	if err != nil {
+		writeError(w, http.StatusNotImplemented, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string][]string{"steering": steering, "followUp": followUp})
+}
+
+// handleAbortRetry → {"cancelled": 有没有正在等待的重试}。
+func (s *Server) handleAbortRetry(w http.ResponseWriter, r *http.Request, sess *Session) {
+	cancelled, err := sess.AbortRetry()
+	if err != nil {
+		writeError(w, http.StatusNotImplemented, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"cancelled": cancelled})
+}
+
+// handleName：{"name": …} → 会话摘要（title 已经换成新名字）。空名字清除名字。
+func (s *Server) handleName(w http.ResponseWriter, r *http.Request, sess *Session) {
+	var body struct {
+		Name string `json:"name"`
+	}
+	if !readJSON(w, r, &body) {
+		return
+	}
+	if err := sess.SetName(body.Name); err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, errNotSupported) {
+			status = http.StatusNotImplemented
+		}
+		writeError(w, status, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, sess.Info())
+}
+
+// handleFork：{"timestamp": 用户消息的 timestamp} 或 {"clone": true} → {"session": 新会话的摘要, "text": 那条消息的文字}。
+// 新会话的事件日志从 session_loaded 开始（和打开保存过的会话一样），前端切过去就能看到内容。
+func (s *Server) handleFork(w http.ResponseWriter, r *http.Request, sess *Session) {
+	var body struct {
+		Timestamp int64 `json:"timestamp"`
+		Clone     bool  `json:"clone"`
+	}
+	if !readJSON(w, r, &body) {
+		return
+	}
+	res, err := sess.Fork(body.Timestamp, body.Clone)
+	if err != nil {
+		status := http.StatusInternalServerError
+		switch {
+		case errors.Is(err, protocol.ErrBranchMessageNotFound):
+			status = http.StatusNotFound
+		case errors.Is(err, errRunning):
+			status = http.StatusConflict
+		case errors.Is(err, errNotSupported):
+			status = http.StatusNotImplemented
+		}
+		writeError(w, status, err.Error())
+		return
+	}
+	now := time.Now()
+	forked := newSession(StoredSession{ID: res.SessionID, Runner: res.Runner, Title: clipTitle(res.Title), CreatedAt: now, UpdatedAt: now, History: res.History}, s.opts.NeedsApproval, true)
+	s.mu.Lock()
+	s.sessions[forked.ID] = forked
+	s.mu.Unlock()
+	writeJSON(w, http.StatusCreated, map[string]any{"session": forked.Info(), "text": res.Text})
+}
+
+func (s *Server) handleStats(w http.ResponseWriter, r *http.Request, sess *Session) {
+	st, err := sess.Stats()
+	if err != nil {
+		writeError(w, http.StatusNotImplemented, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handleCommands(w http.ResponseWriter, r *http.Request, sess *Session) {
+	writeJSON(w, http.StatusOK, sess.Commands())
 }
 
 // readJSON 读请求体里的 JSON（最多 1 MiB）。失败时已经写好了 400 响应，返回 false。

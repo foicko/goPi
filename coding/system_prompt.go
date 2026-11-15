@@ -7,6 +7,7 @@ package coding
 //	buildSystemPromptSections  ← buildSystemPromptSections
 //	buildRules                 ← buildRules
 //	renderProjectContext       ← renderProjectContext（AGENTS.md，阶段 5 用）
+//	skillReadTool              ← buildSystemPromptSections 里选 skillFileReadTool 的那几行
 //
 // pi 的 system prompt 由几个"段"组成，除了开头的 preamble，每段都包在同名的标签里：
 //
@@ -14,10 +15,11 @@ package coding
 //	<tools>  - read: Read file contents ...   ← 每个工具一行（工具自己提供的 snippet）
 //	<rules>  - Use bash for file operations…  ← 通用规则 + 每个工具的使用准则
 //	<project_context> AGENTS.md 的内容 …       ← 阶段 5
+//	<skills> 可用技能的名字、说明、位置          ← skills.go 的 FormatSkillsForPrompt
 //	<cwd>    C:/Users/.../project             ← 工作目录（统一成正斜杠）
 //
 // 分段加标签的好处：之后某一段变了（例如换了工作目录），可以只发这一段的更新，模型也知道它替换的是哪一段。
-// pi 还有一个 <docs> 段指向 pi 自己的文档、一个 <skills> 段，goPi 没有对应的东西，所以没有移植。
+// pi 还有一个 <docs> 段指向 pi 自己的文档，goPi 没有对应的文档，所以没有移植。
 
 import (
 	"slices"
@@ -46,6 +48,8 @@ type SystemPromptOptions struct {
 	AppendSystemPrompt string
 	// ContextFiles 是加载到的 AGENTS.md 等文件。
 	ContextFiles []ContextFile
+	// Skills 是加载到的技能，列在 <skills> 段里。
+	Skills []Skill
 	// Cwd 是工作目录。
 	Cwd string
 }
@@ -105,6 +109,11 @@ func buildSystemPromptSections(o SystemPromptOptions) []section {
 	if len(o.ContextFiles) > 0 {
 		sections = append(sections, section{"project_context", renderProjectContext(o.ContextFiles)})
 	}
+	if reader, ok := skillReadTool(selected); ok && len(o.Skills) > 0 {
+		if text := FormatSkillsForPrompt(o.Skills, reader); text != "" {
+			sections = append(sections, section{"skills", text})
+		}
+	}
 	sections = append(sections, section{"cwd", strings.ReplaceAll(o.Cwd, `\`, "/")})
 	return sections
 }
@@ -151,6 +160,21 @@ func buildRules(selected []string, toolGuidelines map[string][]string, promptGui
 		rules[i] = "- " + r
 	}
 	return strings.Join(rules, "\n")
+}
+
+// skillReadTool 选读技能文件用的工具（pi 的 skillFileReadTool）：有 read 用 read，否则 bash。都没有时不列技能，
+// 模型读不了文件，列了也没用。和 pi 的一处不同：只有 PowerShell 时 pi 不列技能（它只认 read 和 bash），
+// goPi 照样列出，提示语不点名工具（""）。
+func skillReadTool(selected []string) (string, bool) {
+	switch {
+	case slices.Contains(selected, "read"):
+		return "read", true
+	case slices.Contains(selected, "bash"):
+		return "bash", true
+	case slices.Contains(selected, "powershell"):
+		return "", true
+	}
+	return "", false
 }
 
 // renderProjectContext 把 AGENTS.md 等文件包进 <project_instructions> 标签。

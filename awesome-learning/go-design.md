@@ -113,6 +113,19 @@ pi 的 edit 工具用 npm 包 `diff`（jsdiff）生成展示用的 diff。goPi �
 
 还没对齐的一处：输出超过内存上限时 bash 的提示文字 "Earlier command output was truncated." 不是 pi 的原文（pi 统计全部行数，仍然用 `[Showing lines …]`），见 `tools/bash.go` 的 `formatShellOutput`。
 
+## 补齐 pi 的外围功能时的几个决定
+
+> 2026-11-15 · 来源：用户要求补上 pi 有、goPi 还没有的功能（grep/find/ls、图片、技能和模板、会话管理）
+
+- **grep / find 不调用 ripgrep 和 fd，自己遍历。** pi 找不到这两个程序时会去下载（`ensureTool`）；goPi 的约定是手写、不引入外部程序，而且工具只通过 `env.Env` 碰文件系统（测试跑在 `env.Memory` 上）。pi 的 find 本来就留了"自定义 glob 函数"这条路（`FindOperations.glob`，远程执行用），goPi 走的就是这条路。代价：正则是 Go 的 RE2（和 rg 一样没有回溯引用，差别很小）；.gitignore 只实现常用的子集（[tools/glob.go](../tools/glob.go) 开头列了）；单线程，大仓库比 rg 慢。输出格式、限额、截断提示和 pi 逐字一致。
+- **glob 的 `**` 用"按段回溯"实现。** 把模式和路径都按 `/` 切成段，`**` 试着吃掉 0、1、2……段；段内的 `*` 用经典的"记住上一个星号的位置，失配就让它多吃一个字符"。`{a,b}` 先展开成几个模式。这样代码短，也容易验证（[tools/search_test.go](../tools/search_test.go) 的 `TestMatchGlob`）。
+- **图片缩放用标准库 + 手写的面积平均。** pi 用 Photon（Rust 编译的 WASM）的 Lanczos3。缩小时"每个目标像素取它覆盖的源像素的平均值"效果接近，几十行就写完（[tools/image.go](../tools/image.go) 的 `resizeArea`）。标准库不能解码 WebP 和 BMP：WebP 不超限就原样发出，BMP 省略并说明。
+- **模型的 `input` 没写时，`ai.Model` 和 `config.Model` 的意思不一样。** `config.Model` 和 pi 一样默认只收文字；但 `ai.Model.Input` 为 nil 时 goPi 不降级图片，因为测试和演示里手写的 Model 常常不填。真实运行的模型都来自设置，`modelFor` 总会填上 `InputTypes()`，所以行为和 pi 一致。
+- **图片缩放放在 `coding.AgentSession`，不放在 server。** server 只认识 `protocol.Runner`，不该知道图片要缩到多大；pi 也是在 agent-session 这一层处理用户输入（展开技能、模板）。所以 prompt 和插话的文字展开、图片缩放都在 `prepareUserMessage` 里，会话文件记下的是处理之后的消息（和 pi 一样）。
+- **fork 之后原会话还开着。** pi 一个进程只有一个会话，fork 就是"换成新会话"；Web 界面同时开着很多会话，所以 `session.Manager.CreateBranchedSession` 返回一个新的 Manager、原来的不动，`AgentSession.Fork` 用同样的 `Options` 再建一个 `AgentSession`，server 把它登记成新会话，事件日志从 `session_loaded` 开始（和打开保存过的会话同一条路）。
+- **会话名字、fork、统计都是可选接口。** 和 `Compactor`、`Brancher` 一样，server 用类型断言检查 runner 支不支持（`protocol.SessionNamer`、`Forker`……），不支持时 501。agent 包本身不用改，测试里的假 runner 也不用实现它们。
+- **导出 HTML 不带脚本。** pi 的导出页是一个小应用；goPi 用 html/template 生成静态页面，所有文字自动转义，图片只接受 `image/*` 的 base64（`template.URL` 不再被检查，所以自己把关），响应头再加一条只允许内联样式和 data: 图片的 CSP。
+
 ## 代码注释里讲到的 Go 细节（读代码时的索引）
 
 > 2026-11-13 · 来源：用户要求"更新代码注释，没有注释的添加易懂的讲解性注释"

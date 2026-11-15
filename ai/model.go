@@ -1,6 +1,9 @@
 package ai
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"slices"
+)
 
 // 线上协议（pi 里叫 Api）。goPi 只支持这两种，见 docs/roadmap.md 阶段 8。
 const (
@@ -32,6 +35,15 @@ type Model struct {
 	Reasoning     bool   // 是否支持思考
 	MaxTokens     int    // 默认的最大输出 token 数；0 表示由 provider 决定
 	ContextWindow int    // 上下文窗口，阶段 5 压缩时用；0 表示未知
+	// Input 是模型接受的输入类型（pi 的 Model.input）："text"，以及能看图时的 "image"。
+	// 和 pi 的一处不同：nil 表示"没声明"，goPi 不降级图片（测试和演示里手写的 Model 常常不填）；
+	// 来自设置的模型总是填好的（config.Model.InputTypes，默认和 pi 一样是 ["text"]）。
+	Input []string
+}
+
+// SupportsImages 报告能不能把图片发给这个模型（pi 的 model.input.includes("image")）。没声明时当作能。
+func (m Model) SupportsImages() bool {
+	return m.Input == nil || slices.Contains(m.Input, "image")
 }
 
 // ThinkingLevel 是与 provider 无关的思考强度，由各 provider 换算成自己的参数

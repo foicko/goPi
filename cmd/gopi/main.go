@@ -31,10 +31,13 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"slices"
+	"strings"
 
 	"gopi/ai"
 	"gopi/config"
 	"gopi/session"
+	"gopi/tools"
 )
 
 // options 是命令行参数。model、baseURL、effort、maxTokens 只在命令行上明确写出时才覆盖设置（零值表示没写）。
@@ -56,6 +59,7 @@ type options struct {
 	noColor         bool
 	showRaw         bool
 	sequentialTools bool
+	tools           string
 
 	web       bool
 	addr      string
@@ -91,6 +95,7 @@ func run() int {
 	flag.BoolVar(&c.noColor, "no-color", os.Getenv("NO_COLOR") != "", "不用 ANSI 颜色")
 	flag.BoolVar(&c.showRaw, "raw", false, "把实际发出的请求体打印到 stderr")
 	flag.BoolVar(&c.sequentialTools, "sequential-tools", false, "按模型给出的顺序逐个执行工具")
+	flag.StringVar(&c.tools, "tools", "", "启用哪些工具，逗号分隔（pi 的 --tools）：read,bash,edit,write,grep,find,ls；默认 read,bash,edit,write")
 	flag.BoolVar(&c.web, "web", false, "启动本地 Web 服务，在浏览器里对话")
 	flag.StringVar(&c.addr, "addr", "127.0.0.1:8787", "Web 服务的监听地址（只允许回环地址）")
 	flag.StringVar(&c.devOrigin, "dev-origin", "", "开发时额外允许的 Origin，例如 Vite 的 http://localhost:5173")
@@ -101,6 +106,12 @@ func run() int {
 		fmt.Fprintln(os.Stderr, "gopi: 用法：gopi -p \"你的要求\"，或者 gopi -web 启动 Web 界面")
 		flag.PrintDefaults()
 		return 2
+	}
+	for _, n := range toolList(c) {
+		if n = strings.ToLower(n); n != "powershell" && !slices.Contains(tools.AllToolNames, n) {
+			fmt.Fprintf(os.Stderr, "gopi: -tools 里有不认识的工具 %q（可用：%s）\n", n, strings.Join(tools.AllToolNames, ","))
+			return 2
+		}
 	}
 	store, err := config.Load(c.settingsPath, config.Overrides{
 		Model: c.model, API: c.api, BaseURL: c.baseURL, ThinkingLevel: ai.ThinkingLevel(c.effort), MaxTokens: c.maxTokens,

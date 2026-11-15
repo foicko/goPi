@@ -214,3 +214,19 @@ goPi 不要的部分（约 2/3）：OAuth 与 Claude Code 伪装（`toClaudeCode
 6. `agent.ts`（pi 的有状态外壳）可以最后看：它对应的是 goPi 的 server 会话运行时，由 Claude 在批次 2 写。
 
 要学会的东西：一轮的边界和循环的终止条件；为什么错误要变成工具结果交还模型；事件发出的顺序和配对；工具结果里 content（给模型）和 details（给 UI）的分工；工具描述文字怎么写才能让模型用对。
+
+## 八个阶段做完后，goPi 和 pi 在功能上还差什么
+
+> 2026-11-15 · 来源：用户问"当前 goPi 还有什么问题，是否已经在功能上复刻 pi，后续怎么打磨"
+
+检查结果：`go build/vet/test ./...` 和 `npm --prefix web test`（20 个）全部通过，代码里没有 TODO/FIXME。结论是**核心路径（ai → agent 循环 → 四个工具 → 会话/压缩/重试 → 插话/追加）已经按 pi 复刻**，差距集中在 coding-agent 外围的"产品功能"，分三类：
+
+1. **故意不做**（已写在 CLAUDE.md）：TUI、Chat Completions、模型目录、轮次之间的压缩检查、`branch_summary`、树形浏览。
+2. **pi 有、goPi 还没有，值得补**：
+   - 用户消息带图片：`RunRequest` 只有 `Prompt`，server 的 prompt 只收 `text`，前端没有粘贴/上传图片（read 工具读图片已经支持，但不缩放，pi 会缩小大图，见 `tools/read.go`）。
+   - `grep`/`find`/`ls` 三个只读工具（pi `core/tools/` 里有，默认不开，`--tools` 打开）。
+   - skills 和提示词模板（`skills.ts`、`prompt-templates.ts`；`coding/resource_loader.go` 头注释里写了没移植）。
+   - RPC 命令里的会话管理：新建/切换/fork/clone 会话、设置会话名、`clear_queue`、`abort_retry`、开关自动压缩/自动重试、`get_session_stats`、`export_html`（对照 `modes/rpc/rpc-mode.ts` 的 `case`）。
+3. **只有 goPi 才需要解决的**：模型元数据（单价、是否支持图片）仍是 [open-questions.md](open-questions.md) 里未决的问题；`TestLiveSwitchProtocols` 从没对真实端点跑过；`contextWindow` 的默认值有两个（`config/providers.go` 里 pi 的 128000，旧格式迁移和环境变量那条路是 200000）。
+
+**进展**（2026-11-15，同一天用户要求"补充实现这些功能和小问题"）：第 2 类全部补上了，第 3 类里的窗口默认值统一了、"能不能看图"有了来源；`TestLiveSwitchProtocols` 和单价仍然没有。实现时的取舍记在 [go-design.md](go-design.md#补齐-pi-的外围功能时的几个决定)，范围见 [docs/roadmap.md](../docs/roadmap.md) 的"补齐"一项。

@@ -134,6 +134,18 @@ html.dark { color-scheme: dark; }
 }
 .ws-chip b { margin-right: 4px; font-weight: 600; color: var(--foreground); }
 
+/* 斜杠命令菜单：放在输入框正上方，占文档流（不浮动），所以不会被滚动区域裁掉。 */
+.ws-slash {
+  margin-bottom: 8px;
+  padding: 4px;
+  max-height: 260px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--background);
+  box-shadow: 0 6px 24px -12px rgb(0 0 0 / 0.25);
+}
+
 .ws-hint { margin-top: 6px; font-size: 11px; color: var(--muted-foreground); text-align: center; }
 .ws-hint kbd, kbd {
   padding: 0 4px;

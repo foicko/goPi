@@ -10,6 +10,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"gopi/agent"
@@ -49,18 +50,20 @@ func flagGiven(name string) bool {
 	return found
 }
 
-// newSession 用会话管理器 sm 创建一个 AgentSession：模型、provider、四个工具、项目说明文件（AGENTS.md 等），
-// 加上 sm 里保存的历史。项目说明在创建或显式重载时读取。
+// newSession 用会话管理器 sm 创建一个 AgentSession：模型、provider、工具、项目说明文件（AGENTS.md 等）、
+// 技能和提示词模板，加上 sm 里保存的历史。这些资源在创建或显式重载（reload_context）时读取。
 func newSession(c options, store *config.Store, sm *session.Manager) (*coding.AgentSession, error) {
-	loadFiles := func() []coding.ContextFile { return contextFiles(c) }
-	files := loadFiles()
+	load := func() coding.Resources { return resources(c) }
+	loaded := load()
 	var toolExecution agent.ToolExecutionMode
 	if c.sequentialTools {
 		toolExecution = agent.ToolExecutionSequential
 	}
+	toolNames := toolList(c)
 	if c.demo {
-		s, err := coding.NewSession(coding.Options{Model: demoModel, Provider: demoProvider(), Cwd: c.cwd, ThinkingLevel: ai.ThinkingLow, ContextFiles: files, LoadContextFiles: loadFiles,
-			EmitRequestSent: c.web, EmitResponseRaw: c.web, ToolExecution: toolExecution}, sm, demoRetryPolicy)
+		s, err := coding.NewSession(coding.Options{Model: demoModel, Provider: demoProvider(), Cwd: c.cwd, ThinkingLevel: ai.ThinkingLow,
+			ContextFiles: loaded.ContextFiles, Skills: loaded.Skills, PromptTemplates: loaded.PromptTemplates, LoadResources: load,
+			EmitRequestSent: c.web, EmitResponseRaw: c.web, ToolExecution: toolExecution, Tools: toolNames}, sm, demoRetryPolicy)
 		if err == nil {
 			s.SetCompactionSettings(demoCompaction)
 		}
@@ -70,31 +73,54 @@ func newSession(c options, store *config.Store, sm *session.Manager) (*coding.Ag
 	// 一个模型都没配置时 res 是零值，Run 会报 config.ErrNoModel。
 	res, level, _ := store.Resolve(sessionChoice(store, sm))
 	return coding.NewSession(coding.Options{
-		Model:            modelFor(res),
-		Provider:         settingsProvider(c.showRaw),
-		Cwd:              c.cwd,
-		ThinkingLevel:    level,
-		ContextFiles:     files,
-		LoadContextFiles: loadFiles,
+		Model:           modelFor(res),
+		Provider:        settingsProvider(c.showRaw),
+		Cwd:             c.cwd,
+		ThinkingLevel:   level,
+		ContextFiles:    loaded.ContextFiles,
+		Skills:          loaded.Skills,
+		PromptTemplates: loaded.PromptTemplates,
+		LoadResources:   load,
 		// Web 界面的 Inspector 要看每次请求的请求体和原始响应；打印模式不需要（-raw 直接打印请求体）。
 		EmitRequestSent: c.web,
 		EmitResponseRaw: c.web,
 		ToolExecution:   toolExecution,
+		Tools:           toolNames,
 		// MaxTokens 不在这里给：留空时 provider 用 Model.MaxTokens，这样改设置时只要换模型（见 settings.go）。
 	}, sm, ai.DefaultRetryPolicy)
 }
 
-// contextFiles 加载项目说明文件：全局的 <用户配置目录>/gopi/AGENTS.md，加上从工作目录往上每一层的。
-// -no-context-files 时不加载（pi 的 --no-context-files）。
+// toolList 把 -tools 的值拆成工具名；空表示默认的四个（tools.DefaultToolNames）。
+func toolList(c options) []string {
+	var names []string
+	for _, n := range strings.Split(c.tools, ",") {
+		if n = strings.TrimSpace(n); n != "" {
+			names = append(names, n)
+		}
+	}
+	return names
+}
+
+// agentDir 是 <用户配置目录>/gopi（pi 的 ~/.pi/agent）：全局的 AGENTS.md、skills/、prompts/ 都在这里。
+func agentDir() string {
+	if base, err := os.UserConfigDir(); err == nil {
+		return filepath.Join(base, "gopi")
+	}
+	return ""
+}
+
+// resources 加载项目说明文件（全局的加上从工作目录往上每一层的；-no-context-files 时不加载，pi 的
+// --no-context-files）、技能和提示词模板。
+func resources(c options) coding.Resources {
+	return coding.LoadResources(c.cwd, agentDir(), !c.noContextFiles)
+}
+
+// contextFiles 只加载项目说明文件（启动时打印、/api/info 显示用）。
 func contextFiles(c options) []coding.ContextFile {
 	if c.noContextFiles {
 		return nil
 	}
-	agentDir := ""
-	if base, err := os.UserConfigDir(); err == nil {
-		agentDir = filepath.Join(base, "gopi")
-	}
-	return coding.LoadProjectContextFiles(c.cwd, agentDir)
+	return coding.LoadProjectContextFiles(c.cwd, agentDir())
 }
 
 // sessionChoice 返回会话一开始用的模型：会话文件里最后记下的模型和思考强度（pi 恢复会话时也这样做），

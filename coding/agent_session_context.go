@@ -64,7 +64,10 @@ func (s *AgentSession) settings() compaction.Settings {
 // summarizer 用当前的模型、思考强度和 provider 生成摘要。
 func (s *AgentSession) summarizer() compaction.Summarizer {
 	st := s.agent.State()
-	return compaction.Summarizer{Model: st.Model, Provider: s.provider, ThinkingLevel: st.ThinkingLevel, Retry: s.retry}
+	s.mu.Lock()
+	retry := s.retry
+	s.mu.Unlock()
+	return compaction.Summarizer{Model: st.Model, Provider: s.provider, ThinkingLevel: st.ThinkingLevel, Retry: retry}
 }
 
 // Compact 手动压缩（pi 的 compact，即 /compact）。customInstructions 让摘要侧重某些内容，可以为空。
@@ -222,14 +225,7 @@ func (s *AgentSession) Branch(userMessageTimestamp int64) (protocol.BranchResult
 	if len(s.unsaved) > 0 {
 		return protocol.BranchResult{}, errors.New("请先继续会话以补写上次未保存的记录")
 	}
-	path := s.session.GetBranch("")
-	var target *session.Entry
-	for i := len(path) - 1; i >= 0; i-- {
-		if u, ok := path[i].Message.(*ai.UserMessage); ok && path[i].Type == session.TypeMessage && u.Timestamp == userMessageTimestamp {
-			target = path[i]
-			break
-		}
-	}
+	target := findUserEntry(s.session.GetBranch(""), userMessageTimestamp)
 	if target == nil {
 		return protocol.BranchResult{}, ErrMessageNotFound
 	}

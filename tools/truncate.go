@@ -26,7 +26,7 @@ import (
 const (
 	DefaultMaxLines = 2000
 	DefaultMaxBytes = 50 * 1024
-	// GrepMaxLineLength 是 TruncateLine 的默认字符数（pi 给 grep 用，goPi 暂时没有 grep 工具）。
+	// GrepMaxLineLength 是 TruncateLine 的默认字符数（grep 工具把太长的行截到这么长）。
 	GrepMaxLineLength = 500
 )
 

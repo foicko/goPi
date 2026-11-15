@@ -53,7 +53,7 @@ func TestAgentSessionSteer(t *testing.T) {
 	p := faux.New()
 	var s *AgentSession
 	p.Push(func(ai.Context) *ai.AssistantMessage {
-		if err := s.Steer("actually, check the tests"); err != nil {
+		if err := s.Steer("actually, check the tests", nil); err != nil {
 			t.Error(err)
 		}
 		return faux.Message(faux.Text("one"))
@@ -83,7 +83,7 @@ func TestAgentSessionFollowUp(t *testing.T) {
 	p := faux.New()
 	var s *AgentSession
 	p.Push(func(ai.Context) *ai.AssistantMessage {
-		s.FollowUp("then summarize")
+		s.FollowUp("then summarize", nil)
 		return faux.Message(faux.Text("one"))
 	}, func(conv ai.Context) *ai.AssistantMessage {
 		if got := lastUserText(t, conv); got != "then summarize" {
@@ -119,7 +119,7 @@ func TestAgentSessionLateSteerStartsAnotherRun(t *testing.T) {
 	s.Agent().Subscribe(func(ev agent.Event) {
 		if _, ok := ev.(agent.AgentEnd); ok {
 			once.Do(func() {
-				if err := s.Steer("late"); err != nil {
+				if err := s.Steer("late", nil); err != nil {
 					t.Error(err)
 				}
 			})
@@ -144,7 +144,7 @@ func TestAgentSessionAbortDiscardsQueue(t *testing.T) {
 	var s *AgentSession
 	ctx, cancel := context.WithCancel(context.Background())
 	p.Push(func(ai.Context) *ai.AssistantMessage {
-		s.FollowUp("later")
+		s.FollowUp("later", nil)
 		cancel()
 		return faux.Message(faux.Text("one"))
 	}, func(conv ai.Context) *ai.AssistantMessage {
@@ -171,10 +171,10 @@ func TestAgentSessionAbortDiscardsQueue(t *testing.T) {
 // 不在运行时，插话和追加返回 ErrNotRunning（运行时把它当作普通的 prompt）。
 func TestAgentSessionQueueWhenIdle(t *testing.T) {
 	s := newTestSession(t, faux.New(), nil, ai.RetryPolicy{})
-	if err := s.Steer("x"); !errors.Is(err, protocol.ErrNotRunning) {
+	if err := s.Steer("x", nil); !errors.Is(err, protocol.ErrNotRunning) {
 		t.Fatalf("Steer = %v", err)
 	}
-	if err := s.FollowUp("x"); !errors.Is(err, protocol.ErrNotRunning) {
+	if err := s.FollowUp("x", nil); !errors.Is(err, protocol.ErrNotRunning) {
 		t.Fatalf("FollowUp = %v", err)
 	}
 }

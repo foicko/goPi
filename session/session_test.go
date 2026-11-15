@@ -211,3 +211,46 @@ func TestListFindAndName(t *testing.T) {
 		t.Error("FindMostRecent found nothing")
 	}
 }
+
+// fork：新会话只有到指定条目为止的路径，文件立刻写好，文件头记着原会话；原会话不变。
+// 空的 leafID 得到一个空会话（还没有文件）。Stats 统计整个文件。
+func TestCreateBranchedSessionAndStats(t *testing.T) {
+	dir := t.TempDir()
+	m := must(Create("/work/proj", dir))
+	must(m.AppendMessage(user("one", 1)))
+	a1 := must(m.AppendMessage(assistant("r1", 2)))
+	must(m.AppendMessage(user("two", 3)))
+	must(m.AppendMessage(assistant("r2", 4)))
+
+	fork := must(m.CreateBranchedSession(a1))
+	if fork.ID() == m.ID() || fork.Header().ParentSession != m.File() {
+		t.Fatalf("fork header = %+v", fork.Header())
+	}
+	if got := lines(t, fork.File()); len(got) != 3 {
+		t.Fatalf("fork file has %d lines, want header + 2 entries", len(got))
+	}
+	if msgs := fork.BuildSessionContext().Messages; len(msgs) != 2 {
+		t.Fatalf("fork context has %d messages", len(msgs))
+	}
+	must(fork.AppendMessage(user("three", 5)))
+	reopened := must(Open(fork.File()))
+	if n := len(reopened.BuildSessionContext().Messages); n != 3 {
+		t.Fatalf("reopened fork has %d messages", n)
+	}
+	if n := len(m.BuildSessionContext().Messages); n != 4 {
+		t.Fatalf("original changed: %d messages", n)
+	}
+
+	empty := must(m.CreateBranchedSession(""))
+	if _, err := os.Stat(empty.File()); !os.IsNotExist(err) {
+		t.Fatal("an empty fork must not create its file yet")
+	}
+	if _, err := m.CreateBranchedSession("nope"); err == nil {
+		t.Fatal("unknown entry should fail")
+	}
+
+	st := m.Stats()
+	if st.UserMessages != 2 || st.AssistantMessages != 2 || st.TotalMessages != 4 || st.SessionFile != m.File() {
+		t.Fatalf("stats = %+v", st)
+	}
+}

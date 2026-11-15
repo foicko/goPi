@@ -10,7 +10,7 @@
 // UI Hub 原型（web/prototype-hub/src/gopi/useGopi.ts）就是从这里拆出来的，两边保持一致。
 
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
-import { api, subscribe, NotFoundError, UnauthorizedError, type ModelChoice, type ServerInfo, type SessionInfo, type Settings } from "./api";
+import { api, subscribe, NotFoundError, UnauthorizedError, type Command, type ImageAttachment, type ModelChoice, type ServerInfo, type SessionInfo, type Settings } from "./api";
 import { initialView, reduce, type SessionView } from "./state/reducer";
 import type { Decision, Envelope } from "./state/events";
 
@@ -196,15 +196,16 @@ export function useGopi() {
     }
   }, [fail]);
 
-  /** 没在运行：普通 prompt；运行中：steer（插话）或 followUp（追加）。失败时抛出，调用方把文字放回输入框。 */
+  /** 没在运行：普通 prompt；运行中：steer（插话）或 followUp（追加）。失败时抛出，调用方把文字和图片放回输入框。 */
   const send = useCallback(
-    async (text: string, mode?: "steer" | "followUp") => {
+    async (text: string, mode?: "steer" | "followUp", images?: ImageAttachment[]) => {
       if (!current) throw new Error("会话尚未就绪");
       setError(undefined);
+      const imgs = images?.length ? images : undefined;
       try {
-        if (mode === "steer") updateSession((await api.steer(current, text)).session);
-        else if (mode === "followUp") updateSession((await api.followUp(current, text)).session);
-        else updateSession(await api.prompt(current, text));
+        if (mode === "steer") updateSession((await api.steer(current, text, imgs)).session);
+        else if (mode === "followUp") updateSession((await api.followUp(current, text, imgs)).session);
+        else updateSession(await api.prompt(current, text, imgs));
       } catch (e) {
         fail(e);
         throw e;
@@ -253,15 +254,71 @@ export function useGopi() {
     if (current) api.session(current).then(updateSession).catch(fail);
   }, [current, refreshInfo, refreshSettings, updateSession, fail]);
 
+  // 斜杠命令（提示词模板和技能）：换会话时取一次，重新读取项目说明后再取。
+  const [commands, setCommands] = useState<Command[]>([]);
+  const refreshCommands = useCallback(() => {
+    if (!current) return;
+    api.commands(current).then(setCommands).catch(() => setCommands([]));
+  }, [current]);
+  useEffect(refreshCommands, [refreshCommands]);
+
   const reloadContext = useCallback(async () => {
     if (!current) return undefined;
     try {
-      return (await api.reloadContext(current)).contextFiles;
+      const files = (await api.reloadContext(current)).contextFiles;
+      refreshCommands();
+      return files;
     } catch (e) {
       fail(e);
       return undefined;
     }
+  }, [current, fail, refreshCommands]);
+
+  /** 清空排队的插话和追加，返回清掉的文字。 */
+  const clearQueue = useCallback(async () => {
+    if (!current) return [];
+    try {
+      const q = await api.clearQueue(current);
+      return [...q.steering, ...q.followUp];
+    } catch (e) {
+      fail(e);
+      return [];
+    }
   }, [current, fail]);
+
+  const abortRetry = useCallback(() => current && api.abortRetry(current).catch(fail), [current, fail]);
+
+  /** 给会话起名字（空字符串清除）。id 不给时是当前会话。 */
+  const rename = useCallback(
+    async (name: string, id = current) => {
+      if (!id) return;
+      try {
+        updateSession(await api.rename(id, name));
+      } catch (e) {
+        fail(e);
+      }
+    },
+    [current, updateSession, fail],
+  );
+
+  /** 分出新会话并切过去：timestamp 是用户消息的（fork），不给时复制整个会话（clone）。返回 fork 时那条消息的文字。 */
+  const fork = useCallback(
+    async (timestamp?: number, id = current) => {
+      if (!id) return undefined;
+      try {
+        const r = await api.fork(id, timestamp === undefined ? { clone: true } : { timestamp });
+        setSessions((list) => [r.session, ...list.filter((x) => x.id !== r.session.id)]);
+        setCurrent(r.session.id);
+        return { id: r.session.id, text: r.text };
+      } catch (e) {
+        fail(e);
+        return undefined;
+      }
+    },
+    [current, fail],
+  );
+
+  const stats = useCallback(async () => (current ? api.stats(current).catch(() => undefined) : undefined), [current]);
 
   return {
     info,
@@ -286,5 +343,11 @@ export function useGopi() {
     decide,
     branch,
     reloadContext,
+    commands,
+    clearQueue,
+    abortRetry,
+    rename,
+    fork,
+    stats,
   };
 }

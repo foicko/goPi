@@ -1,8 +1,11 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/png"
 	"strings"
 	"sync"
 	"testing"
@@ -152,9 +155,24 @@ func TestReadLongLine(t *testing.T) {
 	}
 }
 
+func pngOf(t *testing.T, w, h int) string {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	// 伪随机的像素，PNG 压缩不了多少，才能测到"大小超限"。
+	x := uint32(1)
+	for i := range img.Pix {
+		x = x*1664525 + 1013904223
+		img.Pix[i] = byte(x >> 24)
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return buf.String()
+}
+
 func TestReadImage(t *testing.T) {
-	png := "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
-	e := env.NewMemory("/work", map[string]string{"shot.png": png})
+	e := env.NewMemory("/work", map[string]string{"shot.png": pngOf(t, 4, 3), "broken.png": "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"})
 	r, err := call(t, NewReadTool(e), map[string]any{"path": "shot.png"})
 	if err != nil {
 		t.Fatal(err)
@@ -164,6 +182,33 @@ func TestReadImage(t *testing.T) {
 	}
 	if img, ok := r.Content[1].(ai.ImageContent); !ok || img.MimeType != "image/png" || img.Data == "" {
 		t.Errorf("image block = %#v", r.Content[1])
+	}
+	// 解码不了的图片：只有说明，没有图片块（pi 的 processImage 失败时也是这样）。
+	r, err = call(t, NewReadTool(e), map[string]any{"path": "broken.png"})
+	if err != nil || len(r.Content) != 1 || !strings.Contains(textOf(r), "[Image omitted:") {
+		t.Fatalf("broken image = %#v, %v", r.Content, err)
+	}
+	// 当前模型不能看图：照样读，加一句说明。
+	textOnly := func() ai.Model { return ai.Model{Input: []string{"text"}} }
+	r, err = call(t, NewReadToolWith(e, ReadOptions{Model: textOnly}), map[string]any{"path": "shot.png"})
+	if err != nil || !strings.HasSuffix(textOf(r), "[Current model does not support images. The image will be omitted from this request.]") {
+		t.Fatalf("non-vision note missing: %q, %v", textOf(r), err)
+	}
+}
+
+// 超过 2000 像素的图缩到 2000 以内，提示里说明原图大小和坐标比例。
+func TestProcessImageResizes(t *testing.T) {
+	p := ProcessImage([]byte(pngOf(t, 3000, 1500)), "image/png", ImageResizeOptions{})
+	if !p.OK || len(p.Hints) != 1 || p.Hints[0] != "[Image: original 3000x1500, displayed at 2000x1000. Multiply coordinates by 1.50 to map to original image.]" {
+		t.Fatalf("processed = ok %v hints %v", p.OK, p.Hints)
+	}
+	// 大小超限时继续缩小，直到放得下。
+	small, ok := ResizeImage([]byte(pngOf(t, 300, 300)), "image/png", ImageResizeOptions{MaxBytes: 4000})
+	if !ok || small.Width >= 300 || len(small.Data) >= 4000 {
+		t.Fatalf("resized = %dx%d, %d bytes, ok %v", small.Width, small.Height, len(small.Data), ok)
+	}
+	if p := ProcessImage([]byte("BM...."), "image/bmp", ImageResizeOptions{}); p.OK || !strings.Contains(p.Message, "supported inline image format") {
+		t.Fatalf("bmp = %+v", p)
 	}
 }
 

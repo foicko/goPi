@@ -7,6 +7,7 @@ package coding
 //	dequeue          ← _handleAgentEvent 里"用户消息开始时，把它从显示的队列里去掉"的那段
 //	queueEventLocked ← _emitQueueUpdate
 //	closeQueue       ← goPi 自己的：运行结束时决定"接着送"还是"丢掉"（见下）
+//	ClearQueue       ← clearQueue
 //
 // 两层队列：agent.Agent 里的是真正会被送进对话的消息（循环在检查点取出）；这里的 queued 只是给界面看的
 // "还在排队的文字"（pi 的 _steeringMessages / _followUpMessages）。消息被循环送进对话时，agent 会发它的
@@ -22,13 +23,18 @@ package coding
 import (
 	"context"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"gopi/ai"
 	"gopi/protocol"
 )
 
-var _ protocol.Queuer = (*AgentSession)(nil)
+var (
+	_ protocol.Queuer       = (*AgentSession)(nil)
+	_ protocol.QueueClearer = (*AgentSession)(nil)
+)
 
 // queuedMessage 是一条排队中的消息。
 type queuedMessage struct {
@@ -39,18 +45,25 @@ type queuedMessage struct {
 
 // Steer 在运行中插一句话（pi 的 steer）：当前回合的工具执行完之后、下一次请求模型之前送进对话。
 // 没有在运行时返回 protocol.ErrNotRunning。
-func (s *AgentSession) Steer(text string) error { return s.enqueue(false, text) }
+// images 是一起发的图片。文字和 prompt 一样会展开 /skill:名字 和 /模板名。
+func (s *AgentSession) Steer(text string, images []ai.ImageContent) error {
+	return s.enqueue(false, text, images)
+}
 
 // FollowUp 在运行中追加一条消息（pi 的 followUp）：agent 本来要停下时送进对话。
 // 没有在运行时返回 protocol.ErrNotRunning。
-func (s *AgentSession) FollowUp(text string) error { return s.enqueue(true, text) }
+func (s *AgentSession) FollowUp(text string, images []ai.ImageContent) error {
+	return s.enqueue(true, text, images)
+}
 
 // enqueue 把消息放进 agent 的队列，并发出 queue_update（pi 的 _queueSteer / _queueFollowUp）。
 //
 // queueMu 保证 queue_update 按队列变化的顺序发出：enqueue 和 dequeue 可能在不同的 goroutine 里
 // （HTTP 处理函数和 agent 的循环），如果只在 s.mu 里拍快照、在锁外发事件，后拍的快照可能先发出去，
 // 界面就停在一个过时的队列上。发事件时不持有 s.mu：运行时的 Emit 有自己的锁，避免两把锁交叉。
-func (s *AgentSession) enqueue(followUp bool, text string) error {
+func (s *AgentSession) enqueue(followUp bool, text string, images []ai.ImageContent) error {
+	// 展开和缩放在拿锁之前做：缩放大图要一点时间，不该挡住循环。
+	msg := s.prepareUserMessage(userMessage(text, images, time.Now().UnixMilli()))
 	s.queueMu.Lock()
 	defer s.queueMu.Unlock()
 	s.mu.Lock()
@@ -58,8 +71,11 @@ func (s *AgentSession) enqueue(followUp bool, text string) error {
 		s.mu.Unlock()
 		return protocol.ErrNotRunning
 	}
-	msg := &ai.UserMessage{Content: []ai.Content{ai.TextContent{Text: text}}, Timestamp: time.Now().UnixMilli()}
-	s.queued = append(s.queued, queuedMessage{followUp: followUp, text: text, msg: msg})
+	shown := text
+	if len(images) > 0 {
+		shown = strings.TrimSpace(text + " [图片 ×" + strconv.Itoa(len(images)) + "]")
+	}
+	s.queued = append(s.queued, queuedMessage{followUp: followUp, text: shown, msg: msg})
 	ev := s.queueEventLocked(nil)
 	io := *s.runIO
 	if followUp {
@@ -146,6 +162,33 @@ func (s *AgentSession) closeQueue(ctx context.Context, force bool) bool {
 		emit(io, protocol.QueueUpdateEvent{Steering: []string{}, FollowUp: []string{}, Discarded: discarded})
 	}
 	return true
+}
+
+// ClearQueue 清空两个队列（pi 的 clearQueue），返回清掉的文字，前端把它们放回输入框。
+// 和中断时的丢弃不同，这里的 queue_update 不带 discarded：文字已经在返回值里交给调用方了。
+func (s *AgentSession) ClearQueue() (steering, followUp []string) {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	s.mu.Lock()
+	steering, followUp = []string{}, []string{}
+	if s.runIO == nil {
+		s.mu.Unlock()
+		return steering, followUp
+	}
+	s.agent.ClearAllQueues()
+	for _, q := range s.queued {
+		if q.followUp {
+			followUp = append(followUp, q.text)
+		} else {
+			steering = append(steering, q.text)
+		}
+	}
+	s.queued = nil
+	io := *s.runIO
+	ev := s.queueEventLocked(nil)
+	s.mu.Unlock()
+	emit(io, ev)
+	return steering, followUp
 }
 
 // lastRunEndedNormally：agent 历史的最后一条是正常结束的 assistant 消息（Continue 只能从这里接着送队列）。

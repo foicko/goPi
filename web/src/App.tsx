@@ -14,7 +14,7 @@
 // 快捷键用 Alt（Ctrl+N 之类被浏览器占用）：Alt+N 新会话，Alt+B 开关右栏，Alt+I 打开 Inspector；运行中 Esc 中断。
 
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import { CornerDownLeft, FileText, FlaskConical, FolderTree, MessageSquare, Microscope, PanelRight, Plus, Settings } from "lucide-react";
+import { CornerDownLeft, FileText, FlaskConical, FolderTree, ImagePlus, MessageSquare, Microscope, PanelRight, Pencil, Plus, Settings } from "lucide-react";
 import { AISidebar, type SidebarResource } from "./components/beui/components/agents/ai-sidebar";
 import { MessageScroller } from "./components/beui/components/agents/message-scroller";
 import { PromptInput, type PromptAction, type PromptModel } from "./components/beui/components/agents/prompt-input";
@@ -25,7 +25,8 @@ import { useGopi } from "./useGopi";
 import { Thread } from "./components/Thread";
 import { SidePanel, type PanelTab } from "./components/SidePanel";
 import { SettingsPage, useModelOptions } from "./components/SettingsPage";
-import type { ThinkingLevel } from "./api";
+import { api, type ImageAttachment, type ThinkingLevel } from "./api";
+import { AttachmentStrip, SlashMenu, matchCommands, readImages, slashQuery } from "./components/Composer";
 import type { InspectorTab } from "./components/Inspector";
 import { progressLabel, touchedFiles } from "./components/adapters";
 import type { ToolView } from "./state/reducer";
@@ -94,6 +95,36 @@ export function App() {
     },
     [g.current],
   );
+  // 每个会话一份附带的图片（和草稿一样，切走再切回来还在）。
+  const [attachmentsBySession, setAttachmentsBySession] = useState<Record<string, ImageAttachment[]>>({});
+  const attachments = g.current ? attachmentsBySession[g.current] ?? [] : [];
+  const setAttachments = useCallback(
+    (update: (list: ImageAttachment[]) => ImageAttachment[]) => {
+      if (g.current) setAttachmentsBySession((all) => ({ ...all, [g.current!]: update(all[g.current!] ?? []) }));
+    },
+    [g.current],
+  );
+  const fileInput = useRef<HTMLInputElement>(null);
+  const addFiles = async (files: Iterable<File>) => {
+    const { images, skipped } = await readImages(files);
+    if (images.length) setAttachments((list) => [...list, ...images].slice(0, 20));
+    if (skipped.length) showToast({ title: "图片太大，没有添加", description: skipped.join("、"), status: "neutral" });
+  };
+
+  // 斜杠命令菜单：输入框里只有 "/xxx" 时弹出；Esc 收起，直到文字再变。
+  const [slashActive, setSlashActive] = useState(0);
+  const [slashDismissed, setSlashDismissed] = useState<string>();
+  const query = slashQuery(draft);
+  const slashItems = query !== undefined && slashDismissed !== draft ? matchCommands(g.commands, query) : [];
+  useEffect(() => setSlashActive(0), [query]);
+  const pickCommand = (name: string) => {
+    setDraft(`/${name} `);
+    setSlashDismissed(undefined);
+  };
+
+  // 标题栏里改会话名字。
+  const [renaming, setRenaming] = useState(false);
+
   // 运行中发出的消息是插话（这一轮的工具做完就交给模型）还是追加（全部做完再处理）。
   const [mode, setMode] = useState<"steer" | "followUp">("steer");
 
@@ -149,15 +180,19 @@ export function App() {
   const sending = useRef(false);
   const send = async (text: string, followUp = false) => {
     const t = text.trim();
-    if (!t || sending.current) return;
+    const images = attachments;
+    if ((!t && !images.length) || sending.current) return;
     sending.current = true;
     const kind = view.running ? (followUp ? "followUp" : mode) : undefined;
     setDraft("");
+    setAttachments(() => []);
     try {
-      await g.send(t, kind);
+      await g.send(t, kind, images);
       if (kind) showToast({ title: kind === "steer" ? "已插话" : "已追加", description: kind === "steer" ? "这一轮的工具做完后交给模型" : "agent 全部做完后再处理", status: "info" });
     } catch {
-      setDraft(t); // 没送出去：放回输入框（错误显示在输入框上方）
+      // 没送出去：文字和图片都放回去（错误显示在输入框上方）
+      setDraft(t);
+      setAttachments(() => images);
     } finally {
       sending.current = false;
     }
@@ -178,20 +213,64 @@ export function App() {
     showToast({ title: "已回到这条消息之前", description: "原来的内容仍保存在会话文件里", status: "success" });
   };
 
+  /** 从一条用户消息分出新会话（fork）：切到新会话，那条消息的文字放进它的输入框。 */
+  const fork = async (timestamp: number) => {
+    const r = await g.fork(timestamp);
+    if (!r) return;
+    setDrafts((all) => ({ ...all, [r.id]: r.text }));
+    setPage("chat");
+    showToast({ title: "已分叉为新会话", description: "原会话不变，可以在左栏切回去", status: "success" });
+  };
+  /** 复制整个会话（clone）。 */
+  const clone = async (id?: string) => {
+    if (await g.fork(undefined, id)) {
+      setPage("chat");
+      showToast({ title: "已复制会话", description: "新会话带着完整的对话，原会话不变", status: "success" });
+    }
+  };
+  /** 导出成 HTML：让浏览器下载（cookie 会带上）。 */
+  const exportHTML = (id = g.current) => {
+    if (!id) return;
+    const a = document.createElement("a");
+    a.href = api.exportURL(id);
+    a.download = `gopi-session-${id}.html`;
+    a.click();
+  };
+  const showStats = async () => {
+    const st = await g.stats();
+    if (!st) return;
+    const pct = st.contextWindow ? `${Math.round((st.contextTokens / st.contextWindow) * 100)}%` : "未知";
+    showToast({
+      title: "会话统计",
+      description: `用户 ${st.userMessages} 条 · 助手 ${st.assistantMessages} 条 · 工具调用 ${st.toolCalls} 次 · 共用 ${fmtTokens(st.tokens.totalTokens)} token · 上下文约 ${fmtTokens(st.contextTokens)}（${pct}）· 自动压缩${st.autoCompaction ? "开" : "关"} · 自动重试${st.autoRetry ? "开" : "关"}`,
+      status: "info",
+      duration: 8000,
+    });
+  };
+
   const canCompact = view.items.some((i) => i.kind === "assistant");
+  const hasMessages = view.items.length > 0;
   const actions: PromptAction[] = [
     { value: "compact", label: "压缩上下文", description: "把较早的对话总结成摘要，腾出上下文（pi 的 /compact）", disabled: !canCompact },
-    { value: "reload", label: "重新读取项目说明", description: "AGENTS.md / CLAUDE.md 改过之后用" },
+    { value: "reload", label: "重新读取项目资源", description: "AGENTS.md / CLAUDE.md、技能、提示词模板改过之后用" },
+    { value: "rename", label: "重命名会话", description: "名字记在会话文件里，列表用它当标题" },
+    { value: "clone", label: "复制会话", description: "带着完整的对话开一个新会话（pi 的 /clone）", disabled: !hasMessages || view.running },
+    { value: "export", label: "导出为 HTML", description: "下载一个独立的网页，可以发给别人看", disabled: !hasMessages },
+    { value: "stats", label: "会话统计", description: "消息数、工具调用、token 用量、上下文大小" },
     { value: "new", label: "新会话", description: "Alt+N" },
-    { value: "settings", label: "模型设置", description: "模型、接口、API key、思考强度" },
+    { value: "settings", label: "设置", description: "模型、接口、API key、自动压缩和重试" },
   ];
   const onAction = async (action: string) => {
     if (action === "compact") g.compact();
     else if (action === "new") g.newSession();
     else if (action === "settings") setPage("settings");
+    else if (action === "rename") setRenaming(true);
+    else if (action === "clone") clone();
+    else if (action === "export") exportHTML();
+    else if (action === "stats") showStats();
     else if (action === "reload") {
       const loaded = await g.reloadContext();
-      if (loaded) showToast({ title: loaded.length ? `已重载 ${loaded.length} 份项目说明` : "当前会话没有项目说明", status: "success" });
+      if (loaded) showToast({ title: loaded.length ? `已重载 ${loaded.length} 份项目说明` : "当前会话没有项目说明", description: "技能和提示词模板也已重新读取", status: "success" });
     }
   };
 
@@ -229,7 +308,32 @@ export function App() {
 
   // 键盘：运行中 Alt+Enter 追加、Esc 中断；输入法组字时都不算。
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.nativeEvent.isComposing || !view.running) return;
+    if (e.nativeEvent.isComposing) return;
+    if (slashItems.length) {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        const n = slashItems.length;
+        setSlashActive((i) => (i + (e.key === "ArrowDown" ? 1 : n - 1)) % n);
+        return;
+      }
+      if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && !e.altKey)) {
+        e.preventDefault();
+        pickCommand(slashItems[Math.min(slashActive, slashItems.length - 1)].name);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setSlashDismissed(draft);
+        return;
+      }
+    }
+    // 只有图片、没有文字：PromptInput 自己不会提交（它要求有文字），这里替它发。
+    if (e.key === "Enter" && !e.shiftKey && !e.altKey && !draft.trim() && attachments.length) {
+      e.preventDefault();
+      send(draft);
+      return;
+    }
+    if (!view.running) return;
     if (e.key === "Enter" && e.altKey) {
       e.preventDefault();
       send(draft, true);
@@ -311,6 +415,13 @@ export function App() {
                 }}
                 onNew={() => g.newSession().then((id) => id && setPage("chat"))}
                 onCopied={() => showToast({ title: "已复制会话 ID", status: "success" })}
+                onRename={(id) => {
+                  g.setCurrent(id);
+                  setPage("chat");
+                  setRenaming(true);
+                }}
+                onClone={(id) => clone(id)}
+                onExport={(id) => exportHTML(id)}
                 onChanges={() => {
                   setPanel(true);
                   setPanelTab("changes");
@@ -342,7 +453,24 @@ export function App() {
       <main className="ws-main">
         <header className="ws-head">
           <div className="min-w-0">
-            <h1 className="truncate text-sm font-semibold">{page === "settings" ? "设置" : current?.title || "新会话"}</h1>
+            {page === "chat" && renaming && current ? (
+              <RenameInput
+                initial={current.title}
+                onDone={(name) => {
+                  setRenaming(false);
+                  if (name !== undefined && name !== current.title) g.rename(name);
+                }}
+              />
+            ) : (
+              <h1 className="group flex min-w-0 items-center gap-1 text-sm font-semibold">
+                <span className="truncate">{page === "settings" ? "设置" : current?.title || "新会话"}</span>
+                {page === "chat" && current && (
+                  <button type="button" onClick={() => setRenaming(true)} aria-label="重命名会话" title="重命名会话" className="ws-icon-btn size-6 flex-none p-0 opacity-0 group-hover:opacity-100 focus-visible:opacity-100">
+                    <Pencil className="size-3" aria-hidden />
+                  </button>
+                )}
+              </h1>
+            )}
             <p className="truncate font-mono text-[11px] text-muted-foreground">
               {(page === "chat" && current?.model?.label) || g.info.model || "…"}
               {page === "chat" && thinking ? ` · 思考 ${thinking}` : ""}
@@ -395,13 +523,24 @@ export function App() {
                   }}
                 />
               ) : (
-                <Thread view={view} onDecide={decide} onBranch={branch} onRestore={setDraft} />
+                <Thread view={view} onDecide={decide} onBranch={branch} onFork={fork} onRestore={setDraft} onAbortRetry={() => g.abortRetry()} />
               )}
             </MessageScroller>
 
-            <div className="ws-compose" data-hub-component="beui:prompt-input">
+            <div
+              className="ws-compose"
+              data-hub-component="beui:prompt-input"
+              onDragOver={(e) => {
+                if (e.dataTransfer.types.includes("Files")) e.preventDefault();
+              }}
+              onDrop={(e) => {
+                if (!e.dataTransfer.files.length) return;
+                e.preventDefault();
+                addFiles(e.dataTransfer.files);
+              }}
+            >
               {(view.queue.steering.length > 0 || view.queue.followUp.length > 0) && (
-                <ul className="mb-2 flex flex-wrap gap-1.5" aria-label="等待送出的消息">
+                <ul className="mb-2 flex flex-wrap items-center gap-1.5" aria-label="等待送出的消息">
                   {view.queue.steering.map((t, i) => (
                     <li key={`s${i}`} className="ws-chip" title={t}>
                       <b>插话</b> {t}
@@ -412,8 +551,34 @@ export function App() {
                       <b>追加</b> {t}
                     </li>
                   ))}
+                  <li>
+                    <button
+                      type="button"
+                      title="撤回所有还没送出的插话和追加，文字放回输入框"
+                      onClick={async () => {
+                        const texts = await g.clearQueue();
+                        if (texts.length) setDraft([draft, ...texts].filter((x) => x.trim()).join("\n"));
+                      }}
+                      className="text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                    >
+                      撤回
+                    </button>
+                  </li>
                 </ul>
               )}
+              <AttachmentStrip images={attachments} onRemove={(i) => setAttachments((list) => list.filter((_, j) => j !== i))} />
+              <SlashMenu items={slashItems} active={slashActive} onPick={(c) => pickCommand(c.name)} onHover={setSlashActive} />
+              <input
+                ref={fileInput}
+                type="file"
+                accept="image/*"
+                multiple
+                hidden
+                onChange={(e) => {
+                  if (e.target.files) addFiles(e.target.files);
+                  e.target.value = "";
+                }}
+              />
               {g.error && (
                 <p role="alert" className="mb-2 flex items-center justify-between gap-3 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-1.5 text-sm text-destructive">
                   <span className="min-w-0 break-words">{g.error}</span>
@@ -437,14 +602,30 @@ export function App() {
                 actions={actions}
                 onAction={onAction}
                 onSubmit={(text) => send(text)}
-                loading={view.running && !draft.trim()}
+                onPaste={(e) => {
+                  const files = [...e.clipboardData.files].filter((f) => f.type.startsWith("image/"));
+                  if (!files.length) return;
+                  e.preventDefault();
+                  addFiles(files);
+                }}
+                loading={view.running && !draft.trim() && !attachments.length}
                 onStop={() => g.abort()}
                 onKeyDown={onKeyDown}
                 minRows={1}
                 maxRows={10}
                 placeholder={placeholder}
                 leadingAction={
-                  view.running ? (
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => fileInput.current?.click()}
+                      aria-label="附带图片"
+                      title="附带图片（也可以直接粘贴或拖进来）"
+                      className="ws-icon-btn size-7 p-0"
+                    >
+                      <ImagePlus className="size-4" aria-hidden />
+                    </button>
+                  {view.running ? (
                     <div role="group" aria-label="运行中发送的方式" className="flex rounded-lg bg-muted p-0.5 text-xs">
                       {(["steer", "followUp"] as const).map((m) => (
                         <button
@@ -469,7 +650,8 @@ export function App() {
                     </button>
                   ) : g.info.demo && thinking ? (
                     <span className="px-2 py-1 text-xs text-muted-foreground">思考 {thinking}</span>
-                  ) : undefined
+                  ) : null}
+                  </div>
                 }
               />
               <p className="ws-hint">
@@ -479,7 +661,7 @@ export function App() {
                   </>
                 ) : (
                   <>
-                    <kbd>Enter</kbd> 发送 · <kbd>Shift+Enter</kbd> 换行 · <kbd>Alt+N</kbd> 新会话 · <kbd>Alt+B</kbd> 右栏 · <kbd>Alt+I</kbd> Inspector
+                    <kbd>Enter</kbd> 发送 · <kbd>Shift+Enter</kbd> 换行 · <kbd>/</kbd> 模板和技能 · 可以粘贴图片 · <kbd>Alt+N</kbd> 新会话 · <kbd>Alt+I</kbd> Inspector
                   </>
                 )}
               </p>
@@ -519,6 +701,9 @@ function SidebarMenu({
   onNew,
   onCopied,
   onChanges,
+  onRename,
+  onClone,
+  onExport,
 }: {
   item: SidebarResource;
   close: () => void;
@@ -526,6 +711,9 @@ function SidebarMenu({
   onNew: () => void;
   onCopied: () => void;
   onChanges: () => void;
+  onRename: (id: string) => void;
+  onClone: (id: string) => void;
+  onExport: (id: string) => void;
 }) {
   const run = (f: () => void) => () => {
     close();
@@ -538,6 +726,15 @@ function SidebarMenu({
       <>
         <button type="button" className={cls} onClick={run(() => onOpen(id))}>
           打开
+        </button>
+        <button type="button" className={cls} onClick={run(() => onRename(id))}>
+          重命名
+        </button>
+        <button type="button" className={cls} onClick={run(() => onClone(id))}>
+          复制会话
+        </button>
+        <button type="button" className={cls} onClick={run(() => onExport(id))}>
+          导出为 HTML
         </button>
         <button type="button" className={cls} onClick={run(() => navigator.clipboard?.writeText(id).then(onCopied))}>
           复制会话 ID
@@ -603,6 +800,39 @@ function Welcome({ model, cwd, onPick }: { model?: string; cwd?: string; onPick:
       </dl>
     </div>
   );
+}
+
+/** 标题栏里的改名输入框：Enter 或失去焦点时保存，Esc 放弃。空名字清除名字。只回报一次（Enter 之后输入框消失还会触发一次 blur）。 */
+function RenameInput({ initial, onDone }: { initial: string; onDone: (name?: string) => void }) {
+  const [value, setValue] = useState(initial);
+  const done = useRef(false);
+  const finish = (name?: string) => {
+    if (done.current) return;
+    done.current = true;
+    onDone(name);
+  };
+  return (
+    <input
+      autoFocus
+      aria-label="会话名字"
+      value={value}
+      maxLength={120}
+      onChange={(e) => setValue(e.target.value)}
+      onFocus={(e) => e.target.select()}
+      onBlur={() => finish(value.trim())}
+      onKeyDown={(e) => {
+        if (e.nativeEvent.isComposing) return;
+        if (e.key === "Enter") finish(value.trim());
+        else if (e.key === "Escape") finish(undefined);
+      }}
+      className="h-7 w-full max-w-sm rounded-md border border-border bg-background px-2 text-sm font-semibold outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    />
+  );
+}
+
+/** token 数的简写：12345 → 12.3k。 */
+function fmtTokens(n: number) {
+  return n >= 1000 ? `${(n / 1000).toFixed(n >= 100000 ? 0 : 1)}k` : String(n);
 }
 
 /** 会话列表里的时间：今天的只显示时刻，更早的显示日期。 */

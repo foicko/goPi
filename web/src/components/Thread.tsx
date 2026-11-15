@@ -10,13 +10,13 @@
 
 import { memo, useState } from "react";
 import Markdown from "react-markdown";
-import { Check, ChevronRight, Copy, GitBranch, RotateCcw } from "lucide-react";
+import { Check, ChevronRight, Copy, GitBranch, RotateCcw, Split } from "lucide-react";
 import { ReasoningText } from "./beui/components/agents/loading-states/reasoning-text";
 import { ToolApproval, ToolApprovalCode, type ToolApprovalParameter } from "./beui/components/agents/tool-approval";
 import { ToolResult, ToolResultOutput } from "./beui/components/agents/tool-result";
 import { FileDiff } from "./beui/components/agents/file-diff";
 import { cn } from "./beui/lib/utils";
-import { resultText, type AssistantItem, type Block, type NoticeItem, type SessionView, type ToolView } from "../state/reducer";
+import { resultText, type AssistantItem, type Block, type NoticeItem, type SessionView, type ToolView, type UserItem } from "../state/reducer";
 import type { Decision } from "../state/events";
 import { RISK, approvalStatus, fileChange, isShell, toolStatus, toolTarget } from "./adapters";
 import { ToolArgs } from "./ToolArgs";
@@ -25,20 +25,26 @@ export function Thread({
   view,
   onDecide,
   onBranch,
+  onFork,
   onRestore,
+  onAbortRetry,
 }: {
   view: SessionView;
   onDecide: (tool: ToolView, d: Decision) => void;
   /** 从这条用户消息重新开始（分支）。 */
   onBranch: (timestamp: number) => void;
+  /** 从这条用户消息分出一个新会话（fork），原会话不变。 */
+  onFork: (timestamp: number) => void;
   /** 把文字放回输入框（没送出去的排队消息）。 */
   onRestore: (text: string) => void;
+  /** 不再等自动重试：这次运行以那条错误结束。 */
+  onAbortRetry: () => void;
 }) {
   return (
     <div className="mx-auto flex w-full max-w-[760px] flex-col gap-6">
       {view.items.map((item, i) =>
         item.kind === "user" ? (
-          <UserMessage key={item.key} text={item.text} canBranch={!view.running} onBranch={() => onBranch(item.timestamp)} />
+          <UserMessage key={item.key} item={item} canBranch={!view.running} onBranch={() => onBranch(item.timestamp)} onFork={() => onFork(item.timestamp)} />
         ) : item.kind === "notice" ? (
           <Notice key={item.key} item={item} onRestore={onRestore} />
         ) : (
@@ -46,8 +52,13 @@ export function Thread({
         ),
       )}
       {view.retry && (
-        <p role="status" className="rounded-xl border border-warning/30 bg-warning/5 px-3 py-2 text-sm text-warning">
-          第 {view.retry.attempt}/{view.retry.maxAttempts} 次自动重试即将开始：{view.retry.errorMessage}
+        <p role="status" className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-warning/30 bg-warning/5 px-3 py-2 text-sm text-warning">
+          <span className="min-w-0 flex-1">
+            第 {view.retry.attempt}/{view.retry.maxAttempts} 次自动重试即将开始：{view.retry.errorMessage}
+          </span>
+          <button type="button" onClick={onAbortRetry} title="不再重试，这次运行就以这个错误结束（中断则会取消整个运行）" className="flex-none text-xs underline underline-offset-2">
+            取消重试
+          </button>
         </p>
       )}
       {view.lastSettled?.errorMessage && !view.running && (
@@ -60,20 +71,30 @@ export function Thread({
   );
 }
 
-function UserMessage({ text, canBranch, onBranch }: { text: string; canBranch: boolean; onBranch: () => void }) {
+function UserMessage({ item, canBranch, onBranch, onFork }: { item: UserItem; canBranch: boolean; onBranch: () => void; onFork: () => void }) {
+  const action =
+    "inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs text-muted-foreground opacity-0 outline-none transition-opacity hover:bg-muted hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring group-hover:opacity-100";
   return (
     <div className="group flex flex-col items-end gap-1">
-      <div className="max-w-[85%] whitespace-pre-wrap break-words rounded-2xl rounded-br-md bg-muted px-4 py-2.5 text-[15px] leading-relaxed text-foreground">{text}</div>
+      {item.images && (
+        <div className="flex max-w-[85%] flex-wrap justify-end gap-2">
+          {item.images.map((img, i) => (
+            <img key={i} src={`data:${img.mimeType};base64,${img.data}`} alt="用户附带的图片" className="max-h-48 max-w-full rounded-xl border border-border object-contain" />
+          ))}
+        </div>
+      )}
+      {item.text && <div className="max-w-[85%] whitespace-pre-wrap break-words rounded-2xl rounded-br-md bg-muted px-4 py-2.5 text-[15px] leading-relaxed text-foreground">{item.text}</div>}
       {canBranch && (
-        <button
-          type="button"
-          onClick={onBranch}
-          title="从这条消息重新开始：它和之后的内容不再发给模型（仍保存在会话文件里），文字放回输入框"
-          className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs text-muted-foreground opacity-0 outline-none transition-opacity hover:bg-muted hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring group-hover:opacity-100"
-        >
-          <GitBranch className="size-3" aria-hidden />
-          重新编辑
-        </button>
+        <div className="flex gap-1">
+          <button type="button" onClick={onBranch} title="从这条消息重新开始：它和之后的内容不再发给模型（仍保存在会话文件里），文字放回输入框" className={action}>
+            <GitBranch className="size-3" aria-hidden />
+            重新编辑
+          </button>
+          <button type="button" onClick={onFork} title="分叉成一个新会话：新会话只有这条消息之前的内容，这条消息的文字放进新会话的输入框；原会话不变" className={action}>
+            <Split className="size-3" aria-hidden />
+            分叉为新会话
+          </button>
+        </div>
       )}
     </div>
   );

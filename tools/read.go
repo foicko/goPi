@@ -7,17 +7,18 @@ package tools
 //	ReadDetails          ← ReadToolDetails
 //	selectLines          ← selectLinesFromStream
 //	detectImageMimeType  ← detectSupportedImageMimeTypeFromFile
+//	nonVisionImageNote   ← getNonVisionImageNote
 //
 // read 的几个设计点：
 //   - 输出从头截断（TruncateHead），截断时在末尾告诉模型"下一次用 offset=N 继续"。
 //     提示要能直接照做，模型才不会瞎猜参数。
 //   - 一行本身超过 50KB（压缩过的 JS、日志）时不硬切，而是告诉模型改用 bash 看。
-//   - 图片作为 ImageContent 交给模型（多模态模型能"看"图）。pi 会把大图缩小，goPi 暂时不缩放。
+//   - 图片作为 ImageContent 交给模型（多模态模型能"看"图），先经过 ProcessImage 缩到模型能收的大小（image.go）。
+//     当前模型不能看图时照样读，但在文字里说明图片会被省略（真正的省略在 ai.TransformMessages 里）。
 
 import (
 	"bufio"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -53,8 +54,17 @@ var readSchema = json.RawMessage(`{
   "required": ["path"]
 }`)
 
+// ReadOptions 是 read 工具的可选参数。
+type ReadOptions struct {
+	// Model 返回当前的模型（pi 通过 ctx.model 拿到）：不能看图时，读图片的结果里加一句说明。nil 表示不知道。
+	Model func() ai.Model
+}
+
 // NewReadTool 创建 read 工具，文件都通过 e 读取。
-func NewReadTool(e env.Env) *agent.Tool {
+func NewReadTool(e env.Env) *agent.Tool { return NewReadToolWith(e, ReadOptions{}) }
+
+// NewReadToolWith 和 NewReadTool 一样，另外带上 ReadOptions。
+func NewReadToolWith(e env.Env, o ReadOptions) *agent.Tool {
 	return &agent.Tool{
 		Tool: ai.Tool{
 			Name: "read",
@@ -73,12 +83,20 @@ func NewReadTool(e env.Env) *agent.Tool {
 			if err := json.Unmarshal(args, &p); err != nil {
 				return agent.ToolResult{}, err
 			}
-			return executeRead(ctx, e, p.Path, p.Offset, p.Limit)
+			return executeRead(ctx, e, o, p.Path, p.Offset, p.Limit)
 		},
 	}
 }
 
-func executeRead(ctx context.Context, e env.Env, path string, offset, limit *float64) (agent.ToolResult, error) {
+// nonVisionImageNote 对应 pi 的 getNonVisionImageNote：模型不能看图时附在结果里的一句话。
+func nonVisionImageNote(o ReadOptions) string {
+	if o.Model == nil || o.Model().SupportsImages() {
+		return ""
+	}
+	return "[Current model does not support images. The image will be omitted from this request.]"
+}
+
+func executeRead(ctx context.Context, e env.Env, o ReadOptions, path string, offset, limit *float64) (agent.ToolResult, error) {
 	if ctx.Err() != nil {
 		return agent.ToolResult{}, errors.New("Operation aborted")
 	}
@@ -112,9 +130,25 @@ func executeRead(ctx context.Context, e env.Env, path string, offset, limit *flo
 		if len(data) > maxImageBytes {
 			return agent.ToolResult{}, fmt.Errorf("Image exceeds the %s limit", FormatSize(maxImageBytes))
 		}
+		note := nonVisionImageNote(o)
+		processed := ProcessImage(data, mime, ImageResizeOptions{})
+		if !processed.OK {
+			text := fmt.Sprintf("Read image file [%s]\n%s", mime, processed.Message)
+			if note != "" {
+				text += "\n" + note
+			}
+			return agent.ToolResult{Content: []ai.Content{ai.TextContent{Text: text}}}, nil
+		}
+		text := fmt.Sprintf("Read image file [%s]", processed.MimeType)
+		if len(processed.Hints) > 0 {
+			text += "\n" + strings.Join(processed.Hints, "\n")
+		}
+		if note != "" {
+			text += "\n" + note
+		}
 		return agent.ToolResult{Content: []ai.Content{
-			ai.TextContent{Text: fmt.Sprintf("Read image file [%s]", mime)},
-			ai.ImageContent{Data: base64.StdEncoding.EncodeToString(data), MimeType: mime},
+			ai.TextContent{Text: text},
+			ai.ImageContent{Data: processed.Data, MimeType: processed.MimeType},
 		}}, nil
 	}
 

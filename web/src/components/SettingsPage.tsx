@@ -54,13 +54,13 @@ const PRESETS: { id: string; name: string; api: string; baseUrl: string; models:
     api: "anthropic-messages",
     baseUrl: "https://api.anthropic.com",
     models: [
-      { id: "claude-opus-5-5", reasoning: true, contextWindow: 200000 },
-      { id: "claude-sonnet-5-5", reasoning: true, contextWindow: 200000 },
-      { id: "claude-haiku-5-5", reasoning: true, contextWindow: 200000 },
+      { id: "claude-opus-5-5", reasoning: true, input: ["text", "image"], contextWindow: 200000 },
+      { id: "claude-sonnet-5-5", reasoning: true, input: ["text", "image"], contextWindow: 200000 },
+      { id: "claude-haiku-5-5", reasoning: true, input: ["text", "image"], contextWindow: 200000 },
     ],
   },
   { id: "deepseek", name: "DeepSeek", api: "anthropic-messages", baseUrl: "https://api.deepseek.com/anthropic", models: [{ id: "deepseek-flash", reasoning: true }] },
-  { id: "openai", name: "OpenAI", api: "openai-responses", baseUrl: "https://api.openai.com/v1", models: [{ id: "gpt-6", reasoning: true }] },
+  { id: "openai", name: "OpenAI", api: "openai-responses", baseUrl: "https://api.openai.com/v1", models: [{ id: "gpt-6", reasoning: true, input: ["text", "image"] }] },
   { id: "local", name: "本机模型", api: "openai-responses", baseUrl: "http://127.0.0.1:11434/v1", models: [] },
 ];
 
@@ -258,6 +258,22 @@ function DefaultsSection({ settings, onApplied, onError }: { settings: Settings;
           )}
         </Field>
       </div>
+      <div className="flex flex-col gap-3">
+        <div className="flex items-start justify-between gap-4 text-sm">
+          <span>
+            <span className="font-medium">自动压缩</span>
+            <span className={cn(help, "block")}>上下文快满时，把较早的对话总结成摘要（pi 的 compaction.enabled）。关掉后只能手动压缩；模型报"上下文超长"时这一轮会失败。</span>
+          </span>
+          <Switch checked={settings.autoCompaction} onChange={(v) => save({ autoCompaction: v }, v ? "已打开自动压缩" : "已关闭自动压缩")} label="自动压缩" />
+        </div>
+        <div className="flex items-start justify-between gap-4 text-sm">
+          <span>
+            <span className="font-medium">自动重试</span>
+            <span className={cn(help, "block")}>遇到 429、529、网络中断这类临时错误时，等一会儿自动再试，最多 3 次（pi 的 retry.enabled）。</span>
+          </span>
+          <Switch checked={settings.autoRetry} onChange={(v) => save({ autoRetry: v }, v ? "已打开自动重试" : "已关闭自动重试")} label="自动重试" />
+        </div>
+      </div>
     </section>
   );
 }
@@ -323,7 +339,7 @@ function ProviderCard({ provider: p, defaultModel, onEdit, onDelete }: { provide
   );
 }
 
-type ModelRow = { key: number; id: string; name: string; reasoning: boolean; contextWindow: string; maxTokens: string };
+type ModelRow = { key: number; id: string; name: string; reasoning: boolean; image: boolean; contextWindow: string; maxTokens: string };
 
 let rowKey = 0;
 const toRow = (m: ModelConfig): ModelRow => ({
@@ -331,6 +347,7 @@ const toRow = (m: ModelConfig): ModelRow => ({
   id: m.id,
   name: m.name ?? "",
   reasoning: !!m.reasoning,
+  image: !!m.input?.includes("image"),
   contextWindow: m.contextWindow ? String(m.contextWindow) : "",
   maxTokens: m.maxTokens ? String(m.maxTokens) : "",
 });
@@ -415,6 +432,8 @@ function ProviderEditor({ initial, existingIds, onCancel, onSaved }: { initial?:
         id: r.id.trim(),
         name: r.name.trim() || undefined,
         reasoning: r.reasoning,
+        // 不能看图时不写 input（和 pi 一样，默认只收文字）。
+        input: r.image ? ["text", "image"] : undefined,
         contextWindow: Number(r.contextWindow) || undefined,
         maxTokens: Number(r.maxTokens) || undefined,
       }));
@@ -620,17 +639,17 @@ function ProviderEditor({ initial, existingIds, onCancel, onSaved }: { initial?:
 const controlCls =
   "h-9 w-full rounded-xl border border-border bg-background px-3 text-sm text-foreground outline-none transition-colors placeholder:text-muted-foreground/70 hover:border-(--color-border-strong) focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30 disabled:opacity-50";
 
-/** 模型列表：每行一个模型（ID、上下文窗口、最大输出、是否支持思考），空的数字用默认值。 */
+/** 模型列表：每行一个模型（ID、上下文窗口、最大输出、是否支持思考、能不能看图），空的数字用默认值。 */
 function ModelsEditor({ rows, setRow, setRows }: { rows: ModelRow[]; setRow: (key: number, patch: Partial<ModelRow>) => void; setRows: (f: (rs: ModelRow[]) => ModelRow[]) => void }) {
-  const cols = "grid grid-cols-[minmax(6rem,1fr)_5.25rem_5.25rem_2.75rem_2rem] items-center gap-2";
-  const header: ReactNode[] = ["模型 ID", "上下文窗口", "最大输出", "思考", ""];
+  const cols = "grid grid-cols-[minmax(6rem,1fr)_5.25rem_5.25rem_2.75rem_2.75rem_2rem] items-center gap-2";
+  const header: ReactNode[] = ["模型 ID", "上下文窗口", "最大输出", "思考", "看图", ""];
   return (
     <div className="flex flex-col gap-2" role="group" aria-labelledby="pe-models-label">
       <span id="pe-models-label" className="text-sm font-medium">
         模型
       </span>
       <div className="overflow-x-auto">
-        <div className="flex min-w-[22rem] flex-col gap-1.5">
+        <div className="flex min-w-[25rem] flex-col gap-1.5">
           <div className={cn(cols, "px-0.5 text-[11px] text-muted-foreground")} aria-hidden>
             {header.map((h, i) => (
               <span key={i}>{h}</span>
@@ -652,6 +671,9 @@ function ModelsEditor({ rows, setRow, setRows }: { rows: ModelRow[]; setRow: (ke
               <span className="flex justify-center">
                 <Switch checked={r.reasoning} onChange={(v) => setRow(r.key, { reasoning: v })} label={`${r.id || "这个模型"}支持思考参数`} />
               </span>
+              <span className="flex justify-center">
+                <Switch checked={r.image} onChange={(v) => setRow(r.key, { image: v })} label={`${r.id || "这个模型"}能看图`} />
+              </span>
               <button type="button" className="ws-icon-btn" aria-label={`删除模型 ${r.id}`} title="删除这个模型" onClick={() => setRows((rs) => rs.filter((x) => x.key !== r.key))}>
                 <X className="size-4" aria-hidden />
               </button>
@@ -660,7 +682,7 @@ function ModelsEditor({ rows, setRow, setRows }: { rows: ModelRow[]; setRow: (ke
           {rows.length === 0 && <p className={help}>没有模型：这个服务商不会出现在模型菜单里。</p>}
         </div>
       </div>
-      <p className={help}>单位都是 token。上下文窗口决定什么时候自动压缩，空着用 128000；最大输出空着用 16384。请按服务商文档填写。</p>
+      <p className={help}>单位都是 token。上下文窗口决定什么时候自动压缩，空着用 128000；最大输出空着用 16384。"看图"关着时，图片（贴进对话的、read 读到的）不会发给这个模型。请按服务商文档填写。</p>
     </div>
   );
 }

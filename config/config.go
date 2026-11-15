@@ -54,7 +54,28 @@ type Settings struct {
 	DefaultModel         string           `json:"defaultModel,omitempty"`
 	DefaultThinkingLevel ai.ThinkingLevel `json:"defaultThinkingLevel,omitempty"`
 	Providers            Providers        `json:"providers,omitempty"`
+	// Compaction / Retry 是 pi settings.json 里同名对象的 enabled 开关（pi 的 RPC 命令 set_auto_compaction /
+	// set_auto_retry 改的就是它们）。goPi 只移植开关，阈值和重试次数用 pi 的默认值。不写时都是开启。
+	Compaction *Toggle `json:"compaction,omitempty"`
+	Retry      *Toggle `json:"retry,omitempty"`
 }
+
+// Toggle 是 {"enabled": true/false}。Enabled 为 nil 表示没写，按开启处理（pi 的默认值）。
+type Toggle struct {
+	Enabled *bool `json:"enabled,omitempty"`
+}
+
+func (t *Toggle) on() bool { return t == nil || t.Enabled == nil || *t.Enabled }
+
+// AutoCompaction 报告上下文快满时要不要自动压缩（pi 的 getCompactionEnabled）。
+func (s *Store) AutoCompaction() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saved.Compaction.on()
+}
+
+// AutoRetry 报告临时性错误要不要自动重试（pi 的 getRetryEnabled）。
+func (s *Store) AutoRetry() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.saved.Retry.on() }
 
 // Choice 是"用哪个模型、什么思考强度"：设置里的默认值，或者某个会话自己选的。
 type Choice struct {
@@ -201,8 +222,18 @@ func envProvider() Provider {
 	id := idFromURL(base)
 	return Provider{
 		ID: id, Name: nameFor(id), API: ai.APIAnthropicMessages, BaseURL: base, APIKey: "$ANTHROPIC_API_KEY",
-		Models: []Model{{ID: envOr("GOPI_MODEL", "claude-opus-5-5"), Reasoning: true, ContextWindow: 200000, MaxTokens: DefaultMaxTokens}},
+		// 窗口不写，用 pi 的默认值（以前写死 200000，和设置页面新建模型时的默认值不一致）。
+		// 官方的 Anthropic 端点上的 Claude 能看图；兼容端点（例如 DeepSeek）不一定，按 pi 的默认只收文字。
+		Models: []Model{{ID: envOr("GOPI_MODEL", "claude-opus-5-5"), Reasoning: true, MaxTokens: DefaultMaxTokens, Input: envInput(id)}},
 	}
+}
+
+// envInput 是环境变量组成的模型能接受的输入：官方 Anthropic 端点能看图，其余的按 pi 的默认只收文字。
+func envInput(id string) []string {
+	if id == "anthropic" {
+		return []string{"text", "image"}
+	}
+	return nil
 }
 
 func defaultBaseURL(api string) string {
@@ -344,6 +375,8 @@ type Public struct {
 	DefaultModel         string           `json:"defaultModel"`
 	DefaultThinkingLevel ai.ThinkingLevel `json:"defaultThinkingLevel"`
 	Providers            []PublicProvider `json:"providers"`
+	AutoCompaction       bool             `json:"autoCompaction"`
+	AutoRetry            bool             `json:"autoRetry"`
 }
 
 // PublicProvider 是一个服务商给浏览器看的样子。Models 里的上下文窗口和最大输出已经填上默认值。
@@ -365,11 +398,12 @@ func (s *Store) Public() Public {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	def := s.defaultLocked()
-	out := Public{Path: s.path, Overrides: s.overrides, DefaultProvider: def.Provider, DefaultModel: def.Model, DefaultThinkingLevel: def.ThinkingLevel}
+	out := Public{Path: s.path, Overrides: s.overrides, DefaultProvider: def.Provider, DefaultModel: def.Model, DefaultThinkingLevel: def.ThinkingLevel,
+		AutoCompaction: s.saved.Compaction.on(), AutoRetry: s.saved.Retry.on()}
 	for _, p := range s.providersLocked() {
 		pp := PublicProvider{ID: p.ID, Name: p.DisplayName(), API: p.API, BaseURL: p.BaseURL, Transient: p.ID == cliProviderID, APIKeyEnv: envName(p.APIKey)}
 		for _, m := range p.Models {
-			m.ContextWindow, m.MaxTokens = m.Window(), m.OutputLimit()
+			m.ContextWindow, m.MaxTokens, m.Input = m.Window(), m.OutputLimit(), m.InputTypes()
 			pp.Models = append(pp.Models, m)
 		}
 		if pp.Models == nil {
@@ -403,9 +437,12 @@ type DefaultsUpdate struct {
 	DefaultProvider      *string           `json:"defaultProvider"`
 	DefaultModel         *string           `json:"defaultModel"`
 	DefaultThinkingLevel *ai.ThinkingLevel `json:"defaultThinkingLevel"`
+	AutoCompaction       *bool             `json:"autoCompaction"`
+	AutoRetry            *bool             `json:"autoRetry"`
 }
 
-// SetDefaults 改默认模型和思考强度（pi 的 setDefaultModelAndProvider / setDefaultThinkingLevel）。
+// SetDefaults 改默认模型和思考强度（pi 的 setDefaultModelAndProvider / setDefaultThinkingLevel），
+// 以及自动压缩、自动重试的开关（pi 的 setCompactionEnabled / setRetryEnabled）。
 func (s *Store) SetDefaults(u DefaultsUpdate) error {
 	return s.update(func(next *Settings) error {
 		if u.DefaultProvider != nil {
@@ -416,6 +453,12 @@ func (s *Store) SetDefaults(u DefaultsUpdate) error {
 		}
 		if u.DefaultThinkingLevel != nil {
 			next.DefaultThinkingLevel = *u.DefaultThinkingLevel
+		}
+		if u.AutoCompaction != nil {
+			next.Compaction = &Toggle{Enabled: u.AutoCompaction}
+		}
+		if u.AutoRetry != nil {
+			next.Retry = &Toggle{Enabled: u.AutoRetry}
 		}
 		// 明确指定的默认模型必须存在（update 里的 fixDefaults 只为删除服务商之类的情况兜底，不能把写错的值悄悄换掉）。
 		if u.DefaultProvider != nil || u.DefaultModel != nil {

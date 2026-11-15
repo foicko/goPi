@@ -13,7 +13,8 @@ export type ServerInfo = { model?: string; cwd?: string; thinkingLevel?: string;
 export type ThinkingLevel = "off" | "low" | "medium" | "high" | "xhigh";
 
 /** 服务商下面的一个模型（config.Model）。GET 时上下文窗口和最大输出已经填好默认值。 */
-export type ModelConfig = { id: string; name?: string; reasoning?: boolean; contextWindow?: number; maxTokens?: number };
+/** input 是模型接受的输入（pi 的 input）：没写时和 pi 一样只有 "text"，能看图的模型要加 "image"。 */
+export type ModelConfig = { id: string; name?: string; reasoning?: boolean; input?: ("text" | "image")[]; contextWindow?: number; maxTokens?: number };
 
 /** 一个模型服务商（config.PublicProvider）：服务器永远不回传 key 本身，只有 hasApiKey、首尾几位和环境变量名。 */
 export type ProviderInfo = {
@@ -37,10 +38,35 @@ export type Settings = {
   defaultModel: string;
   defaultThinkingLevel: ThinkingLevel;
   providers: ProviderInfo[];
+  /** 自动压缩、自动重试的开关（pi settings.json 的 compaction.enabled / retry.enabled）。 */
+  autoCompaction: boolean;
+  autoRetry: boolean;
 };
 
 /** PUT /api/settings 的请求体：没写的字段不改。 */
-export type DefaultsUpdate = { defaultProvider?: string; defaultModel?: string; defaultThinkingLevel?: ThinkingLevel };
+export type DefaultsUpdate = { defaultProvider?: string; defaultModel?: string; defaultThinkingLevel?: ThinkingLevel; autoCompaction?: boolean; autoRetry?: boolean };
+
+/** 消息里附带的一张图片（ai.ImageContent）：base64，不带 data: 前缀。服务器负责缩放。 */
+export type ImageAttachment = { type: "image"; data: string; mimeType: string };
+
+/** 一个斜杠命令（protocol.Command）：提示词模板 /名字，或者技能 /skill:名字。 */
+export type Command = { name: string; description: string; source: "prompt" | "skill"; argumentHint?: string; path: string };
+
+/** 会话统计（protocol.SessionStats，pi 的 get_session_stats）。 */
+export type SessionStats = {
+  sessionFile?: string;
+  sessionId: string;
+  userMessages: number;
+  assistantMessages: number;
+  toolCalls: number;
+  toolResults: number;
+  totalMessages: number;
+  tokens: { input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens: number };
+  contextTokens: number;
+  contextWindow: number;
+  autoCompaction: boolean;
+  autoRetry: boolean;
+};
 
 /** PUT /api/settings/providers/{id} 的请求体：apiKey 为空表示不改（新建时表示没有 key），clearApiKey 才删除。 */
 export type ProviderUpdate = { name: string; api: string; baseUrl: string; apiKey?: string; clearApiKey?: boolean; models: ModelConfig[] };
@@ -82,15 +108,27 @@ export const api = {
   sessions: () => call<SessionInfo[]>("GET", "/api/sessions"),
   session: (id: string) => call<SessionInfo>("GET", `/api/sessions/${id}`),
   createSession: () => call<SessionInfo>("POST", "/api/sessions"),
-  prompt: (id: string, text: string) => call<SessionInfo>("POST", `/api/sessions/${id}/prompt`, { text }),
+  prompt: (id: string, text: string, images?: ImageAttachment[]) => call<SessionInfo>("POST", `/api/sessions/${id}/prompt`, { text, images }),
   abort: (id: string) => call<void>("POST", `/api/sessions/${id}/abort`),
   approve: (id: string, toolCallId: string, decision: Decision) =>
     call<void>("POST", `/api/sessions/${id}/approve`, { toolCallId, decision }),
   compact: (id: string, instructions = "") => call<SessionInfo>("POST", `/api/sessions/${id}/compact`, { instructions }),
   /** 运行中插话（这一轮的工具做完后送给模型）；没在运行时等于 prompt（queued 为 false）。 */
-  steer: (id: string, text: string) => call<{ queued: boolean; session: SessionInfo }>("POST", `/api/sessions/${id}/steer`, { text }),
+  steer: (id: string, text: string, images?: ImageAttachment[]) => call<{ queued: boolean; session: SessionInfo }>("POST", `/api/sessions/${id}/steer`, { text, images }),
   /** 运行中追加（agent 全部做完后再处理）；没在运行时等于 prompt。 */
-  followUp: (id: string, text: string) => call<{ queued: boolean; session: SessionInfo }>("POST", `/api/sessions/${id}/follow_up`, { text }),
+  followUp: (id: string, text: string, images?: ImageAttachment[]) => call<{ queued: boolean; session: SessionInfo }>("POST", `/api/sessions/${id}/follow_up`, { text, images }),
+  /** 清空插话和追加的队列；返回清掉的文字（放回输入框）。 */
+  clearQueue: (id: string) => call<{ steering: string[]; followUp: string[] }>("POST", `/api/sessions/${id}/clear_queue`),
+  /** 取消正在等待的自动重试：这次运行以那条错误结束。 */
+  abortRetry: (id: string) => call<{ cancelled: boolean }>("POST", `/api/sessions/${id}/abort_retry`),
+  /** 给会话起名字（空字符串清除）。 */
+  rename: (id: string, name: string) => call<SessionInfo>("POST", `/api/sessions/${id}/name`, { name }),
+  /** 从某条用户消息分出新会话（clone 时复制整个会话）；text 是那条消息的文字。 */
+  fork: (id: string, req: { timestamp?: number; clone?: boolean }) => call<{ session: SessionInfo; text: string }>("POST", `/api/sessions/${id}/fork`, req),
+  stats: (id: string) => call<SessionStats>("GET", `/api/sessions/${id}/stats`),
+  commands: (id: string) => call<Command[]>("GET", `/api/sessions/${id}/commands`),
+  /** 导出的 HTML 的地址（浏览器直接下载，cookie 会带上）。 */
+  exportURL: (id: string) => `/api/sessions/${id}/export`,
   /** 从某条用户消息重新开始；返回那条消息的文字（放回输入框）。 */
   branch: (id: string, timestamp: number) => call<{ text: string }>("POST", `/api/sessions/${id}/branch`, { timestamp }),
   reloadContext: (id: string) => call<{ contextFiles: string[] }>("POST", `/api/sessions/${id}/reload_context`),

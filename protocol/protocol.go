@@ -132,8 +132,83 @@ var ErrBranchMessageNotFound = errors.New("no user message with this timestamp o
 // 只在 Run 进行中可以调用；不在运行（还没开始，或者刚刚结束）时返回 ErrNotRunning，
 // 调用方应该把它当作一条普通的 prompt 再发。
 type Queuer interface {
-	Steer(text string) error
-	FollowUp(text string) error
+	// images 是一起发的图片（可以为 nil），和 RunRequest.Prompt 里的一样，Runner 负责缩放。
+	Steer(text string, images []ai.ImageContent) error
+	FollowUp(text string, images []ai.ImageContent) error
+}
+
+// QueueClearer 清空插话 / 追加队列，返回清掉的文字（pi 的 clearQueue，前端把它们放回输入框）。
+// 不在运行时返回两个空列表。
+type QueueClearer interface {
+	ClearQueue() (steering, followUp []string)
+}
+
+// RetryAborter 取消正在等待的自动重试（pi 的 abortRetry）：这次运行以那条错误结束，而不是被中断。
+// 没有在等重试时返回 false。
+type RetryAborter interface {
+	AbortRetry() bool
+}
+
+// SessionNamer 读写会话的名字（pi 的 setSessionName / getSessionName）。名字记在会话文件里（session_info 条目），
+// 会话列表用它当标题；空字符串表示清除名字。
+type SessionNamer interface {
+	SessionName() string
+	SetSessionName(name string) error
+}
+
+// SessionStats 是整个会话的统计（pi 的 SessionStats）。goPi 没有价格表，所以没有费用。
+type SessionStats struct {
+	SessionFile       string   `json:"sessionFile,omitempty"`
+	SessionID         string   `json:"sessionId"`
+	UserMessages      int      `json:"userMessages"`
+	AssistantMessages int      `json:"assistantMessages"`
+	ToolCalls         int      `json:"toolCalls"`
+	ToolResults       int      `json:"toolResults"`
+	TotalMessages     int      `json:"totalMessages"`
+	Tokens            ai.Usage `json:"tokens"`
+	// ContextTokens / ContextWindow 是当前上下文的估计大小和模型的窗口（pi 的 contextUsage）；窗口未知时为 0。
+	ContextTokens  int  `json:"contextTokens"`
+	ContextWindow  int  `json:"contextWindow"`
+	AutoCompaction bool `json:"autoCompaction"`
+	AutoRetry      bool `json:"autoRetry"`
+}
+
+// StatsReporter 提供 SessionStats（pi 的 getSessionStats）。
+type StatsReporter interface {
+	SessionStats() SessionStats
+}
+
+// Command 是消息开头可以写的一个斜杠命令（pi 的 get_commands）：提示词模板（/名字）或技能（/skill:名字）。
+type Command struct {
+	Name         string `json:"name"` // 不带开头的 /，例如 "review"、"skill:pdf"
+	Description  string `json:"description"`
+	Source       string `json:"source"` // "prompt" 或 "skill"
+	ArgumentHint string `json:"argumentHint,omitempty"`
+	Path         string `json:"path"`
+}
+
+// CommandLister 列出可用的斜杠命令。
+type CommandLister interface {
+	Commands() []Command
+}
+
+// ForkResult 是 Fork 的结果：一个新的会话。
+type ForkResult struct {
+	Runner    Runner
+	SessionID string
+	Title     string
+	History   []ai.Message // 新会话的全部消息（运行时用它发 session_loaded）
+	Text      string       // fork 时那条用户消息的文字（clone 时为空），前端放回输入框
+}
+
+// Forker 从当前会话分出一个新会话（pi 的 fork / clone）：
+//   - clone 为 false：新会话只有指定的用户消息之前的内容，那条消息的文字交给前端，改一改再发；
+//   - clone 为 true：复制当前的整条对话。
+//
+// 原会话不变。和 Brancher 的区别：Branch 在同一个会话文件里换一条路线，Fork 得到一个独立的会话。
+// 运行时保证调用时没有 Run 在跑。
+type Forker interface {
+	Fork(userMessageTimestamp int64, clone bool) (ForkResult, error)
 }
 
 // ErrNotRunning 是 Queuer 在没有运行时返回的错误。

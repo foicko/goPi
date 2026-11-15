@@ -570,7 +570,7 @@ func (r *queueRunner) Run(ctx context.Context, req protocol.RunRequest, io proto
 	return nil
 }
 
-func (r *queueRunner) Steer(text string) error {
+func (r *queueRunner) Steer(text string, _ []ai.ImageContent) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closing {
@@ -581,7 +581,7 @@ func (r *queueRunner) Steer(text string) error {
 	return nil
 }
 
-func (r *queueRunner) FollowUp(text string) error {
+func (r *queueRunner) FollowUp(text string, _ []ai.ImageContent) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.followUps = append(r.followUps, text)

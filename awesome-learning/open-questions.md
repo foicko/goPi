@@ -32,6 +32,7 @@
 - [ ] 不做模型目录后，`contextWindow`、`maxTokens`、单价、是否支持推理/图像输入这些元数据从哪里来？用户在配置文件里写？内置几个常用模型的默认值？还是启动时调用各端点的 `/models` 接口（大多不返回窗口大小和价格）？压缩阈值（阶段 5）和费用统计（阶段 7 的 Inspector）都依赖它。
   - （2026-11-13 补充，来源：T0.4 调用 DeepSeek 时）一条线索：DeepSeek 的 `GET /models` 除了 id，还返回 `context_window`（1048576）、`max_output_tokens`、`input_modalities`、`effort.supported_levels`（low/high/max）和 `default_level`，但**没有单价**。OpenAI 官方的 `/models` 只有 id。所以可以考虑：启动时尝试读 `/models` 里的这些扩展字段，配置文件可以覆盖，读不到再用保守的默认值。仍未决定。
   - （2026-11-14 部分解决，来源：阶段 5）压缩需要的 `contextWindow` 和已有的 `maxTokens` 一样，放进设置页由用户填写，默认 200000（Claude 的窗口；DeepSeek 等要自己改大）。单价、能力标志（Inspector 的费用统计要用）仍未决定，`/models` 的扩展字段这条路还没试。见 [context-management.md](context-management.md)。
+  - （2026-11-15 部分解决，来源：补齐 pi 的图片输入）能力标志里的"能不能看图"按 pi 的写法放进模型设置的 `input`（默认 `["text"]`），设置页每个模型一个"看图"开关；"从接口获取模型列表"会读 `/models` 的 `input_modalities`（DeepSeek 有）。窗口默认值也统一成 pi 的 128000。**单价仍未决定**，所以还没有费用统计。见 [go-design.md](go-design.md#补齐-pi-的外围功能时的几个决定)。
 
 ## 未提交的一批修复，和 pi 对不上的地方
 

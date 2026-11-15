@@ -20,21 +20,25 @@ type ModelInfo struct {
 	Name          string
 	ContextWindow int
 	MaxTokens     int
+	// Input 是端点报告的输入类型（DeepSeek 等的 input_modalities，例如 ["text"]）；没报告时为 nil。
+	Input []string
 }
 
 // ParseModelList 解析 {"data": [...]} 形式的模型列表。认识的字段：
-// id；display_name / name；max_input_tokens / context_window / context_length；max_tokens / max_output_tokens。
+// id；display_name / name；max_input_tokens / context_window / context_length；max_tokens / max_output_tokens；
+// input_modalities（只保留 text 和 image）。
 func ParseModelList(r io.Reader) ([]ModelInfo, error) {
 	var body struct {
 		Data []struct {
-			ID             string `json:"id"`
-			DisplayName    string `json:"display_name"`
-			Name           string `json:"name"`
-			MaxInputTokens int    `json:"max_input_tokens"`
-			ContextWindow  int    `json:"context_window"`
-			ContextLength  int    `json:"context_length"`
-			MaxTokens      int    `json:"max_tokens"`
-			MaxOutput      int    `json:"max_output_tokens"`
+			ID             string   `json:"id"`
+			DisplayName    string   `json:"display_name"`
+			Name           string   `json:"name"`
+			MaxInputTokens int      `json:"max_input_tokens"`
+			ContextWindow  int      `json:"context_window"`
+			ContextLength  int      `json:"context_length"`
+			MaxTokens      int      `json:"max_tokens"`
+			MaxOutput      int      `json:"max_output_tokens"`
+			Modalities     []string `json:"input_modalities"`
 		} `json:"data"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r, 8<<20)).Decode(&body); err != nil {
@@ -48,6 +52,11 @@ func ParseModelList(r io.Reader) ([]ModelInfo, error) {
 		info := ModelInfo{ID: d.ID, Name: firstNonEmpty(d.DisplayName, d.Name)}
 		info.ContextWindow = firstPositive(d.MaxInputTokens, d.ContextWindow, d.ContextLength)
 		info.MaxTokens = firstPositive(d.MaxOutput, d.MaxTokens)
+		for _, m := range d.Modalities {
+			if m == "text" || m == "image" {
+				info.Input = append(info.Input, m)
+			}
+		}
 		if info.Name == info.ID {
 			info.Name = ""
 		}

@@ -9,6 +9,9 @@
 // CLI（cmd/gopi）和 Web 服务（server）都通过 NewSession 创建 agent，所以两边的行为完全一样。
 //
 //	resource_loader.go ← resource-loader.ts LoadProjectContextFiles：AGENTS.md 等说明文件
+//	skills.go / prompt_templates.go / frontmatter.go ← skills.ts / prompt-templates.ts / utils/frontmatter.ts
+//	agent_session_input.go  ← agent-session.ts 里处理用户输入的部分：展开 /skill: 和 /模板，缩放图片
+//	agent_session_manage.go ← agent-session.ts 和 agent-session-runtime.ts 里管理会话的部分：名字、统计、fork、开关
 //	compaction/      ← compaction/        上下文压缩
 package coding
 
@@ -39,15 +42,45 @@ type Options struct {
 	EmitResponseRaw bool
 	ToolExecution   agent.ToolExecutionMode
 	Messages        []ai.Message // 已有的历史
+	// Tools 是启用的工具名（pi 的 --tools），空表示默认的 read、bash、edit、write。见 tools.Select。
+	Tools []string
 
 	// AppendSystemPrompt 追加在 system prompt 的 <addendum> 段。
 	AppendSystemPrompt string
 	// ContextFiles 是项目说明文件（AGENTS.md 等，由 LoadProjectContextFiles 加载），放进 system prompt。
-	ContextFiles     []ContextFile
-	LoadContextFiles func() []ContextFile
+	ContextFiles []ContextFile
+	// Skills 是技能（LoadSkills），列在 system prompt 的 <skills> 段，也能用 /skill:名字 调用。
+	Skills []Skill
+	// PromptTemplates 是提示词模板（LoadPromptTemplates），消息以 /名字 开头时展开。
+	PromptTemplates []PromptTemplate
+	// LoadResources 重新读取上面三样（pi 的 resourceLoader.reload），AgentSession.ReloadContextFiles 调用它；nil 表示不支持重新读取。
+	LoadResources func() Resources
 }
 
-// New 创建一个带四个编码工具的 agent.Agent。
+// Resources 是从磁盘读到的、和项目有关的资源（pi 的 ResourceLoader 管的那几样里 goPi 移植了的）。
+type Resources struct {
+	ContextFiles    []ContextFile
+	Skills          []Skill
+	PromptTemplates []PromptTemplate
+	Diagnostics     []Diagnostic
+}
+
+// LoadResources 读取 cwd 的说明文件、技能和提示词模板。agentDir 是 <用户配置目录>/gopi（空表示不读全局的）；
+// contextFiles 为 false 时不读说明文件（-no-context-files）。
+func LoadResources(cwd, agentDir string, contextFiles bool) Resources {
+	var r Resources
+	if contextFiles {
+		r.ContextFiles = LoadProjectContextFiles(cwd, agentDir)
+	}
+	var d []Diagnostic
+	r.Skills, d = LoadSkills(SkillDirs(cwd, agentDir))
+	r.Diagnostics = append(r.Diagnostics, d...)
+	r.PromptTemplates, d = LoadPromptTemplates(PromptTemplateDirs(cwd, agentDir))
+	r.Diagnostics = append(r.Diagnostics, d...)
+	return r
+}
+
+// New 创建一个编码 agent.Agent（默认四个编码工具，o.Tools 可以另选）。
 func New(o Options) (*agent.Agent, error) {
 	a, _, err := newAgent(o)
 	return a, err
@@ -75,7 +108,19 @@ func newAgent(o Options) (*agent.Agent, SystemPromptOptions, error) {
 		local.Shell = &sh
 	}
 
-	toolList := tools.CodingTools(e, sh)
+	// read 要知道当前模型能不能看图。agent 在工具之后才创建，模型还会在运行前被换掉（settingsRunner），
+	// 所以给它一个闭包，每次读图片时问 agent 现在的模型。
+	var a *agent.Agent
+	currentModel := func() ai.Model {
+		if a == nil {
+			return o.Model
+		}
+		return a.State().Model
+	}
+	toolList, err := tools.Select(tools.AllTools(e, sh, tools.ReadOptions{Model: currentModel}), o.Tools)
+	if err != nil {
+		return nil, SystemPromptOptions{}, err
+	}
 	prompts := tools.Prompts(sh)
 	names := make([]string, len(toolList))
 	snippets := map[string]string{}
@@ -92,10 +137,11 @@ func newAgent(o Options) (*agent.Agent, SystemPromptOptions, error) {
 		ToolGuidelines:     guidelines,
 		AppendSystemPrompt: o.AppendSystemPrompt,
 		ContextFiles:       o.ContextFiles,
+		Skills:             o.Skills,
 		Cwd:                e.Cwd(),
 	}
 
-	return agent.New(agent.Options{
+	a = agent.New(agent.Options{
 		SystemPrompt:    BuildSystemPrompt(prompt),
 		Model:           o.Model,
 		ThinkingLevel:   o.ThinkingLevel,
@@ -106,11 +152,16 @@ func newAgent(o Options) (*agent.Agent, SystemPromptOptions, error) {
 		EmitRequestSent: o.EmitRequestSent,
 		EmitResponseRaw: o.EmitResponseRaw,
 		ToolExecution:   o.ToolExecution,
-	}), prompt, nil
+	})
+	return a, prompt, nil
 }
 
-// NeedsApproval 报告一个工具调用执行前要不要问用户：read 只读，不问；其余的（write、edit、bash、powershell）
-// 会改文件或执行任意命令，要问。pi 本身没有审批（靠扩展实现），这是 goPi 的默认策略，CLI 和 Web 共用。
+// NeedsApproval 报告一个工具调用执行前要不要问用户：read、grep、find、ls 只读，不问；其余的（write、edit、
+// bash、powershell）会改文件或执行任意命令，要问。pi 本身没有审批（靠扩展实现），这是 goPi 的默认策略，CLI 和 Web 共用。
 func NeedsApproval(toolName string) bool {
-	return toolName != "read"
+	switch toolName {
+	case "read", "grep", "find", "ls":
+		return false
+	}
+	return true
 }

@@ -26,7 +26,7 @@ func TransformMessages(msgs []Message, target Model, normalizeID func(string) st
 	transformed := make([]Message, 0, len(msgs))
 
 	// ---- 第一遍：逐条清洗内容块 ----
-	for _, msg := range msgs {
+	for _, msg := range downgradeUnsupportedImages(msgs, target) {
 		switch m := msg.(type) {
 		case *ToolResultMessage:
 			if newID, ok := idMap[m.ToolCallID]; ok && newID != m.ToolCallID {
@@ -127,6 +127,56 @@ func TransformMessages(msgs []Message, target Model, normalizeID func(string) st
 		}
 	}
 	closePending()
+	return result
+}
+
+// 模型不能看图时，图片换成的占位文字（pi 原文）。
+const (
+	nonVisionUserImagePlaceholder = "(image omitted: model does not support images)"
+	nonVisionToolImagePlaceholder = "(tool image omitted: model does not support images)"
+)
+
+// downgradeUnsupportedImages 对应 pi 的 downgradeUnsupportedImages：目标模型不能看图时，把用户消息和
+// 工具结果里的图片换成一行占位文字（连续几张只留一行）。不换的话，不支持图片的端点会直接 400。
+// 历史本身不改：换回能看图的模型后，图片又会照常发出去。
+func downgradeUnsupportedImages(msgs []Message, target Model) []Message {
+	if target.SupportsImages() {
+		return msgs
+	}
+	out := make([]Message, len(msgs))
+	for i, msg := range msgs {
+		switch m := msg.(type) {
+		case *UserMessage:
+			c := *m
+			c.Content = replaceImagesWithPlaceholder(m.Content, nonVisionUserImagePlaceholder)
+			out[i] = &c
+		case *ToolResultMessage:
+			c := *m
+			c.Content = replaceImagesWithPlaceholder(m.Content, nonVisionToolImagePlaceholder)
+			out[i] = &c
+		default:
+			out[i] = msg
+		}
+	}
+	return out
+}
+
+// replaceImagesWithPlaceholder 对应 pi 的 replaceImagesWithPlaceholder：每一串连续的图片换成一个占位块。
+func replaceImagesWithPlaceholder(content []Content, placeholder string) []Content {
+	result := make([]Content, 0, len(content))
+	previousWasPlaceholder := false
+	for _, block := range content {
+		if _, ok := block.(ImageContent); ok {
+			if !previousWasPlaceholder {
+				result = append(result, TextContent{Text: placeholder})
+			}
+			previousWasPlaceholder = true
+			continue
+		}
+		result = append(result, block)
+		t, ok := block.(TextContent)
+		previousWasPlaceholder = ok && t.Text == placeholder
+	}
 	return result
 }
 

@@ -20,6 +20,8 @@ package session
 //	OmitAttempt            ← AgentSession._omitRecoveryAttempt + appendContextEdit（只支持 replacement: null）
 //	Transcript             ← （goPi 新增）界面要显示的完整路径
 //	Usage                  ← AgentSession.getSessionStats 里的用量合计
+//	Stats                  ← AgentSession.getSessionStats 的计数部分
+//	CreateBranchedSession  ← createBranchedSession（fork / clone）
 //	lockSession            ← （goPi 新增）跨进程写锁，pi 没有
 //	EntryMessages          ← sessionEntryToContextMessages
 //	ContextEntries         ← buildContextEntries（考虑压缩：最新的压缩条目 + 保留的条目 + 之后的条目）
@@ -173,36 +175,7 @@ func (m *Manager) persist(e *Entry) error {
 		if !m.hasConversation() {
 			return nil
 		}
-		var buf bytes.Buffer
-		if err := writeLine(&buf, m.header); err != nil {
-			return err
-		}
-		for _, x := range m.entries {
-			if err := writeLine(&buf, x); err != nil {
-				return err
-			}
-		}
-		release, err := lockSession(m.file)
-		if err != nil {
-			return err
-		}
-		defer release()
-		f, err := os.CreateTemp(m.dir, ".gopi-session-*")
-		if err != nil {
-			return err
-		}
-		defer os.Remove(f.Name())
-		_, writeErr := f.Write(buf.Bytes())
-		if err := errors.Join(writeErr, f.Close()); err != nil {
-			return err
-		}
-		// Link publishes the complete file while preserving exclusive creation.
-		if err := os.Link(f.Name(), m.file); err != nil {
-			return err
-		}
-		m.flushed = true
-		m.size = int64(buf.Len())
-		return nil
+		return m.flushLocked()
 	}
 	var buf bytes.Buffer
 	if err := writeLine(&buf, e); err != nil {
@@ -229,6 +202,40 @@ func (m *Manager) persist(e *Entry) error {
 		return errors.Join(err, f.Truncate(m.size))
 	}
 	m.size += int64(buf.Len())
+	return nil
+}
+
+// flushLocked 第一次建文件：文件头和目前所有条目先写进临时文件，再用 os.Link 发布成正式文件名
+// （pi 的 _rewriteFile + "wx"：同名文件已存在就失败；Link 同样不会覆盖，而且别人永远看不到写了一半的文件）。
+func (m *Manager) flushLocked() error {
+	var buf bytes.Buffer
+	if err := writeLine(&buf, m.header); err != nil {
+		return err
+	}
+	for _, x := range m.entries {
+		if err := writeLine(&buf, x); err != nil {
+			return err
+		}
+	}
+	release, err := lockSession(m.file)
+	if err != nil {
+		return err
+	}
+	defer release()
+	f, err := os.CreateTemp(m.dir, ".gopi-session-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, writeErr := f.Write(buf.Bytes())
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		return err
+	}
+	if err := os.Link(f.Name(), m.file); err != nil {
+		return err
+	}
+	m.flushed = true
+	m.size = int64(buf.Len())
 	return nil
 }
 
@@ -409,6 +416,88 @@ func (m *Manager) ResetLeaf() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.leafID = ""
+}
+
+// CreateBranchedSession 对应 pi 的 createBranchedSession：新建一个会话，里面只有从根走到 leafID 的那条路径
+// （fork / clone 用）。新会话的文件头记着原会话的文件（parentSession）。
+//
+// 和 pi 的两处不同：
+//   - pi 把自己这个 SessionManager 换成新会话；goPi 返回一个新的 Manager，原会话不动
+//     （Web 里原会话和新会话同时开着，各有各的 agent）。
+//   - leafID 为空表示"从第一条消息之前分叉"，得到一个只有文件头的空会话（pi 在这种情况下调用 newSession）。
+//
+// goPi 没有 label 条目，所以不用像 pi 那样把 label 拿掉再重新挂父条目：路径上的条目原样复制，id 和 parentId 都不变。
+// 和 persist 的规则一样，路径上已经有对话时立刻写文件，否则等第一条消息。
+func (m *Manager) CreateBranchedSession(leafID string) (*Manager, error) {
+	m.mu.Lock()
+	var path []*Entry
+	if leafID != "" {
+		if m.byID[leafID] == nil {
+			m.mu.Unlock()
+			return nil, fmt.Errorf("Entry %s not found", leafID)
+		}
+		path = pathTo(m.byID, leafID)
+	}
+	parent := ""
+	if m.persistent {
+		parent = m.file
+	}
+	n := &Manager{cwd: m.cwd, dir: m.dir, persistent: m.persistent}
+	m.mu.Unlock()
+
+	n.newSession()
+	n.header.ParentSession = parent
+	for _, e := range path {
+		c := *e // 复制条目本身；里面的消息只读，可以共用
+		n.entries = append(n.entries, &c)
+	}
+	n.buildIndex()
+	if n.persistent && n.hasConversation() {
+		if err := n.flushLocked(); err != nil {
+			return nil, fmt.Errorf("session: write %s: %w", n.file, err)
+		}
+	}
+	return n, nil
+}
+
+// Stats 对应 pi 的 getSessionStats 的计数部分：整个文件（所有分支）里各种消息的条数、工具调用数和用量合计。
+// pi 还有费用和上下文占用；goPi 没有价格表，上下文占用由 coding.AgentSession 补上。
+type Stats struct {
+	SessionFile       string   `json:"sessionFile,omitempty"`
+	SessionID         string   `json:"sessionId"`
+	UserMessages      int      `json:"userMessages"`
+	AssistantMessages int      `json:"assistantMessages"`
+	ToolCalls         int      `json:"toolCalls"`
+	ToolResults       int      `json:"toolResults"`
+	TotalMessages     int      `json:"totalMessages"`
+	Tokens            ai.Usage `json:"tokens"`
+}
+
+// Stats 统计整个会话（pi 的 getSessionStats）。用量和 Usage 一样，把压缩条目的用量也算进去。
+func (m *Manager) Stats() Stats {
+	total, _ := m.Usage()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st := Stats{SessionID: m.header.ID, Tokens: total}
+	if m.flushed {
+		st.SessionFile = m.file
+	}
+	for _, e := range m.entries {
+		if e.Type != TypeMessage || e.Message == nil {
+			continue
+		}
+		st.TotalMessages++
+		switch msg := e.Message.(type) {
+		case *ai.UserMessage:
+			st.UserMessages++
+		case *ai.ToolResultMessage:
+			st.ToolResults++
+		case *ai.AssistantMessage:
+			st.AssistantMessages++
+			st.ToolCalls += len(msg.ToolCalls())
+		}
+	}
+	return st
 }
 
 // pathTo 从 id 沿 parentId 走到根，再倒过来（pi 的 buildSessionPath）。

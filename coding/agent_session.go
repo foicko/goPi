@@ -12,12 +12,13 @@ package coding
 //	finishCancelledRetry            ← _finishCancelledRetry
 //	isRetryableError                ← _isRetryableError
 //	omitAttempt                     ← _omitRecoveryAttempt（写 context_edit，再按会话重建 agent 的历史）
-//	ReloadContextFiles              ← reload() 里重新加载资源（AGENTS.md 等）、重建 system prompt 的部分
+//	ReloadContextFiles              ← reload() 里重新加载资源（AGENTS.md、技能、提示词模板）、重建 system prompt 的部分
 //	SessionUsage                    ← getSessionStats 的用量部分
 //	（压缩和分支在 agent_session_context.go，插话和追加在 agent_session_queue.go）
 //
 // pi 的 AgentSession 是个大类（三千多行），把扩展、压缩、分支摘要、bash 命令、队列显示……都放在一起。
-// goPi 移植了其中五件事：消息写进会话文件、临时性错误的自动重试、上下文压缩、从某条消息开分支、插话和追加的队列。
+// goPi 移植了其中这些事：消息写进会话文件、临时性错误的自动重试、上下文压缩、从某条消息开分支、插话和追加的队列、
+// 展开技能和提示词模板（agent_session_input.go）、会话的名字 / 统计 / fork / 自动压缩和重试的开关（agent_session_manage.go）。
 //
 // 分层：agent 包只管循环，不知道文件，也不知道重试；server 和 CLI 只知道 protocol.Runner。
 // AgentSession 夹在中间，它本身也是一个 protocol.Runner，所以 server 和 CLI 不用改就能用上这两件事。
@@ -38,13 +39,18 @@ import (
 // AgentSession 包住一个 agent.Agent 和一个 session.Manager，实现 protocol.Runner。
 // 和 agent.Agent 一样，同一时刻只能有一次 Run。
 type AgentSession struct {
-	agent            *agent.Agent
-	session          *session.Manager
-	retry            ai.RetryPolicy
-	provider         ai.Provider // 压缩时生成摘要用（和 agent 用同一个）
-	compaction       compaction.Settings
-	prompt           SystemPromptOptions
-	loadContextFiles func() []ContextFile
+	agent      *agent.Agent
+	session    *session.Manager
+	retry      ai.RetryPolicy
+	provider   ai.Provider // 压缩时生成摘要用（和 agent 用同一个）
+	compaction compaction.Settings
+	prompt     SystemPromptOptions
+	// opts 是创建时的参数（不含历史），fork 出新会话时用同样的参数再建一个。
+	opts          Options
+	loadResources func() Resources
+	// skills / templates 是展开 /skill:名字 和 /模板名 用的（ReloadContextFiles 会更新）。
+	skills    []Skill
+	templates []PromptTemplate
 
 	mu sync.Mutex
 	// retryAttempt 是当前这一轮重试已经重试了几次（pi 的 _retryAttempt）；0 表示没在重试。
@@ -62,6 +68,8 @@ type AgentSession struct {
 	// overflowRecoveryAttempted：已经因为上下文超长压缩并重试过一次（pi 的 _overflowRecoveryAttempted）。
 	// 再超长就不再试了，免得"压缩 → 还是超长 → 再压缩"无限循环。拿到一条正常的回复后清零。
 	overflowRecoveryAttempted bool
+	// retryCancel 在等待重试时不为 nil，AbortRetry 关闭它（pi 的 _retryAbortController）。
+	retryCancel chan struct{}
 	// busy：Run 或 Compact 正在进行。server 已经保证同一时刻只有一个，这里再防一次（Branch 要检查它）。
 	busy bool
 
@@ -82,13 +90,16 @@ func NewSession(o Options, sm *session.Manager, retry ai.RetryPolicy) (*AgentSes
 		sm = session.InMemory(o.Cwd)
 	}
 	ctx := sm.BuildSessionContext()
+	saved := o
+	saved.Messages = nil
 	o.Messages = ctx.Messages
 	a, prompt, err := newAgent(o)
 	if err != nil {
 		return nil, err
 	}
 	s := &AgentSession{agent: a, session: sm, retry: retry, provider: o.Provider, compaction: compaction.DefaultSettings,
-		prompt: prompt, loadContextFiles: o.LoadContextFiles, recordedThinking: ctx.ThinkingLevel}
+		prompt: prompt, opts: saved, loadResources: o.LoadResources, skills: o.Skills, templates: o.PromptTemplates,
+		recordedThinking: ctx.ThinkingLevel}
 	if ctx.Model != nil {
 		s.recordedModel = *ctx.Model
 	}
@@ -110,14 +121,19 @@ func (s *AgentSession) SessionUsage() (ai.Usage, []ai.Usage) { return s.session.
 // Transcript 实现 protocol.TranscriptReader：界面要显示的完整历史（见 session.Manager.Transcript）。
 func (s *AgentSession) Transcript() []ai.Message { return s.session.Transcript() }
 
-// ReloadContextFiles 重建项目说明所在的系统提示词，对应 pi 的 reload 中资源重载的部分。
+// ReloadContextFiles 重新读取说明文件、技能和提示词模板并重建 system prompt（pi 的 reload 中资源重载的部分）。
+// 返回读到的说明文件路径。
 func (s *AgentSession) ReloadContextFiles() ([]string, error) {
 	if !s.begin() {
 		return nil, agent.ErrAlreadyRunning
 	}
 	defer s.end()
-	if s.loadContextFiles != nil {
-		s.prompt.ContextFiles = s.loadContextFiles()
+	if s.loadResources != nil {
+		r := s.loadResources()
+		s.mu.Lock()
+		s.prompt.ContextFiles, s.prompt.Skills = r.ContextFiles, r.Skills
+		s.skills, s.templates = r.Skills, r.PromptTemplates
+		s.mu.Unlock()
 		s.agent.SetSystemPrompt(BuildSystemPrompt(s.prompt))
 	}
 	paths := make([]string, 0, len(s.prompt.ContextFiles))
@@ -148,6 +164,10 @@ func (s *AgentSession) Run(ctx context.Context, req protocol.RunRequest, io prot
 	}
 	if err := s.recordSettings(); err != nil {
 		return err
+	}
+	// 展开 /skill:名字 和 /模板名、缩放图片（pi 的 _preparePrompt）。会话文件里记的是展开之后的消息，和 pi 一样。
+	if req.Prompt != nil {
+		req.Prompt = s.prepareUserMessage(req.Prompt)
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
@@ -317,18 +337,21 @@ func (s *AgentSession) isRetryableError(m *ai.AssistantMessage) bool {
 // prepareRetry 准备第 n 次重试：发 auto_retry_start，把失败的回复从 agent 的历史里拿掉，按指数退避等待
 // （pi 的 _prepareRetry）。返回 false 表示不重试（没开启、次数用完、等待时被中断）。
 func (s *AgentSession) prepareRetry(ctx context.Context, io protocol.RunIO, msg *ai.AssistantMessage) bool {
-	if !s.retry.Enabled {
+	s.mu.Lock()
+	policy := s.retry
+	s.mu.Unlock()
+	if !policy.Enabled {
 		return false
 	}
 	s.mu.Lock()
-	if s.retryAttempt >= s.retry.MaxRetries {
+	if s.retryAttempt >= policy.MaxRetries {
 		// 保留已经用掉的次数，handlePostAgentRun 接着发失败的 auto_retry_end。
 		s.mu.Unlock()
 		return false
 	}
 	attempt := s.retryAttempt + 1
 	s.mu.Unlock()
-	delay, ok := ai.AssistantRetryDelay(s.retry, attempt, msg)
+	delay, ok := ai.AssistantRetryDelay(policy, attempt, msg)
 	if !ok || !s.omitAttempt(msg) {
 		return false
 	}
@@ -340,15 +363,27 @@ func (s *AgentSession) prepareRetry(ctx context.Context, io protocol.RunIO, msg 
 	if errMsg == "" {
 		errMsg = "Unknown error"
 	}
-	emit(io, protocol.AutoRetryStartEvent{Attempt: attempt, MaxAttempts: s.retry.MaxRetries, DelayMs: delay.Milliseconds(), ErrorMessage: errMsg})
+	emit(io, protocol.AutoRetryStartEvent{Attempt: attempt, MaxAttempts: policy.MaxRetries, DelayMs: delay.Milliseconds(), ErrorMessage: errMsg})
 
-	// 等待可以被中断：用户在等待期间点了中断，就不再重试。
+	// 等待可以被中断：用户在等待期间点了中断，就不再重试；只取消重试（AbortRetry）时，这次运行以那条错误结束。
+	cancelled := make(chan struct{})
+	s.mu.Lock()
+	s.retryCancel = cancelled
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.retryCancel = nil
+		s.mu.Unlock()
+	}()
 	t := time.NewTimer(delay)
 	defer t.Stop()
 	select {
 	case <-t.C:
 		return true
 	case <-ctx.Done():
+		s.finishCancelledRetry(io)
+		return false
+	case <-cancelled:
 		s.finishCancelledRetry(io)
 		return false
 	}

@@ -120,3 +120,31 @@ func TestTransformNormalizesForeignToolCallIDs(t *testing.T) {
 		t.Fatalf("roles = %s (no synthetic result expected)", roles(out))
 	}
 }
+
+// 不能看图的模型：用户消息和工具结果里的图片换成占位文字，连续的只留一个；原消息不变。
+func TestTransformDowngradesImagesForTextOnlyModels(t *testing.T) {
+	img := ImageContent{Data: "AAAA", MimeType: "image/png"}
+	u := &UserMessage{Content: []Content{TextContent{Text: "look"}, img, img}}
+	r := &ToolResultMessage{ToolCallID: "a", ToolName: "read", Content: []Content{img}}
+	in := []Message{u, assistant("m1", StopReasonToolUse, call("a")), r}
+
+	textOnly := targetModel
+	textOnly.Input = []string{"text"}
+	out := TransformMessages(in, textOnly, nil)
+	gotUser := out[0].(*UserMessage).Content
+	if len(gotUser) != 2 || gotUser[1].(TextContent).Text != nonVisionUserImagePlaceholder {
+		t.Fatalf("user content = %#v", gotUser)
+	}
+	if got := out[2].(*ToolResultMessage).Content[0].(TextContent).Text; got != nonVisionToolImagePlaceholder {
+		t.Fatalf("tool result = %q", got)
+	}
+	if len(u.Content) != 3 {
+		t.Fatal("original message was modified")
+	}
+
+	vision := targetModel
+	vision.Input = []string{"text", "image"}
+	if out := TransformMessages(in, vision, nil); len(out[0].(*UserMessage).Content) != 3 {
+		t.Fatal("images dropped for a vision model")
+	}
+}

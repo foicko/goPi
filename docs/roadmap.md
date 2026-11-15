@@ -59,6 +59,14 @@
   做完的标准：同一个会话中途在两种协议的模型之间来回切换后，还能继续正常对话。
   完成情况（2026-11-14，Claude 实现）：`ai/providers/openai`（request.go ← `buildParams` / `convertResponsesMessages`，stream.go ← `processResponsesStream`，client.go）；两个 provider 共用的 `ai.ParseToolArguments`；设置里的接口协议（`api`，`-api` 参数，设置页面可选，换协议时接口地址跟着换）；`settingsProvider` 按 `Model.API` 从 `ai.Registry` 里选 provider，所以会话中途换协议从下一条消息起生效。验收：离线测试 `TestSwitchProtocolsMidConversation`（Anthropic → Responses → Anthropic，两个本地服务回放录好的响应，并像真的服务端那样检查工具调用配对、id 格式、不带别的协议的签名）；第二轮请求的 input 和录制时 DeepSeek 接受的完全一致。真实端点的 `TestLiveSwitchProtocols` 写好了，但这次机器上没有 key，**没有跑过**（命令见 CLAUDE.md）。没有移植：OpenAI 自家后端才用的 grammar 工具、tool_search、configuration_update、prompt cache key、service tier。
 
+- [x] **补齐：pi 有、八个阶段之外的功能**（2026-11-15，Claude 实现；起因是用户问"还差 pi 什么"，清单见 `awesome-learning/pi-codebase-map.md`）
+  - 只读工具 grep / find / ls（`tools/grep.go`、`find.go`、`ls.go`、`glob.go`）：pi 调用 ripgrep 和 fd，goPi 自己遍历 `env.Env`、手写 glob 和 .gitignore；默认不启用，`-tools read,bash,edit,write,grep,find,ls` 打开，不需要审批。
+  - 图片：read 读到的和用户贴进对话的图片都经过 `tools.ProcessImage`（缩到 2000×2000、4.5MB 以内，pi 的 processImage）；模型设置里的 `input`（pi 的默认 `["text"]`）决定图片发不发给模型，不能看图时 `ai.TransformMessages` 换成占位文字（pi 的 downgradeUnsupportedImages）。Web 里可以粘贴、拖放、点按钮附带图片。
+  - 技能和提示词模板（`coding/skills.go`、`prompt_templates.go`、`frontmatter.go`）：system prompt 的 `<skills>` 段，消息开头的 `/skill:名字` 和 `/模板名 参数` 在 `AgentSession` 里展开；Web 输入框打 / 弹出命令菜单。
+  - 会话管理（`coding/agent_session_manage.go`、`session.CreateBranchedSession`、server 的新接口）：起名字、fork（从某条用户消息分出新会话）和 clone、清空排队、取消重试、会话统计、导出 HTML、自动压缩和自动重试的开关（设置页面）。
+  - 小问题：`contextWindow` 的默认值统一成 pi 的 128000（环境变量组成的模型不再写死 200000；迁移旧设置时仍写明 200000，压缩时机不变）。
+  - 仍然没做：`TestLiveSwitchProtocols` 要真实的 key，还没跑过；单价（费用）仍没有来源。
+
 ## 阶段和 study/ 目录的对应
 
 `study/` 的目录按主题编号，2026-11-13 调整顺序后，和阶段编号不再一一对应：

@@ -3,7 +3,7 @@ package config
 // 服务商和模型：类型、校验、key 的写法、设置文件的 JSON 形状，以及旧格式的迁移。
 //
 //	Provider / Model     ← pi models.json 里 providers.<id> 和 models[] 的子集（name、api、baseUrl、apiKey；
-//	                       id、name、reasoning、contextWindow、maxTokens）
+//	                       id、name、reasoning、input、contextWindow、maxTokens）
 //	resolveKey           ← pi 解析 apiKey 的规则：字面值、"$NAME" / "${NAME}" 读环境变量、"$$" / "$!" 转义。
 //	                       pi 还支持 "!命令"（用命令的输出当 key），goPi 不支持，见 resolveKey 的注释
 //	Providers 的 JSON    ← pi 的 providers 是以服务商 ID 为键的对象；goPi 按文件里的顺序读写，
@@ -36,6 +36,17 @@ type Model struct {
 	Reasoning     bool   `json:"reasoning,omitempty"` // 是否接受思考参数（pi 的 Model.reasoning，默认 false）
 	ContextWindow int    `json:"contextWindow,omitempty"`
 	MaxTokens     int    `json:"maxTokens,omitempty"`
+	// Input 是模型接受的输入（pi 的 input："text"、"image"），不写时和 pi 一样是 ["text"]：
+	// 不能看图的模型收到图片会报错，所以要用户明确打开。
+	Input []string `json:"input,omitempty"`
+}
+
+// InputTypes 返回模型接受的输入类型，没写时是 ["text"]（pi 的默认值）。
+func (m Model) InputTypes() []string {
+	if len(m.Input) == 0 {
+		return []string{"text"}
+	}
+	return m.Input
 }
 
 // Window 返回上下文窗口（决定什么时候自动压缩）。
@@ -58,9 +69,9 @@ func (m Model) OutputLimit() int {
 type Provider struct {
 	ID      string  `json:"-"` // 设置文件里是 providers 对象的键
 	Name    string  `json:"name,omitempty"`
-	API     string  `json:"api"`               // anthropic-messages 或 openai-responses
-	BaseURL string  `json:"baseUrl"`           // 例如 https://api.deepseek.com/anthropic（Messages）或 https://api.deepseek.com（Responses）
-	APIKey  string  `json:"apiKey,omitempty"`  // 字面值，或者 "$环境变量名"
+	API     string  `json:"api"`              // anthropic-messages 或 openai-responses
+	BaseURL string  `json:"baseUrl"`          // 例如 https://api.deepseek.com/anthropic（Messages）或 https://api.deepseek.com（Responses）
+	APIKey  string  `json:"apiKey,omitempty"` // 字面值，或者 "$环境变量名"
 	Models  []Model `json:"models"`
 }
 
@@ -114,6 +125,11 @@ func (p Provider) validate() error {
 		}
 		if m.MaxTokens != 0 && (m.MaxTokens < 256 || m.MaxTokens > 1_000_000) {
 			return fmt.Errorf("模型 %s：最大输出 token 数要在 256 到 1000000 之间", m.ID)
+		}
+		for _, in := range m.Input {
+			if in != "text" && in != "image" {
+				return fmt.Errorf("模型 %s：输入类型只能是 text 或 image，不认识 %q", m.ID, in)
+			}
 		}
 		if m.OutputLimit() >= m.Window() {
 			return fmt.Errorf("模型 %s：最大输出 token 数要小于上下文窗口", m.ID)
@@ -239,9 +255,11 @@ func migrate(old legacy) Settings {
 	if model == "" {
 		model = envOr("GOPI_MODEL", "claude-opus-5-5")
 	}
+	// 旧版本没写窗口时按 200000 算（那时的默认值）。迁移时写成明确的数字，压缩时机才和迁移前一样；
+	// 新建的模型不写窗口时用 pi 的默认值 DefaultContextWindow。
 	window := old.ContextWindow
 	if window == 0 {
-		window = 200000 // 旧版本的默认值
+		window = 200000
 	}
 	id := idFromURL(base)
 	return Settings{

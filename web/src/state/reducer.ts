@@ -9,7 +9,7 @@
 // 从磁盘恢复的会话，第一个事件是 session_loaded：它带的是消息（结果），不是生成消息的过程，
 // fromMessages 把消息直接变成界面状态。之后的事件照常增量处理。
 
-import { COMPACTION_SUMMARY_PREFIX, COMPACTION_SUMMARY_SUFFIX, type AgentEvent, type AssistantMessage, type BlockEvent, type Content, type Envelope, type Message, type ToolResult } from "./events";
+import { COMPACTION_SUMMARY_PREFIX, COMPACTION_SUMMARY_SUFFIX, type AgentEvent, type AssistantMessage, type BlockEvent, type Content, type Envelope, type ImageContent, type Message, type ToolResult, type UserMessage } from "./events";
 
 export type ToolStatus = "pending" | "waiting" | "running" | "success" | "error";
 
@@ -31,7 +31,8 @@ export type Block =
   | { kind: "tool"; toolCallId: string };
 
 /** timestamp 是消息自己的时间戳：分支（"从这里重新编辑"）时用它指明是哪一条。 */
-export type UserItem = { kind: "user"; key: string; text: string; timestamp: number };
+/** images 只在消息带图片时才有（服务器缩放过的版本）。 */
+export type UserItem = { kind: "user"; key: string; text: string; timestamp: number; images?: ImageContent[] };
 export type AssistantItem = {
   kind: "assistant";
   key: string;
@@ -104,6 +105,14 @@ function blocksOf(m: AssistantMessage, tools: Record<string, ToolView>): { block
   return { blocks, tools };
 }
 
+/** userItem 把用户消息变成界面上的一条：文字，加上带着的图片（没有图片时不写 images）。 */
+function userItem(key: string, m: UserMessage): UserItem {
+  const images = m.content.filter((c): c is ImageContent => c.type === "image");
+  const item: UserItem = { kind: "user", key, text: textOf(m.content), timestamp: m.timestamp };
+  if (images.length) item.images = images;
+  return item;
+}
+
 /**
  * fromMessages 从一组消息直接得到界面状态（session_loaded 用）：用户消息、assistant 回复按顺序排开，
  * 工具卡片的结果从对应的 toolResult 消息里取。恢复出来的工具都已经结束了：有结果的按 isError 显示成功或失败，
@@ -118,7 +127,7 @@ export function fromMessages(messages: Message[]): Pick<SessionView, "items" | "
       const text = textOf(m.content);
       const summary = summaryOf(text);
       if (summary !== undefined) items.push({ kind: "notice", key, tone: "ok", text: "之前的对话已压缩成摘要", detail: summary });
-      else items.push({ kind: "user", key, text, timestamp: m.timestamp });
+      else items.push(userItem(key, m));
     } else if (m.role === "assistant") {
       const r = blocksOf(m, tools);
       tools = r.tools;
@@ -229,7 +238,7 @@ function reduceEvent(s: SessionView, ev: AgentEvent, at: number, key: string): S
       return { ...s, turn: s.turn + 1 };
     case "message_start": {
       const m = ev.message;
-      if (m.role === "user") return { ...s, items: [...s.items, { kind: "user", key, text: textOf(m.content), timestamp: m.timestamp }] };
+      if (m.role === "user") return { ...s, items: [...s.items, userItem(key, m)] };
       if (m.role === "assistant") return { ...s, items: [...s.items, { kind: "assistant", key, model: m.model, blocks: [] }] };
       return s; // toolResult：工具卡片已经由 tool_execution_* 事件画好了
     }

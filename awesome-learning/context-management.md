@@ -106,3 +106,14 @@ pi 在 agent 层有自定义消息角色 `compactionSummary`，在 `convertToLlm
 修法：这个测试只想测"错误信息说超长"这条路，就把窗口放大到不会触发静默超长。教训：测试里的阈值离实际数值太近，加上毫秒级时间戳的比较，就会出现取决于运行速度的结果；`-count=100` 和 `-race` 能把这种问题逼出来。
 
 相关：[coding/agent_session_context_test.go](../coding/agent_session_context_test.go)、[ai/overflow.go](../ai/overflow.go)
+
+## "用量"是累计消耗，不是上下文占用
+
+> 2026-11-15 · 来源：用户问 Inspector 的"用量"页显示的是已消耗 token 还是上下文占用，并要求加上上下文窗口的显示
+
+"用量"页原来只有**累计消耗**：把每条 assistant 消息的 `usage`（input / cacheRead / cacheWrite / output）加起来。每次请求都会把整个上下文重新发一遍，所以累计输入会远大于上下文：演示模式里一轮两次请求，累计输入 19.4k，上下文只有 10.0k。累计数回答"花了多少"，上下文回答"下一次请求要发多少、离窗口还有多远"。
+
+现在用量页顶部加了"上下文窗口"一栏（`ContextMeter`，[web/src/components/Inspector.tsx](../web/src/components/Inspector.tsx)）：
+- 数字来自 `GET /api/sessions/{id}/stats` 的 `contextTokens` / `contextWindow`，即 `compaction.EstimateSessionContextTokens`（pi 的 `estimateProjectedContextTokens`）：最近一次可信的 assistant usage，加上它之后的消息按 字符数/4 估计。和自动压缩判断阈值用的是**同一个数**，所以这条进度条越过竖线，下一次发消息前就会压缩。
+- 竖线是自动压缩阈值 `contextWindow - reserveTokens`（`compaction.ShouldCompact`）。为了画它，`protocol.SessionStats` 加了 `reserveTokens`（goPi 增加的字段，pi 的 SessionStats 没有）。
+- 刷新时机：事件流里每来一个 `message_end` / `compaction_end` / `session_loaded` / `agent_settled`，或者换了模型（窗口跟着变），就重新取一次统计。

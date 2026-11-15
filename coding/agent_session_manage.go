@@ -72,14 +72,14 @@ func (s *AgentSession) SessionStats() protocol.SessionStats {
 	st := s.session.Stats()
 	est := compaction.EstimateSessionContextTokens(s.session.GetBranch(""))
 	s.mu.Lock()
-	autoCompaction, autoRetry := s.compaction.Enabled, s.retry.Enabled
+	autoCompaction, autoRetry, reserve := s.compaction.Enabled, s.retry.Enabled, s.compaction.ReserveTokens
 	s.mu.Unlock()
 	return protocol.SessionStats{
 		SessionFile: st.SessionFile, SessionID: st.SessionID,
 		UserMessages: st.UserMessages, AssistantMessages: st.AssistantMessages,
 		ToolCalls: st.ToolCalls, ToolResults: st.ToolResults, TotalMessages: st.TotalMessages,
 		Tokens: st.Tokens, ContextTokens: est.Tokens, ContextWindow: s.agent.State().Model.ContextWindow,
-		AutoCompaction: autoCompaction, AutoRetry: autoRetry,
+		ReserveTokens: reserve, AutoCompaction: autoCompaction, AutoRetry: autoRetry,
 	}
 }
 

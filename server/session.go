@@ -347,13 +347,17 @@ func (s *Session) Branch(userMessageTimestamp int64) (string, error) {
 	return res.Text, nil
 }
 
-// loadedEvent 生成 session_loaded，runner 能报告用量时一起带上（Inspector 的用量面板从它起算）。
+// loadedEvent 生成 session_loaded，runner 能报告用量时一起带上（Inspector 的用量面板从它起算），
+// 能报告任务用时时也带上（对话里每个任务后面的"用时"）。
 func (s *Session) loadedEvent(messages []ai.Message) protocol.SessionLoadedEvent {
 	ev := protocol.SessionLoadedEvent{SessionID: s.ID, Messages: messages}
 	if reporter, ok := s.runner.(protocol.UsageReporter); ok {
 		usage, compactions := reporter.SessionUsage()
 		ev.Usage = &usage
 		ev.CompactionUsage = compactions
+	}
+	if timer, ok := s.runner.(protocol.TaskTimer); ok {
+		ev.TaskDurations = timer.TaskDurations()
 	}
 	return ev
 }

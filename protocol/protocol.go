@@ -167,8 +167,11 @@ type SessionStats struct {
 	TotalMessages     int      `json:"totalMessages"`
 	Tokens            ai.Usage `json:"tokens"`
 	// ContextTokens / ContextWindow 是当前上下文的估计大小和模型的窗口（pi 的 contextUsage）；窗口未知时为 0。
-	ContextTokens  int  `json:"contextTokens"`
-	ContextWindow  int  `json:"contextWindow"`
+	ContextTokens int `json:"contextTokens"`
+	ContextWindow int `json:"contextWindow"`
+	// ReserveTokens 是压缩设置的 reserveTokens：上下文超过 ContextWindow-ReserveTokens 时自动压缩。
+	// goPi 增加的字段（pi 的 SessionStats 没有），让 Inspector 能画出自动压缩的阈值。
+	ReserveTokens  int  `json:"reserveTokens"`
 	AutoCompaction bool `json:"autoCompaction"`
 	AutoRetry      bool `json:"autoRetry"`
 }
@@ -224,6 +227,12 @@ type BranchResult struct {
 // 运行时用它给 session_loaded 填 usage / compactionUsage。
 type UsageReporter interface {
 	SessionUsage() (total ai.Usage, compactions []ai.Usage)
+}
+
+// TaskTimer 提供当前路径上每个任务的用时（goPi 扩展）：键是开始任务的用户消息的 timestamp，值是毫秒。
+// 运行时用它给 session_loaded 填 taskDurations，恢复的会话也能显示"用时"。
+type TaskTimer interface {
+	TaskDurations() map[int64]int64
 }
 
 // TranscriptReader 返回界面要显示的完整历史。事件日志太长时，运行时用它生成一个 session_loaded 快照，

@@ -15,6 +15,7 @@ import type { SessionView } from "../state/reducer";
 import type { Envelope } from "../state/events";
 import { fileChange, runsOf } from "./adapters";
 import { Inspector, type InspectorTab } from "./Inspector";
+import type { SessionStats } from "../api";
 
 export type PanelTab = "activity" | "changes" | "inspector";
 
@@ -27,6 +28,8 @@ export function SidePanel({
   onTab,
   inspectorTab,
   onInspectorTab,
+  stats,
+  statsKey,
   onClose,
 }: {
   view: SessionView;
@@ -37,6 +40,9 @@ export function SidePanel({
   onTab: (t: PanelTab) => void;
   inspectorTab: InspectorTab;
   onInspectorTab: (t: InspectorTab) => void;
+  /** Inspector 用量页的上下文窗口：取统计的函数，和变了就重取的键。 */
+  stats?: () => Promise<SessionStats | undefined>;
+  statsKey?: string;
   /** 关闭右栏。窄屏上右栏盖在对话上面，没有这个按钮就只能按 Alt+B。 */
   onClose: () => void;
 }) {
@@ -111,7 +117,7 @@ export function SidePanel({
           )}
         </TabsContent>
         <TabsContent value="inspector">
-          <Inspector log={log} version={logVersion} tab={inspectorTab} onTab={onInspectorTab} />
+          <Inspector log={log} version={logVersion} tab={inspectorTab} onTab={onInspectorTab} stats={stats} statsKey={statsKey} />
         </TabsContent>
       </div>
     </Tabs>

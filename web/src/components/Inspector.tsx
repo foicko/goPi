@@ -4,9 +4,12 @@
 //   - 事件：完整的事件流，按类型筛选；message_update（delta）默认隐藏，连续的 delta 折叠成一行；
 //   - 请求：每次请求模型时实际发出的请求体（request_sent，经过 convertToLlm 和 provider 转换之后）；
 //   - 响应：每次请求收到的原始流（response_raw，Anthropic 的 SSE 事件；演示模式是假 provider 的事件）；
-//   - 用量：每条 assistant 消息的 usage（input / cacheRead / cacheWrite / output），缓存命中率。
+//   - 用量：上面是当前上下文占了窗口的多少（GET stats，和自动压缩用的同一个估计），下面是每条 assistant
+//     消息的 usage（input / cacheRead / cacheWrite / output）和会话累计消耗、缓存命中率。两者不是一回事：
+//     累计消耗把每次请求的输入都算一遍，上下文只看"下一次请求要发多少"。
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import type { SessionStats } from "../api";
 import type { AssistantMessage, Envelope, Message, Usage } from "../state/events";
 import { cn } from "./beui/lib/utils";
 
@@ -59,7 +62,23 @@ const segBtn = (on: boolean) =>
 const note = "rounded-lg bg-muted/60 px-3 py-2 text-xs leading-relaxed text-muted-foreground";
 const pre = "max-h-[60vh] overflow-auto whitespace-pre-wrap break-all rounded-lg border border-border bg-muted/40 p-3 font-mono text-[11.5px] leading-relaxed";
 
-export function Inspector({ log, version, tab, onTab }: { log: Envelope[]; version: number; tab: InspectorTab; onTab: (t: InspectorTab) => void }) {
+export function Inspector({
+  log,
+  version,
+  tab,
+  onTab,
+  stats,
+  statsKey,
+}: {
+  log: Envelope[];
+  version: number;
+  tab: InspectorTab;
+  onTab: (t: InspectorTab) => void;
+  /** 取当前会话的统计（上下文大小和窗口）；没有时不显示上下文窗口。 */
+  stats?: () => Promise<SessionStats | undefined>;
+  /** 变了就重新取统计（例如换了模型，窗口跟着变）。 */
+  statsKey?: string;
+}) {
   const tabs: { id: InspectorTab; label: string }[] = [
     { id: "events", label: `事件 ${log.length}` },
     { id: "request", label: "请求" },
@@ -78,7 +97,7 @@ export function Inspector({ log, version, tab, onTab }: { log: Envelope[]; versi
       {tab === "events" && <EventsPanel log={log} version={version} />}
       {tab === "request" && <RequestPanel log={log} version={version} />}
       {tab === "response" && <ResponsePanel log={log} version={version} />}
-      {tab === "usage" && <UsagePanel log={log} version={version} />}
+      {tab === "usage" && <UsagePanel log={log} version={version} stats={stats} statsKey={statsKey} />}
     </div>
   );
 }
@@ -253,7 +272,17 @@ function ResponsePanel({ log, version }: { log: Envelope[]; version: number }) {
 const fmtTok = (n: number) => n.toLocaleString("en-US");
 const fmtK = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 100000 ? 0 : 1)}k` : String(n));
 
-function UsagePanel({ log, version }: { log: Envelope[]; version: number }) {
+function UsagePanel({
+  log,
+  version,
+  stats,
+  statsKey,
+}: {
+  log: Envelope[];
+  version: number;
+  stats?: () => Promise<SessionStats | undefined>;
+  statsKey?: string;
+}) {
   // 每条 assistant 消息一行：恢复的会话里的（session_loaded 带来的）也算，标上"恢复"。
   const { rows, sum } = useMemo(() => {
     const out: { id: string; restored: boolean; model: string; u: Usage }[] = [];
@@ -287,9 +316,21 @@ function UsagePanel({ log, version }: { log: Envelope[]; version: number }) {
     return { rows: out, sum };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [log, version]);
+  // 上下文会变的时刻（消息写进会话文件、压缩、重载、一次运行结束）：数一数，数字变了就重新取统计。
+  const changes = useMemo(
+    () => log.filter((e) => ["message_end", "compaction_end", "session_loaded", "agent_settled"].includes(e.event.type)).length,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [log, version],
+  );
+  const context = stats && <ContextMeter stats={stats} refresh={`${statsKey ?? ""}|${changes}`} />;
 
   if (rows.length === 0 && sum.input + sum.output + sum.cacheRead + sum.cacheWrite === 0) {
-    return <p className={note}>还没有回复。每次回复结束后，这里会累计 token 用量。</p>;
+    return (
+      <section aria-label="用量" className="flex flex-col gap-3">
+        {context}
+        <p className={note}>还没有回复。每次回复结束后，这里会累计 token 用量。</p>
+      </section>
+    );
   }
   const prompt = sum.input + sum.cacheRead + sum.cacheWrite;
   const total = prompt + sum.output || 1;
@@ -301,6 +342,8 @@ function UsagePanel({ log, version }: { log: Envelope[]; version: number }) {
   ];
   return (
     <section aria-label="用量" className="flex flex-col gap-3">
+      {context}
+      <h3 className="text-xs font-medium text-muted-foreground">累计消耗（每次请求的输入都算一遍）</h3>
       <div className="grid grid-cols-3 gap-2">
         <Kpi label="输入" value={fmtK(prompt)} sub="会话累计" />
         <Kpi label="缓存命中" value={`${prompt ? ((sum.cacheRead / prompt) * 100).toFixed(1) : 0}%`} sub="输入中读缓存的比例" />
@@ -358,6 +401,57 @@ function UsagePanel({ log, version }: { log: Envelope[]; version: number }) {
       </div>
       <p className={note}>goPi 没有模型价格表，所以不算费用。从第二次请求起，cacheRead 是命中缓存的前缀（system、工具定义、之前的消息）。</p>
     </section>
+  );
+}
+
+/**
+ * 上下文窗口：下一次请求大约要发多少 token，占模型窗口的多少，离自动压缩还有多远。
+ * 数字来自 GET /api/sessions/{id}/stats，也就是 compaction.EstimateSessionContextTokens（最近一次可信的
+ * assistant usage，加上它之后的消息按 字符数/4 估计）——和自动压缩判断阈值用的是同一个数（pi 的 estimateProjectedContextTokens）。
+ */
+function ContextMeter({ stats, refresh }: { stats: () => Promise<SessionStats | undefined>; refresh: string }) {
+  const [st, setSt] = useState<SessionStats>();
+  useEffect(() => {
+    let stale = false;
+    stats().then((s) => !stale && setSt(s));
+    return () => {
+      stale = true; // 换了会话或又有新变化：旧请求的结果不要覆盖新的
+    };
+  }, [stats, refresh]);
+
+  if (!st) return null;
+  const { contextTokens: used, contextWindow: win, reserveTokens: reserve } = st;
+  if (!win) {
+    return <Kpi label="上下文" value={fmtK(used)} sub="模型的上下文窗口未知" />;
+  }
+  const pct = (used / win) * 100;
+  const threshold = win - reserve; // 超过它就自动压缩（compaction.ShouldCompact）
+  const over = used > threshold;
+  const color = over ? "var(--destructive, #dc2626)" : pct >= 60 ? "var(--c-cache-write)" : "var(--c-input)";
+  return (
+    <div className="flex flex-col gap-1.5 rounded-lg border border-border px-2.5 py-2">
+      <div className="flex items-baseline justify-between gap-2">
+        <span className="text-[11px] text-muted-foreground">上下文窗口</span>
+        <span className="font-mono text-[11px] tabular-nums text-muted-foreground">{pct.toFixed(1)}%</span>
+      </div>
+      <b className="font-mono text-base tabular-nums">
+        {fmtK(used)} <span className="font-normal text-muted-foreground">/ {fmtK(win)}</span>
+      </b>
+      <div className="relative h-2 overflow-hidden rounded-full bg-muted" role="meter" aria-valuemin={0} aria-valuemax={win} aria-valuenow={used} aria-label="上下文占用">
+        <i className="absolute inset-y-0 left-0" style={{ width: `${Math.min(pct, 100)}%`, background: color }} />
+        {reserve > 0 && threshold > 0 && (
+          <i className="absolute inset-y-0 w-px bg-foreground/60" style={{ left: `${(threshold / win) * 100}%` }} title={`自动压缩阈值：${fmtTok(threshold)}`} />
+        )}
+      </div>
+      <span className="text-[10px] leading-relaxed text-muted-foreground">
+        {st.autoCompaction
+          ? over
+            ? `已超过自动压缩阈值 ${fmtK(threshold)}，下一次发消息前会先压缩`
+            : `竖线是自动压缩阈值（窗口 − ${fmtK(reserve)}），还剩约 ${fmtK(threshold - used)}`
+          : "自动压缩已关闭，快满时请手动压缩"}
+        {" · 估计值：最近一次回复的 usage，加上之后的消息按 字符数/4"}
+      </span>
+    </div>
   );
 }
 

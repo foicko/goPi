@@ -19,6 +19,7 @@ package session
 //	AppendCompaction       ← appendCompaction
 //	OmitAttempt            ← AgentSession._omitRecoveryAttempt + appendContextEdit（只支持 replacement: null）
 //	Transcript             ← （goPi 新增）界面要显示的完整路径
+//	TaskDurations          ← （goPi 新增）当前路径上每个任务的用时，恢复会话时界面显示"用时"
 //	Usage                  ← AgentSession.getSessionStats 里的用量合计
 //	Stats                  ← AgentSession.getSessionStats 的计数部分
 //	CreateBranchedSession  ← createBranchedSession（fork / clone）
@@ -588,6 +589,43 @@ func (m *Manager) Transcript() []ai.Message {
 		messages = append(messages, EntryMessages(e)...)
 	}
 	return messages
+}
+
+// TaskDurations 是 goPi 新增的（pi 没有）：当前路径上每个任务用了多久，键是开始这个任务的用户消息的
+// timestamp（Unix 毫秒），值是毫秒。恢复的会话没有事件，界面靠它在每个任务后面显示"用时"。
+//
+// 一个任务从用户消息的 timestamp（发出的时刻）开始，到它之后最后一个条目写入的时刻结束：条目在 message_end
+// 时才写入（appendEntry 记下 Timestamp），所以最后一条回复的写入时间就是这个任务结束的时间。
+//
+// 插话和追加也是用户消息，但它们是运行中发出的，timestamp 早于上一个条目的写入时间——这样的用户消息
+// 算进当前任务，不开新任务。界面上实时的用时也是按整次运行（agent_start 到 agent_settled）算的，两边一致。
+func (m *Manager) TaskDurations() map[int64]int64 {
+	out := map[int64]int64{}
+	var start, end int64 // 当前任务的开始、目前为止的结束；start 为 0 表示还没有任务
+	flush := func() {
+		if start > 0 {
+			out[start] = max(0, end-start) // 0：还没有回复（或时间对不上），界面不显示用时，但知道这里是新任务
+		}
+	}
+	for _, e := range m.GetBranch("") {
+		if e.Type != TypeMessage && e.Type != TypeCompaction {
+			continue // 设置变化、名字这类条目不是任务的一部分
+		}
+		written := int64(0)
+		if t, err := time.Parse(time.RFC3339Nano, e.Timestamp); err == nil {
+			written = t.UnixMilli()
+		}
+		if u, ok := e.Message.(*ai.UserMessage); ok && (start == 0 || u.Timestamp >= end) {
+			flush()
+			start, end = u.Timestamp, 0
+			continue
+		}
+		if start > 0 && written > end {
+			end = written
+		}
+	}
+	flush()
+	return out
 }
 
 // Usage 对应 pi 的 getSessionStats（agent-session.ts）：整个文件（所有分支）里 assistant 消息和压缩条目的用量合计，

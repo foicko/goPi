@@ -64,7 +64,8 @@ export type AgentEvent =
   | { type: "agent_settled"; aborted: boolean; errorMessage?: string }
   | { type: "auto_retry_start"; attempt: number; maxAttempts: number; delayMs: number; errorMessage: string }
   | { type: "auto_retry_end"; success: boolean; attempt: number; finalError?: string }
-  | { type: "session_loaded"; sessionId: string; messages: Message[]; usage?: Usage; compactionUsage?: Usage[] }
+  // taskDurations：每个任务的用时（毫秒），键是开始这个任务的用户消息的 timestamp。
+  | { type: "session_loaded"; sessionId: string; messages: Message[]; usage?: Usage; compactionUsage?: Usage[]; taskDurations?: Record<string, number> }
   | { type: "compaction_start"; reason: CompactionReason }
   // 插话 / 追加队列的当前内容。discarded：这次从队列里去掉、没有送进对话的消息（中断或出错时）。
   | { type: "queue_update"; steering: string[]; followUp: string[]; discarded?: string[] }

@@ -45,7 +45,13 @@ export type AssistantItem = {
 /** 对话里的一行提示（目前只有自动重试用）。 */
 /** detail：可以展开看的全文（压缩摘要）；restore：可以放回输入框的文字（没送出去的排队消息）。 */
 export type NoticeItem = { kind: "notice"; key: string; tone: "warn" | "ok" | "error"; text: string; detail?: string; restore?: string };
-export type Item = UserItem | AssistantItem | NoticeItem;
+/**
+ * 一个任务（一次运行：agent_start 到 agent_settled，中间的自动重试、插话、追加都算在内）用了多久，
+ * 显示在任务最后面。实时的从事件的 at 算；恢复的会话从 session_loaded 的 taskDurations 来。
+ * outcome：任务被中断或出错结束（只有实时的知道；恢复的会话看不出来）。
+ */
+export type DurationItem = { kind: "duration"; key: string; ms: number; outcome?: "aborted" | "error" };
+export type Item = UserItem | AssistantItem | NoticeItem | DurationItem;
 
 /** 正在等待的自动重试（auto_retry_start 之后、重试的那次运行开始之前）。 */
 export type RetryView = { attempt: number; maxAttempts: number; until: number; errorMessage: string };
@@ -56,6 +62,7 @@ export type SessionView = {
   running: boolean; // agent_start … agent_settled 之间
   turn: number; // 本次运行的第几个回合
   startedAt?: number; // 本次运行开始的时间（事件里的 at）
+  taskStartedAt?: number; // 本次任务开始的时间：和 startedAt 不同，自动重试的 agent_start 不会重置它
   streaming?: "thinking" | "text" | "tool"; // 正在流式输出的块类型（顶部的进度提示用）
   lastEventId: number;
   lastSettled?: { aborted: boolean; errorMessage?: string };
@@ -118,14 +125,27 @@ function userItem(key: string, m: UserMessage): UserItem {
  * 工具卡片的结果从对应的 toolResult 消息里取。恢复出来的工具都已经结束了：有结果的按 isError 显示成功或失败，
  * 没有结果的（那条回复出错或被中断了，工具根本没执行）显示为失败。
  */
-export function fromMessages(messages: Message[]): Pick<SessionView, "items" | "tools"> {
+export function fromMessages(messages: Message[], durations: Record<string, number> = {}): Pick<SessionView, "items" | "tools"> {
   const items: Item[] = [];
   let tools: Record<string, ToolView> = {};
+  // 用时显示在一个任务的最后面，也就是下一个开始任务的用户消息之前（或者全部消息之后）。
+  // durations 的键是开始任务的用户消息的 timestamp；插话、追加的用户消息不在里面，所以不会打断任务。
+  // 值为 0 的（还没有回复的任务）不显示，但仍然标出新任务的开始。
+  let pending: { key: string; ms: number } | undefined;
+  const flush = () => {
+    if (pending && pending.ms > 0) items.push({ kind: "duration", key: `${pending.key}-t`, ms: pending.ms });
+    pending = undefined;
+  };
   messages.forEach((m, i) => {
     const key = `h${i}`;
     if (m.role === "user") {
       const text = textOf(m.content);
       const summary = summaryOf(text);
+      const ms = durations[String(m.timestamp)];
+      if (summary === undefined && ms !== undefined) {
+        flush();
+        pending = { key, ms };
+      }
       if (summary !== undefined) items.push({ kind: "notice", key, tone: "ok", text: "之前的对话已压缩成摘要", detail: summary });
       else items.push(userItem(key, m));
     } else if (m.role === "assistant") {
@@ -137,6 +157,7 @@ export function fromMessages(messages: Message[]): Pick<SessionView, "items" | "
       if (t) tools = { ...tools, [t.id]: { ...t, status: m.isError ? "error" : "success", result: { content: m.content, details: m.details } } };
     }
   });
+  flush();
   for (const [id, t] of Object.entries(tools)) {
     if (t.status === "pending") tools = { ...tools, [id]: { ...t, status: "error" } };
   }
@@ -231,9 +252,10 @@ function finalizeAssistant(s: SessionView, m: AssistantMessage): SessionView {
 function reduceEvent(s: SessionView, ev: AgentEvent, at: number, key: string): SessionView {
   switch (ev.type) {
     case "session_loaded":
-      return { ...initialView, ...fromMessages(ev.messages) };
+      return { ...initialView, ...fromMessages(ev.messages, ev.taskDurations) };
     case "agent_start":
-      return { ...s, running: true, turn: 0, startedAt: at, lastSettled: undefined, retry: undefined };
+      // 自动重试会再发一次 agent_start（同一个任务里），所以任务的开始时间只在第一次记。
+      return { ...s, running: true, turn: 0, startedAt: at, taskStartedAt: s.taskStartedAt ?? at, lastSettled: undefined, retry: undefined };
     case "turn_start":
       return { ...s, turn: s.turn + 1 };
     case "message_start": {
@@ -268,8 +290,15 @@ function reduceEvent(s: SessionView, ev: AgentEvent, at: number, key: string): S
       }));
     case "agent_end":
       return { ...s, streaming: undefined };
-    case "agent_settled":
-      return { ...s, running: false, streaming: undefined, retry: undefined, compacting: undefined, lastSettled: { aborted: ev.aborted, errorMessage: ev.errorMessage } };
+    case "agent_settled": {
+      const settled = { ...s, running: false, streaming: undefined, retry: undefined, compacting: undefined, taskStartedAt: undefined, lastSettled: { aborted: ev.aborted, errorMessage: ev.errorMessage } };
+      // 只有真的跑过 agent 的操作才算任务（单独的手动压缩没有 agent_start，不显示用时）。
+      if (s.taskStartedAt === undefined) return settled;
+      const item: DurationItem = { kind: "duration", key, ms: Math.max(0, at - s.taskStartedAt) };
+      if (ev.aborted) item.outcome = "aborted";
+      else if (ev.errorMessage) item.outcome = "error";
+      return { ...settled, items: [...settled.items, item] };
+    }
     case "compaction_start":
       // 手动压缩是一次单独的操作（没有 agent_start），所以这里也要标成"运行中"。
       return { ...s, running: true, compacting: ev.reason, startedAt: s.running ? s.startedAt : at, lastSettled: undefined };

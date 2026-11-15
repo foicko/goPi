@@ -3,7 +3,7 @@
 
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import type { Envelope } from "./events";
+import type { AssistantMessage, Envelope } from "./events";
 import { initialView, reduce, resultText, type AssistantItem, type SessionView } from "./reducer";
 
 function replay(name: string): SessionView {
@@ -17,7 +17,8 @@ const assistants = (s: SessionView) => s.items.filter((i): i is AssistantItem =>
 describe("reducer over golden streams", () => {
   it("text: thinking + answer", () => {
     const s = replay("text");
-    expect(s.items.map((i) => i.kind)).toEqual(["user", "assistant"]);
+    // 运行结束（agent_settled）后，任务最后面多一行用时。
+    expect(s.items.map((i) => i.kind)).toEqual(["user", "assistant", "duration"]);
     const a = assistants(s)[0];
     expect(a.blocks.map((b) => b.kind)).toEqual(["thinking", "text"]);
     expect(a.blocks.every((b) => b.kind === "tool" || b.done)).toBe(true);
@@ -76,7 +77,8 @@ describe("reducer over golden streams", () => {
 describe("reducer: sessions and retries", () => {
   it("session: a restored session starts from session_loaded, then continues normally", () => {
     const s = replay("session");
-    expect(s.items.map((i) => i.kind)).toEqual(["user", "assistant", "assistant", "user", "assistant"]);
+    // 恢复的部分没有 taskDurations（这份样例里没有），只有接着跑的那次运行有用时。
+    expect(s.items.map((i) => i.kind)).toEqual(["user", "assistant", "assistant", "user", "assistant", "duration"]);
     const read = Object.values(s.tools)[0];
     expect(read.name).toBe("read");
     expect(read.status).toBe("success");
@@ -129,7 +131,7 @@ describe("reducer: compaction and branching", () => {
 
     const s = replay("compaction");
     // 分支之后：只剩 session_loaded 带来的两条消息，加上新的一问一答。
-    expect(s.items.map((i) => i.kind)).toEqual(["user", "assistant", "user", "assistant"]);
+    expect(s.items.map((i) => i.kind)).toEqual(["user", "assistant", "user", "assistant", "duration"]);
     expect(s.items[0].kind === "user" && s.items[0].timestamp).toBeGreaterThan(0);
   });
 
@@ -138,9 +140,36 @@ describe("reducer: compaction and branching", () => {
     const users = s.items.filter((i) => i.kind === "user").map((i) => (i.kind === "user" ? i.text : ""));
     expect(users).toEqual(["看看 agent 目录有什么", "顺便看看测试", "最后总结一下", "go.mod 里是什么模块？", "还有 Go 版本", "解释一下 runLoop"]);
     expect(s.queue).toEqual({ steering: [], followUp: [] });
-    const last = s.items[s.items.length - 1];
-    expect(last.kind === "notice" && last.restore).toBe("再画个图");
+    const [notice, duration] = s.items.slice(-2);
+    expect(notice.kind === "notice" && notice.restore).toBe("再画个图");
+    expect(duration.kind === "duration" && duration.outcome).toBe("aborted"); // 这次运行被中断
     expect(s.running).toBe(false);
+  });
+
+  it("task duration: from the first agent_start to agent_settled, a retry's agent_start does not restart it", () => {
+    const evs: Envelope["event"][] = [
+      { type: "agent_start" },
+      { type: "agent_end", messages: [] },
+      { type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 2000, errorMessage: "529" },
+      { type: "agent_start" },
+      { type: "agent_end", messages: [] },
+      { type: "auto_retry_end", success: true, attempt: 1 },
+      { type: "agent_settled", aborted: false },
+    ];
+    const s = evs.map((event, i): Envelope => ({ id: i + 1, at: 1000 + i * 1000, event })).reduce(reduce, initialView);
+    expect(s.items.at(-1)).toEqual({ kind: "duration", key: "e7", ms: 6000 });
+    expect(s.taskStartedAt).toBeUndefined();
+  });
+
+  it("restored task durations go after each task, before the next prompt; steering does not split a task", () => {
+    const user = (text: string, timestamp: number) => ({ role: "user" as const, content: [{ type: "text" as const, text }], timestamp });
+    const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 };
+    const reply: AssistantMessage = { role: "assistant", content: [{ type: "text", text: "ok" }], model: "m", provider: "p", usage, stopReason: "stop", timestamp: 0 };
+    // 插话 "steer" 不在 taskDurations 里，所以不开新任务；"c" 还没有回复（0），不显示用时。
+    const messages = [user("a", 10), reply, user("steer", 15), reply, user("b", 50), reply, user("c", 90)];
+    const env: Envelope = { id: 1, at: 1, event: { type: "session_loaded", sessionId: "s", messages, taskDurations: { "10": 30000, "50": 5000, "90": 0 } } };
+    const s = reduce(initialView, env);
+    expect(s.items.map((i) => (i.kind === "duration" ? `t${i.ms}` : i.kind))).toEqual(["user", "assistant", "user", "assistant", "t30000", "user", "assistant", "t5000", "user"]);
   });
 
   it("a restored compaction summary is shown as a notice, not as something the user said", () => {

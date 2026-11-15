@@ -79,6 +79,7 @@ function ItemView({
     );
   }
   if (item.kind === "notice") return <Notice item={item} onRestore={onRestore} />;
+  if (item.kind === "duration") return null; // 第二版原型不显示任务用时
   return <AssistantTurn item={item} view={view} live={last && view.running} onDecide={onDecide} />;
 }
 

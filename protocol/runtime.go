@@ -109,6 +109,8 @@ type SessionLoadedEvent struct {
 	Messages        []ai.Message
 	Usage           *ai.Usage
 	CompactionUsage []ai.Usage
+	// TaskDurations：每个任务的用时（毫秒），键是开始这个任务的用户消息的 timestamp（见 TaskTimer）。
+	TaskDurations map[int64]int64
 }
 
 func (e SessionLoadedEvent) MarshalJSON() ([]byte, error) {
@@ -117,12 +119,13 @@ func (e SessionLoadedEvent) MarshalJSON() ([]byte, error) {
 		msgs = []ai.Message{}
 	}
 	return json.Marshal(struct {
-		Type            string       `json:"type"`
-		SessionID       string       `json:"sessionId"`
-		Messages        []ai.Message `json:"messages"`
-		Usage           *ai.Usage    `json:"usage,omitempty"`
-		CompactionUsage []ai.Usage   `json:"compactionUsage,omitempty"`
-	}{SessionLoaded, e.SessionID, msgs, e.Usage, e.CompactionUsage})
+		Type            string          `json:"type"`
+		SessionID       string          `json:"sessionId"`
+		Messages        []ai.Message    `json:"messages"`
+		Usage           *ai.Usage       `json:"usage,omitempty"`
+		CompactionUsage []ai.Usage      `json:"compactionUsage,omitempty"`
+		TaskDurations   map[int64]int64 `json:"taskDurations,omitempty"`
+	}{SessionLoaded, e.SessionID, msgs, e.Usage, e.CompactionUsage, e.TaskDurations})
 }
 
 // QueueUpdateEvent：插话 / 追加队列的当前内容（pi 的 queue_update，字段相同）。

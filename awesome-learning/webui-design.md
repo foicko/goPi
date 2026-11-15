@@ -306,3 +306,13 @@ pi 本身**没有给 agent 用的 Web 服务**（`chord` 里的 HTTP/WebSocket �
 现在页面上浏览器自己画的只剩输入框本身（原生 `<input>`/`<textarea>`/`<button>`，套了样式，有意保留：输入法、键盘、读屏、自动填充都最可靠）、Firefox 的滚动条（只能调粗细和颜色）和自动填充时的底色。
 
 另一个踩到的坑：Vite 的热更新在**一次保存里先用到、后 import** 的情况下（这次是先写了用 `FolderTree` 的代码，再补 import）可能卡在旧版本，页面报 `FolderTree is not defined` 白屏，刷新也没用；重启 Vite 就好。
+
+## 任务用时：实时的从事件算，恢复的从会话文件算
+
+> 2026-11-15 · 来源：用户要在每个任务后面显示"用时 2分钟 3秒 ›"
+
+"任务"= 一次运行：从第一个 `agent_start` 到 `agent_settled`。中间的自动重试会再发 `agent_start`，插话和追加也在同一次运行里，所以 reducer 另记一个 `taskStartedAt`（第一次 `agent_start` 时记，重试不重置），`agent_settled` 时用两者的 `at` 相减，往对话里追加一个 `duration` 条目（[web/src/state/reducer.ts](../web/src/state/reducer.ts)），被中断或出错的标上"已中断 / 出错"。用时包括等待审批、重试等待的时间——这就是用户实际等了多久。点这一行打开右栏的"活动"页。
+
+难点是**恢复的会话没有事件**：`session_loaded` 只带消息，事件的 `at` 已经没了；消息自己的 `timestamp` 是开始的时间（assistant 消息是开始流式输出的时刻），拿它算会漏掉最后一条回复的生成时间。会话文件里每个条目还有一个写入时间（`Entry.Timestamp`），而条目在 `message_end` 才写入，所以"最后一个条目的写入时间"就是任务结束的时刻。`session.Manager.TaskDurations`（[session/manager.go](../session/manager.go)）据此算出 `{用户消息 timestamp: 毫秒}`，经 `protocol.TaskTimer` 放进 `session_loaded.taskDurations`。
+
+怎么分辨插话和新任务：插话、追加是运行中发出的，它的 `timestamp` 早于上一个条目的写入时间；新任务的用户消息一定是在上一次运行结束后发出的。这样恢复出来的切分和实时的（按整次运行）一致。没有回复的任务记为 0：界面不显示，但仍然知道那里是新任务的开始，不会把上一个任务的用时放错位置。测试：[session/task_durations_test.go](../session/task_durations_test.go)、[web/src/state/reducer.test.ts](../web/src/state/reducer.test.ts)。

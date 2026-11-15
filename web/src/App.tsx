@@ -523,7 +523,12 @@ export function App() {
                   }}
                 />
               ) : (
-                <Thread view={view} onDecide={decide} onBranch={branch} onFork={fork} onRestore={setDraft} onAbortRetry={() => g.abortRetry()} />
+                <Thread view={view} onDecide={decide} onBranch={branch} onFork={fork} onRestore={setDraft} onAbortRetry={() => g.abortRetry()}
+                  onShowActivity={() => {
+                    setPanelTab("activity");
+                    setPanel(true);
+                  }}
+                />
               )}
             </MessageScroller>
 
@@ -683,6 +688,8 @@ export function App() {
             onTab={setPanelTab}
             inspectorTab={inspectorTab}
             onInspectorTab={setInspectorTab}
+            stats={g.stats}
+            statsKey={`${sessionModel?.provider ?? ""}/${sessionModel?.model ?? ""}`}
             onClose={() => setPanel(false)}
           />
         </aside>

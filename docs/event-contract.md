@@ -110,7 +110,7 @@ type RunIO struct {
 | `tool_approval_request` | `toolCallId`, `toolName`, `args` | 运行时的 `Approve` 开始等用户。已经"总是允许"的工具不发 |
 | `tool_approval_resolved` | `toolCallId`, `toolName`, `decision` | `once`、`always`、`deny`，或 `aborted`（等待时被中断） |
 | `agent_settled` | `aborted`, `errorMessage?` | `Run` 返回之后发。`aborted` 表示 ctx 被取消过。没有对应运行、只带 `errorMessage` 的 `agent_settled` 表示 `Run` 一开始就失败了 |
-| `session_loaded` | `sessionId`, `messages` | server 从磁盘打开一个会话时发，是这个会话事件日志的第一个事件。`messages` 是恢复出来的上下文（会话树上从叶子到根的那条路径；压缩过的话是摘要消息加上保留下来的消息），前端用它重建界面；收到它时前端丢掉已有的状态（服务重启过）。分支（`POST …/branch`）之后也会发一次，带着分支点之前的消息 |
+| `session_loaded` | `sessionId`, `messages` | server 从磁盘打开一个会话时发，是这个会话事件日志的第一个事件。`messages` 是恢复出来的上下文（会话树上从叶子到根的那条路径；压缩过的话是摘要消息加上保留下来的消息），前端用它重建界面；收到它时前端丢掉已有的状态（服务重启过）。分支（`POST …/branch`）之后也会发一次，带着分支点之前的消息。可选字段：`usage` / `compactionUsage`（整个会话的用量，Inspector 用），`taskDurations`（对象，键是开始一个任务的用户消息的 `timestamp`，值是这个任务的用时毫秒，按会话文件里条目的写入时间算；对话里"用时"用它） |
 
 ### 由 `coding.AgentSession` 发出的（自动重试，pi 的同名事件）
 

@@ -64,6 +64,8 @@ export type SessionStats = {
   tokens: { input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens: number };
   contextTokens: number;
   contextWindow: number;
+  /** 上下文超过 contextWindow - reserveTokens 时自动压缩（goPi 增加的字段）。 */
+  reserveTokens: number;
   autoCompaction: boolean;
   autoRetry: boolean;
 };

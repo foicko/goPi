@@ -143,6 +143,7 @@ export function runsOf(view: SessionView, now: number): Run[] {
       runs.push(cur);
       return;
     }
+    if (it.kind === "duration") return; // 用时只在对话里显示
     if (it.kind === "notice") {
       push({ id: it.key, type: "trace", kind: "message", label: it.text });
       return;

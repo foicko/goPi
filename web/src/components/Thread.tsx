@@ -6,6 +6,8 @@
 //   beui:tool-result     read 和 bash 的结果：运行中展开，成功后收起，失败保持展开
 //   beui:file-diff       write / edit 的改动：增删行双重标记，标题显示 +N −M
 //
+// 每个任务（一次运行）结束后，最后面有一行"用时 2分钟 3秒 ›"，点它打开右栏的"活动"页看这次做了哪些步骤。
+//
 // 跟随底部（往上翻就停止跟随、显示"跳到最新"）由 App 里包着它的 beui:message-scroller 负责。
 
 import { memo, useState } from "react";
@@ -16,7 +18,7 @@ import { ToolApproval, ToolApprovalCode, type ToolApprovalParameter } from "./be
 import { ToolResult, ToolResultOutput } from "./beui/components/agents/tool-result";
 import { FileDiff } from "./beui/components/agents/file-diff";
 import { cn } from "./beui/lib/utils";
-import { resultText, type AssistantItem, type Block, type NoticeItem, type SessionView, type ToolView, type UserItem } from "../state/reducer";
+import { resultText, type AssistantItem, type Block, type DurationItem, type NoticeItem, type SessionView, type ToolView, type UserItem } from "../state/reducer";
 import type { Decision } from "../state/events";
 import { RISK, approvalStatus, fileChange, isShell, toolStatus, toolTarget } from "./adapters";
 import { ToolArgs } from "./ToolArgs";
@@ -28,6 +30,7 @@ export function Thread({
   onFork,
   onRestore,
   onAbortRetry,
+  onShowActivity,
 }: {
   view: SessionView;
   onDecide: (tool: ToolView, d: Decision) => void;
@@ -39,6 +42,8 @@ export function Thread({
   onRestore: (text: string) => void;
   /** 不再等自动重试：这次运行以那条错误结束。 */
   onAbortRetry: () => void;
+  /** 打开右栏的"活动"页（点"用时"那一行）。 */
+  onShowActivity?: () => void;
 }) {
   return (
     <div className="mx-auto flex w-full max-w-[760px] flex-col gap-6">
@@ -47,6 +52,8 @@ export function Thread({
           <UserMessage key={item.key} item={item} canBranch={!view.running} onBranch={() => onBranch(item.timestamp)} onFork={() => onFork(item.timestamp)} />
         ) : item.kind === "notice" ? (
           <Notice key={item.key} item={item} onRestore={onRestore} />
+        ) : item.kind === "duration" ? (
+          <TaskDuration key={item.key} item={item} onClick={onShowActivity} />
         ) : (
           <Turn key={item.key} item={item} view={view} live={i === view.items.length - 1 && view.running} onDecide={onDecide} />
         ),
@@ -303,6 +310,34 @@ function Notice({ item, onRestore }: { item: NoticeItem; onRestore: (text: strin
         </div>
       )}
     </div>
+  );
+}
+
+/** 用时的中文写法：不到 1 秒、12秒、2分钟 3秒、1小时 5分钟。 */
+export function formatDuration(ms: number): string {
+  const sec = Math.round(ms / 1000);
+  if (sec < 1) return "不到 1 秒";
+  if (sec < 60) return `${sec}秒`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return sec % 60 ? `${min}分钟 ${sec % 60}秒` : `${min}分钟`;
+  const h = Math.floor(min / 60);
+  return min % 60 ? `${h}小时 ${min % 60}分钟` : `${h}小时`;
+}
+
+function TaskDuration({ item, onClick }: { item: DurationItem; onClick?: () => void }) {
+  const prefix = item.outcome === "aborted" ? "已中断 · " : item.outcome === "error" ? "出错 · " : "";
+  const text = `${prefix}用时 ${formatDuration(item.ms)}`;
+  if (!onClick) return <p className="text-sm text-muted-foreground">{text}</p>;
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      title="在右栏的“活动”页查看这次做了哪些步骤"
+      className="group inline-flex w-fit items-center gap-1 rounded-md text-sm text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      {text}
+      <ChevronRight className="size-3.5 transition-transform group-hover:translate-x-0.5" aria-hidden />
+    </button>
   );
 }
 

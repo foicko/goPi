@@ -206,6 +206,8 @@ func (r *settingsRunner) SessionUsage() (ai.Usage, []ai.Usage) { return r.sess.S
 
 func (r *settingsRunner) Transcript() []ai.Message { return r.sess.Transcript() }
 
+func (r *settingsRunner) TaskDurations() map[int64]int64 { return r.sess.TaskDurations() }
+
 func (r *settingsRunner) ReloadContextFiles() ([]string, error) { return r.sess.ReloadContextFiles() }
 
 // Steer、FollowUp 实现 protocol.Queuer：只在运行中有效，用的是这次运行已经设好的模型。

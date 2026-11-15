@@ -118,6 +118,9 @@ func (s *AgentSession) Session() *session.Manager { return s.session }
 // SessionUsage 实现 protocol.UsageReporter（pi 的 getSessionStats）：恢复会话时让 Inspector 显示之前的用量。
 func (s *AgentSession) SessionUsage() (ai.Usage, []ai.Usage) { return s.session.Usage() }
 
+// TaskDurations 实现 protocol.TaskTimer（goPi 扩展）：当前路径上每个任务的用时（见 session.Manager.TaskDurations）。
+func (s *AgentSession) TaskDurations() map[int64]int64 { return s.session.TaskDurations() }
+
 // Transcript 实现 protocol.TranscriptReader：界面要显示的完整历史（见 session.Manager.Transcript）。
 func (s *AgentSession) Transcript() []ai.Message { return s.session.Transcript() }
 

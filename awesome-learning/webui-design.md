@@ -193,6 +193,17 @@ pi 本身**没有给 agent 用的 Web 服务**（`chord` 里的 HTTP/WebSocket �
 - **从接口获取模型列表**：两种协议都有 `GET …/models`，返回 `{"data":[{"id":…}]}`；Anthropic 还带 `display_name`、`max_input_tokens`。请求由服务器发（浏览器拿不到已保存的 key，而且大多数端点不允许跨域）。出错时只显示 `error.message` 那一句，不显示整段 JSON（`ai.errorMessage`，和 providers 的 `parseErrorBody` 同一个思路）。pi 没有这个功能，它靠内置目录。
 - **界面**：服务商是卡片（名称、协议、key 状态、地址、模型标签，默认模型标"默认"），编辑就在卡片里展开（模板、模型表格、获取列表），删除要点两次。布局按设置栏自己的宽度变化，不按窗口宽度（Tailwind 4 的容器查询 `@container` / `@xl:`）：右栏打开时设置栏很窄，按窗口宽度会把两列挤在一起。输入框里的模型菜单列出所有服务商的模型，没有 key 的服务商的模型是灰的。
 
+## 滚动条只在用到时出现，以及 Chromium 不按 :hover 重绘滚动条
+
+> 2026-11-15 · 来源：用户说"浏览器侧边滑动条的设计明显有问题"
+
+代码：[web/src/scrollbars.ts](../web/src/scrollbars.ts)、[web/src/layout.css](../web/src/layout.css) 开头的滚动条样式。
+
+- **问题**：滚动条一直显示，细长条正好落在栏与栏的分界上（设置页的右边、左栏会话列表），看起来像多了一条分隔线，而且顶到栏的上下边。
+- **改法**：平时不画滑块，鼠标所在或焦点所在的滚动区域才画；轨道两端各留 6px；指针放到滑块上时加粗。槽位（10px）一直占着，所以出现和消失时内容不跳。
+- **坑**：先写的是纯 CSS `:hover::-webkit-scrollbar-thumb`。`el.matches(':hover')` 已经是 false，滑块却还留在那里。在元素上加 / 删一个 class 则马上重绘（拿红色滑块试出来的），所以改成 `scrollbars.ts` 在 `pointerover` / `focusin` 时，给从目标元素往上的每个 `overflow: auto|scroll` 容器写 `data-scroll-active`，CSS 只认这个属性。按着鼠标（拖滑块）时不更新，松开后按指针下的元素重算。
+- **验证时的另一个坑**：浏览器工具的 `zoom` 是从截图里裁的，悬停后直接 zoom 可能拿到的是旧画面。判断悬停效果要先截一张新的全图。
+
 ## 第一次用真实模型跑 Web 端
 
 > 2026-11-14 · 来源：用户要求用 DeepSeek 测试"生成一个SVG，内容是鹈鹕骑自行车"

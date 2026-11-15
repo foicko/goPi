@@ -4,8 +4,12 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import { TooltipLayer } from "./components/TooltipLayer";
+import { installScrollbarActivity } from "./scrollbars";
 import "./index.css";
 import "./theme.css";
+
+// 滚动条只在鼠标或焦点所在的滚动区域里显示（见 scrollbars.ts 和 layout.css）。
+installScrollbarActivity();
 
 // beui-scope 放在 body 上：组件和它们 portal 到 body 的浮层（toast、popover）都拿得到 token 和字体。
 document.body.classList.add("beui-scope");

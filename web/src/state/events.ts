@@ -57,14 +57,14 @@ export type AgentEvent =
   | { type: "tool_execution_start"; toolCallId: string; toolName: string; args: unknown }
   | { type: "tool_execution_update"; toolCallId: string; toolName: string; args: unknown; partialResult: ToolResult }
   | { type: "tool_execution_end"; toolCallId: string; toolName: string; result: ToolResult; isError: boolean; durationMs?: number }
-  | { type: "request_sent"; turn: number; provider: string; body: unknown }
-  | { type: "response_raw"; turn: number; provider: string; events: { event: string; data: string }[]; truncated?: boolean }
+  | { type: "request_sent"; turn: number; provider: string; body: unknown; omitted?: boolean }
+  | { type: "response_raw"; turn: number; provider: string; events: { event: string; data: string }[]; truncated?: boolean; omitted?: boolean }
   | { type: "tool_approval_request"; toolCallId: string; toolName: string; args: unknown }
   | { type: "tool_approval_resolved"; toolCallId: string; toolName: string; decision: Decision | "aborted" }
   | { type: "agent_settled"; aborted: boolean; errorMessage?: string }
   | { type: "auto_retry_start"; attempt: number; maxAttempts: number; delayMs: number; errorMessage: string }
   | { type: "auto_retry_end"; success: boolean; attempt: number; finalError?: string }
-  | { type: "session_loaded"; sessionId: string; messages: Message[] }
+  | { type: "session_loaded"; sessionId: string; messages: Message[]; usage?: Usage; compactionUsage?: Usage[] }
   | { type: "compaction_start"; reason: CompactionReason }
   // 插话 / 追加队列的当前内容。discarded：这次从队列里去掉、没有送进对话的消息（中断或出错时）。
   | { type: "queue_update"; steering: string[]; followUp: string[]; discarded?: string[] }
@@ -78,7 +78,7 @@ export type AgentEvent =
     };
 
 export type CompactionReason = "manual" | "threshold" | "overflow";
-export type CompactionResult = { summary: string; firstKeptEntryId: string; tokensBefore: number };
+export type CompactionResult = { summary: string; firstKeptEntryId: string; tokensBefore: number; usage?: Usage };
 
 /** 压缩摘要在上下文里是一条带固定前缀的用户消息（session/messages.go，pi 的 COMPACTION_SUMMARY_PREFIX）。 */
 export const COMPACTION_SUMMARY_PREFIX = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";

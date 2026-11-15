@@ -1,269 +1,566 @@
-// 整个页面：侧栏（会话列表）| 主区（顶栏、对话、输入框）| Inspector（可以关掉）。
+// goPi 的 Web 界面。设计来自 UI Hub 原型（web/prototype-hub，2026-11-14 定稿），骨架是 UI Hub 配方 agent-workspace：
 //
-// 数据流只有一条：SSE 事件 → reduce → view → 渲染。用户的操作（发消息、中断、审批）只发 POST，
-// 不直接改 view；它们的效果会以事件的形式从 SSE 回来。
+//   ┌ 左栏 nav ──────────┬ 中栏 main ───────────────────────────┬ 右栏 work ─────────────┐
+//   │ 工作区、新会话       │ 标题 + beui:agent-progress            │ beui:tabs               │
+//   │ beui:ai-sidebar     │ beui:message-scroller（对话 Thread）   │  活动  agent-activity    │
+//   │  会话 / 碰过的文件   │ 排队的插话 / 追加                      │  改动  file-diff         │
+//   │ 设置、连接状态       │ beui:prompt-input                     │  Inspector（事件/请求/…）│
+//   └─────────────────────┴───────────────────────────────────────┴─────────────────────────┘
+//   beui:animated-toast-stack：只用于短暂的确认（已允许、已回退……）；需要处理的错误显示在输入框上方，不用 toast。
+//
+// 状态从哪来见 useGopi.ts（界面 = reduce(事件)）；goPi 概念到组件 props 的映射见 components/adapters.ts。
+// 组件源码（components/beui）不改，换肤只在 theme.css。
+//
+// 快捷键用 Alt（Ctrl+N 之类被浏览器占用）：Alt+N 新会话，Alt+B 开关右栏，Alt+I 打开 Inspector；运行中 Esc 中断。
 
-import { useCallback, useEffect, useReducer, useRef, useState } from "react";
-import { api, subscribe, UnauthorizedError, type ServerInfo, type SessionInfo } from "./api";
-import { Icon } from "./components/Icon";
-import { Inspector } from "./components/Inspector";
-import { SettingsPage } from "./components/SettingsPage";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { CornerDownLeft, FileText, FlaskConical, FolderTree, MessageSquare, Microscope, PanelRight, Plus, Settings } from "lucide-react";
+import { AISidebar, type SidebarResource } from "./components/beui/components/agents/ai-sidebar";
+import { MessageScroller } from "./components/beui/components/agents/message-scroller";
+import { PromptInput, type PromptAction, type PromptModel } from "./components/beui/components/agents/prompt-input";
+import { AgentProgress } from "./components/beui/components/agents/loading-states/agent-progress";
+import { AnimatedToastStack, useAnimatedToastStack } from "./components/beui/components/motion/animated-toast-stack";
+import { cn } from "./components/beui/lib/utils";
+import { useGopi } from "./useGopi";
 import { Thread } from "./components/Thread";
-import type { Decision, Envelope } from "./state/events";
-import { initialView, reduce, type SessionView } from "./state/reducer";
+import { SidePanel, type PanelTab } from "./components/SidePanel";
+import { SettingsPage } from "./components/SettingsPage";
+import type { InspectorTab } from "./components/Inspector";
+import { progressLabel, touchedFiles } from "./components/adapters";
+import type { ToolView } from "./state/reducer";
+import type { Decision } from "./state/events";
 
-type Action = { type: "reset" } | { type: "event"; env: Envelope };
+const DECISION_TEXT: Record<Decision, string> = { once: "已允许一次", always: "本会话总是允许", deny: "已拒绝" };
+const OPEN_SETTINGS = "__settings";
 
-function viewReducer(s: SessionView, a: Action): SessionView {
-  return a.type === "reset" ? initialView : reduce(s, a.env);
+/** 右栏开没开、在哪一页，记在 localStorage（只是这个浏览器的偏好；隐私模式下读写会失败，就用默认值）。 */
+function loadPref<T extends string>(key: string, fallback: T): T {
+  try {
+    return (localStorage.getItem(key) as T | null) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+function savePref(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // 存不下就算了：下次打开页面用默认值
+  }
 }
 
 export function App() {
-  const [info, setInfo] = useState<ServerInfo>({});
-  const [sessions, setSessions] = useState<SessionInfo[]>([]);
-  const [current, setCurrent] = useState<string>();
-  const [view, dispatch] = useReducer(viewReducer, initialView);
-  const [connected, setConnected] = useState(false);
-  const [error, setError] = useState<string>();
-  const [unauthorized, setUnauthorized] = useState(false);
-  // 主区显示对话还是设置页。设置页不影响会话：切回来时对话还在（事件订阅一直开着）。
+  const g = useGopi();
+  const { view } = g;
+  const { toasts, showToast, dismissToast } = useAnimatedToastStack({ defaultDuration: 2600, limit: 3 });
+
+  // 主区显示对话还是设置页。设置页不影响会话：切回来时对话还在（事件订阅一直开着）。还没有 API key 时先打开设置页。
   const [page, setPage] = useState<"chat" | "settings">("chat");
-  // Inspector 开着还是关着，记在 localStorage 里（只是这个浏览器的偏好；隐私模式下读写会失败，就用默认值）。
-  const [inspector, setInspector] = useState(() => {
-    try {
-      return localStorage.getItem("gopi.inspector") === "open";
-    } catch {
-      return false;
-    }
-  });
-  const toggleInspector = useCallback(() => {
-    setInspector((open) => {
-      try {
-        localStorage.setItem("gopi.inspector", open ? "closed" : "open");
-      } catch {
-        // 存不下就算了：下次打开页面用默认值
-      }
-      return !open;
+  useEffect(() => {
+    if (g.info.hasApiKey === false) setPage("settings");
+  }, [g.info.hasApiKey]);
+
+  // 右栏：宽屏默认打开（窄屏上它会盖住对话）。
+  const [panel, setPanelState] = useState(() => loadPref("gopi.panel", window.matchMedia("(min-width: 1101px)").matches ? "open" : "closed") === "open");
+  const setPanel = useCallback((open: boolean | ((o: boolean) => boolean)) => {
+    setPanelState((prev) => {
+      const next = typeof open === "function" ? open(prev) : open;
+      savePref("gopi.panel", next ? "open" : "closed");
+      return next;
     });
   }, []);
+  const [panelTab, setPanelTabState] = useState<PanelTab>(() => loadPref<PanelTab>("gopi.panelTab", "activity"));
+  const setPanelTab = useCallback((t: PanelTab) => {
+    setPanelTabState(t);
+    savePref("gopi.panelTab", t);
+  }, []);
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>("events");
+  const openInspector = useCallback(() => {
+    if (panel && panelTab === "inspector") setPanel(false);
+    else {
+      setPanel(true);
+      setPanelTab("inspector");
+    }
+  }, [panel, panelTab, setPanel, setPanelTab]);
+
+  // 每个会话一份草稿：切走再切回来，没发出去的字还在。
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const draft = g.current ? drafts[g.current] ?? "" : "";
+  const setDraft = useCallback(
+    (text: string) => {
+      if (g.current) setDrafts((all) => ({ ...all, [g.current!]: text }));
+    },
+    [g.current],
+  );
+  // 运行中发出的消息是插话（这一轮的工具做完就交给模型）还是追加（全部做完再处理）。
+  const [mode, setMode] = useState<"steer" | "followUp">("steer");
+
+  // 运行中每秒刷新一次：进度条的计时、重试倒计时、活动面板的时长。
+  const [now, setNow] = useState(Date.now());
   useEffect(() => {
-    // Alt+I 开关 Inspector（和原型一样；Ctrl 组合键多半被浏览器占用）。
-    const onKey = (e: KeyboardEvent) => {
-      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === "i") {
+    if (!view.running) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [view.running]);
+
+  useEffect(() => {
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (!e.altKey || e.ctrlKey || e.metaKey) return;
+      const k = e.key.toLowerCase();
+      if (k === "n") {
         e.preventDefault();
-        toggleInspector();
+        g.newSession().then((id) => id && setPage("chat"));
+      } else if (k === "b") {
+        e.preventDefault();
+        setPanel((p) => !p);
+      } else if (k === "i") {
+        e.preventDefault();
+        openInspector();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [toggleInspector]);
-  // Inspector 的事件日志：当前会话收到的每个 Envelope，按 id 去重（重连补发的会重复）。
-  // 存在 ref 里原地追加，再用 logVersion 通知重新渲染：流式输出时每秒几百个事件，每次都复制数组太慢；
-  // 通知也合并到下一帧（requestAnimationFrame），一帧最多渲染一次。
-  const log = useRef<Envelope[]>([]);
-  const [logVersion, setLogVersion] = useState(0);
-  const frame = useRef(0);
-  const record = useCallback((env: Envelope) => {
-    const l = log.current;
-    if (l.length > 0 && env.id <= l[l.length - 1].id) return;
-    l.push(env);
-    if (!frame.current) {
-      frame.current = requestAnimationFrame(() => {
-        frame.current = 0;
-        setLogVersion((v) => v + 1);
-      });
-    }
-  }, []);
+  }, [g.newSession, setPanel, openInspector]);
 
-  const fail = useCallback((e: unknown) => {
-    if (e instanceof UnauthorizedError) setUnauthorized(true);
-    else setError(e instanceof Error ? e.message : String(e));
-  }, []);
-
-  const refreshSessions = useCallback(async () => {
-    try {
-      setSessions(await api.sessions());
-    } catch (e) {
-      fail(e);
-    }
-  }, [fail]);
-
-  // 启动：取服务器信息和会话列表；一个会话都没有时新建一个。还没有 API key 时先打开设置页。
-  useEffect(() => {
-    (async () => {
-      try {
-        const i = await api.info();
-        setInfo(i);
-        if (i.hasApiKey === false) setPage("settings");
-        let list = await api.sessions();
-        if (list.length === 0) list = [await api.createSession()];
-        setSessions(list);
-        setCurrent(list[0].id);
-      } catch (e) {
-        fail(e);
-      }
-    })();
-  }, [fail]);
-
-  // 切换会话：清空 view，从第 1 个事件开始重新订阅（服务器会把历史全部补发，reduce 一遍就还原了对话）。
-  useEffect(() => {
-    if (!current) return;
-    dispatch({ type: "reset" });
-    log.current = [];
-    setLogVersion((v) => v + 1);
-    return subscribe(
-      current,
-      (env) => {
-        dispatch({ type: "event", env });
-        record(env);
-        if (env.event.type === "agent_settled") refreshSessions();
+  // 左栏：会话 + 本会话读过（R）/ 改过（M）的文件。树由宿主拥有（选中和展开状态放在这里，不放在组件里）。
+  const files = useMemo(() => touchedFiles(view), [view]);
+  const sidebarItems = useMemo<SidebarResource[]>(
+    () => [
+      {
+        id: "sessions",
+        label: "会话",
+        kind: "folder",
+        children: g.sessions.map((s) => ({ id: `s:${s.id}`, label: `${s.running ? "● " : ""}${s.title || "新会话"} · ${when(s.updatedAt || s.createdAt)}`, kind: "file" as const })),
       },
-      setConnected,
-      // 连接被服务器拒绝（例如 404）：服务重启后，一个从没说过话、因此没有存盘的会话就不存在了。
-      // 重新取列表，换到最近的会话；一个都没有就新建一个。
-      async () => {
-        try {
-          let list = await api.sessions();
-          if (list.length === 0) list = [await api.createSession()];
-          setSessions(list);
-          setCurrent(list.some((s) => s.id === current) ? current : list[0].id);
-        } catch (e) {
-          fail(e);
-        }
+      {
+        id: "files",
+        label: `本会话的文件${files.length ? `（${files.length}）` : ""}`,
+        kind: "folder",
+        children: files.map((f) => ({ id: `f:${f.path}`, label: `${f.mark} · ${f.path}`, kind: "file" as const, disabled: true })),
       },
-    );
-  }, [current, refreshSessions, fail, record]);
+    ],
+    [g.sessions, files],
+  );
 
-  const newSession = async () => {
+  const sending = useRef(false);
+  const send = async (text: string, followUp = false) => {
+    const t = text.trim();
+    if (!t || sending.current) return;
+    sending.current = true;
+    const kind = view.running ? (followUp ? "followUp" : mode) : undefined;
+    setDraft("");
     try {
-      const s = await api.createSession();
-      setSessions((list) => [s, ...list]);
-      setCurrent(s.id);
-      setPage("chat");
-    } catch (e) {
-      fail(e);
+      await g.send(t, kind);
+      if (kind) showToast({ title: kind === "steer" ? "已插话" : "已追加", description: kind === "steer" ? "这一轮的工具做完后交给模型" : "agent 全部做完后再处理", status: "info" });
+    } catch {
+      setDraft(t); // 没送出去：放回输入框（错误显示在输入框上方）
+    } finally {
+      sending.current = false;
     }
   };
 
-  // mode：没在运行时是普通的 prompt；运行中按 Enter 是插话（steer），Alt+Enter 是追加（followUp）。
-  const send = async (text: string, mode?: "steer" | "followUp") => {
-    if (!current) return;
-    setError(undefined);
-    try {
-      if (mode === "steer") await api.steer(current, text);
-      else if (mode === "followUp") await api.followUp(current, text);
-      else await api.prompt(current, text);
-      refreshSessions();
-    } catch (e) {
-      fail(e);
-    }
-  };
-  const abort = () => current && api.abort(current).catch(fail);
-  const compact = () => current && api.compact(current).catch(fail);
-  // 分支：服务器把会话退回到这条消息之前（发 session_loaded，界面随之重建），文字放回输入框。
-  const [draft, setDraft] = useState<{ text: string; n: number }>({ text: "", n: 0 });
+  const decide = useCallback(
+    (tool: ToolView, d: Decision) => {
+      g.decide(tool.id, d);
+      showToast({ title: DECISION_TEXT[d], description: tool.name, status: d === "deny" ? "neutral" : "success" });
+    },
+    [g.decide, showToast],
+  );
+
   const branch = async (timestamp: number) => {
-    if (!current) return;
-    try {
-      const { text } = await api.branch(current, timestamp);
-      setDraft((d) => ({ text, n: d.n + 1 }));
-    } catch (e) {
-      fail(e);
+    const text = await g.branch(timestamp);
+    if (text === undefined) return;
+    setDraft(text);
+    showToast({ title: "已回到这条消息之前", description: "原来的内容仍保存在会话文件里", status: "success" });
+  };
+
+  const canCompact = view.items.some((i) => i.kind === "assistant");
+  const actions: PromptAction[] = [
+    { value: "compact", label: "压缩上下文", description: "把较早的对话总结成摘要，腾出上下文（pi 的 /compact）", disabled: !canCompact },
+    { value: "reload", label: "重新读取项目说明", description: "AGENTS.md / CLAUDE.md 改过之后用" },
+    { value: "new", label: "新会话", description: "Alt+N" },
+    { value: "settings", label: "模型设置", description: "模型、接口、API key、思考强度" },
+  ];
+  const onAction = async (action: string) => {
+    if (action === "compact") g.compact();
+    else if (action === "new") g.newSession();
+    else if (action === "settings") setPage("settings");
+    else if (action === "reload") {
+      const loaded = await g.reloadContext();
+      if (loaded) showToast({ title: loaded.length ? `已重载 ${loaded.length} 份项目说明` : "当前会话没有项目说明", status: "success" });
     }
   };
-  const decide = (toolCallId: string, d: Decision) => current && api.approve(current, toolCallId, d).catch(fail);
 
-  if (unauthorized) {
+  // 模型选择器：goPi 只有一个当前模型（在设置里改），所以列表里是它加一个"更换模型…"入口。
+  const models: PromptModel[] = g.info.model
+    ? [
+        { value: g.info.model, label: g.info.model },
+        { value: OPEN_SETTINGS, label: "更换模型…" },
+      ]
+    : [];
+
+  // 键盘：运行中 Alt+Enter 追加、Esc 中断；输入法组字时都不算。
+  const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || !view.running) return;
+    if (e.key === "Enter" && e.altKey) {
+      e.preventDefault();
+      send(draft, true);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      g.abort();
+    }
+  };
+
+  if (g.unauthorized) {
     return (
-      <div className="auth-gate">
-        <h2>需要启动 token</h2>
-        <p>请打开 gopi 启动时在终端里打印的网址（形如 <code>http://127.0.0.1:8787/api/auth?token=…</code>）。</p>
+      <div className="flex min-h-screen items-center justify-center p-6">
+        <div className="max-w-md rounded-2xl border border-border p-6 text-sm leading-relaxed">
+          <h1 className="mb-2 text-base font-semibold">需要启动 token</h1>
+          <p className="text-muted-foreground">
+            请打开 gopi 启动时在终端里打印的网址（形如 <code className="font-mono">http://127.0.0.1:8787/api/auth?token=…</code>）。
+          </p>
+        </div>
       </div>
     );
   }
 
-  const title = sessions.find((s) => s.id === current)?.title || "新会话";
+  const current = g.sessions.find((s) => s.id === g.current);
+  const placeholder = view.compacting
+    ? "正在压缩上下文…（现在发的消息会在压缩结束后发出）"
+    : view.running
+      ? mode === "steer"
+        ? "插话：这一轮的工具做完后交给模型（Alt+Enter 追加）"
+        : "追加：agent 全部做完后再处理"
+      : "让 goPi 做点什么…";
+
   return (
-    <div className="app" data-inspector={inspector ? "open" : "closed"}>
-      <aside className="sidebar" aria-label="会话">
-        <div className="brand">
-          <span className="brand-mark" aria-hidden="true">π</span> goPi
-          {info.demo && <span className="demo-badge">演示</span>}
+    <div className={cn("ws", panel && "ws-with-panel")}>
+      <aside className="ws-side" aria-label="会话和文件">
+        <div className="flex items-center justify-between gap-2 px-3 pb-2 pt-3">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="inline-flex size-7 flex-none items-center justify-center rounded-lg bg-primary text-sm font-semibold text-primary-foreground" aria-hidden>
+              π
+            </span>
+            <div className="min-w-0">
+              <p className="flex items-center gap-1.5 text-sm font-semibold">
+                {baseName(g.info.cwd)}
+                {g.info.demo && <span className="rounded bg-muted px-1 text-[10px] font-normal text-muted-foreground">演示</span>}
+              </p>
+              <p className="truncate font-mono text-[11px] text-muted-foreground" title={g.info.cwd}>
+                {g.info.cwd ?? "…"}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => g.newSession().then((id) => id && setPage("chat"))}
+            aria-label="新会话（Alt+N）"
+            title="新会话（Alt+N）"
+            className="ws-icon-btn flex-none"
+          >
+            <Plus className="size-4" aria-hidden />
+          </button>
         </div>
-        <div className="ws-switch" title={info.cwd}>
-          <span className="ws-icon" aria-hidden="true"><Icon name="folder" /></span>
-          <span className="ws-text">
-            <span className="ws-name">{baseName(info.cwd)}</span>
-            <span className="ws-path">{info.cwd}</span>
-          </span>
+        <div className="min-h-0 flex-1 overflow-y-auto px-1.5" data-hub-component="beui:ai-sidebar">
+          <AISidebar
+            items={sidebarItems}
+            activeId={page === "chat" && g.current ? `s:${g.current}` : null}
+            defaultExpandedIds={["sessions", "files"]}
+            onActiveChange={(id) => {
+              if (!id.startsWith("s:")) return;
+              g.setCurrent(id.slice(2));
+              setPage("chat");
+            }}
+            renderIcon={(item) => (item.id.startsWith("f:") ? <FileText className="size-4" /> : item.id.startsWith("s:") ? <MessageSquare className="size-4" /> : undefined)}
+            // 组件默认的行菜单是"重命名 / 移动"，goPi 的会话不支持这两件事，换成 goPi 自己的操作。
+            renderMenu={(item, { close }) => (
+              <SidebarMenu
+                item={item}
+                close={close}
+                onOpen={(id) => {
+                  g.setCurrent(id);
+                  setPage("chat");
+                }}
+                onNew={() => g.newSession().then((id) => id && setPage("chat"))}
+                onCopied={() => showToast({ title: "已复制会话 ID", status: "success" })}
+                onChanges={() => {
+                  setPanel(true);
+                  setPanelTab("changes");
+                }}
+              />
+            )}
+            ariaLabel="会话和文件"
+          />
         </div>
-        <button className="new-session" type="button" onClick={newSession}>
-          <Icon name="plus" /> 新会话
-        </button>
-        <ul className="session-list">
-          {sessions.map((s) => (
-            <li key={s.id} className="session-item" aria-current={s.id === current}>
-              <button type="button" onClick={() => { setCurrent(s.id); setPage("chat"); }}>
-                <span className="session-title">{s.title || "新会话"}</span>
-                <span className="session-meta">
-                  {s.running && <span className="dot live" aria-hidden="true" />}
-                  {when(s.updatedAt || s.createdAt)}
-                </span>
-              </button>
-            </li>
-          ))}
-        </ul>
-        <button className="new-session settings-link" type="button" aria-current={page === "settings"} onClick={() => setPage(page === "settings" ? "chat" : "settings")}>
-          <Icon name="settings" /> 设置
-          {info.hasApiKey === false && <span className="settings-warn">缺 API key</span>}
-        </button>
-        <div className="sidebar-foot">
-          <span className={`dot${connected ? " live" : ""}`} aria-hidden="true" />
-          <span>{connected ? "SSE 已连接" : "连接中…"}</span>
-          <span className="foot-addr">{location.host}</span>
+        <div className="flex flex-col gap-1 border-t border-border p-2">
+          <button
+            type="button"
+            aria-current={page === "settings" ? "page" : undefined}
+            onClick={() => setPage(page === "settings" ? "chat" : "settings")}
+            className={cn("ws-icon-btn w-full justify-start px-2", page === "settings" && "bg-muted text-foreground")}
+          >
+            <Settings className="size-4" aria-hidden />
+            设置
+            {g.info.hasApiKey === false && <span className="ml-auto rounded bg-warning/15 px-1.5 text-[11px] text-warning">缺 API key</span>}
+          </button>
+          <p className="flex items-center gap-2 px-2 text-[11px] text-muted-foreground">
+            <span className={cn("size-1.5 rounded-full", g.connected ? "bg-success" : "bg-warning")} aria-hidden />
+            {g.connected ? "SSE 已连接" : "连接中…"}
+            <span className="ml-auto font-mono">{location.host}</span>
+          </p>
         </div>
       </aside>
 
-      <main className="main">
-        <header className="topbar">
-          <div className="title-wrap">
-            <h1>{page === "settings" ? "设置" : title}</h1>
-            <span className="crumb">{info.model}</span>
+      <main className="ws-main">
+        <header className="ws-head">
+          <div className="min-w-0">
+            <h1 className="truncate text-sm font-semibold">{page === "settings" ? "设置" : current?.title || "新会话"}</h1>
+            <p className="truncate font-mono text-[11px] text-muted-foreground">
+              {g.info.model ?? "…"}
+              {g.info.thinkingLevel ? ` · 思考 ${g.info.thinkingLevel}` : ""}
+            </p>
           </div>
-          <Progress view={view} />
-          <span className="spacer" />
-          <button className="icon-btn" type="button" aria-pressed={inspector} aria-controls="inspector" title="Inspector：事件、请求、原始响应、用量（Alt+I）" onClick={toggleInspector}>
-            <Icon name="panel" /><span className="label-long">Inspector</span>
-          </button>
+          <div className="flex items-center gap-2">
+            {page === "chat" && view.running && (
+              <div data-hub-component="beui:agent-progress" role="status" aria-live="polite">
+                <AgentProgress label={progressLabel(view, now)} running elapsedSeconds={view.startedAt ? Math.max(0, (now - view.startedAt) / 1000) : 0} className="text-sm" />
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={openInspector}
+              aria-pressed={panel && panelTab === "inspector"}
+              title="Inspector：事件、请求、原始响应、用量（Alt+I）"
+              className="ws-icon-btn"
+            >
+              <Microscope className="size-4" aria-hidden />
+              <span className="hidden sm:inline">Inspector</span>
+            </button>
+            <button type="button" onClick={() => setPanel((p) => !p)} aria-pressed={panel} aria-label="右栏（Alt+B）" title="右栏：活动、改动、Inspector（Alt+B）" className="ws-icon-btn">
+              <PanelRight className="size-4" aria-hidden />
+            </button>
+          </div>
         </header>
 
         {page === "settings" ? (
-          <SettingsPage
-            demo={info.demo}
-            onSaved={() => api.info().then(setInfo).catch(fail)}
-            onClose={() => setPage("chat")}
-          />
+          <SettingsPage demo={g.info.demo} onSaved={g.refreshInfo} onClose={() => setPage("chat")} />
         ) : (
           <>
-            <Thread view={view} model={info.model ?? ""} onDecide={decide} onBranch={branch} onRestore={(text) => setDraft((d) => ({ text, n: d.n + 1 }))} />
-            <Composer
-              running={view.running}
-              compacting={!!view.compacting}
-              queue={view.queue}
-              draft={draft}
-              onSend={send}
-              onAbort={abort}
-              onCompact={compact}
-              canCompact={view.items.some((i) => i.kind === "assistant")}
-              onOpenSettings={() => setPage("settings")}
-              model={info.model}
-              thinking={info.thinkingLevel}
-              error={error}
-            />
+            <MessageScroller
+              busy={view.running}
+              label="对话"
+              className="min-h-0 flex-1"
+              viewportClassName="px-6 py-6"
+              contentClassName="min-h-full"
+              data-hub-component="beui:message-scroller"
+            >
+              {view.items.length === 0 && !view.running ? (
+                <Welcome
+                  model={g.info.model}
+                  cwd={g.info.cwd}
+                  onPick={(text) => {
+                    setDraft(text);
+                    // 填进去之后把光标放到输入框里，直接按 Enter 就能发（PromptInput 不转发 ref，只好按位置找）。
+                    requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>(".ws-compose textarea")?.focus());
+                  }}
+                />
+              ) : (
+                <Thread view={view} onDecide={decide} onBranch={branch} onRestore={setDraft} />
+              )}
+            </MessageScroller>
+
+            <div className="ws-compose" data-hub-component="beui:prompt-input">
+              {(view.queue.steering.length > 0 || view.queue.followUp.length > 0) && (
+                <ul className="mb-2 flex flex-wrap gap-1.5" aria-label="等待送出的消息">
+                  {view.queue.steering.map((t, i) => (
+                    <li key={`s${i}`} className="ws-chip" title={t}>
+                      <b>插话</b> {t}
+                    </li>
+                  ))}
+                  {view.queue.followUp.map((t, i) => (
+                    <li key={`f${i}`} className="ws-chip" title={t}>
+                      <b>追加</b> {t}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {g.error && (
+                <p role="alert" className="mb-2 flex items-center justify-between gap-3 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-1.5 text-sm text-destructive">
+                  <span className="min-w-0 break-words">{g.error}</span>
+                  <button type="button" onClick={g.clearError} className="flex-none text-xs underline">
+                    知道了
+                  </button>
+                </p>
+              )}
+              <PromptInput
+                key={g.current}
+                aria-label="消息"
+                value={draft}
+                onValueChange={setDraft}
+                models={models}
+                model={g.info.model}
+                onModelChange={(m) => m === OPEN_SETTINGS && setPage("settings")}
+                actions={actions}
+                onAction={onAction}
+                onSubmit={(text) => send(text)}
+                loading={view.running && !draft.trim()}
+                onStop={() => g.abort()}
+                onKeyDown={onKeyDown}
+                minRows={1}
+                maxRows={10}
+                placeholder={placeholder}
+                leadingAction={
+                  view.running ? (
+                    <div role="group" aria-label="运行中发送的方式" className="flex rounded-lg bg-muted p-0.5 text-xs">
+                      {(["steer", "followUp"] as const).map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          aria-pressed={mode === m}
+                          onClick={() => setMode(m)}
+                          className={cn("rounded-md px-2 py-1 outline-none focus-visible:ring-2 focus-visible:ring-ring", mode === m ? "bg-background text-foreground shadow-sm" : "text-muted-foreground")}
+                        >
+                          {m === "steer" ? "插话" : "追加"}
+                        </button>
+                      ))}
+                    </div>
+                  ) : g.info.thinkingLevel ? (
+                    <button type="button" onClick={() => setPage("settings")} title="思考强度（点击修改）" className="rounded-md px-2 py-1 text-xs text-muted-foreground outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring">
+                      思考 {g.info.thinkingLevel}
+                    </button>
+                  ) : undefined
+                }
+              />
+              <p className="ws-hint">
+                {view.running ? (
+                  <>
+                    <kbd>Enter</kbd> {mode === "steer" ? "插话" : "追加"} · <kbd>Alt+Enter</kbd> 追加 · <kbd>Esc</kbd> 中断 · 输入框为空时按钮是停止
+                  </>
+                ) : (
+                  <>
+                    <kbd>Enter</kbd> 发送 · <kbd>Shift+Enter</kbd> 换行 · <kbd>Alt+N</kbd> 新会话 · <kbd>Alt+B</kbd> 右栏 · <kbd>Alt+I</kbd> Inspector
+                  </>
+                )}
+              </p>
+            </div>
           </>
         )}
       </main>
-      {inspector && <Inspector log={log.current} version={logVersion} onClose={toggleInspector} />}
+
+      {/* 窄屏上右栏盖在对话上：点外面的遮罩关掉它（宽屏时 layout.css 把遮罩隐藏）。 */}
+      {panel && <div className="ws-backdrop" aria-hidden onClick={() => setPanel(false)} />}
+      {panel && (
+        <aside className="ws-panel" aria-label="活动、改动和 Inspector" data-hub-component="beui:tabs">
+          <SidePanel
+            view={view}
+            log={g.log}
+            logVersion={g.logVersion}
+            now={now}
+            tab={panelTab}
+            onTab={setPanelTab}
+            inspectorTab={inspectorTab}
+            onInspectorTab={setInspectorTab}
+            onClose={() => setPanel(false)}
+          />
+        </aside>
+      )}
+
+      <AnimatedToastStack toasts={toasts} onDismiss={dismissToast} position="bottom-right" placement="fixed" />
+    </div>
+  );
+}
+
+/** 左栏的行菜单（AISidebar 的 renderMenu）。 */
+function SidebarMenu({
+  item,
+  close,
+  onOpen,
+  onNew,
+  onCopied,
+  onChanges,
+}: {
+  item: SidebarResource;
+  close: () => void;
+  onOpen: (id: string) => void;
+  onNew: () => void;
+  onCopied: () => void;
+  onChanges: () => void;
+}) {
+  const run = (f: () => void) => () => {
+    close();
+    f();
+  };
+  const cls = "flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-sm outline-none hover:bg-muted focus-visible:bg-muted";
+  if (item.id.startsWith("s:")) {
+    const id = item.id.slice(2);
+    return (
+      <>
+        <button type="button" className={cls} onClick={run(() => onOpen(id))}>
+          打开
+        </button>
+        <button type="button" className={cls} onClick={run(() => navigator.clipboard?.writeText(id).then(onCopied))}>
+          复制会话 ID
+        </button>
+      </>
+    );
+  }
+  if (item.id === "sessions") {
+    return (
+      <button type="button" className={cls} onClick={run(onNew)}>
+        新会话
+      </button>
+    );
+  }
+  return (
+    <button type="button" className={cls} onClick={run(onChanges)}>
+      在右栏查看改动
+    </button>
+  );
+}
+
+// 欢迎页的示例：点一下填进输入框（不直接发出去，可以先改）。
+const EXAMPLES: { icon: ReactNode; text: string }[] = [
+  { icon: <FolderTree className="size-4" aria-hidden />, text: "看看这个项目的结构，用几句话介绍它" },
+  { icon: <FlaskConical className="size-4" aria-hidden />, text: "运行测试；有失败的话，找出原因" },
+  { icon: <FileText className="size-4" aria-hidden />, text: "检查 README 里有没有和代码对不上的地方" },
+];
+
+function Welcome({ model, cwd, onPick }: { model?: string; cwd?: string; onPick: (text: string) => void }) {
+  return (
+    <div className="mx-auto flex min-h-full max-w-[560px] flex-col justify-center gap-6 py-10">
+      <div className="flex flex-col gap-3">
+        <span className="inline-flex size-10 items-center justify-center rounded-xl bg-primary text-lg font-semibold text-primary-foreground" aria-hidden>
+          π
+        </span>
+        <h2 className="text-2xl font-semibold tracking-tight">让 goPi 做点什么</h2>
+        <p className="text-sm leading-relaxed text-muted-foreground">
+          它可以读文件、改代码、运行命令。会改动东西的工具（write、edit、bash）运行前会在对话里问你；右栏记录它做的每一步和改过的每个文件，Inspector 里能看到每次实际发给模型的请求。
+        </p>
+      </div>
+      <ul className="flex flex-col gap-2" aria-label="试试这些">
+        {EXAMPLES.map((e) => (
+          <li key={e.text}>
+            <button
+              type="button"
+              onClick={() => onPick(e.text)}
+              className="group flex w-full items-center gap-3 rounded-xl border border-border px-3.5 py-2.5 text-left text-sm text-foreground/85 outline-none transition-colors hover:border-(--color-border-strong) hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <span className="text-muted-foreground group-hover:text-foreground">{e.icon}</span>
+              <span className="min-w-0 flex-1">{e.text}</span>
+              <CornerDownLeft className="size-3.5 text-muted-foreground/0 transition-colors group-hover:text-muted-foreground" aria-hidden />
+            </button>
+          </li>
+        ))}
+      </ul>
+      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs text-muted-foreground">
+        <dt>模型</dt>
+        <dd className="truncate font-mono text-foreground/80">{model || "未知"}</dd>
+        <dt>工作目录</dt>
+        <dd className="truncate font-mono text-foreground/80" title={cwd}>
+          {cwd || "…"}
+        </dd>
+      </dl>
     </div>
   );
 }
@@ -274,177 +571,11 @@ function when(ms: number) {
   const today = new Date();
   return d.toDateString() === today.toDateString()
     ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
-    : d.toLocaleDateString([], { month: "numeric", day: "numeric" }) + " " + d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    : `${d.toLocaleDateString([], { month: "numeric", day: "numeric" })} ${d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
 }
 
 function baseName(p?: string) {
   if (!p) return "goPi";
   const parts = p.split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] ?? p;
-}
-
-/** 进度指示：只在真实的运行期间出现（agent_start … agent_settled），等审批时如实显示在等你。 */
-function Progress({ view }: { view: SessionView }) {
-  const [now, setNow] = useState(Date.now());
-  useEffect(() => {
-    if (!view.running) return;
-    const t = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(t);
-  }, [view.running]);
-  if (!view.running) return null;
-
-  const tools = Object.values(view.tools);
-  const waiting = tools.some((t) => t.approval === "pending");
-  const runningTool = tools.find((t) => t.status === "running");
-  const retryLeft = view.retry ? Math.max(0, Math.ceil((view.retry.until - now) / 1000)) : 0;
-  const verb = view.compacting
-    ? "压缩上下文中"
-    : view.retry
-    ? `等待重试 ${retryLeft} 秒（第 ${view.retry.attempt}/${view.retry.maxAttempts} 次）`
-    : waiting
-    ? "等待你的审批"
-    : view.streaming === "thinking"
-      ? "思考中"
-      : view.streaming === "text"
-        ? "回复中"
-        : view.streaming === "tool"
-          ? "准备调用工具"
-          : runningTool
-            ? `运行 ${runningTool.name}`
-            : "等待模型";
-  const secs = Math.max(0, Math.floor((now - (view.startedAt ?? now)) / 1000));
-  return (
-    <div className={`progress${waiting ? " waiting" : ""}`} role="status" aria-live="polite">
-      <span className="glyph" aria-hidden="true"><i /><i /><i /><i /><i /><i /></span>
-      <span className="verb">{verb}</span>
-      {view.turn > 0 && <span className="turn-no">第 {view.turn} 轮</span>}
-      <span className="elapsed">{Math.floor(secs / 60)}:{String(secs % 60).padStart(2, "0")}</span>
-    </div>
-  );
-}
-
-function Composer({
-  running,
-  compacting,
-  queue,
-  draft,
-  onSend,
-  onAbort,
-  onCompact,
-  canCompact,
-  onOpenSettings,
-  model,
-  thinking,
-  error,
-}: {
-  running: boolean;
-  compacting: boolean;
-  queue: { steering: string[]; followUp: string[] };
-  /** 外部放进输入框的文字（分支、放回没送出的消息时）；n 变了才替换，用户正在输入的内容不会被覆盖两次。 */
-  draft: { text: string; n: number };
-  onSend: (text: string, mode?: "steer" | "followUp") => void;
-  onAbort: () => void;
-  onCompact: () => void;
-  canCompact: boolean;
-  onOpenSettings: () => void;
-  model?: string;
-  thinking?: string;
-  error?: string;
-}) {
-  const [text, setText] = useState("");
-  const ref = useRef<HTMLTextAreaElement>(null);
-
-  useEffect(() => {
-    if (draft.n === 0) return;
-    setText(draft.text);
-    ref.current?.focus();
-  }, [draft]);
-
-  // 输入框随内容长高，最多 220px。
-  useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 220)}px`;
-  }, [text]);
-
-  // 运行中发的消息进队列：Enter 插话，Alt+Enter 追加（和 pi 的终端界面一样）。
-  // 手动压缩时也可以发：服务器等压缩结束后把它当作普通的消息发出。
-  const submit = (followUp = false) => {
-    const t = text.trim();
-    if (!t) return;
-    onSend(t, running ? (followUp ? "followUp" : "steer") : undefined);
-    setText("");
-  };
-  const queued = [
-    ...queue.steering.map((t) => ({ kind: "插话", t })),
-    ...queue.followUp.map((t) => ({ kind: "追加", t })),
-  ];
-
-  return (
-    <div className="composer-wrap">
-      {queued.length > 0 && (
-        <div className="queue" aria-label="等待送出的消息">
-          {queued.map((q, i) => (
-            <span className="chip" key={i} title={q.t}><b>{q.kind}</b><span>{q.t}</span></span>
-          ))}
-        </div>
-      )}
-      <form
-        className="composer"
-        onSubmit={(e) => {
-          e.preventDefault();
-          submit();
-        }}
-      >
-        <label className="sr-only" htmlFor="prompt">消息</label>
-        <textarea
-          id="prompt"
-          ref={ref}
-          rows={1}
-          value={text}
-          placeholder={
-            compacting ? "正在压缩上下文…（现在发的消息会在压缩结束后发出）"
-            : running ? "运行中…可以接着打字：Enter 插话（这一轮做完就交给它），Alt+Enter 追加（全部做完再处理）"
-            : "让 goPi 做点什么…"
-          }
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => {
-            // Enter 发送（运行中是插话，Alt+Enter 追加），Shift+Enter 换行；输入法正在组字时（isComposing）不算。
-            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-              e.preventDefault();
-              submit(e.altKey);
-            } else if (e.key === "Escape" && running && !e.nativeEvent.isComposing) {
-              e.preventDefault();
-              onAbort(); // Esc 中断（和原型、pi 的终端界面一样）
-            }
-          }}
-        />
-        <div className="composer-bar">
-          {/* 模型和思考强度的小标签：点一下打开设置页修改。 */}
-          <button className="pill" type="button" title="模型（点击修改）" onClick={onOpenSettings}><Icon name="cpu" /><span>{model ?? "…"}</span></button>
-          {thinking && <button className="pill" type="button" title="思考强度（点击修改）" onClick={onOpenSettings}><span>思考 {thinking}</span></button>}
-          <button className="pill" type="button" title="把较早的对话总结成一段摘要，腾出上下文空间" disabled={running || !canCompact} onClick={onCompact}>
-            <span>压缩</span>
-          </button>
-          <span className="spacer" />
-          {running && (
-            <button className="send" type="button" data-mode="stop" aria-label="中断" title="中断" onClick={onAbort}><Icon name="stop" /></button>
-          )}
-          {(!running || text.trim()) && (
-            <button className="send" type="submit" aria-label={running ? "插话" : "发送"} title={running ? "插话（Alt+Enter 追加）" : "发送"} disabled={!text.trim()}><Icon name="arrow-up" /></button>
-          )}
-        </div>
-      </form>
-      <div className="composer-foot">
-        {error ? (
-          <span className="composer-error">{error}</span>
-        ) : running ? (
-          <span><kbd>Enter</kbd> 插话 · <kbd>Alt+Enter</kbd> 追加 · <kbd>Esc</kbd> 中断</span>
-        ) : (
-          <span><kbd>Enter</kbd> 发送 · <kbd>Shift+Enter</kbd> 换行</span>
-        )}
-      </div>
-    </div>
-  );
 }

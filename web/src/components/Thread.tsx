@@ -1,176 +1,287 @@
-// 对话区：按 items 的顺序画出用户消息和 assistant 回复。
-// 跟随模式：离底部 56px 以内才自动滚动；用户往上翻看历史时不打扰，改为显示"跳到最新"。
+// 中栏的对话：用户消息、assistant 的思考 / 回答 / 工具调用、提示行。设计来自 UI Hub 原型（web/prototype-hub）。
+//
+// 用到的 UI Hub 组件（源码在 components/beui，未改动）：
+//   beui:reasoning-text  正在思考时的微光文字；思考结束后收起成"思考过程"，不打断阅读
+//   beui:tool-approval   需要审批的工具调用就地变成审批卡：允许一次（主操作）/ 本会话总是允许 / 拒绝
+//   beui:tool-result     read 和 bash 的结果：运行中展开，成功后收起，失败保持展开
+//   beui:file-diff       write / edit 的改动：增删行双重标记，标题显示 +N −M
+//
+// 跟随底部（往上翻就停止跟随、显示"跳到最新"）由 App 里包着它的 beui:message-scroller 负责。
 
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useState } from "react";
 import Markdown from "react-markdown";
+import { Check, ChevronRight, Copy, GitBranch, RotateCcw } from "lucide-react";
+import { ReasoningText } from "./beui/components/agents/loading-states/reasoning-text";
+import { ToolApproval, ToolApprovalCode, type ToolApprovalParameter } from "./beui/components/agents/tool-approval";
+import { ToolResult, ToolResultOutput } from "./beui/components/agents/tool-result";
+import { FileDiff } from "./beui/components/agents/file-diff";
+import { cn } from "./beui/lib/utils";
+import { resultText, type AssistantItem, type Block, type NoticeItem, type SessionView, type ToolView } from "../state/reducer";
 import type { Decision } from "../state/events";
-import type { AssistantItem, Block, SessionView } from "../state/reducer";
-import { Icon } from "./Icon";
-import { ToolCard } from "./ToolCard";
-
-const FOLLOW_THRESHOLD = 56;
+import { RISK, approvalStatus, fileChange, isShell, toolStatus, toolTarget } from "./adapters";
+import { ToolArgs } from "./ToolArgs";
 
 export function Thread({
   view,
-  model,
   onDecide,
   onBranch,
   onRestore,
 }: {
   view: SessionView;
-  model: string;
-  onDecide: (toolCallId: string, d: Decision) => void;
+  onDecide: (tool: ToolView, d: Decision) => void;
   /** 从这条用户消息重新开始（分支）。 */
   onBranch: (timestamp: number) => void;
   /** 把文字放回输入框（没送出去的排队消息）。 */
   onRestore: (text: string) => void;
 }) {
-  const ref = useRef<HTMLDivElement>(null);
-  const [follow, setFollow] = useState(true);
-
-  // 每次内容变化后，如果在跟随模式，就滚到底。useLayoutEffect 在浏览器绘制之前执行，不会闪一下。
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (el && follow) el.scrollTop = el.scrollHeight;
-  }, [view, follow]);
-
-  const onScroll = () => {
-    const el = ref.current;
-    if (!el) return;
-    setFollow(el.scrollHeight - el.scrollTop - el.clientHeight < FOLLOW_THRESHOLD);
-  };
-
   return (
-    <>
-      <div className="thread" ref={ref} onScroll={onScroll} tabIndex={-1} aria-label="对话">
-        <div className="thread-inner">
-          {view.items.length === 0 && <Welcome model={model} />}
-          {view.items.map((item) =>
-            item.kind === "user" ? (
-              <div key={item.key} className="msg-user-wrap">
-                <div className="msg-user">{item.text}</div>
-                {!view.running && (
-                  <button className="icon-btn branch-btn" type="button" title="从这条消息重新开始：它和之后的内容不再发给模型（仍保存在会话文件里），文字放回输入框" onClick={() => onBranch(item.timestamp)}>
-                    <Icon name="pencil" />重新编辑
-                  </button>
-                )}
-              </div>
-            ) : item.kind === "notice" ? (
-              <Notice key={item.key} tone={item.tone} text={item.text} detail={item.detail} restore={item.restore} onRestore={onRestore} />
-            ) : (
-              <Turn key={item.key} item={item} view={view} onDecide={onDecide} />
-            ),
-          )}
-          {view.lastSettled?.errorMessage && !view.running && (
-            <div className="stop-note error"><strong>没能开始</strong><span>{view.lastSettled.errorMessage}</span></div>
-          )}
-        </div>
-      </div>
-      {!follow && (
-        <button className="jump" type="button" onClick={() => setFollow(true)}>
-          <Icon name="arrow-down" />跳到最新
-        </button>
+    <div className="mx-auto flex w-full max-w-[760px] flex-col gap-6">
+      {view.items.map((item, i) =>
+        item.kind === "user" ? (
+          <UserMessage key={item.key} text={item.text} canBranch={!view.running} onBranch={() => onBranch(item.timestamp)} />
+        ) : item.kind === "notice" ? (
+          <Notice key={item.key} item={item} onRestore={onRestore} />
+        ) : (
+          <Turn key={item.key} item={item} view={view} live={i === view.items.length - 1 && view.running} onDecide={onDecide} />
+        ),
       )}
-    </>
-  );
-}
-
-/** 提示行。有 detail（压缩摘要）时可以展开看全文。 */
-function Notice({ tone, text, detail, restore, onRestore }: { tone: string; text: string; detail?: string; restore?: string; onRestore: (text: string) => void }) {
-  const icon = <Icon name={tone === "ok" ? "check" : tone === "error" ? "x" : "alert"} />;
-  if (!detail) {
-    return (
-      <div className={`notice ${tone}`} role="status">
-        {icon}<span>{text}</span>
-        {restore && <button className="notice-action" type="button" title={restore} onClick={() => onRestore(restore)}>放回输入框</button>}
-      </div>
-    );
-  }
-  return (
-    <details className={`notice ${tone} notice-detail`}>
-      <summary>{icon}<span>{text}</span></summary>
-      <div className="notice-body"><Markdown>{detail}</Markdown></div>
-    </details>
-  );
-}
-
-function Welcome({ model }: { model: string }) {
-  return (
-    <div className="welcome">
-      <h2>让 goPi 做点什么</h2>
-      <p>
-        它可以读文件、改代码、运行命令。会修改文件或执行命令的工具，运行前都会先问你。当前模型：<code>{model || "未知"}</code>
-      </p>
+      {view.retry && (
+        <p role="status" className="rounded-xl border border-warning/30 bg-warning/5 px-3 py-2 text-sm text-warning">
+          第 {view.retry.attempt}/{view.retry.maxAttempts} 次自动重试即将开始：{view.retry.errorMessage}
+        </p>
+      )}
+      {view.lastSettled?.errorMessage && !view.running && (
+        <p role="alert" className="rounded-xl border border-destructive/30 bg-destructive/5 px-3 py-2 text-sm text-destructive">
+          <strong className="mr-2">运行错误</strong>
+          {view.lastSettled.errorMessage}
+        </p>
+      )}
     </div>
   );
 }
 
-function Turn({ item, view, onDecide }: { item: AssistantItem; view: SessionView; onDecide: (id: string, d: Decision) => void }) {
-  const text = item.blocks.map((b) => (b.kind === "text" ? b.text : "")).filter(Boolean).join("\n\n");
+function UserMessage({ text, canBranch, onBranch }: { text: string; canBranch: boolean; onBranch: () => void }) {
   return (
-    <article className="turn" aria-label="goPi 的回复">
-      <div className="turn-head">
-        <span className="avatar" aria-hidden="true">π</span>
-        <span>goPi</span>
-        <span>· {item.model}</span>
-      </div>
-      {item.blocks.map((b, i) => (
-        <BlockView key={i} block={b} streaming={!item.stopReason && i === item.blocks.length - 1} view={view} onDecide={onDecide} />
-      ))}
-      {(item.stopReason === "aborted" || item.stopReason === "error") && (
-        <div className={`stop-note ${item.stopReason}`}>
-          <strong>{item.stopReason === "aborted" ? "已中断" : "出错"}</strong>
-          <span>{item.errorMessage ?? ""}</span>
-        </div>
+    <div className="group flex flex-col items-end gap-1">
+      <div className="max-w-[85%] whitespace-pre-wrap break-words rounded-2xl rounded-br-md bg-muted px-4 py-2.5 text-[15px] leading-relaxed text-foreground">{text}</div>
+      {canBranch && (
+        <button
+          type="button"
+          onClick={onBranch}
+          title="从这条消息重新开始：它和之后的内容不再发给模型（仍保存在会话文件里），文字放回输入框"
+          className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs text-muted-foreground opacity-0 outline-none transition-opacity hover:bg-muted hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring group-hover:opacity-100"
+        >
+          <GitBranch className="size-3" aria-hidden />
+          重新编辑
+        </button>
       )}
-      {item.stopReason === "stop" && <TurnFoot text={text} item={item} />}
-    </article>
+    </div>
   );
 }
 
-function BlockView({
-  block,
-  streaming,
-  view,
-  onDecide,
-}: {
-  block: Block;
-  streaming: boolean;
-  view: SessionView;
-  onDecide: (id: string, d: Decision) => void;
-}) {
-  switch (block.kind) {
-    case "thinking":
-      return <Thinking text={block.text} done={block.done} />;
-    case "text":
-      return (
-        <div className={`text-block${streaming && !block.done ? " caret" : ""}`}>
-          {/* react-markdown 默认不渲染原始 HTML（会被转义），模型输出里的 <script> 之类不会执行 */}
-          <Markdown>{block.text}</Markdown>
+// memo：流式输出时只有最后一个回合在变，前面的回合不用重绘（工具状态变了也要重绘，所以比较用到的工具）。
+const Turn = memo(
+  function Turn({ item, view, live, onDecide }: { item: AssistantItem; view: SessionView; live: boolean; onDecide: (tool: ToolView, d: Decision) => void }) {
+    const text = item.blocks.map((b) => (b.kind === "text" ? b.text : "")).filter(Boolean).join("\n\n");
+    return (
+      <article className="flex flex-col gap-3" aria-label="goPi 的回复">
+        <div className="flex items-center gap-2 text-xs text-muted-foreground">
+          <span className="inline-flex size-5 items-center justify-center rounded-md bg-primary text-[11px] font-semibold text-primary-foreground" aria-hidden>
+            π
+          </span>
+          <span className="font-medium text-foreground">goPi</span>
+          <span className="font-mono">{item.model}</span>
         </div>
-      );
-    case "tool": {
-      const tool = view.tools[block.toolCallId];
-      return tool ? <ToolCard tool={tool} onDecide={(d) => onDecide(tool.id, d)} /> : null;
-    }
+        {item.blocks.map((b, i) => (
+          <BlockView key={i} block={b} view={view} live={live} onDecide={onDecide} />
+        ))}
+        {item.stopReason === "aborted" && <p className="text-sm text-muted-foreground">已中断。{item.errorMessage ?? ""}</p>}
+        {item.stopReason === "error" && (
+          <p role="alert" className="rounded-xl border border-destructive/30 bg-destructive/5 px-3 py-2 text-sm text-destructive">
+            <strong className="mr-2">出错</strong>
+            {item.errorMessage ?? ""}
+          </p>
+        )}
+        {item.stopReason === "stop" && <TurnFoot text={text} item={item} />}
+      </article>
+    );
+  },
+  (prev, next) =>
+    prev.item === next.item &&
+    prev.live === next.live &&
+    prev.onDecide === next.onDecide &&
+    next.item.blocks.every((b) => b.kind !== "tool" || prev.view.tools[b.toolCallId] === next.view.tools[b.toolCallId]),
+);
+
+function BlockView({ block, view, live, onDecide }: { block: Block; view: SessionView; live: boolean; onDecide: (tool: ToolView, d: Decision) => void }) {
+  if (block.kind === "thinking") return <Thinking text={block.text} streaming={live && !block.done} />;
+  if (block.kind === "text") {
+    return (
+      <div className="gopi-markdown text-[15px] leading-relaxed text-foreground">
+        {/* react-markdown 默认不渲染原始 HTML（会被转义），模型输出里的 <script> 之类不会执行 */}
+        <Markdown>{block.text}</Markdown>
+      </div>
+    );
   }
+  const tool = view.tools[block.toolCallId];
+  return tool ? <ToolBlock tool={tool} onDecide={onDecide} /> : null;
 }
 
-/** 思考是次要信息：流式输出时展开，结束后收起。 */
-function Thinking({ text, done }: { text: string; done: boolean }) {
-  const [open, setOpen] = useState(!done);
-  useEffect(() => {
-    if (done) setOpen(false);
-  }, [done]);
-  if (done && !text) return null; // 空的思考块不显示
+/** 思考是次要信息：流式输出时用 beui:reasoning-text 显示最近的一句；结束后收起成一行，点开看全文。 */
+function Thinking({ text, streaming }: { text: string; streaming: boolean }) {
+  const [open, setOpen] = useState(false);
+  if (streaming) {
+    const tail = text
+      .trim()
+      .split(/(?<=[。.!?！？\n])/)
+      .filter((s) => s.trim())
+      .at(-1)
+      ?.trim();
+    return (
+      <div data-hub-component="beui:reasoning-text">
+        <ReasoningText phrases={tail ? ["思考中…", tail.slice(0, 80)] : ["思考中…"]} className="text-sm" />
+      </div>
+    );
+  }
+  if (!text) return null; // 空的思考块不显示
   return (
-    <details className="thinking" open={open} onToggle={(e) => setOpen((e.target as HTMLDetailsElement).open)}>
-      <summary>
-        <Icon name="chevron-right" className="tw" />
-        {done ? <span>思考过程</span> : <span className="shimmer">思考中…</span>}
-      </summary>
-      <div className="body">{text}</div>
-    </details>
+    <div className="text-sm">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((o) => !o)}
+        className="inline-flex items-center gap-1 rounded-md px-1 py-0.5 text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        <ChevronRight className={cn("size-3.5 transition-transform", open && "rotate-90")} aria-hidden />
+        思考过程 <span className="font-mono text-xs">（{text.length} 字）</span>
+      </button>
+      {open && <p className="mt-1 whitespace-pre-wrap border-l-2 border-border pl-3 text-muted-foreground">{text}</p>}
+    </div>
+  );
+}
+
+/** 审批卡里展示的参数：命令用代码块；write / edit / read 用 ToolArgs（路径、带行号的内容、每处修改的增删行）。 */
+function approvalParameters(t: ToolView): ToolApprovalParameter[] {
+  const a = (t.args ?? {}) as Record<string, unknown>;
+  if (isShell(t.name) && typeof a.command === "string") {
+    const params: ToolApprovalParameter[] = [{ id: "command", label: "命令", value: <ToolApprovalCode code={a.command} language="bash" /> }];
+    if (typeof a.timeout === "number") params.push({ id: "timeout", label: "超时", value: `${a.timeout} 秒` });
+    return params;
+  }
+  return [{ id: "args", label: "参数", value: <ToolArgs tool={t} /> }];
+}
+
+function ToolBlock({ tool, onDecide }: { tool: ToolView; onDecide: (tool: ToolView, d: Decision) => void }) {
+  if (tool.approval === "pending") {
+    return (
+      <div data-hub-component="beui:tool-approval">
+        <ToolApproval
+          tool={tool.name}
+          title={`允许运行 ${tool.name}？`}
+          description={RISK[tool.name] ?? "这个工具会产生副作用。"}
+          status={approvalStatus(tool)}
+          defaultOpen
+          parameters={approvalParameters(tool)}
+          onApprove={() => onDecide(tool, "once")}
+          onAlwaysAllow={() => onDecide(tool, "always")}
+          onDeny={() => onDecide(tool, "deny")}
+        />
+      </div>
+    );
+  }
+  // 还没开始执行（参数还在生成，或者排在别的工具的审批后面）：ToolResult 只有 running 这一种"未完成"状态，
+  // 用它会让排队的工具看起来在运行（UI Hub 的 fake-loading 反例），所以画一行安静的占位。
+  if ((tool.status === "pending" || tool.status === "waiting") && tool.approval !== "deny" && tool.approval !== "aborted") {
+    return (
+      <div className="flex items-center gap-2 rounded-xl border border-dashed border-border px-3 py-2 text-sm text-muted-foreground">
+        <span className="truncate font-mono text-foreground">{toolTarget(tool)}</span>
+        <span className="font-mono text-xs">{tool.name}</span>
+        <span className="ml-auto flex-none text-xs">{tool.args === undefined ? "生成参数中…" : "排队中"}</span>
+      </div>
+    );
+  }
+  const change = tool.status !== "error" ? fileChange(tool) : undefined;
+  if (change) {
+    return (
+      <div data-hub-component="beui:file-diff">
+        <FileDiff
+          file={<span className="font-mono">{change.path}</span>}
+          lines={change.lines}
+          status={change.streaming ? "streaming" : "complete"}
+          language="text"
+          defaultOpen
+          maxHeight={360}
+          copyText={change.lines.map((l) => l.content).join("\n")}
+        />
+      </div>
+    );
+  }
+  const status = toolStatus(tool);
+  const r = tool.result ?? tool.partial;
+  const output = resultText(r);
+  const images = r?.content.filter((c) => c.type === "image") ?? [];
+  const meta = [
+    tool.approval === "always" ? "总是允许" : tool.approval === "once" ? "已允许" : undefined,
+    tool.durationMs !== undefined ? (tool.durationMs < 1000 ? `${tool.durationMs}ms` : `${(tool.durationMs / 1000).toFixed(1)}s`) : undefined,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  return (
+    <div data-hub-component="beui:tool-result">
+      <ToolResult
+        tool={tool.name}
+        title={<span className="font-mono">{toolTarget(tool)}</span>}
+        status={status}
+        kind={isShell(tool.name) ? "terminal" : "custom"}
+        meta={meta || undefined}
+        defaultOpen={status !== "success"}
+        collapseOnComplete
+        maxHeight={320}
+        copyText={output || undefined}
+      >
+        {status === "cancelled" ? (
+          <p className="px-3 py-2 text-sm text-muted-foreground">{tool.approval === "deny" ? "已拒绝，没有执行。" : "已中断。"}</p>
+        ) : (
+          <>
+            {(output || images.length === 0) && (
+              <ToolResultOutput language={isShell(tool.name) ? "bash" : "text"}>{output || (status === "running" ? "…" : "(no output)")}</ToolResultOutput>
+            )}
+            {images.map((part, i) =>
+              part.type === "image" ? <img key={i} src={`data:${part.mimeType};base64,${part.data}`} alt="工具返回的图片" className="max-w-full rounded-lg" /> : null,
+            )}
+          </>
+        )}
+      </ToolResult>
+    </div>
+  );
+}
+
+/** 提示行（重试、压缩、丢弃的排队消息）。detail 是压缩摘要，可以展开；restore 可以放回输入框。 */
+function Notice({ item, onRestore }: { item: NoticeItem; onRestore: (text: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const tone = item.tone === "error" ? "text-destructive" : item.tone === "warn" ? "text-warning" : "text-muted-foreground";
+  return (
+    <div className="flex flex-col gap-1 border-y border-dashed border-border py-2 text-sm" role="status">
+      <div className={cn("flex flex-wrap items-center gap-2", tone)}>
+        <span>{item.text}</span>
+        {item.detail && (
+          <button type="button" aria-expanded={open} onClick={() => setOpen((o) => !o)} className="text-xs underline-offset-2 hover:underline">
+            {open ? "收起" : "查看摘要"}
+          </button>
+        )}
+        {item.restore && (
+          <button type="button" title={item.restore} onClick={() => onRestore(item.restore!)} className="inline-flex items-center gap-1 text-xs underline-offset-2 hover:underline">
+            <RotateCcw className="size-3" aria-hidden />
+            放回输入框
+          </button>
+        )}
+      </div>
+      {open && item.detail && (
+        <div className="gopi-markdown text-muted-foreground">
+          <Markdown>{item.detail}</Markdown>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -178,9 +289,8 @@ function TurnFoot({ text, item }: { text: string; item: AssistantItem }) {
   const [copied, setCopied] = useState(false);
   const u = item.usage;
   return (
-    <div className="turn-foot">
+    <div className="flex items-center gap-2 font-mono text-[11px] text-muted-foreground">
       <button
-        className="icon-btn"
         type="button"
         aria-label="复制回复"
         onClick={async () => {
@@ -192,15 +302,16 @@ function TurnFoot({ text, item }: { text: string; item: AssistantItem }) {
             /* 浏览器不允许复制 */
           }
         }}
+        className="inline-flex items-center gap-1 rounded-md px-1 py-0.5 font-sans text-xs outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
       >
-        <Icon name={copied ? "check" : "copy"} />
+        {copied ? <Check className="size-3" aria-hidden /> : <Copy className="size-3" aria-hidden />}
         {copied ? "已复制" : "复制"}
       </button>
       {u && (
-        <>
-          <span className="sep">·</span>
-          <span>输入 {u.input + u.cacheRead} · 输出 {u.output}{u.cacheRead ? ` · 缓存命中 ${u.cacheRead}` : ""}</span>
-        </>
+        <span>
+          输入 {u.input + u.cacheRead} · 输出 {u.output}
+          {u.cacheRead ? ` · 缓存命中 ${u.cacheRead}` : ""}
+        </span>
       )}
     </div>
   );

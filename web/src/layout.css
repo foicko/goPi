@@ -1,0 +1,211 @@
+/* goPi 工作台的骨架和少量自有样式。只用 beui 的 token（--background、--border、--muted…）；换肤在 theme.css。
+   区域语义沿用 UI Hub 配方 agent-workspace：nav（左）、main（中）、work（右）。原型见 web/prototype-hub。 */
+
+html, body, #root { height: 100%; }
+body { background: var(--background); color: var(--foreground); }
+
+/* 根元素也跟着深浅色走（main.tsx 给 html 加 .dark）：页面级的滚动条、自动填充底色不再是浅色的。 */
+html { color-scheme: light; }
+html.dark { color-scheme: dark; }
+
+/* 滚动条：细、圆、没有上下箭头，颜色跟前景色走（深浅色都合适）。
+   Chromium 用 ::-webkit-scrollbar（同时设 scrollbar-width/scrollbar-color 会让它忽略这些伪元素，所以分开写），
+   Firefox 用标准属性。 */
+.beui-scope ::-webkit-scrollbar { width: 10px; height: 10px; }
+.beui-scope ::-webkit-scrollbar-track, .beui-scope ::-webkit-scrollbar-corner { background: transparent; }
+.beui-scope ::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+.beui-scope ::-webkit-scrollbar-thumb {
+  border: 3px solid transparent;
+  border-radius: 999px;
+  background: color-mix(in oklab, var(--foreground) 18%, transparent) padding-box;
+}
+.beui-scope ::-webkit-scrollbar-thumb:hover { background-color: color-mix(in oklab, var(--foreground) 32%, transparent); }
+@supports not selector(::-webkit-scrollbar) {
+  .beui-scope * { scrollbar-width: thin; scrollbar-color: color-mix(in oklab, var(--foreground) 22%, transparent) transparent; }
+}
+
+/* 悬停提示（components/TooltipLayer.tsx，替代原生 title 提示）：反色小框，深浅色下都醒目。 */
+.gopi-tip {
+  position: fixed;
+  z-index: 100;
+  max-width: min(320px, calc(100vw - 16px));
+  padding: 5px 9px;
+  border-radius: 8px;
+  background: var(--foreground);
+  color: var(--background);
+  box-shadow: 0 4px 16px rgb(0 0 0 / 0.18);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+  animation: gopi-tip-in 120ms ease-out;
+}
+.gopi-tip[data-side="top"] { animation-name: gopi-tip-in-top; }
+@keyframes gopi-tip-in { from { opacity: 0; transform: translateY(-3px); } }
+@keyframes gopi-tip-in-top { from { opacity: 0; transform: translateY(3px); } }
+@media (prefers-reduced-motion: reduce) { .gopi-tip { animation: none; } }
+
+/* Edge 在密码框里自己加的"显示密码"小眼睛和清除按钮：样式和别处不一致，换成设置页自己的按钮。 */
+.beui-scope input::-ms-reveal, .beui-scope input::-ms-clear { display: none; }
+
+/* 数字输入框不要浏览器自带的上下小箭头（和别的输入框对不齐），用键盘上下键照样能调。 */
+.beui-scope input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
+.beui-scope input[type="number"]::-webkit-inner-spin-button,
+.beui-scope input[type="number"]::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+
+.ws {
+  display: grid;
+  grid-template-columns: 264px minmax(0, 1fr);
+  height: 100dvh;
+  background: var(--background);
+  color: var(--foreground);
+}
+.ws.ws-with-panel { grid-template-columns: 264px minmax(0, 1fr) minmax(340px, 400px); }
+
+.ws-side {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-right: 1px solid var(--border);
+  background: color-mix(in oklab, var(--muted) 45%, var(--background));
+}
+
+.ws-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+
+.ws-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 52px;
+  padding: 8px 16px 8px 20px;
+  border-bottom: 1px solid var(--border);
+}
+.ws-head [data-hub-component="beui:agent-progress"] { flex: none; white-space: nowrap; }
+
+.ws-compose { flex: none; width: 100%; max-width: 808px; margin: 0 auto; padding: 8px 24px 12px; }
+
+.ws-panel { min-height: 0; border-left: 1px solid var(--border); background: var(--background); }
+/* 右栏盖在对话上时的遮罩：只在窄屏的媒体查询里显示。 */
+.ws-backdrop { display: none; }
+
+.ws-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  min-width: 30px;
+  padding: 0 6px;
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--muted-foreground);
+  outline: none;
+}
+.ws-icon-btn:hover { background: var(--muted); color: var(--foreground); }
+.ws-icon-btn:focus-visible { box-shadow: 0 0 0 2px var(--ring); }
+.ws-icon-btn[aria-pressed="true"] { color: var(--foreground); background: var(--muted); }
+.ws-icon-btn:disabled { opacity: 0.45; pointer-events: none; }
+
+.ws-chip {
+  max-width: 100%;
+  overflow: hidden;
+  padding: 3px 8px;
+  border: 1px dashed var(--border-strong, var(--border));
+  border-radius: 999px;
+  font-size: 12px;
+  color: var(--muted-foreground);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ws-chip b { margin-right: 4px; font-weight: 600; color: var(--foreground); }
+
+.ws-hint { margin-top: 6px; font-size: 11px; color: var(--muted-foreground); text-align: center; }
+.ws-hint kbd, kbd {
+  padding: 0 4px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-family: var(--font-geist-mono, ui-monospace, monospace);
+  font-size: 10px;
+}
+
+/* react-markdown 的输出（没有引入 typography 插件，只给常用元素排版）。默认不渲染原始 HTML。 */
+.gopi-markdown > * + * { margin-top: 0.75em; }
+.gopi-markdown h1, .gopi-markdown h2, .gopi-markdown h3 { font-weight: 600; }
+.gopi-markdown h1 { font-size: 1.25em; }
+.gopi-markdown h2 { font-size: 1.125em; }
+.gopi-markdown ul { padding-left: 1.25em; list-style: disc; }
+.gopi-markdown ol { padding-left: 1.25em; list-style: decimal; }
+.gopi-markdown code {
+  padding: 0.1em 0.35em;
+  border-radius: 5px;
+  background: var(--muted);
+  font-family: var(--font-geist-mono, ui-monospace, monospace);
+  font-size: 0.88em;
+}
+.gopi-markdown pre {
+  overflow-x: auto;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: color-mix(in oklab, var(--muted) 50%, var(--background));
+}
+.gopi-markdown pre code { padding: 0; background: none; }
+.gopi-markdown a { color: var(--primary); text-decoration: underline; text-underline-offset: 2px; }
+.gopi-markdown table { border-collapse: collapse; font-size: 0.92em; }
+.gopi-markdown th, .gopi-markdown td { padding: 4px 8px; border: 1px solid var(--border); }
+.gopi-markdown blockquote { padding-left: 12px; border-left: 3px solid var(--border); color: var(--muted-foreground); }
+
+/* ToolArgs（审批卡里按工具显示的参数）。类名被 ToolArgs.test.tsx 检查，改名要一起改。 */
+.targs { font-size: 12px; }
+.targs-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; color: var(--muted-foreground); }
+.targs-meta code { color: var(--foreground); font-family: var(--font-geist-mono, ui-monospace, monospace); overflow-wrap: anywhere; }
+.targs-sub { padding-top: 6px; color: var(--muted-foreground); font-size: 11.5px; }
+.targs-more { margin-top: 4px; color: var(--primary); font-size: 12px; }
+.targs-more:hover { text-decoration: underline; }
+.targs-edit + .targs-edit { margin-top: 6px; }
+.args, .term, .codeview {
+  margin: 0;
+  overflow: auto;
+  border-radius: 8px;
+  font: 12px/1.55 var(--font-geist-mono, ui-monospace, monospace);
+}
+.args, .term { padding: 8px 10px; white-space: pre-wrap; overflow-wrap: anywhere; background: color-mix(in oklab, var(--muted) 60%, var(--background)); max-height: 260px; }
+.targs-cmd .prompt { color: var(--success); user-select: none; }
+.codeview { margin-top: 6px; padding: 6px 0; max-height: 50vh; background: color-mix(in oklab, var(--muted) 60%, var(--background)); }
+.codeview .ln { display: grid; grid-template-columns: 40px 1fr; }
+.codeview .ln span:first-child { padding-right: 10px; color: var(--muted-foreground); text-align: right; user-select: none; }
+.codeview .ln span:last-child { padding-right: 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.codeview.diff .ln { grid-template-columns: 22px 1fr; }
+.codeview.diff .ln span:first-child { padding: 0; text-align: center; }
+.codeview.diff .ln.add { background: color-mix(in oklab, var(--success) 14%, transparent); }
+.codeview.diff .ln.del { background: color-mix(in oklab, var(--destructive) 12%, transparent); }
+.codeview.diff .ln.add span:first-child { color: var(--success); }
+.codeview.diff .ln.del span:first-child { color: var(--destructive); }
+
+/* 窄屏：右栏盖在对话上（Alt+B 开关），再窄左栏变成顶部的一条。 */
+@media (max-width: 1100px) {
+  .ws.ws-with-panel { grid-template-columns: 240px minmax(0, 1fr); }
+  .ws { grid-template-columns: 240px minmax(0, 1fr); }
+  .ws-panel {
+    position: fixed;
+    inset: 0 0 0 auto;
+    z-index: 40;
+    width: min(400px, 100vw);
+    box-shadow: -12px 0 32px rgb(0 0 0 / 0.14);
+  }
+  .ws-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 39;
+    background: rgb(0 0 0 / 0.32);
+  }
+}
+@media (max-width: 720px) {
+  .ws, .ws.ws-with-panel { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .ws-side { max-height: 32dvh; border-right: 0; border-bottom: 1px solid var(--border); }
+  .ws-head, .ws-compose { padding-left: 16px; padding-right: 16px; }
+}

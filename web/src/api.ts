@@ -10,10 +10,12 @@ export type ThinkingLevel = "off" | "low" | "medium" | "high" | "xhigh";
 
 /** GET /api/settings 的响应：服务器永远不回传 key 本身，只有 hasApiKey 和首尾几位（apiKeyHint）。 */
 export type Settings = {
+  overrides?: string[];
   model: string;
   api: string;
   baseUrl: string;
   thinkingLevel: ThinkingLevel;
+  reasoning: boolean;
   maxTokens: number;
   contextWindow: number;
   hasApiKey: boolean;
@@ -30,11 +32,13 @@ export type SettingsUpdate = {
   apiKey?: string;
   clearApiKey?: boolean;
   thinkingLevel?: ThinkingLevel;
+  reasoning?: boolean;
   maxTokens?: number;
   contextWindow?: number;
 };
 
 export class UnauthorizedError extends Error {}
+export class NotFoundError extends Error {}
 
 async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
   const res = await fetch(path, {
@@ -50,7 +54,7 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
     } catch {
       /* 不是 JSON */
     }
-    throw new Error(msg);
+    throw res.status === 404 ? new NotFoundError(msg) : new Error(msg);
   }
   const text = await res.text();
   return (text ? JSON.parse(text) : undefined) as T;
@@ -61,6 +65,7 @@ export const api = {
   settings: () => call<Settings>("GET", "/api/settings"),
   saveSettings: (u: SettingsUpdate) => call<Settings>("PUT", "/api/settings", u),
   sessions: () => call<SessionInfo[]>("GET", "/api/sessions"),
+  session: (id: string) => call<SessionInfo>("GET", `/api/sessions/${id}`),
   createSession: () => call<SessionInfo>("POST", "/api/sessions"),
   prompt: (id: string, text: string) => call<SessionInfo>("POST", `/api/sessions/${id}/prompt`, { text }),
   abort: (id: string) => call<void>("POST", `/api/sessions/${id}/abort`),
@@ -68,11 +73,12 @@ export const api = {
     call<void>("POST", `/api/sessions/${id}/approve`, { toolCallId, decision }),
   compact: (id: string, instructions = "") => call<SessionInfo>("POST", `/api/sessions/${id}/compact`, { instructions }),
   /** 运行中插话（这一轮的工具做完后送给模型）；没在运行时等于 prompt（queued 为 false）。 */
-  steer: (id: string, text: string) => call<{ queued: boolean }>("POST", `/api/sessions/${id}/steer`, { text }),
+  steer: (id: string, text: string) => call<{ queued: boolean; session: SessionInfo }>("POST", `/api/sessions/${id}/steer`, { text }),
   /** 运行中追加（agent 全部做完后再处理）；没在运行时等于 prompt。 */
-  followUp: (id: string, text: string) => call<{ queued: boolean }>("POST", `/api/sessions/${id}/follow_up`, { text }),
+  followUp: (id: string, text: string) => call<{ queued: boolean; session: SessionInfo }>("POST", `/api/sessions/${id}/follow_up`, { text }),
   /** 从某条用户消息重新开始；返回那条消息的文字（放回输入框）。 */
   branch: (id: string, timestamp: number) => call<{ text: string }>("POST", `/api/sessions/${id}/branch`, { timestamp }),
+  reloadContext: (id: string) => call<{ contextFiles: string[] }>("POST", `/api/sessions/${id}/reload_context`),
 };
 
 /**

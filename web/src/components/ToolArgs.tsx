@@ -10,7 +10,7 @@
 // 参数一完整（toolcall_end），就换成上面这些视图；审批总在参数完整之后，所以审批时看到的一定是结构化视图。
 // 参数不合工具的格式时（模型偶尔会给错字段），退回 JSON，宁可难看也不能漏掉信息。
 
-import { useState } from "react";
+import { useState, type ReactElement } from "react";
 import type { ToolView } from "../state/reducer";
 
 type Args = Record<string, unknown>;
@@ -135,7 +135,7 @@ function ReadArgs({ args }: { args: Args }) {
 }
 
 /** 一组行：超过 PREVIEW_LINES 时先只显示前面一段，下面一个按钮展开全部。 */
-function Lines<T>({ lines, render, diff }: { lines: T[]; render: (l: T, i: number) => JSX.Element; diff?: boolean }) {
+function Lines<T>({ lines, render, diff }: { lines: T[]; render: (l: T, i: number) => ReactElement; diff?: boolean }) {
   const [all, setAll] = useState(false);
   const shown = all ? lines : lines.slice(0, PREVIEW_LINES);
   return (

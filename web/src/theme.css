@@ -1,0 +1,26 @@
+/* 换肤的唯一入口（UI Hub 的约定：组件源码不改，颜色只在这里覆盖）。
+   主色沿用 goPi 原来的蓝色；其余 token 用 beui 的默认值（src/styles/beui.css）。 */
+.beui-scope {
+  --accent: #0285f7;
+  --primary: #0285f7;
+  --primary-foreground: #ffffff;
+
+  /* goPi 自己的：Inspector 里事件类型和用量构成的颜色。 */
+  --k-agent: oklch(62% 0.15 255);
+  --k-turn: oklch(64% 0.13 200);
+  --k-message: oklch(60% 0.02 260);
+  --k-delta: oklch(72% 0.01 260);
+  --k-tool: oklch(66% 0.16 150);
+  --k-session: oklch(70% 0.15 75);
+  --k-gopi: oklch(62% 0.18 320);
+  --c-input: oklch(62% 0.15 255);
+  --c-cache-read: oklch(70% 0.14 160);
+  --c-cache-write: oklch(74% 0.14 80);
+  --c-output: oklch(62% 0.18 320);
+}
+
+.beui-scope.dark {
+  --accent: #3d9aff;
+  --primary: #3d9aff;
+  --primary-foreground: #0b1220;
+}

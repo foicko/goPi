@@ -1,0 +1,7 @@
+@import 'tailwindcss' source(none);
+@import './styles/beui.css';
+
+@source './components/**/*.{ts,tsx}';
+@source './gopi/**/*.{ts,tsx}';
+@source './App.tsx';
+@import './layout.css';

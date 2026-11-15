@@ -1,0 +1,87 @@
+package coding
+
+import (
+	"context"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"gopi/ai"
+	"gopi/ai/providers/faux"
+	"gopi/protocol"
+	"gopi/session"
+)
+
+// 命令行的值：是文件就读文件（去掉 BOM），否则就是文字本身。
+func TestResolvePromptInput(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "p.md")
+	writeFile(t, path, string(utf8BOM)+"from file")
+	if got, _ := ResolvePromptInput(path); got != "from file" {
+		t.Fatalf("file input = %q", got)
+	}
+	if got, _ := ResolvePromptInput("just text"); got != "just text" {
+		t.Fatalf("text input = %q", got)
+	}
+}
+
+// 不给命令行参数时找文件：项目的 .gopi/ 优先于全局的；给了命令行参数就不找文件。
+// 追加的几段用空行连起来。
+func TestLoadResourcesSystemPrompts(t *testing.T) {
+	cwd, global := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(global, "SYSTEM.md"), "global system")
+	writeFile(t, filepath.Join(global, "APPEND_SYSTEM.md"), "global append")
+	r := LoadResources(cwd, global, ResourceOptions{})
+	if r.SystemPrompt != "global system" || r.AppendSystemPrompt != "global append" || len(r.SystemPromptFiles) != 2 {
+		t.Fatalf("global files: %+v", r)
+	}
+
+	writeFile(t, filepath.Join(cwd, ".gopi", "SYSTEM.md"), "project system")
+	if r = LoadResources(cwd, global, ResourceOptions{}); r.SystemPrompt != "project system" {
+		t.Fatalf("project file should win, got %q", r.SystemPrompt)
+	}
+
+	r = LoadResources(cwd, global, ResourceOptions{SystemPrompt: "cli system", AppendSystemPrompt: []string{"one", "two"}})
+	if r.SystemPrompt != "cli system" || r.AppendSystemPrompt != "one\n\ntwo" || len(r.SystemPromptFiles) != 0 {
+		t.Fatalf("command line: %+v", r)
+	}
+}
+
+// 自定义 prompt 替换开场白、去掉 <tools> 和 <rules>；追加的放进 <addendum>。
+// 重载时重新读文件，下一次请求就用新的 system prompt。
+func TestAgentSessionUsesAndReloadsSystemPrompts(t *testing.T) {
+	cwd := t.TempDir()
+	appendFile := filepath.Join(cwd, ".gopi", "APPEND_SYSTEM.md")
+	writeFile(t, appendFile, "Always answer in Chinese.")
+	load := func() Resources { return LoadResources(cwd, "", ResourceOptions{}) }
+
+	p := faux.New(faux.Reply(faux.Message(faux.Text("ok"))), faux.Reply(faux.Message(faux.Text("ok"))))
+	s := newTestSession(t, p, session.InMemory("/proj"), ai.RetryPolicy{})
+	s.loadResources = load
+	if _, err := s.ReloadContextFiles(); err != nil {
+		t.Fatal(err)
+	}
+	run := func(text string) string {
+		t.Helper()
+		req := protocol.RunRequest{Prompt: &ai.UserMessage{Content: []ai.Content{ai.TextContent{Text: text}}}}
+		if err := s.Run(context.Background(), req, protocol.RunIO{}); err != nil {
+			t.Fatal(err)
+		}
+		calls := p.Calls()
+		return calls[len(calls)-1].SystemPrompt
+	}
+
+	sys := run("hi")
+	if !strings.Contains(sys, "<addendum>\nAlways answer in Chinese.\n</addendum>") || !strings.Contains(sys, "<tools>") {
+		t.Fatalf("append prompt missing:\n%s", sys)
+	}
+
+	writeFile(t, filepath.Join(cwd, ".gopi", "SYSTEM.md"), "You are a reviewer.")
+	if _, err := s.ReloadContextFiles(); err != nil {
+		t.Fatal(err)
+	}
+	sys = run("again")
+	if !strings.HasPrefix(sys, "You are a reviewer.") || strings.Contains(sys, "<tools>") || strings.Contains(sys, "<rules>") || !strings.Contains(sys, "<addendum>") {
+		t.Fatalf("custom prompt not applied after reload:\n%s", sys)
+	}
+}

@@ -63,6 +63,7 @@ func newSession(c options, store *config.Store, sm *session.Manager) (*coding.Ag
 	if c.demo {
 		s, err := coding.NewSession(coding.Options{Model: demoModel, Provider: demoProvider(), Cwd: c.cwd, ThinkingLevel: ai.ThinkingLow,
 			ContextFiles: loaded.ContextFiles, Skills: loaded.Skills, PromptTemplates: loaded.PromptTemplates, LoadResources: load,
+			SystemPrompt: loaded.SystemPrompt, AppendSystemPrompt: loaded.AppendSystemPrompt,
 			EmitRequestSent: c.web, EmitResponseRaw: c.web, ToolExecution: toolExecution, Tools: toolNames}, sm, demoRetryPolicy)
 		if err == nil {
 			s.SetCompactionSettings(demoCompaction)
@@ -81,6 +82,9 @@ func newSession(c options, store *config.Store, sm *session.Manager) (*coding.Ag
 		Skills:          loaded.Skills,
 		PromptTemplates: loaded.PromptTemplates,
 		LoadResources:   load,
+		// 自定义 / 追加的 system prompt（-system-prompt、-append-system-prompt，或 SYSTEM.md、APPEND_SYSTEM.md）。
+		SystemPrompt:       loaded.SystemPrompt,
+		AppendSystemPrompt: loaded.AppendSystemPrompt,
 		// Web 界面的 Inspector 要看每次请求的请求体和原始响应；打印模式不需要（-raw 直接打印请求体）。
 		EmitRequestSent: c.web,
 		EmitResponseRaw: c.web,
@@ -110,9 +114,13 @@ func agentDir() string {
 }
 
 // resources 加载项目说明文件（全局的加上从工作目录往上每一层的；-no-context-files 时不加载，pi 的
-// --no-context-files）、技能和提示词模板。
+// --no-context-files）、技能、提示词模板和自定义 / 追加的 system prompt。
 func resources(c options) coding.Resources {
-	return coding.LoadResources(c.cwd, agentDir(), !c.noContextFiles)
+	return coding.LoadResources(c.cwd, agentDir(), coding.ResourceOptions{
+		ContextFiles:       !c.noContextFiles,
+		SystemPrompt:       c.systemPrompt,
+		AppendSystemPrompt: c.appendPrompts,
+	})
 }
 
 // contextFiles 只加载项目说明文件（启动时打印、/api/info 显示用）。

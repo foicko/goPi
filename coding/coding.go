@@ -17,6 +17,7 @@ package coding
 
 import (
 	"fmt"
+	"strings"
 
 	"gopi/agent"
 	"gopi/ai"
@@ -45,7 +46,10 @@ type Options struct {
 	// Tools 是启用的工具名（pi 的 --tools），空表示默认的 read、bash、edit、write。见 tools.Select。
 	Tools []string
 
-	// AppendSystemPrompt 追加在 system prompt 的 <addendum> 段。
+	// SystemPrompt 是自定义的开场白（pi 的 --system-prompt / SYSTEM.md）：替换默认的开场白，
+	// 并且不再生成 <tools> 和 <rules> 段。空表示用默认的。
+	SystemPrompt string
+	// AppendSystemPrompt 追加在 system prompt 的 <addendum> 段（pi 的 --append-system-prompt / APPEND_SYSTEM.md）。
 	AppendSystemPrompt string
 	// ContextFiles 是项目说明文件（AGENTS.md 等，由 LoadProjectContextFiles 加载），放进 system prompt。
 	ContextFiles []ContextFile
@@ -53,7 +57,7 @@ type Options struct {
 	Skills []Skill
 	// PromptTemplates 是提示词模板（LoadPromptTemplates），消息以 /名字 开头时展开。
 	PromptTemplates []PromptTemplate
-	// LoadResources 重新读取上面三样（pi 的 resourceLoader.reload），AgentSession.ReloadContextFiles 调用它；nil 表示不支持重新读取。
+	// LoadResources 重新读取上面这些（说明文件、技能、模板、自定义 / 追加 prompt）（pi 的 resourceLoader.reload），AgentSession.ReloadContextFiles 调用它；nil 表示不支持重新读取。
 	LoadResources func() Resources
 }
 
@@ -62,17 +66,37 @@ type Resources struct {
 	ContextFiles    []ContextFile
 	Skills          []Skill
 	PromptTemplates []PromptTemplate
-	Diagnostics     []Diagnostic
+	// SystemPrompt / AppendSystemPrompt 是自定义和追加的 system prompt（见 system_prompt_files.go），
+	// 追加的几段已经用空行连起来（pi 的 agent-session.ts 也是用空行 join）。
+	SystemPrompt       string
+	AppendSystemPrompt string
+	// SystemPromptFiles 是读到的 SYSTEM.md / APPEND_SYSTEM.md 等文件（启动时打印）。
+	SystemPromptFiles []string
+	Diagnostics       []Diagnostic
 }
 
-// LoadResources 读取 cwd 的说明文件、技能和提示词模板。agentDir 是 <用户配置目录>/gopi（空表示不读全局的）；
-// contextFiles 为 false 时不读说明文件（-no-context-files）。
-func LoadResources(cwd, agentDir string, contextFiles bool) Resources {
+// ResourceOptions 是 LoadResources 的选项。
+type ResourceOptions struct {
+	// ContextFiles 为 false 时不读说明文件（-no-context-files）。
+	ContextFiles bool
+	// SystemPrompt 是 -system-prompt 的值（文字或文件路径）；空时找 SYSTEM.md。
+	SystemPrompt string
+	// AppendSystemPrompt 是每个 -append-system-prompt 的值；空时找 APPEND_SYSTEM.md。
+	AppendSystemPrompt []string
+}
+
+// LoadResources 读取 cwd 的说明文件、技能、提示词模板和自定义 / 追加的 system prompt（pi 的 DefaultResourceLoader.reload）。
+// agentDir 是 <用户配置目录>/gopi（空表示不读全局的）。每次调用都重新读文件，所以重载时改过的文件会生效。
+func LoadResources(cwd, agentDir string, o ResourceOptions) Resources {
 	var r Resources
-	if contextFiles {
+	if o.ContextFiles {
 		r.ContextFiles = LoadProjectContextFiles(cwd, agentDir)
 	}
+	var appends []string
 	var d []Diagnostic
+	r.SystemPrompt, appends, r.SystemPromptFiles, d = loadSystemPrompts(cwd, agentDir, o.SystemPrompt, o.AppendSystemPrompt)
+	r.AppendSystemPrompt = strings.Join(appends, "\n\n")
+	r.Diagnostics = append(r.Diagnostics, d...)
 	r.Skills, d = LoadSkills(SkillDirs(cwd, agentDir))
 	r.Diagnostics = append(r.Diagnostics, d...)
 	r.PromptTemplates, d = LoadPromptTemplates(PromptTemplateDirs(cwd, agentDir))
@@ -132,6 +156,7 @@ func newAgent(o Options) (*agent.Agent, SystemPromptOptions, error) {
 	}
 
 	prompt := SystemPromptOptions{
+		CustomPrompt:       o.SystemPrompt,
 		SelectedTools:      names,
 		ToolSnippets:       snippets,
 		ToolGuidelines:     guidelines,

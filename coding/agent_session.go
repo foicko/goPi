@@ -124,7 +124,8 @@ func (s *AgentSession) TaskDurations() map[int64]int64 { return s.session.TaskDu
 // Transcript 实现 protocol.TranscriptReader：界面要显示的完整历史（见 session.Manager.Transcript）。
 func (s *AgentSession) Transcript() []ai.Message { return s.session.Transcript() }
 
-// ReloadContextFiles 重新读取说明文件、技能和提示词模板并重建 system prompt（pi 的 reload 中资源重载的部分）。
+// ReloadContextFiles 重新读取说明文件、技能、提示词模板和自定义 / 追加的 system prompt，并重建 system prompt
+// （pi 的 reload 中资源重载的部分）。
 // 返回读到的说明文件路径。
 func (s *AgentSession) ReloadContextFiles() ([]string, error) {
 	if !s.begin() {
@@ -135,6 +136,7 @@ func (s *AgentSession) ReloadContextFiles() ([]string, error) {
 		r := s.loadResources()
 		s.mu.Lock()
 		s.prompt.ContextFiles, s.prompt.Skills = r.ContextFiles, r.Skills
+		s.prompt.CustomPrompt, s.prompt.AppendSystemPrompt = r.SystemPrompt, r.AppendSystemPrompt
 		s.skills, s.templates = r.Skills, r.PromptTemplates
 		s.mu.Unlock()
 		s.agent.SetSystemPrompt(BuildSystemPrompt(s.prompt))

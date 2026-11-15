@@ -115,6 +115,7 @@ func webMode(ctx context.Context, c options, store *config.Store) int {
 	for _, f := range contextFiles(c) {
 		fmt.Fprintln(os.Stderr, "项目说明："+f.Path)
 	}
+	printSystemPromptSources(c)
 	if !hasKey {
 		fmt.Fprintln(os.Stderr, "默认模型还不能用（没有配置模型，或者它的服务商没有 API key）：打开页面后点左下角的「设置」填写。")
 	}
@@ -151,4 +152,21 @@ func displayModel(c options, store *config.Store) (model, thinking string, usabl
 		return "", "", false
 	}
 	return modelLabel(res), string(level), res.Key != ""
+}
+
+// printSystemPromptSources 在启动时说明用了哪些自定义 / 追加的 system prompt，免得用户不知道它们在起作用。
+func printSystemPromptSources(c options) {
+	r := resources(c)
+	for _, f := range r.SystemPromptFiles {
+		fmt.Fprintln(os.Stderr, "system prompt 文件："+f)
+	}
+	if r.SystemPrompt != "" {
+		fmt.Fprintln(os.Stderr, "使用自定义 system prompt：替换默认的开场白，不再列出工具和规则")
+	}
+	if r.AppendSystemPrompt != "" {
+		fmt.Fprintln(os.Stderr, "使用追加的 system prompt（<addendum> 段）")
+	}
+	for _, d := range r.Diagnostics {
+		fmt.Fprintf(os.Stderr, "警告：%s（%s）\n", d.Message, d.Path)
+	}
 }

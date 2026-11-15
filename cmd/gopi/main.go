@@ -54,6 +54,8 @@ type options struct {
 	noSession       bool
 	continueLast    bool
 	noContextFiles  bool
+	systemPrompt    string
+	appendPrompts   stringList
 	yes             bool
 	jsonOut         bool
 	noColor         bool
@@ -66,6 +68,12 @@ type options struct {
 	devOrigin string
 	demo      bool
 }
+
+// stringList 是可以写多次的参数（flag.Var 要求实现 flag.Value 的 String 和 Set）：每次 Set 追加一个值。
+type stringList []string
+
+func (l *stringList) String() string     { return strings.Join(*l, ", ") }
+func (l *stringList) Set(v string) error { *l = append(*l, v); return nil }
 
 func main() {
 	// 真正的逻辑放在 run() 里并返回退出码：os.Exit 会跳过所有 defer，
@@ -90,6 +98,8 @@ func run() int {
 	flag.BoolVar(&c.noSession, "no-session", false, "不把对话保存到会话文件")
 	flag.BoolVar(&c.continueLast, "c", false, "打印模式：接着这个工作目录最近的一个会话说")
 	flag.BoolVar(&c.noContextFiles, "no-context-files", false, "不加载 AGENTS.md / CLAUDE.md 等项目说明文件")
+	flag.StringVar(&c.systemPrompt, "system-prompt", "", "自定义 system prompt（文字，或文件路径）：替换默认的开场白，不再列出工具和规则（pi 的 --system-prompt）；不写时找 .gopi/SYSTEM.md，再找 <用户配置目录>/gopi/SYSTEM.md")
+	flag.Var(&c.appendPrompts, "append-system-prompt", "追加到 system prompt 的文字（或文件路径），放在 <addendum> 段，可以写多次（pi 的 --append-system-prompt）；不写时找 .gopi/APPEND_SYSTEM.md，再找 <用户配置目录>/gopi/APPEND_SYSTEM.md")
 	flag.BoolVar(&c.yes, "yes", false, "不询问，自动允许所有工具调用")
 	flag.BoolVar(&c.jsonOut, "json", false, "按 JSONL 输出线上事件（每行一个 Envelope，格式见 docs/event-contract.md）")
 	flag.BoolVar(&c.noColor, "no-color", os.Getenv("NO_COLOR") != "", "不用 ANSI 颜色")

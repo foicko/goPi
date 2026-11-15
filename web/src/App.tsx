@@ -252,7 +252,7 @@ export function App() {
   const hasMessages = view.items.length > 0;
   const actions: PromptAction[] = [
     { value: "compact", label: "压缩上下文", description: "把较早的对话总结成摘要，腾出上下文（pi 的 /compact）", disabled: !canCompact },
-    { value: "reload", label: "重新读取项目资源", description: "AGENTS.md / CLAUDE.md、技能、提示词模板改过之后用" },
+    { value: "reload", label: "重新读取项目资源", description: "AGENTS.md / CLAUDE.md、SYSTEM.md / APPEND_SYSTEM.md、技能、提示词模板改过之后用" },
     { value: "rename", label: "重命名会话", description: "名字记在会话文件里，列表用它当标题" },
     { value: "clone", label: "复制会话", description: "带着完整的对话开一个新会话（pi 的 /clone）", disabled: !hasMessages || view.running },
     { value: "export", label: "导出为 HTML", description: "下载一个独立的网页，可以发给别人看", disabled: !hasMessages },
@@ -270,7 +270,7 @@ export function App() {
     else if (action === "stats") showStats();
     else if (action === "reload") {
       const loaded = await g.reloadContext();
-      if (loaded) showToast({ title: loaded.length ? `已重载 ${loaded.length} 份项目说明` : "当前会话没有项目说明", description: "技能和提示词模板也已重新读取", status: "success" });
+      if (loaded) showToast({ title: loaded.length ? `已重载 ${loaded.length} 份项目说明` : "当前会话没有项目说明", description: "技能、提示词模板和 SYSTEM.md / APPEND_SYSTEM.md 也已重新读取", status: "success" });
     }
   };
 

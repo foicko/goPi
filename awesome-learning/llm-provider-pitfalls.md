@@ -175,3 +175,13 @@ goPi 的统一抽象要能同时容纳两边：事件层用 `*_start / *_delta /
 **一个 key 两种协议**：设置里只有一个 API key，所以在 DeepSeek 的两个端点之间切换不用改 key；换到别家的端点时要在设置页面里换 key。
 
 相关：[ai/providers/openai/](../ai/providers/openai/)、[ai/transform.go](../ai/transform.go)、[ai/providers/openai/switch_test.go](../ai/providers/openai/switch_test.go)
+
+## 坑：DeepSeek 报 "unsupported image"，原因是 PNG 的 IEND 块 CRC 坏了
+
+> 2026-11-15 · 来源：用户给 `deepseek-flash` 打开"看图"后发图，得到 `HTTP 400 … input[129].content[1]: You have uploaded an unsupported image`
+
+- `deepseek-flash` **确实支持图片**（[官方 Vision 文档](https://api-docs.deepseek.com/guides/vision/)：JPEG/PNG/GIF/WebP，格式按文件内容识别；Responses 用 `input_image` + data URL，和 goPi 的 `convertUserContent` 一致；assistant 消息里放图片会 400）。我一开始误判成"DeepSeek 不收图片"，查了文档才纠正：**先查文档或抓请求，再下结论**。
+- 真正的原因：那张 PNG（带 SillyTavern 角色卡的 `chara`/`ccv3` 文本块）结尾的 `IEND` 块 CRC 写错了。看图软件大多忽略，严格的解码器拒收。图片只有 720×1098，`tools.ProcessImage` 不需要缩放，按 pi 的做法原样发出。
+- `input[129].content[1]` 的读法：请求里第 130 个 input item 的第 2 个内容块，用来在请求体里找到出错的那张图。
+- 坏图留在历史里，"看图"开着时之后每次请求都会 400：用"重新编辑"从那条消息之前分支，或把图重新保存（画图另存、截图）再发。
+- 未做的改进（用户暂时不要）：发送前把 PNG 解码再重新编码，清掉损坏的块和元数据。这和 pi 不同，做的话要在注释里写明。

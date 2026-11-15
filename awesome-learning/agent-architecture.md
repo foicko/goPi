@@ -172,3 +172,46 @@ pi 提供的是**三层可选手段**，都不在核心里：
 **中断时**：排着队的消息不送了（pi 的循环在中断后也不看队列），`AgentSession` 清空两层队列，`queue_update.discarded` 带回它们的文字，界面上出现一行提示和"放回输入框"按钮。没有直接改输入框，是因为打开页面时事件会整段重放，自动改输入框会把很久以前丢掉的消息又塞回来。
 
 相关：[coding/agent_session_queue.go](../coding/agent_session_queue.go)、[server/session.go](../server/session.go) 的 `Queue`、[docs/event-contract.md](../docs/event-contract.md) 规则 30
+
+## goPi 的 system prompt：内容和 pi 一样，"分段增量更新"没有移植
+
+> 2026-11-15 · 来源：用户问 goPi 的系统提示词是怎么设计的、和 pi 是否一样
+
+**相同的部分**（[coding/system_prompt.go](../coding/system_prompt.go) 逐函数对应 pi 的 `system-prompt.ts`）：提示词由有序的"段"组成，`preamble` 不加标签，其余每段包在同名标签里，段之间空一行。顺序是 preamble → `<tools>`（每个启用工具一行，文字来自工具自己的 `Snippet`，末尾 "Additional tools may be available."）→ `<rules>`（`buildRules`：没有 grep/find/ls 时先加"用 bash/PowerShell 做文件操作"，再加各工具的 `Guidelines`、额外规则，最后两条通用规则，去重）→ `<addendum>` → `<project_context>`（AGENTS.md/CLAUDE.md，包在 `<project_instructions path=…>` 里）→ `<skills>` → `<cwd>`（统一成正斜杠）。英文原文照抄，只把 "inside pi" 改成 "inside goPi"。
+
+**有意不同**：
+- 没有 `<docs>` 段（指向 pi 自己的文档，goPi 没有）。
+- 只有 PowerShell 时 goPi 仍列出技能（pi 只认 read/bash）。
+
+**没有移植**：
+- pi 把 system prompt 存成会话历史里的 `SystemMessage`（`sections`），变化时用 `diffSystemPromptSections` 只发改了的段（`renderSystemMessageUpdate`："Updated system prompt section …"），这正是分段加标签的用途。goPi 把它当成 agent 状态里的一个字符串（`Agent.SetSystemPrompt`），重载说明文件时整段重建，下一次请求生效，不写进会话文件。
+- `forceSystemPrompt`（扩展整体替换）、`hiddenTools`、自定义 `sections`：都是 pi 扩展系统用的，goPi 没有扩展。
+- `CustomPrompt`、`AppendSystemPrompt` 字段在，但命令行和设置都还没有入口（pi 有 `--system-prompt`/`--append-system-prompt` 和 SYSTEM.md/APPEND_SYSTEM.md）。
+
+### 追问：分段增量更新难不难做？
+
+> 2026-11-15 · 来源：用户问分段增量更新实现起来复杂吗
+
+pi 的链路（只读了代码，没有移植）：`AgentSession._preparePromptAndToolLoadout` 用 `diffSystemPromptSections` 比较"历史里回放出的当前各段"（`getCurrentSystemMessage`，`ai/src/utils/transcript.ts`）和新算出的各段，有变化就往历史里追加一条 `role: "system"` 的 `SystemMessage`（只带改了的段，`null` 表示删除；还能带 `toolsAdded`/`toolsRemoved`）。发请求时 `resolveTranscript` 看模型的 `compat.supportsMidConvoSystemMessages`：
+- **false（自定义模型的默认值）**：`collapseSystemMessages` 把所有系统消息合成开头的一条完整提示词——发出去的请求和 goPi 现在"整段重建"**完全一样**。
+- **true**（pi 的模型目录给官方 Anthropic、OpenAI、DeepSeek 等打开）：更新留在原位，渲染成 "Updated system prompt section …"。好处是**提示词缓存**：开头的 system 一改，整个缓存前缀作废；把更新追加在末尾，前面的缓存还能命中。
+
+在 goPi 里做要动的地方：`ai` 加 `SystemMessage` 角色（JSON 分派、`TransformMessages` 在工具调用未结束时暂存它）；两个 provider 各写"合并 / 原位"两种发法；模型设置加一个能力开关（goPi 没有模型目录）；`session` 存取系统消息、恢复时回放；压缩切点和摘要要跳过它；agent 循环处理排队的系统消息；事件契约、golden 流、前端 reducer。工具定义的增删（`tool_addition` 块）是更大的一块，可以不做。大约是阶段 5 压缩那样的规模，跨 6–8 个包。
+
+结论：goPi 的提示词只在重载 AGENTS.md / 技能时才变，变得很少；不开能力开关时请求和现在一模一样，收益只在"中途改提示词 + 支持的服务商"时的缓存命中。暂时不值得做。
+
+### 追问：自定义 / 追加系统提示词是中途插进对话的吗？
+
+> 2026-11-15 · 来源：用户问自定义和追加系统提示词是对话中途追加，还是在原来的提示词上追加、只在开头用
+
+都不是对话中途的消息，而是**系统提示词本身的一部分**，从第一次请求起每次都在开头发送：
+- **自定义**（pi 的 `--system-prompt <文字|文件>`，或 `.pi/SYSTEM.md`，项目的优先于全局的）：替换开场白，同时去掉 `<tools>` 和 `<rules>` 两段；`<addendum>`、`<project_context>`、`<skills>`、`<cwd>` 照常保留（`buildSystemPromptSections` 的 `customPrompt` 分支，goPi 同）。
+- **追加**（`--append-system-prompt <文字|文件>`，可以给多次，用空行拼接；或 `.pi/APPEND_SYSTEM.md`）：放进 `<addendum>` 段，位置在规则之后、项目说明之前，默认内容一字不少。
+- 来源在启动时读（`resource-loader.ts` 的 `discoverSystemPromptFile` / `discoverAppendSystemPromptFile`），`/reload` 时重读。只有这时提示词才会变；变了以后就是上面"分段增量更新"那条路：模型支持中途系统消息时发 "Updated system prompt section "addendum"…"，否则合并回开头。
+- goPi：`coding.Options.AppendSystemPrompt` 和 `SystemPromptOptions.CustomPrompt` 字段都在，但没有命令行参数、设置项或 SYSTEM.md 文件去填它们。
+
+### 后续：goPi 加上了自定义 / 追加 system prompt 的入口
+
+> 2026-11-15 · 来源：用户说"如果已经实现了功能，就写一下入口吧"
+
+移植了 pi 的入口（[coding/system_prompt_files.go](../coding/system_prompt_files.go)）：命令行 `-system-prompt <文字|文件>`、`-append-system-prompt <文字|文件>`（可以写多次，Go 里用实现了 `flag.Value` 的 `stringList`）；没写时找 `<cwd>/.gopi/SYSTEM.md` / `APPEND_SYSTEM.md`，再找 `<用户配置目录>/gopi/` 下同名文件。参数"是存在的文件就读文件，否则当文字"是 pi 的 `resolvePromptInput`。和 pi 的差别：pi 只在项目受信任时读 `.pi/` 里的文件，goPi 没有信任机制，直接读。它们由 `LoadResources` 一起读，所以 Web 的"重新读取项目资源"改了文件也会生效；启动时 Web 模式会打印用了哪些。测试：[coding/system_prompt_files_test.go](../coding/system_prompt_files_test.go)。

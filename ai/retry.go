@@ -6,6 +6,8 @@ package ai
 //	DefaultMaxAgentRetryDelay ← DEFAULT_MAX_AGENT_RETRY_DELAY_MS
 //	RetryDelay                ← retryDelayMs
 //	IsRetryableAssistantError ← isRetryableAssistantError
+//	RetryAfterHeader          ← utils/provider-retry.ts 的 getRetryDelayMs（只取服务端给的等待时间）
+//	AssistantRetryDelay       ← （goPi 的组合）服务端给了等待时间就用它，否则 retryDelayMs
 //
 // 这里只有"判断"和"算延迟"，不负责真正去重试：重试的循环在 coding.AgentSession 里（pi 的 agent-session.ts），
 // 因为重试要重新跑整个回合，还要发事件让界面显示"正在重试"，这些都不是 ai 层的事。
@@ -14,7 +16,9 @@ package ai
 
 import (
 	"context"
+	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -53,6 +57,35 @@ func RetryDelay(p RetryPolicy, attempt int) time.Duration {
 		}
 	}
 	return min(d, limit)
+}
+
+// RetryAfterHeader 对应 pi 的 getRetryDelayMs，读取服务端给出的等待时间。
+func RetryAfterHeader(headers http.Header) time.Duration {
+	if ms, err := strconv.Atoi(headers.Get("Retry-After-Ms")); err == nil && ms > 0 {
+		return time.Duration(ms) * time.Millisecond
+	}
+	value := headers.Get("Retry-After")
+	if seconds, err := strconv.Atoi(value); err == nil && seconds > 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	if date, err := http.ParseTime(value); err == nil {
+		return max(0, time.Until(date))
+	}
+	return 0
+}
+
+// AssistantRetryDelay 算第 attempt 次重试前等多久：响应带了 Retry-After 就照它等，否则指数退避（RetryDelay）。
+// pi 在 provider 层（retryProviderRequest）遵守 Retry-After，服务端要求的等待超过上限时直接报错；
+// goPi 的 provider 不自己重试，所以放到会话层的重试里，同样在超过 MaxDelay 时返回 ok=false、不再重试。
+func AssistantRetryDelay(p RetryPolicy, attempt int, m *AssistantMessage) (time.Duration, bool) {
+	if m.RetryAfter == 0 {
+		return RetryDelay(p, attempt), true
+	}
+	limit := p.MaxDelay
+	if limit <= 0 {
+		limit = DefaultMaxAgentRetryDelay
+	}
+	return m.RetryAfter, m.RetryAfter <= limit
 }
 
 // nonRetryableProviderLimitErrorPattern 是"额度、账单用完了"这类错误（pi 的 NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN）。
@@ -215,7 +248,12 @@ func RetryAssistantCall(ctx context.Context, produce func() *AssistantMessage, p
 		if lastErr == "" {
 			lastErr = "Unknown error"
 		}
-		delay := RetryDelay(policy, attempt)
+		delay, ok := AssistantRetryDelay(policy, attempt, resp)
+		if !ok {
+			attempt--
+			finish(false, lastErr)
+			return resp
+		}
 		if cb.OnRetryScheduled != nil {
 			cb.OnRetryScheduled(attempt, maxAttempts, delay, lastErr)
 		}

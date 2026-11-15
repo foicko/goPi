@@ -39,22 +39,23 @@ import (
 
 // options 是命令行参数。model、baseURL、effort、maxTokens 只在命令行上明确写出时才覆盖设置（零值表示没写）。
 type options struct {
-	prompt         string
-	model          string
-	baseURL        string
-	api            string
-	effort         string
-	maxTokens      int
-	settingsPath   string
-	cwd            string
-	sessionDir     string
-	noSession      bool
-	continueLast   bool
-	noContextFiles bool
-	yes            bool
-	jsonOut        bool
-	noColor        bool
-	showRaw        bool
+	prompt          string
+	model           string
+	baseURL         string
+	api             string
+	effort          string
+	maxTokens       int
+	settingsPath    string
+	cwd             string
+	sessionDir      string
+	noSession       bool
+	continueLast    bool
+	noContextFiles  bool
+	yes             bool
+	jsonOut         bool
+	noColor         bool
+	showRaw         bool
+	sequentialTools bool
 
 	web       bool
 	addr      string
@@ -89,6 +90,7 @@ func run() int {
 	flag.BoolVar(&c.jsonOut, "json", false, "按 JSONL 输出线上事件（每行一个 Envelope，格式见 docs/event-contract.md）")
 	flag.BoolVar(&c.noColor, "no-color", os.Getenv("NO_COLOR") != "", "不用 ANSI 颜色")
 	flag.BoolVar(&c.showRaw, "raw", false, "把实际发出的请求体打印到 stderr")
+	flag.BoolVar(&c.sequentialTools, "sequential-tools", false, "按模型给出的顺序逐个执行工具")
 	flag.BoolVar(&c.web, "web", false, "启动本地 Web 服务，在浏览器里对话")
 	flag.StringVar(&c.addr, "addr", "127.0.0.1:8787", "Web 服务的监听地址（只允许回环地址）")
 	flag.StringVar(&c.devOrigin, "dev-origin", "", "开发时额外允许的 Origin，例如 Vite 的 http://localhost:5173")

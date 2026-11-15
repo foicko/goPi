@@ -71,9 +71,19 @@ var (
 // 结果会被缓存。
 func Default() (Shell, error) {
 	defaultOnce.Do(func() {
-		if s, err := DetectBash(); err == nil {
-			defaultShell = s
+		switch os.Getenv("GOPI_SHELL") {
+		case "powershell":
+			defaultShell, defaultErr = DetectPowerShell()
 			return
+		case "bash":
+			defaultShell, defaultErr = DetectBash()
+			return
+		}
+		if s, err := DetectBash(); err == nil {
+			if runtime.GOOS != "windows" || canStartShell(s) {
+				defaultShell = s
+				return
+			}
 		}
 		if runtime.GOOS == "windows" {
 			defaultShell, defaultErr = DetectPowerShell()
@@ -89,6 +99,17 @@ func Default() (Shell, error) {
 		defaultErr = errors.New("no shell found")
 	})
 	return defaultShell, defaultErr
+}
+
+// canStartShell 试着跑一次 `bash -c "exit 0"`：Git Bash 装了但在当前环境里起不来（例如沙箱里 MSYS2 报
+// NtCreateDirectoryObject 0xC0000022）时返回 false，Default 就退回 PowerShell。pi 没有这一步，只认 shellPath 设置；
+// GOPI_SHELL（bash / powershell）相当于那个设置。
+func canStartShell(sh Shell) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, sh.Path, "-c", "exit 0")
+	setProcAttr(cmd)
+	return cmd.Run() == nil
 }
 
 // DetectBash 找 bash。Windows：Program Files 下的 Git Bash → 用户目录下的 Git → 从 git.exe 的位置推出来的 Git Bash
@@ -173,21 +194,24 @@ type Request struct {
 	// OnOutput 在有新的完整行时被调用（已经解码成 UTF-8，含换行符），用于实时显示。
 	// 在执行命令的 goroutine 里调用，不要阻塞。
 	OnOutput func(text string)
-	// MaxOutputBytes 限制保存在内存里的原始输出，默认 64 MiB；超出部分丢弃并设置 Result.OutputCapped。
+	// MaxOutputBytes 限制保存在内存里的输出尾部，默认 64 MiB。
 	MaxOutputBytes int
+	// SpillPrefix 非空时，超出内存限制后把完整原始输出写入临时文件。
+	SpillPrefix string
 	// KeepANSI 为 true 时保留 ANSI 转义序列（默认去掉，模型看不懂颜色码）。
 	KeepANSI bool
 }
 
 // Result 是执行结果。命令本身失败（退出码非 0）不是 error。
 type Result struct {
-	Output       string // stdout 和 stderr 按到达顺序合并，已解码、去掉控制字符
-	ExitCode     int    // 被杀掉时为 -1
-	TimedOut     bool
-	Cancelled    bool // ctx 被取消（例如用户中断）
-	OutputCapped bool
-	Shell        Shell
-	Duration     time.Duration
+	Output         string // stdout 和 stderr 按到达顺序合并，已解码、去掉控制字符
+	ExitCode       int    // 被杀掉时为 -1
+	TimedOut       bool
+	Cancelled      bool // ctx 被取消（例如用户中断）
+	OutputCapped   bool
+	FullOutputPath string
+	Shell          Shell
+	Duration       time.Duration
 }
 
 // waitDelay：shell 退出后，最多再等这么久让输出管道关闭。后台进程继承了管道时，
@@ -220,7 +244,7 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	if max <= 0 {
 		max = 64 << 20
 	}
-	out := &collector{max: max, onLine: req.OnOutput, keepANSI: req.KeepANSI}
+	out := &collector{max: max, onLine: req.OnOutput, keepANSI: req.KeepANSI, spillPrefix: req.SpillPrefix}
 	// stdout 和 stderr 写进同一个 collector：两者按真实发生的顺序交错，和在终端里看到的一样。
 	// Go 的 os/exec 在 Stdout 和 Stderr 是同一个对象时只会建一个管道，所以顺序不会乱。
 	cmd.Stdout = out
@@ -272,6 +296,11 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	out.flush()
 	res.Output = out.text()
 	res.OutputCapped = out.capped
+	if out.spill != nil {
+		if err := out.spill.Close(); err == nil && out.spillErr == nil {
+			res.FullOutputPath = out.spill.Name()
+		}
+	}
 
 	if !res.TimedOut && !res.Cancelled {
 		res.ExitCode = cmd.ProcessState.ExitCode()
@@ -287,30 +316,41 @@ func Run(ctx context.Context, req Request) (Result, error) {
 
 // collector 收集输出：保存原始字节（受 max 限制），并按完整的行实时回调。
 // collector 实现了 io.Writer，exec 包会在后台 goroutine 里调用它的 Write，所以要加锁。
-// raw 保存全部原始字节（用于最终的 Result.Output）；pending 是还没凑成完整一行的部分（用于实时回调）。
+// raw 保存有界尾部；pending 是还没凑成完整一行的部分。对应 pi 的 OutputAccumulator。
 type collector struct {
-	mu       sync.Mutex
-	raw      bytes.Buffer
-	max      int
-	capped   bool
-	pending  []byte
-	onLine   func(string)
-	keepANSI bool
+	mu          sync.Mutex
+	raw         []byte
+	max         int
+	capped      bool
+	pending     []byte
+	onLine      func(string)
+	spillPrefix string
+	spill       *os.File
+	spillErr    error
+	keepANSI    bool
 }
 
 // Write 必须返回 len(p)，即使内容被丢弃了也一样：返回更少的字节数会让 exec 认为写入失败，进而中断输出拷贝。
 func (c *collector) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if room := c.max - c.raw.Len(); room > 0 {
-		if len(p) > room {
-			c.raw.Write(p[:room])
-			c.capped = true
-		} else {
-			c.raw.Write(p)
-		}
-	} else {
+	if !c.capped && len(c.raw)+len(p) > c.max {
 		c.capped = true
+		if c.spillPrefix != "" {
+			c.spill, c.spillErr = os.CreateTemp("", c.spillPrefix+"-*.log")
+			if c.spillErr == nil {
+				_, c.spillErr = c.spill.Write(c.raw)
+			}
+		}
+	}
+	if c.spill != nil && c.spillErr == nil {
+		_, c.spillErr = c.spill.Write(p)
+	}
+	c.raw = append(c.raw, p...)
+	// 摊销复制，同时留下足够的尾部供最终截断。
+	if len(c.raw) > 2*c.max {
+		copy(c.raw, c.raw[len(c.raw)-c.max:])
+		c.raw = c.raw[:c.max]
 	}
 	if c.onLine != nil {
 		c.pending = append(c.pending, p...)
@@ -338,7 +378,13 @@ func (c *collector) flush() {
 func (c *collector) text() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.clean(Decode(c.raw.Bytes()))
+	raw := c.raw[max(0, len(c.raw)-c.max):]
+	if c.capped {
+		for len(raw) > 0 && raw[0]&0xc0 == 0x80 {
+			raw = raw[1:]
+		}
+	}
+	return c.clean(Decode(raw))
 }
 
 // clean 是给模型看之前的最后一道清理：去颜色码、去控制字符。

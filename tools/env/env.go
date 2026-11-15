@@ -13,6 +13,7 @@ package env
 
 import (
 	"context"
+	"io"
 	"io/fs"
 
 	"gopi/tools/shell"
@@ -27,6 +28,8 @@ type Env interface {
 	Abs(path string) string
 
 	ReadFile(ctx context.Context, path string) ([]byte, error)
+	// Open 打开文件流式读取，调用方负责 Close。
+	Open(ctx context.Context, path string) (io.ReadCloser, error)
 	// WriteFile 覆盖写入，父目录不存在时自动创建（mkdir -p）。
 	WriteFile(ctx context.Context, path string, data []byte) error
 	Stat(ctx context.Context, path string) (fs.FileInfo, error)

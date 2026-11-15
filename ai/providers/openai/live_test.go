@@ -20,7 +20,7 @@ import (
 //	  go test ./ai/providers/openai -run Live -v
 func TestLiveSwitchProtocols(t *testing.T) {
 	key := os.Getenv("ANTHROPIC_API_KEY")
-	if os.Getenv("GOPI_LIVE_TEST") == "" || key == "" {
+	if os.Getenv("GOPI_LIVE_TEST") != "1" || key == "" {
 		t.Skip("set GOPI_LIVE_TEST=1 and ANTHROPIC_API_KEY to run")
 	}
 	env := func(k, def string) string {

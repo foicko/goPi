@@ -103,10 +103,12 @@ func (e AutoRetryEndEvent) MarshalJSON() ([]byte, error) {
 }
 
 // SessionLoadedEvent：从磁盘恢复了一个会话（goPi 扩展）。Messages 是恢复出来的全部消息，
-// 前端拿它从头重建界面。它只能是事件日志的第一个事件。
+// 前端在打开会话或切换分支时据此重建界面。
 type SessionLoadedEvent struct {
-	SessionID string
-	Messages  []ai.Message
+	SessionID       string
+	Messages        []ai.Message
+	Usage           *ai.Usage
+	CompactionUsage []ai.Usage
 }
 
 func (e SessionLoadedEvent) MarshalJSON() ([]byte, error) {
@@ -115,10 +117,12 @@ func (e SessionLoadedEvent) MarshalJSON() ([]byte, error) {
 		msgs = []ai.Message{}
 	}
 	return json.Marshal(struct {
-		Type      string       `json:"type"`
-		SessionID string       `json:"sessionId"`
-		Messages  []ai.Message `json:"messages"`
-	}{SessionLoaded, e.SessionID, msgs})
+		Type            string       `json:"type"`
+		SessionID       string       `json:"sessionId"`
+		Messages        []ai.Message `json:"messages"`
+		Usage           *ai.Usage    `json:"usage,omitempty"`
+		CompactionUsage []ai.Usage   `json:"compactionUsage,omitempty"`
+	}{SessionLoaded, e.SessionID, msgs, e.Usage, e.CompactionUsage})
 }
 
 // QueueUpdateEvent：插话 / 追加队列的当前内容（pi 的 queue_update，字段相同）。

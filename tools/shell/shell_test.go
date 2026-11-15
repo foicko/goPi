@@ -147,14 +147,26 @@ func TestRunStreamsLines(t *testing.T) {
 	}
 }
 
-// 输出超过上限时只保留前面的部分，并标记 OutputCapped，防止一个刷屏的命令吃光内存。
+// 输出超过上限时只保留尾部，并标记 OutputCapped。
 func TestRunOutputCap(t *testing.T) {
-	res, err := Run(context.Background(), Request{Command: "head -c 5000 /dev/zero | tr '\\0' a", Shell: bash(t), MaxOutputBytes: 1000})
+	t.Setenv("TMPDIR", t.TempDir())
+	t.Setenv("TMP", os.Getenv("TMPDIR"))
+	out := collector{max: 8, spillPrefix: "gopi-output"}
+	for _, part := range []string{"begin", " middle ", "end"} {
+		out.Write([]byte(part))
+	}
+	if out.spillErr != nil {
+		t.Fatal(out.spillErr)
+	}
+	if err := out.spill.Close(); err != nil {
+		t.Fatal(err)
+	}
+	full, err := os.ReadFile(out.spill.Name())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !res.OutputCapped || len(res.Output) != 1000 {
-		t.Fatalf("capped=%v len=%d", res.OutputCapped, len(res.Output))
+	if !out.capped || out.text() != "ddle end" || string(full) != "begin middle end" {
+		t.Fatalf("capped=%v tail=%q full=%q", out.capped, out.text(), full)
 	}
 }
 

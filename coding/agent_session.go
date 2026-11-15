@@ -11,6 +11,9 @@ package coding
 //	prepareRetry                    ← _prepareRetry
 //	finishCancelledRetry            ← _finishCancelledRetry
 //	isRetryableError                ← _isRetryableError
+//	omitAttempt                     ← _omitRecoveryAttempt（写 context_edit，再按会话重建 agent 的历史）
+//	ReloadContextFiles              ← reload() 里重新加载资源（AGENTS.md 等）、重建 system prompt 的部分
+//	SessionUsage                    ← getSessionStats 的用量部分
 //	（压缩和分支在 agent_session_context.go，插话和追加在 agent_session_queue.go）
 //
 // pi 的 AgentSession 是个大类（三千多行），把扩展、压缩、分支摘要、bash 命令、队列显示……都放在一起。
@@ -35,11 +38,13 @@ import (
 // AgentSession 包住一个 agent.Agent 和一个 session.Manager，实现 protocol.Runner。
 // 和 agent.Agent 一样，同一时刻只能有一次 Run。
 type AgentSession struct {
-	agent      *agent.Agent
-	session    *session.Manager
-	retry      ai.RetryPolicy
-	provider   ai.Provider // 压缩时生成摘要用（和 agent 用同一个）
-	compaction compaction.Settings
+	agent            *agent.Agent
+	session          *session.Manager
+	retry            ai.RetryPolicy
+	provider         ai.Provider // 压缩时生成摘要用（和 agent 用同一个）
+	compaction       compaction.Settings
+	prompt           SystemPromptOptions
+	loadContextFiles func() []ContextFile
 
 	mu sync.Mutex
 	// retryAttempt 是当前这一轮重试已经重试了几次（pi 的 _retryAttempt）；0 表示没在重试。
@@ -51,6 +56,9 @@ type AgentSession struct {
 	recordedThinking string
 	// persistErr 是这次运行里第一次写会话文件失败的错误。
 	persistErr error
+	// unsaved 是没能写进会话文件的消息（按顺序）。写失败时本次运行被取消，下次 Run 先补写它们，
+	// 补写成功前不允许压缩和分支。pi 的 appendMessage 失败直接抛异常；goPi 选择不丢消息。
+	unsaved []ai.Message
 	// overflowRecoveryAttempted：已经因为上下文超长压缩并重试过一次（pi 的 _overflowRecoveryAttempted）。
 	// 再超长就不再试了，免得"压缩 → 还是超长 → 再压缩"无限循环。拿到一条正常的回复后清零。
 	overflowRecoveryAttempted bool
@@ -75,11 +83,12 @@ func NewSession(o Options, sm *session.Manager, retry ai.RetryPolicy) (*AgentSes
 	}
 	ctx := sm.BuildSessionContext()
 	o.Messages = ctx.Messages
-	a, err := New(o)
+	a, prompt, err := newAgent(o)
 	if err != nil {
 		return nil, err
 	}
-	s := &AgentSession{agent: a, session: sm, retry: retry, provider: o.Provider, compaction: compaction.DefaultSettings, recordedThinking: ctx.ThinkingLevel}
+	s := &AgentSession{agent: a, session: sm, retry: retry, provider: o.Provider, compaction: compaction.DefaultSettings,
+		prompt: prompt, loadContextFiles: o.LoadContextFiles, recordedThinking: ctx.ThinkingLevel}
 	if ctx.Model != nil {
 		s.recordedModel = *ctx.Model
 	}
@@ -95,6 +104,29 @@ func (s *AgentSession) Agent() *agent.Agent { return s.agent }
 // Session 返回会话管理器。
 func (s *AgentSession) Session() *session.Manager { return s.session }
 
+// SessionUsage 实现 protocol.UsageReporter（pi 的 getSessionStats）：恢复会话时让 Inspector 显示之前的用量。
+func (s *AgentSession) SessionUsage() (ai.Usage, []ai.Usage) { return s.session.Usage() }
+
+// Transcript 实现 protocol.TranscriptReader：界面要显示的完整历史（见 session.Manager.Transcript）。
+func (s *AgentSession) Transcript() []ai.Message { return s.session.Transcript() }
+
+// ReloadContextFiles 重建项目说明所在的系统提示词，对应 pi 的 reload 中资源重载的部分。
+func (s *AgentSession) ReloadContextFiles() ([]string, error) {
+	if !s.begin() {
+		return nil, agent.ErrAlreadyRunning
+	}
+	defer s.end()
+	if s.loadContextFiles != nil {
+		s.prompt.ContextFiles = s.loadContextFiles()
+		s.agent.SetSystemPrompt(BuildSystemPrompt(s.prompt))
+	}
+	paths := make([]string, 0, len(s.prompt.ContextFiles))
+	for _, file := range s.prompt.ContextFiles {
+		paths = append(paths, file.Path)
+	}
+	return paths, nil
+}
+
 // Run 实现 protocol.Runner：跑一次 agent，消息随时写进会话文件；最后一条回复是临时性错误时，
 // 等一会儿用 Continue 再跑一次，最多 retry.MaxRetries 次（pi 的 prompt + _handlePostAgentRun）。
 //
@@ -108,8 +140,34 @@ func (s *AgentSession) Run(ctx context.Context, req protocol.RunRequest, io prot
 	s.mu.Lock()
 	s.lastAssistant, s.persistErr = nil, nil
 	s.mu.Unlock()
+	for len(s.unsaved) > 0 {
+		if _, err := s.session.AppendMessage(s.unsaved[0]); err != nil {
+			return fmt.Errorf("上次的会话记录仍无法保存，请检查目录权限或重新打开会话：%w", err)
+		}
+		s.unsaved = s.unsaved[1:]
+	}
 	if err := s.recordSettings(); err != nil {
 		return err
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	output := io.Emit
+	io.Emit = func(ev any) {
+		if end, ok := ev.(agent.MessageEnd); ok {
+			if s.persistErr != nil {
+				s.unsaved = append(s.unsaved, end.Message)
+			} else {
+				if _, err := s.session.AppendMessage(end.Message); err != nil {
+					s.persistErr = err
+					s.unsaved = append(s.unsaved, end.Message)
+					cancel()
+				}
+			}
+		}
+		if output != nil {
+			output(ev)
+		}
 	}
 
 	// 订阅 agent 的进程内事件：它在 io.Emit 之后调用（agent.processEvent 先发给运行时，再通知订阅者），
@@ -144,30 +202,28 @@ func (s *AgentSession) Run(ctx context.Context, req protocol.RunRequest, io prot
 	defer s.mu.Unlock()
 	if s.persistErr != nil {
 		// 对话本身已经完成了，但没能完整保存：用 Run 的返回值告诉运行时，界面上会显示出来。
-		return fmt.Errorf("会话没能保存到文件：%w", s.persistErr)
+		return fmt.Errorf("本轮会话未完整保存。已有的工具操作可能已生效，继续发送时会先尝试补写记录：%w", s.persistErr)
 	}
 	return nil
 }
 
 // handleEvent 处理 agent 的每个事件（pi 的 _handleAgentEvent 里和这里相关的部分）：
 //   - 用户消息的 message_start：如果是排队的插话 / 追加，从显示的队列里去掉（dequeue）；
-//   - message_end：把消息写进会话文件。只在 message_end 写，流式的半截消息从不落盘，和 agent 的历史一致；
+//   - 用户消息开始时重置超长恢复次数（pi 的 _handleAgentEvent）；
 //   - assistant 消息正常结束、而且正在重试：这一轮重试成功了，发 auto_retry_end，计数归零。
 func (s *AgentSession) handleEvent(ev agent.Event, io protocol.RunIO) {
 	if start, ok := ev.(agent.MessageStart); ok {
+		if start.Message.Role() == ai.RoleUser {
+			s.mu.Lock()
+			s.overflowRecoveryAttempted = false
+			s.mu.Unlock()
+		}
 		s.dequeue(start.Message, io)
 		return
 	}
 	end, ok := ev.(agent.MessageEnd)
 	if !ok {
 		return
-	}
-	if _, err := s.session.AppendMessage(end.Message); err != nil {
-		s.mu.Lock()
-		if s.persistErr == nil {
-			s.persistErr = err
-		}
-		s.mu.Unlock()
 	}
 	a, ok := end.Message.(*ai.AssistantMessage)
 	if !ok {
@@ -265,32 +321,26 @@ func (s *AgentSession) prepareRetry(ctx context.Context, io protocol.RunIO, msg 
 		return false
 	}
 	s.mu.Lock()
-	s.retryAttempt++
-	if s.retryAttempt > s.retry.MaxRetries {
+	if s.retryAttempt >= s.retry.MaxRetries {
 		// 保留已经用掉的次数，handlePostAgentRun 接着发失败的 auto_retry_end。
-		s.retryAttempt--
 		s.mu.Unlock()
 		return false
 	}
-	attempt := s.retryAttempt
+	attempt := s.retryAttempt + 1
+	s.mu.Unlock()
+	delay, ok := ai.AssistantRetryDelay(s.retry, attempt, msg)
+	if !ok || !s.omitAttempt(msg) {
+		return false
+	}
+	s.mu.Lock()
+	s.retryAttempt = attempt
 	s.mu.Unlock()
 
-	delay := ai.RetryDelay(s.retry, attempt)
 	errMsg := msg.ErrorMessage
 	if errMsg == "" {
 		errMsg = "Unknown error"
 	}
 	emit(io, protocol.AutoRetryStartEvent{Attempt: attempt, MaxAttempts: s.retry.MaxRetries, DelayMs: delay.Milliseconds(), ErrorMessage: errMsg})
-
-	// 失败的回复要从 agent 的历史里去掉：agent.Continue 要求最后一条消息不是 assistant，
-	// 而且重试应该是"重新回答同一个问题"，不是"接着一条失败的回复往下说"。
-	// 会话文件里它还在（只追加，不删），恢复会话时 ai.TransformMessages 会在发给模型前把出错的消息丢掉。
-	// pi 新版用 context_edit 条目把它从"模型看到的上下文"里标记删除，效果一样，goPi 暂不移植那种条目。
-	if msgs := s.agent.State().Messages; len(msgs) > 0 && msgs[len(msgs)-1] == ai.Message(msg) {
-		if err := s.agent.SetMessages(msgs[:len(msgs)-1]); err != nil {
-			return false
-		}
-	}
 
 	// 等待可以被中断：用户在等待期间点了中断，就不再重试。
 	t := time.NewTimer(delay)
@@ -302,6 +352,20 @@ func (s *AgentSession) prepareRetry(ctx context.Context, io protocol.RunIO, msg 
 		s.finishCancelledRetry(io)
 		return false
 	}
+}
+
+// omitAttempt 对应 pi 的 _omitRecoveryAttempt，以持久记录重建重试上下文。
+func (s *AgentSession) omitAttempt(msg *ai.AssistantMessage) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.persistErr != nil {
+		return false
+	}
+	s.persistErr = s.session.OmitAttempt(msg)
+	if s.persistErr == nil {
+		s.persistErr = s.agent.SetMessages(s.session.BuildSessionContext().Messages)
+	}
+	return s.persistErr == nil
 }
 
 // finishCancelledRetry：重试被中断了，如果正在重试就发 auto_retry_end（pi 的 _finishCancelledRetry）。

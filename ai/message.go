@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"time"
 )
 
 // 消息角色，对应 JSON 里的 "role" 字段。
@@ -64,15 +65,16 @@ type UserMessage struct {
 // AssistantMessage 是模型的一次回复。Content 可以是 TextContent、ThinkingContent、ToolCall。
 // 出错和中断也会产生一条完整的 AssistantMessage（StopReason 为 error / aborted），而不是返回 error。
 type AssistantMessage struct {
-	Content      []Content  `json:"content"`
-	API          string     `json:"api"`
-	Provider     string     `json:"provider"`
-	Model        string     `json:"model"`
-	ResponseID   string     `json:"responseId,omitempty"`
-	Usage        Usage      `json:"usage"`
-	StopReason   StopReason `json:"stopReason"`
-	ErrorMessage string     `json:"errorMessage,omitempty"`
-	Timestamp    int64      `json:"timestamp"`
+	Content      []Content     `json:"content"`
+	API          string        `json:"api"`
+	Provider     string        `json:"provider"`
+	Model        string        `json:"model"`
+	ResponseID   string        `json:"responseId,omitempty"`
+	Usage        Usage         `json:"usage"`
+	StopReason   StopReason    `json:"stopReason"`
+	ErrorMessage string        `json:"errorMessage,omitempty"`
+	RetryAfter   time.Duration `json:"-"`
+	Timestamp    int64         `json:"timestamp"`
 }
 
 // ToolResultMessage 是一次工具调用的结果。Content 是给模型看的（text / image），

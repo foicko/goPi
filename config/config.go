@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,6 +34,7 @@ type Settings struct {
 	API           string           `json:"api,omitempty"`     // 线上协议：anthropic-messages 或 openai-responses
 	BaseURL       string           `json:"baseUrl,omitempty"` // 例如 https://api.deepseek.com/anthropic（Messages）或 https://api.deepseek.com（Responses）
 	APIKey        string           `json:"apiKey,omitempty"`
+	Reasoning     *bool            `json:"reasoning,omitempty"`
 	ThinkingLevel ai.ThinkingLevel `json:"thinkingLevel,omitempty"`
 	MaxTokens     int              `json:"maxTokens,omitempty"`
 	// ContextWindow 是模型的上下文窗口（token 数），决定什么时候自动压缩。goPi 没有模型目录，由用户填写。
@@ -50,8 +52,10 @@ func (s Settings) Validate() error {
 	if s.API != ai.APIAnthropicMessages && s.API != ai.APIOpenAIResponses {
 		return fmt.Errorf("不认识的接口协议 %q（只支持 %s 和 %s）", s.API, ai.APIAnthropicMessages, ai.APIOpenAIResponses)
 	}
-	if !strings.HasPrefix(s.BaseURL, "http://") && !strings.HasPrefix(s.BaseURL, "https://") {
-		return errors.New("接口地址要以 http:// 或 https:// 开头")
+	u, err := url.Parse(s.BaseURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
+		u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("接口地址需要有效的 HTTP 或 HTTPS 主机与路径")
 	}
 	known := false
 	for _, l := range ThinkingLevels {
@@ -75,10 +79,12 @@ func (s Settings) Validate() error {
 // Public 是给浏览器看的设置：不含 key 本身，只告诉它有没有 key、key 的首尾几位（方便确认是哪一个）。
 // key 一旦交给浏览器，页面上的任何脚本都能读到，所以永远不回传。
 type Public struct {
+	Overrides     []string         `json:"overrides,omitempty"`
 	Model         string           `json:"model"`
 	API           string           `json:"api"`
 	BaseURL       string           `json:"baseUrl"`
 	ThinkingLevel ai.ThinkingLevel `json:"thinkingLevel"`
+	Reasoning     bool             `json:"reasoning"`
 	MaxTokens     int              `json:"maxTokens"`
 	ContextWindow int              `json:"contextWindow"`
 	HasAPIKey     bool             `json:"hasApiKey"`
@@ -97,13 +103,15 @@ type Update struct {
 	APIKey        *string           `json:"apiKey"`
 	ClearAPIKey   bool              `json:"clearApiKey"`
 	ThinkingLevel *ai.ThinkingLevel `json:"thinkingLevel"`
+	Reasoning     *bool             `json:"reasoning"`
 	MaxTokens     *int              `json:"maxTokens"`
 	ContextWindow *int              `json:"contextWindow"`
 }
 
 // Store 是内存里的当前设置，加上它对应的文件。可以在多个 goroutine 里使用。
 type Store struct {
-	path string
+	path      string
+	overrides []string
 
 	mu        sync.Mutex
 	current   Settings
@@ -140,6 +148,18 @@ func Load(path string, overrides Settings) (*Store, error) {
 	if s.current.APIKey != "" {
 		s.keySource = "env"
 	}
+	for _, field := range []struct {
+		flag string
+		set  bool
+	}{
+		{"-model", overrides.Model != ""}, {"-api", overrides.API != ""},
+		{"-base-url", overrides.BaseURL != ""}, {"-effort", overrides.ThinkingLevel != ""},
+		{"-max-tokens", overrides.MaxTokens != 0},
+	} {
+		if field.set {
+			s.overrides = append(s.overrides, field.flag)
+		}
+	}
 
 	data, err := os.ReadFile(path)
 	switch {
@@ -163,6 +183,10 @@ func Load(path string, overrides Settings) (*Store, error) {
 	return s, nil
 }
 
+// SupportsReasoning 报告模型是否接受思考参数（pi 的 Model.reasoning，pi 从模型目录读，goPi 由用户在设置里勾选）。
+// 没写过这个字段的旧设置文件按支持处理，和以前写死 Reasoning: true 的行为一样。
+func (s Settings) SupportsReasoning() bool { return s.Reasoning == nil || *s.Reasoning }
+
 // overlay 把 src 里非零值的字段覆盖到 dst 上。
 func overlay(dst *Settings, src Settings) {
 	if src.Model != "" {
@@ -179,6 +203,9 @@ func overlay(dst *Settings, src Settings) {
 	}
 	if src.ThinkingLevel != "" {
 		dst.ThinkingLevel = src.ThinkingLevel
+	}
+	if src.Reasoning != nil {
+		dst.Reasoning = src.Reasoning
 	}
 	if src.MaxTokens != 0 {
 		dst.MaxTokens = src.MaxTokens
@@ -201,9 +228,24 @@ func (s *Store) Public() Public {
 	defer s.mu.Unlock()
 	c := s.current
 	return Public{
-		Model: c.Model, API: c.API, BaseURL: c.BaseURL, ThinkingLevel: c.ThinkingLevel, MaxTokens: c.MaxTokens, ContextWindow: c.ContextWindow,
+		Overrides: s.overrides,
+		Model:     c.Model, API: c.API, BaseURL: c.BaseURL, ThinkingLevel: c.ThinkingLevel, MaxTokens: c.MaxTokens, ContextWindow: c.ContextWindow,
+		Reasoning: c.SupportsReasoning(),
 		HasAPIKey: c.APIKey != "", APIKeyHint: keyHint(c.APIKey), APIKeySource: s.keySource, Path: s.path,
 	}
+}
+
+// CheckWritable 检查 Web 设置所在目录能否创建用于替换的临时文件。
+func (s *Store) CheckWritable() error {
+	dir := filepath.Dir(s.path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".gopi-settings-*")
+	if err != nil {
+		return err
+	}
+	return errors.Join(f.Close(), os.Remove(f.Name()))
 }
 
 // Apply 校验并应用一次修改，写回设置文件。校验失败时什么都不改。
@@ -227,6 +269,10 @@ func (s *Store) Apply(u Update) error {
 	if u.ThinkingLevel != nil {
 		next.ThinkingLevel = *u.ThinkingLevel
 		saved.ThinkingLevel = next.ThinkingLevel
+	}
+	if u.Reasoning != nil {
+		reasoning := *u.Reasoning
+		next.Reasoning, saved.Reasoning = &reasoning, &reasoning
 	}
 	if u.MaxTokens != nil {
 		next.MaxTokens = *u.MaxTokens

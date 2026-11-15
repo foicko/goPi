@@ -120,7 +120,7 @@ func TestBranch(t *testing.T) {
 	}
 }
 
-// 写到一半被杀掉的最后一行：跳过它，补上换行，之前的条目都还在，之后能正常追加。
+// 写到一半被杀掉的最后一行：截去半截记录，之前的条目都还在。
 func TestTruncatedLastLineIsSkipped(t *testing.T) {
 	dir := t.TempDir()
 	m := must(Create("/w", dir))
@@ -137,6 +137,19 @@ func TestTruncatedLastLineIsSkipped(t *testing.T) {
 	o2 := must(Open(m.File()))
 	if n := len(o2.Entries()); n != 2 {
 		t.Fatalf("want 2 entries after repair, got %d", n)
+	}
+}
+
+func TestStaleSessionCannotAppend(t *testing.T) {
+	m := must(Create("/w", t.TempDir()))
+	must(m.AppendMessage(user("hi", 1)))
+	stale := must(Open(m.File()))
+	must(m.AppendMessage(assistant("ok", 2)))
+	if _, err := stale.AppendMessage(user("stale", 3)); err == nil {
+		t.Fatal("stale writer appended to a changed session")
+	}
+	if entries := must(Open(m.File())).Entries(); len(entries) != 2 {
+		t.Fatalf("want 2 entries, got %d", len(entries))
 	}
 }
 

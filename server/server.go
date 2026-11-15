@@ -116,6 +116,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/sessions/{id}/approve", s.withSession(s.handleApprove))
 	mux.HandleFunc("POST /api/sessions/{id}/compact", s.withSession(s.handleCompact))
 	mux.HandleFunc("POST /api/sessions/{id}/branch", s.withSession(s.handleBranch))
+	mux.HandleFunc("POST /api/sessions/{id}/reload_context", s.withSession(s.handleReloadContext))
 	mux.HandleFunc("GET /api/sessions/{id}/events", s.withSession(s.handleEvents))
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) { writeError(w, http.StatusNotFound, "no such API") })
 	if s.opts.Static != nil {
@@ -288,7 +289,7 @@ func (s *Server) handleQueue(followUp bool) func(http.ResponseWriter, *http.Requ
 			writeError(w, http.StatusConflict, err.Error())
 			return
 		}
-		writeJSON(w, http.StatusAccepted, map[string]bool{"queued": queued})
+		writeJSON(w, http.StatusAccepted, map[string]any{"queued": queued, "session": sess.Info()})
 	}
 }
 
@@ -334,6 +335,21 @@ func (s *Server) handleCompact(w http.ResponseWriter, r *http.Request, sess *Ses
 	writeJSON(w, http.StatusAccepted, sess.Info())
 }
 
+// handleReloadContext：重新读取 AGENTS.md / CLAUDE.md → {"contextFiles": [...]}。运行中 409，runner 不支持 501。
+func (s *Server) handleReloadContext(w http.ResponseWriter, r *http.Request, sess *Session) {
+	files, err := sess.ReloadContextFiles()
+	switch {
+	case errors.Is(err, errRunning):
+		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, errNotSupported):
+		writeError(w, http.StatusNotImplemented, err.Error())
+	case err != nil:
+		writeError(w, http.StatusInternalServerError, err.Error())
+	default:
+		writeJSON(w, http.StatusOK, map[string][]string{"contextFiles": files})
+	}
+}
+
 // handleBranch：{"timestamp": 用户消息的 timestamp} → {"text": 那条消息的文字}。
 func (s *Server) handleBranch(w http.ResponseWriter, r *http.Request, sess *Session) {
 	var body struct {
@@ -344,8 +360,10 @@ func (s *Server) handleBranch(w http.ResponseWriter, r *http.Request, sess *Sess
 	}
 	text, err := sess.Branch(body.Timestamp)
 	if err != nil {
-		status := http.StatusNotFound // 找不到那条消息
+		status := http.StatusInternalServerError
 		switch {
+		case errors.Is(err, protocol.ErrBranchMessageNotFound):
+			status = http.StatusNotFound
 		case errors.Is(err, errRunning):
 			status = http.StatusConflict
 		case errors.Is(err, errNotSupported):

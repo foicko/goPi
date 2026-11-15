@@ -327,6 +327,9 @@ func (t *translator) translate(ctx context.Context, r io.Reader, onRaw func(even
 		if t.cancelled {
 			return context.Cause(ctx)
 		}
+		if t.sawStop {
+			return nil
+		}
 	}
 	return nil
 }

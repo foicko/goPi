@@ -18,7 +18,7 @@ import (
 //	GOPI_LIVE_TEST=1 ANTHROPIC_API_KEY=... [ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic GOPI_MODEL=deepseek-flash] \
 //	  go test ./ai/providers/anthropic -run Live -v
 func TestLiveTwoTurnToolUse(t *testing.T) {
-	if os.Getenv("GOPI_LIVE_TEST") == "" || os.Getenv("ANTHROPIC_API_KEY") == "" {
+	if os.Getenv("GOPI_LIVE_TEST") != "1" || os.Getenv("ANTHROPIC_API_KEY") == "" {
 		t.Skip("set GOPI_LIVE_TEST=1 and ANTHROPIC_API_KEY to run")
 	}
 	model := ai.Model{

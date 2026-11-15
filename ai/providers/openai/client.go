@@ -97,6 +97,7 @@ func (c *Client) run(ctx context.Context, model ai.Model, conv ai.Context, opts 
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		out.RetryAfter = ai.RetryAfterHeader(resp.Header)
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		if opts.OnRawEvent != nil {
 			opts.OnRawEvent("http_error", string(data))

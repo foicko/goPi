@@ -37,21 +37,28 @@ type Options struct {
 	MaxTokens       int
 	EmitRequestSent bool
 	EmitResponseRaw bool
+	ToolExecution   agent.ToolExecutionMode
 	Messages        []ai.Message // 已有的历史
 
 	// AppendSystemPrompt 追加在 system prompt 的 <addendum> 段。
 	AppendSystemPrompt string
 	// ContextFiles 是项目说明文件（AGENTS.md 等，由 LoadProjectContextFiles 加载），放进 system prompt。
-	ContextFiles []ContextFile
+	ContextFiles     []ContextFile
+	LoadContextFiles func() []ContextFile
 }
 
 // New 创建一个带四个编码工具的 agent.Agent。
 func New(o Options) (*agent.Agent, error) {
+	a, _, err := newAgent(o)
+	return a, err
+}
+
+func newAgent(o Options) (*agent.Agent, SystemPromptOptions, error) {
 	e := o.Env
 	if e == nil {
 		local, err := env.NewLocal(o.Cwd)
 		if err != nil {
-			return nil, err
+			return nil, SystemPromptOptions{}, err
 		}
 		e = local
 	}
@@ -61,7 +68,7 @@ func New(o Options) (*agent.Agent, error) {
 	} else {
 		var err error
 		if sh, err = shell.Default(); err != nil {
-			return nil, fmt.Errorf("no shell for the bash tool: %w", err)
+			return nil, SystemPromptOptions{}, fmt.Errorf("no shell for the bash tool: %w", err)
 		}
 	}
 	if local, ok := e.(*env.Local); ok && local.Shell == nil {
@@ -79,17 +86,17 @@ func New(o Options) (*agent.Agent, error) {
 		guidelines[t.Name] = prompts[t.Name].Guidelines
 	}
 
-	systemPrompt := BuildSystemPrompt(SystemPromptOptions{
+	prompt := SystemPromptOptions{
 		SelectedTools:      names,
 		ToolSnippets:       snippets,
 		ToolGuidelines:     guidelines,
 		AppendSystemPrompt: o.AppendSystemPrompt,
 		ContextFiles:       o.ContextFiles,
 		Cwd:                e.Cwd(),
-	})
+	}
 
 	return agent.New(agent.Options{
-		SystemPrompt:    systemPrompt,
+		SystemPrompt:    BuildSystemPrompt(prompt),
 		Model:           o.Model,
 		ThinkingLevel:   o.ThinkingLevel,
 		Tools:           toolList,
@@ -98,7 +105,8 @@ func New(o Options) (*agent.Agent, error) {
 		StreamOptions:   ai.StreamOptions{MaxTokens: o.MaxTokens},
 		EmitRequestSent: o.EmitRequestSent,
 		EmitResponseRaw: o.EmitResponseRaw,
-	}), nil
+		ToolExecution:   o.ToolExecution,
+	}), prompt, nil
 }
 
 // NeedsApproval 报告一个工具调用执行前要不要问用户：read 只读，不问；其余的（write、edit、bash、powershell）

@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -485,7 +484,7 @@ func (ctxRunner) Compact(ctx context.Context, instructions string, io protocol.R
 
 func (ctxRunner) Branch(ts int64) (protocol.BranchResult, error) {
 	if ts != 42 {
-		return protocol.BranchResult{}, errors.New("no such message")
+		return protocol.BranchResult{}, protocol.ErrBranchMessageNotFound
 	}
 	return protocol.BranchResult{Text: "edit me", Messages: savedHistory[:1]}, nil
 }
@@ -590,12 +589,14 @@ func TestSteerAndFollowUpOverHTTP(t *testing.T) {
 		t.Helper()
 		resp := s.do("POST", "/api/sessions/"+id+"/"+kind, map[string]string{"text": text})
 		defer resp.Body.Close()
-		var body map[string]bool
+		var body struct {
+			Queued bool `json:"queued"`
+		}
 		json.NewDecoder(resp.Body).Decode(&body)
 		if resp.StatusCode != http.StatusAccepted {
 			t.Fatalf("%s %q: %d", kind, text, resp.StatusCode)
 		}
-		return body["queued"]
+		return body.Queued
 	}
 	waitPrompts := func(n int) {
 		t.Helper()

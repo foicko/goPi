@@ -54,8 +54,24 @@ func webMode(ctx context.Context, c options, store *config.Store) int {
 			fmt.Fprintln(os.Stderr, "gopi:", err)
 			return 1
 		}
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			fmt.Fprintf(os.Stderr, "gopi: 会话目录 %s：%v\n", dir, err)
+			return 1
+		}
 		sessions = &fileStore{c: c, store: store, dir: dir, cwd: cwd}
 	}
+	if !c.demo {
+		if err := store.CheckWritable(); err != nil {
+			fmt.Fprintf(os.Stderr, "gopi: 设置文件 %s：%v\n", c.settingsPath, err)
+			return 1
+		}
+	}
+	ln, err := net.Listen("tcp", c.addr)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "gopi:", err)
+		return 1
+	}
+	defer ln.Close()
 	srv := server.New(server.Options{
 		Store: sessions,
 		NewRunner: func() (protocol.Runner, error) {
@@ -66,7 +82,7 @@ func webMode(ctx context.Context, c options, store *config.Store) int {
 			return runnerFor(c, store, s), nil
 		},
 		NeedsApproval: coding.NeedsApproval,
-		Addr:          c.addr,
+		Addr:          ln.Addr().String(),
 		DevOrigins:    devOrigins,
 		Static:        static,
 		Settings:      store,
@@ -81,11 +97,6 @@ func webMode(ctx context.Context, c options, store *config.Store) int {
 		},
 	})
 
-	ln, err := net.Listen("tcp", c.addr)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "gopi:", err)
-		return 1
-	}
 	httpSrv := &http.Server{
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -134,5 +145,8 @@ func displayModel(c options, store *config.Store) (model, thinking string) {
 		return demoModel.ID + "（演示）", string(ai.ThinkingLow)
 	}
 	s := store.Get()
+	if !s.SupportsReasoning() {
+		return s.Model, string(ai.ThinkingOff)
+	}
 	return s.Model, string(s.ThinkingLevel)
 }

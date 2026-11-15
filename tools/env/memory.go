@@ -1,8 +1,10 @@
 package env
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"io/fs"
 	"path"
 	"sort"
@@ -12,6 +14,15 @@ import (
 
 	"gopi/tools/shell"
 )
+
+// Open 是 Local.Open 的内存版本：整个读出来再包成 Reader。
+func (m *Memory) Open(ctx context.Context, path string) (io.ReadCloser, error) {
+	data, err := m.ReadFile(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	return io.NopCloser(bytes.NewReader(data)), nil
+}
 
 // Memory 是内存实现，给工具测试用。
 //

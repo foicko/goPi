@@ -33,7 +33,7 @@ var (
 )
 
 // ErrMessageNotFound：Branch 找不到那条用户消息（不在当前的对话路径上）。
-var ErrMessageNotFound = errors.New("no user message with this timestamp on the current branch")
+var ErrMessageNotFound = protocol.ErrBranchMessageNotFound
 
 // SetCompactionSettings 换压缩的设置（默认是 compaction.DefaultSettings）。
 func (s *AgentSession) SetCompactionSettings(c compaction.Settings) {
@@ -74,6 +74,9 @@ func (s *AgentSession) Compact(ctx context.Context, customInstructions string, i
 		return agent.ErrAlreadyRunning
 	}
 	defer s.end()
+	if len(s.unsaved) > 0 {
+		return errors.New("请先继续会话以补写上次未保存的记录")
+	}
 	emit(io, protocol.CompactionStartEvent{Reason: protocol.CompactionManual})
 	path := s.session.GetBranch("")
 	p := compaction.PrepareCompaction(path, s.settings())
@@ -106,7 +109,7 @@ func (s *AgentSession) checkBeforePrompt(ctx context.Context, io protocol.RunIO)
 //
 //   - 被中断的不管：用户自己停的。
 //   - 回复来自别的模型（中途换了模型）不管：旧模型的超长错误不代表新模型也超长。
-//   - 回复比最新的压缩还早不管：那是压缩前的用量，已经过时了。
+//   - 回复比最新的压缩还早不管：那是压缩前的用量，已经过时了（pi 的 assistantIsFromBeforeCompaction）。
 //   - 超长（模型报错，或者用量显示已经超过窗口）、或者还没到输出上限就被 length 截断：压缩。
 //     回复本身失败了（不是 stop）就在压缩后重跑；但只重跑一次，再失败就报错，免得无限循环。
 //   - 否则看上下文有没有超过"窗口减去预留"：超过就压缩，不重跑（这一回合已经好好完成了）。
@@ -146,7 +149,9 @@ func (s *AgentSession) checkCompaction(ctx context.Context, io protocol.RunIO, m
 			return false
 		}
 		// 失败的回复从 agent 的历史里拿掉（会话文件里还在），压缩之后从它前面重新开始。
-		s.dropLastAssistant(msg)
+		if !s.omitAttempt(msg) {
+			return false
+		}
 		return s.runAutoCompaction(ctx, io, protocol.CompactionOverflow, true)
 	}
 
@@ -166,18 +171,15 @@ func (s *AgentSession) checkCompaction(ctx context.Context, io protocol.RunIO, m
 	return false
 }
 
-// dropLastAssistant 把 msg 从 agent 的历史末尾拿掉（如果它在那里）。
-func (s *AgentSession) dropLastAssistant(msg *ai.AssistantMessage) {
-	if msgs := s.agent.State().Messages; len(msgs) > 0 && msgs[len(msgs)-1] == ai.Message(msg) {
-		_ = s.agent.SetMessages(msgs[:len(msgs)-1])
-	}
-}
-
 // runAutoCompaction 自动压缩（pi 的 _runAutoCompaction）。没什么可压缩时什么都不发、返回 false。
 // 返回 true 表示压缩成功、而且要重跑失败的那一回合（willRetry）。
 func (s *AgentSession) runAutoCompaction(ctx context.Context, io protocol.RunIO, reason string, willRetry bool) bool {
 	p := compaction.PrepareCompaction(s.session.GetBranch(""), s.settings())
 	if p == nil {
+		if reason == protocol.CompactionOverflow && willRetry {
+			emit(io, protocol.CompactionStartEvent{Reason: reason})
+			emit(io, protocol.CompactionEndEvent{Reason: reason, ErrorMessage: "没有可压缩的前文。请缩短输入或选择上下文窗口更大的模型。"})
+		}
 		return false
 	}
 	emit(io, protocol.CompactionStartEvent{Reason: reason})
@@ -192,19 +194,7 @@ func (s *AgentSession) compactWith(ctx context.Context, io protocol.RunIO, p *co
 	}
 	if err == nil {
 		// 之后的请求只发"摘要 + 保留的消息"：agent 的历史换成会话按压缩条目还原出来的上下文。
-		msgs := s.session.BuildSessionContext().Messages
-		if willRetry {
-			// 会话文件里还留着那条超长失败的回复（只追加，不删）；重跑之前把它从末尾去掉，
-			// 否则 agent.Continue 会拒绝"从一条 assistant 消息继续"。pi 用 context_edit 条目做同样的事。
-			for len(msgs) > 0 {
-				a, ok := msgs[len(msgs)-1].(*ai.AssistantMessage)
-				if !ok || (a.StopReason != ai.StopReasonError && a.StopReason != ai.StopReasonLength) {
-					break
-				}
-				msgs = msgs[:len(msgs)-1]
-			}
-		}
-		err = s.agent.SetMessages(msgs)
+		err = s.agent.SetMessages(s.session.BuildSessionContext().Messages)
 	}
 	if err != nil {
 		aborted := ctx.Err() != nil
@@ -225,11 +215,12 @@ func (s *AgentSession) compactWith(ctx context.Context, io protocol.RunIO, p *co
 //
 // pi 在切换分支时还可以让模型把离开的那条路线总结一下带过来（branch_summary），goPi 没有移植。
 func (s *AgentSession) Branch(userMessageTimestamp int64) (protocol.BranchResult, error) {
-	s.mu.Lock()
-	busy := s.busy
-	s.mu.Unlock()
-	if busy {
+	if !s.begin() {
 		return protocol.BranchResult{}, agent.ErrAlreadyRunning
+	}
+	defer s.end()
+	if len(s.unsaved) > 0 {
+		return protocol.BranchResult{}, errors.New("请先继续会话以补写上次未保存的记录")
 	}
 	path := s.session.GetBranch("")
 	var target *session.Entry
@@ -247,11 +238,16 @@ func (s *AgentSession) Branch(userMessageTimestamp int64) (protocol.BranchResult
 	} else if err := s.session.Branch(target.ParentID); err != nil {
 		return protocol.BranchResult{}, err
 	}
-	msgs := s.session.BuildSessionContext().Messages
-	if err := s.agent.SetMessages(msgs); err != nil {
+	state := s.session.BuildSessionContext()
+	if err := s.agent.SetMessages(state.Messages); err != nil {
 		return protocol.BranchResult{}, err
 	}
-	return protocol.BranchResult{Text: userText(target.Message.(*ai.UserMessage)), Messages: msgs}, nil
+	s.recordedModel = session.ModelRef{}
+	if state.Model != nil {
+		s.recordedModel = *state.Model
+	}
+	s.recordedThinking = state.ThinkingLevel
+	return protocol.BranchResult{Text: userText(target.Message.(*ai.UserMessage)), Messages: s.session.Transcript()}, nil
 }
 
 func userText(u *ai.UserMessage) string {

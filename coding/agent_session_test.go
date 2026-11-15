@@ -136,7 +136,7 @@ func TestAgentSessionRetriesTransientErrors(t *testing.T) {
 	if msgs := s.Agent().State().Messages; len(msgs) != 2 {
 		t.Errorf("agent history has %d messages, want 2 (prompt + successful reply)", len(msgs))
 	}
-	if n := len(sm.BuildSessionContext().Messages); n != 4 {
+	if n := len(sm.Transcript()); n != 4 {
 		t.Errorf("session has %d messages, want 4 (prompt, two failures, reply)", n)
 	}
 	// 第三次请求的上下文里只有用户消息，没有前两次失败的回复。

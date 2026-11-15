@@ -24,7 +24,7 @@ import (
 
 // modelFor 把设置变成 ai.Model。
 //
-// Provider 字段用端点的主机名（providerName），ai.TransformMessages 靠 Provider + ID 判断历史里的思考块
+// Provider 字段用完整端点，ai.TransformMessages 靠 Provider + API + ID 判断历史里的思考块
 // 是不是"同一个模型"产生的：换了模型以后，旧模型的思考块不会再发给新模型（签名对不上会 400）。
 func modelFor(s config.Settings) ai.Model {
 	return ai.Model{
@@ -32,21 +32,23 @@ func modelFor(s config.Settings) ai.Model {
 		API:           s.API,
 		Provider:      providerName(s.BaseURL),
 		BaseURL:       s.BaseURL,
-		Reasoning:     true,
+		Reasoning:     s.SupportsReasoning(),
 		MaxTokens:     s.MaxTokens,
 		ContextWindow: s.ContextWindow,
 	}
 }
 
-// settingsProvider 返回一个 provider：每次请求时才从 store 里取 API key，按模型的 API 字段选协议
-// （ai.Registry：Anthropic Messages 或 OpenAI Responses）。
-// 这样在设置页面里填上或换掉 key、换了协议之后，已经存在的会话不用重建就能用上（阶段 8：会话中途换协议）。
+// requestKey 是 context 里存 API key 的键。settingsRunner 在每次运行开始时取一次 key 放进 ctx，
+// 这次运行的所有请求（包括压缩摘要）都用同一个 key，运行中途改设置不会让前后请求用上不同的 key。
+type requestKey struct{}
+
+// settingsProvider 按模型的 API 字段选协议，凭证来自 settingsRunner 为这一轮取得的快照。
 // showRaw 为 true 时，把实际发出的请求体打印到 stderr（-raw）。
 //
 // ai.ProviderFunc 让一个普通函数满足 ai.Provider 接口（和 http.HandlerFunc 是同一个技巧）。
-func settingsProvider(store *config.Store, showRaw bool) ai.Provider {
+func settingsProvider(showRaw bool) ai.Provider {
 	return ai.ProviderFunc(func(ctx context.Context, m ai.Model, conv ai.Context, opts ai.StreamOptions) *ai.EventStream {
-		key := store.Get().APIKey
+		key, _ := ctx.Value(requestKey{}).(string)
 		registry := ai.Registry{
 			ai.APIAnthropicMessages: &anthropic.Client{APIKey: key},
 			ai.APIOpenAIResponses:   &openai.Client{APIKey: key},
@@ -85,12 +87,15 @@ func (r settingsRunner) Run(ctx context.Context, req protocol.RunRequest, io pro
 		return errNoAPIKey
 	}
 	r.apply(s)
-	return r.sess.Run(ctx, req, io)
+	return r.sess.Run(context.WithValue(ctx, requestKey{}, s.APIKey), req, io)
 }
 
 // apply 把设置里的模型和思考强度交给 agent。
 func (r settingsRunner) apply(s config.Settings) {
 	r.sess.Agent().SetModel(modelFor(s))
+	if !s.SupportsReasoning() {
+		s.ThinkingLevel = ai.ThinkingOff
+	}
 	r.sess.Agent().SetThinkingLevel(s.ThinkingLevel)
 }
 
@@ -101,25 +106,27 @@ func (r settingsRunner) Compact(ctx context.Context, instructions string, io pro
 		return errNoAPIKey
 	}
 	r.apply(s)
-	return r.sess.Compact(ctx, instructions, io)
+	return r.sess.Compact(context.WithValue(ctx, requestKey{}, s.APIKey), instructions, io)
 }
 
 // Branch 实现 protocol.Brancher（不需要模型）。
 func (r settingsRunner) Branch(ts int64) (protocol.BranchResult, error) { return r.sess.Branch(ts) }
 
+func (r settingsRunner) SessionUsage() (ai.Usage, []ai.Usage) { return r.sess.SessionUsage() }
+
+func (r settingsRunner) Transcript() []ai.Message { return r.sess.Transcript() }
+
+func (r settingsRunner) ReloadContextFiles() ([]string, error) { return r.sess.ReloadContextFiles() }
+
 // Steer、FollowUp 实现 protocol.Queuer：只在运行中有效，用的是这次运行已经设好的模型。
 func (r settingsRunner) Steer(text string) error    { return r.sess.Steer(text) }
 func (r settingsRunner) FollowUp(text string) error { return r.sess.FollowUp(text) }
 
-// providerName 用端点的主机名当 provider 名（例如 api.deepseek.com → deepseek）。
+// providerName 用完整端点标识一次接入，避免向另一套服务回放旧签名。
 func providerName(baseURL string) string {
 	u, err := url.Parse(baseURL)
 	if err != nil || u.Hostname() == "" {
 		return "anthropic"
 	}
-	parts := strings.Split(u.Hostname(), ".")
-	if len(parts) >= 2 {
-		return parts[len(parts)-2]
-	}
-	return u.Hostname()
+	return strings.TrimRight(u.String(), "/")
 }

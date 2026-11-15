@@ -56,7 +56,16 @@ func List(dir, cwd string) ([]Info, error) {
 	var out []Info
 	for _, f := range files {
 		info, ok := buildInfo(f)
-		if !ok || (cwd != "" && !samePath(info.Cwd, cwd)) {
+		if !ok {
+			// Keep a recognizable broken session accessible so Open can report its error.
+			header, valid := readHeader(f)
+			if !valid {
+				continue
+			}
+			created, _ := time.Parse(time.RFC3339Nano, header.Timestamp)
+			info = Info{Path: f, ID: header.ID, Cwd: header.Cwd, Created: created, Modified: created, Name: "会话文件读取失败"}
+		}
+		if cwd != "" && !samePath(info.Cwd, cwd) {
 			continue
 		}
 		out = append(out, info)
@@ -94,21 +103,15 @@ func ReadInfo(path string) (Info, error) {
 
 // buildInfo 读一个会话文件，算出列表要显示的信息（pi 的 buildSessionInfo）。不是会话文件时 ok 为 false。
 func buildInfo(path string) (info Info, ok bool) {
-	header, entries, err := loadEntriesFromFile(path)
-	if err != nil {
-		return Info{}, false
-	}
-	info = Info{Path: path, ID: header.ID, Cwd: header.Cwd, ParentSessionPath: header.ParentSession}
-	info.Created, _ = time.Parse(time.RFC3339Nano, header.Timestamp)
 	var lastActivity int64
-	for _, e := range entries {
+	header, err := scanSessionFile(path, false, func(e *Entry) {
 		switch e.Type {
 		case TypeSessionInfo:
 			info.Name = strings.TrimSpace(e.Name) // 用最后一次的（包括清除）
 		case TypeMessage:
 			info.MessageCount++
 			if e.Message == nil {
-				continue
+				return
 			}
 			var ts int64
 			var text string
@@ -116,16 +119,21 @@ func buildInfo(path string) (info Info, ok bool) {
 			case *ai.UserMessage:
 				ts, text = m.Timestamp, textOf(m.Content)
 				if info.FirstMessage == "" {
-					info.FirstMessage = text
+					info.FirstMessage = strings.TrimSpace(text)
 				}
 			case *ai.AssistantMessage:
 				ts = m.Timestamp
 			default:
-				continue // toolResult 不算"活动"
+				return // toolResult 不算"活动"
 			}
 			lastActivity = max(lastActivity, ts)
 		}
+	})
+	if err != nil {
+		return Info{}, false
 	}
+	info.Path, info.ID, info.Cwd, info.ParentSessionPath = path, header.ID, header.Cwd, header.ParentSession
+	info.Created, _ = time.Parse(time.RFC3339Nano, header.Timestamp)
 	switch {
 	case lastActivity > 0:
 		info.Modified = time.UnixMilli(lastActivity)

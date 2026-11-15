@@ -32,6 +32,7 @@ const (
 	TypeThinkingLevelChange = "thinking_level_change"
 	TypeSessionInfo         = "session_info"
 	TypeCompaction          = "compaction"
+	TypeContextEdit         = "context_edit"
 )
 
 // CompactionDetails 是 goPi（和 pi 的默认实现）生成的压缩条目的 details：被总结掉的那段对话读过、改过哪些文件。
@@ -68,6 +69,7 @@ type Entry struct {
 	ModelID       string     // model_change
 	ThinkingLevel string     // thinking_level_change
 	Name          string     // session_info：用户给会话起的名字；空表示清除
+	OmitTargetID  string     // context_edit：只支持 pi 的 replacement: null
 
 	// compaction（pi 的 CompactionEntry）：
 	Summary          string             // 被总结掉的那段对话的摘要
@@ -92,6 +94,8 @@ type entryJSON struct {
 	ModelID       string          `json:"modelId,omitempty"`
 	ThinkingLevel string          `json:"thinkingLevel,omitempty"`
 	Name          *string         `json:"name,omitempty"`
+	TargetID      string          `json:"targetId,omitempty"`
+	Replacement   json.RawMessage `json:"replacement,omitempty"`
 
 	Summary          string             `json:"summary,omitempty"`
 	FirstKeptEntryID string             `json:"firstKeptEntryId,omitempty"`
@@ -103,7 +107,7 @@ type entryJSON struct {
 
 func (e Entry) MarshalJSON() ([]byte, error) {
 	known := e.Type == TypeModelChange || e.Type == TypeThinkingLevelChange || e.Type == TypeSessionInfo ||
-		e.Type == TypeCompaction || (e.Type == TypeMessage && e.Message != nil)
+		e.Type == TypeCompaction || e.OmitTargetID != "" || (e.Type == TypeMessage && e.Message != nil)
 	if !known && len(e.raw) > 0 {
 		return e.raw, nil
 	}
@@ -133,6 +137,8 @@ func (e Entry) MarshalJSON() ([]byte, error) {
 		tokens := e.TokensBefore
 		j.Summary, j.FirstKeptEntryID, j.TokensBefore = e.Summary, e.FirstKeptEntryID, &tokens
 		j.Details, j.Usage, j.FromHook = e.Details, e.Usage, e.FromHook
+	case TypeContextEdit:
+		j.TargetID, j.Replacement = e.OmitTargetID, json.RawMessage("null")
 	}
 	return json.Marshal(j)
 }
@@ -167,6 +173,10 @@ func (e *Entry) UnmarshalJSON(b []byte) error {
 			e.TokensBefore = *j.TokensBefore
 		}
 		// pi 的 details 是任意 JSON（扩展可以放自己的格式）；解析不成 CompactionDetails 时 Details 为 nil，raw 里还有原文。
+	case TypeContextEdit:
+		if string(j.Replacement) == "null" {
+			e.OmitTargetID = j.TargetID
+		}
 	}
 	return nil
 }

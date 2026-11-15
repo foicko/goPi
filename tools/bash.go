@@ -105,7 +105,7 @@ func NewShellTool(e env.Env, sh shell.Shell) *agent.Tool {
 	}
 }
 
-// resolveTimeout 校验 timeout 参数（秒），返回 time.Duration；没给时返回 0（不限时）。
+// resolveTimeout 校验 timeout 参数（秒），返回 time.Duration；没给时返回 0（不限时，和 pi 一样）。
 func resolveTimeout(timeout *float64) (time.Duration, error) {
 	if timeout == nil {
 		return 0, nil
@@ -136,7 +136,10 @@ func executeShell(ctx context.Context, e env.Env, sh shell.Shell, cfg shellToolC
 	defer up.stop()
 	up.reset() // pi 一开始先发一个空的进度，让界面立刻显示"正在运行"
 
-	req := shell.Request{Command: command, Timeout: d, Shell: &sh, OnOutput: up.append}
+	req := shell.Request{
+		Command: command, Timeout: d, Shell: &sh, OnOutput: up.append,
+		MaxOutputBytes: 2 * DefaultMaxBytes, SpillPrefix: cfg.tempFilePrefix,
+	}
 	res, err := e.Exec(ctx, req)
 	if err != nil {
 		return agent.ToolResult{}, err // 根本没能启动（找不到 shell 之类）
@@ -147,14 +150,14 @@ func executeShell(ctx context.Context, e env.Env, sh shell.Shell, cfg shellToolC
 	// 没有输出时不写 "(no output)"，只留状态行。
 	switch {
 	case res.Cancelled:
-		text, _ := formatShellOutput(ctx, e, cfg, res.Output, "")
+		text, _ := formatShellOutput(ctx, e, cfg, res, "")
 		return agent.ToolResult{}, errors.New(appendStatus(text, "Command aborted"))
 	case res.TimedOut:
-		text, _ := formatShellOutput(ctx, e, cfg, res.Output, "")
-		return agent.ToolResult{}, errors.New(appendStatus(text, fmt.Sprintf("Command timed out after %s seconds", strconv.FormatFloat(*timeout, 'f', -1, 64))))
+		text, _ := formatShellOutput(ctx, e, cfg, res, "")
+		return agent.ToolResult{}, errors.New(appendStatus(text, fmt.Sprintf("Command timed out after %s seconds", strconv.FormatFloat(d.Seconds(), 'f', -1, 64))))
 	}
 
-	text, details := formatShellOutput(ctx, e, cfg, res.Output, "(no output)")
+	text, details := formatShellOutput(ctx, e, cfg, res, "(no output)")
 	r := agent.ToolResult{Content: []ai.Content{ai.TextContent{Text: text}}}
 	if details != nil {
 		r.Details = details
@@ -167,11 +170,20 @@ func executeShell(ctx context.Context, e env.Env, sh shell.Shell, cfg shellToolC
 }
 
 // formatShellOutput 截断输出并加上说明；截断时把完整输出写进临时文件。emptyText 是没有输出时显示的文字。
-func formatShellOutput(ctx context.Context, e env.Env, cfg shellToolConfig, output, emptyText string) (string, *BashDetails) {
+func formatShellOutput(ctx context.Context, e env.Env, cfg shellToolConfig, res shell.Result, emptyText string) (string, *BashDetails) {
+	output := res.Output
 	tr := TruncateTail(output, TruncationOptions{})
 	text := tr.Content
 	if text == "" {
 		text = emptyText
+	}
+	if res.OutputCapped {
+		tr.Truncated = true
+		hint := "Earlier command output was truncated."
+		if res.FullOutputPath != "" {
+			hint += " Full output: " + res.FullOutputPath
+		}
+		return appendStatus(text, hint), &BashDetails{Truncation: &tr, FullOutputPath: res.FullOutputPath}
 	}
 	if !tr.Truncated {
 		return text, nil
@@ -243,6 +255,11 @@ func (u *throttledUpdater) append(text string) {
 		return
 	}
 	u.output.WriteString(text)
+	if u.output.Len() > 4*DefaultMaxBytes {
+		tail := truncateStringToBytesFromEnd(u.output.String(), 2*DefaultMaxBytes)
+		u.output.Reset()
+		u.output.WriteString(tail)
+	}
 	u.dirty = true
 	wait := bashUpdateThrottle - time.Since(u.last)
 	if wait <= 0 {

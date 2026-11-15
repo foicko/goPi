@@ -31,6 +31,18 @@ import (
 // subscriberBuffer 是每个订阅者的缓冲事件数。流式输出时每秒可能有几百个 message_update。
 const subscriberBuffer = 1024
 
+// 事件日志的内存上限（goPi 扩展，pi 没有事件日志）：
+//   - request_sent / response_raw 只留最近 diagnosticCount 个、合计不超过 diagnosticBudget 字节，
+//     更早的换成 {"omitted": true} 的占位事件（id 不变，重放时序号仍连续）；
+//   - 一次操作结束后，日志超过 replayEventLimit 个事件或比上次快照多出 replayBudget 字节，
+//     就整个换成一个 session_loaded 快照（TranscriptReader），重连的浏览器从快照重建。
+const (
+	diagnosticBudget = 8 << 20
+	diagnosticCount  = 32
+	replayBudget     = 16 << 20
+	replayEventLimit = 8192
+)
+
 var (
 	errRunning      = errors.New("session is already running; wait for it to finish or abort it")
 	errNoPending    = errors.New("no pending approval with this toolCallId")
@@ -45,13 +57,18 @@ type Session struct {
 	runner protocol.Runner
 	gate   *protocol.ApprovalGate
 
-	mu        sync.Mutex
-	title     string
-	updatedAt time.Time // 最后一次发消息的时间，列表按它排序
-	log       []protocol.Envelope
-	subs      map[chan protocol.Envelope]struct{}
-	running   bool
-	cancel    context.CancelFunc
+	mu              sync.Mutex
+	title           string
+	updatedAt       time.Time // 最后一次发消息的时间，列表按它排序
+	log             []protocol.Envelope
+	diagnostics     []int
+	diagnosticBytes int
+	logBytes        int
+	snapshotBytes   int
+	lastEventID     int64
+	subs            map[chan protocol.Envelope]struct{}
+	running         bool
+	cancel          context.CancelFunc
 	// done 在当前操作结束（running 变回 false、agent_settled 发出）时关闭。Queue 用它等"刚好在结束"的那次运行。
 	done chan struct{}
 	// pending 是正在等用户决定的审批：toolCallId → 接收决定的 channel。
@@ -79,7 +96,8 @@ func newSession(st StoredSession, needs func(string) bool, loaded bool) *Session
 	}
 	s.gate = &protocol.ApprovalGate{Needs: needs, Ask: s.ask}
 	if loaded {
-		s.emit(protocol.SessionLoadedEvent{SessionID: st.ID, Messages: st.History})
+		s.emit(s.loadedEvent(st.History))
+		s.snapshotBytes = s.logBytes
 	}
 	return s
 }
@@ -98,7 +116,7 @@ type SessionInfo struct {
 func (s *Session) Info() SessionInfo {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return SessionInfo{ID: s.ID, Title: s.title, CreatedAt: s.CreatedAt.UnixMilli(), UpdatedAt: s.updatedAt.UnixMilli(), Running: s.running, LastEventID: int64(len(s.log))}
+	return SessionInfo{ID: s.ID, Title: s.title, CreatedAt: s.CreatedAt.UnixMilli(), UpdatedAt: s.updatedAt.UnixMilli(), Running: s.running, LastEventID: s.lastEventID}
 }
 
 // Prompt 开始一次运行并立即返回；运行在自己的 goroutine 里进行，和发起请求的 HTTP 连接无关。
@@ -209,8 +227,33 @@ func (s *Session) Branch(userMessageTimestamp int64) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	s.emitLocked(protocol.SessionLoadedEvent{SessionID: s.ID, Messages: res.Messages})
+	s.emitLocked(s.loadedEvent(res.Messages))
 	return res.Text, nil
+}
+
+// loadedEvent 生成 session_loaded，runner 能报告用量时一起带上（Inspector 的用量面板从它起算）。
+func (s *Session) loadedEvent(messages []ai.Message) protocol.SessionLoadedEvent {
+	ev := protocol.SessionLoadedEvent{SessionID: s.ID, Messages: messages}
+	if reporter, ok := s.runner.(protocol.UsageReporter); ok {
+		usage, compactions := reporter.SessionUsage()
+		ev.Usage = &usage
+		ev.CompactionUsage = compactions
+	}
+	return ev
+}
+
+// ReloadContextFiles 在空闲时让 runner 重新读取项目说明文件，返回读到的文件路径（见 protocol.ContextReloader）。
+func (s *Session) ReloadContextFiles() ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.running {
+		return nil, errRunning
+	}
+	r, ok := s.runner.(protocol.ContextReloader)
+	if !ok {
+		return nil, errNotSupported
+	}
+	return r.ReloadContextFiles()
 }
 
 // operate 跑一次操作（Run 或 Compact），结束后发 agent_settled。
@@ -228,6 +271,18 @@ func (s *Session) operate(ctx context.Context, cancel context.CancelFunc, op fun
 	s.running = false
 	s.cancel = nil
 	s.emitLocked(settled)
+	if err == nil && (len(s.log) > replayEventLimit || s.logBytes-s.snapshotBytes > replayBudget) {
+		if reader, ok := s.runner.(protocol.TranscriptReader); ok {
+			data, marshalErr := json.Marshal(s.loadedEvent(reader.Transcript()))
+			if marshalErr == nil {
+				s.log = []protocol.Envelope{{ID: s.lastEventID, At: s.lastAt, Event: data}}
+				s.logBytes = len(data)
+				s.snapshotBytes = len(data)
+				s.diagnostics = nil
+				s.diagnosticBytes = 0
+			}
+		}
+	}
 	close(s.done)
 	s.mu.Unlock()
 }
@@ -297,8 +352,31 @@ func (s *Session) emitLocked(ev any) {
 	// at 不能倒退（契约规则 22）：系统时钟被往回调时，沿用上一个时间。
 	at := max(time.Now().UnixMilli(), s.lastAt)
 	s.lastAt = at
-	env := protocol.Envelope{ID: int64(len(s.log)) + 1, At: at, Event: data}
+	s.lastEventID++
+	env := protocol.Envelope{ID: s.lastEventID, At: at, Event: data}
 	s.log = append(s.log, env)
+	s.logBytes += len(data)
+	switch protocol.TypeOf(data) {
+	case protocol.RequestSent, protocol.ResponseRaw:
+		s.diagnostics = append(s.diagnostics, len(s.log)-1)
+		s.diagnosticBytes += len(data)
+		for s.diagnosticBytes > diagnosticBudget || len(s.diagnostics) > diagnosticCount {
+			index := s.diagnostics[0]
+			s.diagnostics = s.diagnostics[1:]
+			old := &s.log[index]
+			s.diagnosticBytes -= len(old.Event)
+			s.logBytes -= len(old.Event)
+			if protocol.TypeOf(old.Event) == protocol.RequestSent {
+				old.Event = json.RawMessage(`{"type":"request_sent","body":{"omitted":true},"omitted":true}`)
+			} else {
+				old.Event = json.RawMessage(`{"type":"response_raw","events":[],"omitted":true}`)
+			}
+			s.logBytes += len(old.Event)
+			if index == len(s.log)-1 {
+				env = *old
+			}
+		}
+	}
 	for ch := range s.subs {
 		select {
 		case ch <- env:
@@ -319,8 +397,9 @@ func (s *Session) Subscribe(after int64) (backlog []protocol.Envelope, events <-
 	if after < 0 {
 		after = 0
 	}
-	if after < int64(len(s.log)) {
-		backlog = append([]protocol.Envelope(nil), s.log[after:]...)
+	if len(s.log) > 0 && after < s.lastEventID {
+		start := max(int64(0), after-s.log[0].ID+1)
+		backlog = append([]protocol.Envelope(nil), s.log[start:]...)
 	}
 	s.subs[ch] = struct{}{}
 	s.mu.Unlock()

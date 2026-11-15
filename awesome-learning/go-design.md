@@ -86,6 +86,33 @@ pi 的 edit 工具用 npm 包 `diff`（jsdiff）生成展示用的 diff。goPi �
 
 阶段 4（会话文件、自动重试）和 pi 不一样的地方记在 [sessions-and-retry.md](sessions-and-retry.md) 的最后一节。
 
+## 一批健壮性修复：哪些照 pi 做，哪些是 goPi 多做的
+
+> 2026-11-14 · 来源：用户问"项目还有很多问题，pi 有没有这些问题，能不能借鉴 pi 修"。审查对象是阶段 8 之后工作区里一批未提交的修复，逐条对照 `reference/pi-mono`，然后按 pi 改回或保留。
+
+**原则**：pi 已经有答案的，照 pi 做；pi 没有、但不改变 pi 行为的保护，可以留下，在注释里写明"goPi 新增"。
+
+改回 pi 的做法（这些"修复"在 pi 里都没有，而且会让行为变差）：
+
+| 改动 | 为什么改回 | pi 的位置 |
+|---|---|---|
+| 一次运行最多 50 次模型请求 | 长任务会被截断，pi 没有上限 | agent-loop.ts 的 `runLoop` |
+| `http.Client.Timeout` 5 分钟、读流 45 秒空闲超时 | `Client.Timeout` 包括读响应体，长回复会被切断；pi 只在调用方给 `timeoutMs` 时才设超时 | anthropic-messages.ts（`options.timeoutMs`） |
+| bash 默认 120 秒超时 | pi 原文是 "no default timeout"，构建、安装类命令会被误杀 | tools/bash.ts 的 `resolveTimeoutMs` |
+| 删掉"回复早于最新压缩就不检查" | 压缩前的旧用量会再触发一次压缩 | agent-session.ts 的 `assistantIsFromBeforeCompaction` |
+| API key 绑定 base URL | `-base-url` 加环境变量 key 跑不通；pi 按 provider 取 key | — |
+| 分支时写一条 `branch` 条目 | 文件里出现 pi 不认识的条目；pi 的 `branch` 只动内存里的叶子 | session-manager.ts 的 `branch` / `resetLeaf` |
+| `ai.UserMessage.EntryID` | 会话层的概念漏进 ai 层；pi 用旁表 `_entryIdsByMessage`，goPi 按 timestamp 在会话路径上找 | agent-session.ts |
+| write/edit/bash 改成顺序执行 | pi 默认并行，同一文件靠修改队列排队 | agent-loop.ts（`executionMode`） |
+| 写完文件不再检查中断 | pi 写完检查 `signal.aborted` 报 "Operation aborted" | tools/write.ts |
+| `WriteFile` 临时文件 + 改名、跟随符号链接 | 改变文件身份、Windows 上可能丢权限；pi 直接 `writeFile` | — |
+| 中间有坏行的会话文件整个打不开 | pi 跳过坏行，能恢复多少恢复多少 | session-manager.ts 的 `parseSessionEntryLine` |
+| 压缩参数按窗口钳制、摘要为空报错、标题不截断 | pi 都没有 | — |
+
+保留的（和 pi 一致，或是 pi 没有、但不改变 pi 行为的保护）：`context_edit` 排除失败回复（`_omitRecoveryAttempt`）、用户消息开始时清 `overflowRecoveryAttempted`、read 流式选行（`selectLinesFromStream`）、bash 输出留尾部并溢出到临时文件（`OutputAccumulator`）、Retry-After（pi 在 provider 层的 `getRetryDelayMs`，goPi 的 provider 不自己重试，所以放在会话层）、`reasoning` 开关、手动重载 AGENTS.md（`/reload`）；goPi 新增的：会话文件跨进程锁和"文件被别人改过"检查（`session/manager.go` 的 `lockSession`）、写会话失败时暂存消息下次补写（`coding/agent_session.go` 的 `unsaved`）、事件日志的内存上限（`server/session.go`）、Git Bash 起不来时退回 PowerShell（`tools/shell/shell.go` 的 `canStartShell`）。
+
+还没对齐的一处：输出超过内存上限时 bash 的提示文字 "Earlier command output was truncated." 不是 pi 的原文（pi 统计全部行数，仍然用 `[Showing lines …]`），见 `tools/bash.go` 的 `formatShellOutput`。
+
 ## 代码注释里讲到的 Go 细节（读代码时的索引）
 
 > 2026-11-13 · 来源：用户要求"更新代码注释，没有注释的添加易懂的讲解性注释"

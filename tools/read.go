@@ -5,7 +5,7 @@ package tools
 //	NewReadTool          ← createReadToolDefinition / createReadTool
 //	ReadPrompt           ← readToolSystemPromptContribution
 //	ReadDetails          ← ReadToolDetails
-//	selectLines          ← selectLinesFromBuffer（pi 还有一个边读边选的流式版本，goPi 的 env.Env 只能整个读，所以只移植这个）
+//	selectLines          ← selectLinesFromStream
 //	detectImageMimeType  ← detectSupportedImageMimeTypeFromFile
 //
 // read 的几个设计点：
@@ -15,11 +15,13 @@ package tools
 //   - 图片作为 ImageContent 交给模型（多模态模型能"看"图）。pi 会把大图缩小，goPi 暂时不缩放。
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"math"
 	"net/http"
@@ -93,15 +95,23 @@ func executeRead(ctx context.Context, e env.Env, path string, offset, limit *flo
 	if info.IsDir() {
 		return agent.ToolResult{}, errors.New("EISDIR: illegal operation on a directory, read")
 	}
-	data, err := e.ReadFile(ctx, abs)
+	file, err := e.Open(ctx, abs)
 	if err != nil {
 		return agent.ToolResult{}, err
 	}
-	if ctx.Err() != nil {
-		return agent.ToolResult{}, errors.New("Operation aborted")
-	}
+	defer file.Close()
+	reader := bufio.NewReader(file)
 
-	if mime := detectImageMimeType(data); mime != "" {
+	header, _ := reader.Peek(512)
+	if mime := detectImageMimeType(header); mime != "" {
+		const maxImageBytes = 20 << 20
+		data, err := io.ReadAll(io.LimitReader(reader, maxImageBytes+1))
+		if err != nil {
+			return agent.ToolResult{}, err
+		}
+		if len(data) > maxImageBytes {
+			return agent.ToolResult{}, fmt.Errorf("Image exceeds the %s limit", FormatSize(maxImageBytes))
+		}
 		return agent.ToolResult{Content: []ai.Content{
 			ai.TextContent{Text: fmt.Sprintf("Read image file [%s]", mime)},
 			ai.ImageContent{Data: base64.StdEncoding.EncodeToString(data), MimeType: mime},
@@ -115,7 +125,10 @@ func executeRead(ctx context.Context, e env.Env, path string, offset, limit *flo
 	}
 	startLineDisplay := startLine + 1
 
-	sel := selectLines(string(data), startLine, limit)
+	sel, err := selectLines(ctx, reader, startLine, limit)
+	if err != nil {
+		return agent.ToolResult{}, err
+	}
 	if startLine >= sel.totalFileLines {
 		return agent.ToolResult{}, fmt.Errorf("Offset %v is beyond end of file (%d lines total)", *offset, sel.totalFileLines)
 	}
@@ -162,29 +175,61 @@ type selectedLines struct {
 	userLimitedLines int // 给了 limit 时实际选中的行数；没给 limit 时为 -1
 }
 
-// selectLines 从整个文件里选出 [startLine, startLine+limit) 的行，再从头截断。
-func selectLines(text string, startLine int, limit *float64) selectedLines {
-	all := strings.Split(text, "\n")
-	end := len(all)
+// selectLines 边读边统计行数，只保留足够判断截断的一段开头（pi 的 selectLinesFromStream）。
+func selectLines(ctx context.Context, reader *bufio.Reader, startLine int, limit *float64) (selectedLines, error) {
+	lines, selected, lineBytes, firstLineBytes, totalBytes := 0, 0, 0, 0, 0
+	var prefix strings.Builder
+	for {
+		if err := ctx.Err(); err != nil {
+			return selectedLines{}, err
+		}
+		part, err := reader.ReadSlice('\n')
+		if err != nil && err != bufio.ErrBufferFull && err != io.EOF {
+			return selectedLines{}, err
+		}
+		if lines >= startLine && (limit == nil || float64(selected) < math.Trunc(*limit)) {
+			text := part
+			if err == nil {
+				text = part[:len(part)-1]
+			}
+			if lineBytes == 0 && selected > 0 {
+				// 分隔符只在新行开始时记一次（空行也占一行）。
+				totalBytes++
+				if prefix.Len() <= DefaultMaxBytes && selected <= DefaultMaxLines {
+					prefix.WriteByte('\n')
+				}
+			}
+			lineBytes += len(text)
+			totalBytes += len(text)
+			if room := DefaultMaxBytes + 1 - prefix.Len(); room > 0 && selected <= DefaultMaxLines {
+				prefix.Write(text[:min(room, len(text))])
+			}
+			if err != bufio.ErrBufferFull {
+				if selected == 0 {
+					firstLineBytes = lineBytes
+				}
+				selected++
+				lineBytes = 0
+			}
+		}
+		if err != bufio.ErrBufferFull {
+			lines++
+		}
+		if err == io.EOF {
+			break
+		}
+	}
+	tr := TruncateHead(prefix.String(), TruncationOptions{})
+	tr.TotalBytes = totalBytes
+	tr.TotalLines = selected
+	if !tr.Truncated && selected > DefaultMaxLines && totalBytes > prefix.Len() {
+		tr.Truncated, tr.TruncatedBy = true, TruncatedByLines
+	}
 	userLimited := -1
 	if limit != nil {
-		end = min(startLine+int(math.Trunc(*limit)), len(all))
+		userLimited = selected
 	}
-	if startLine > len(all) {
-		startLine = len(all)
-	}
-	if end < startLine {
-		end = startLine
-	}
-	if limit != nil {
-		userLimited = end - startLine
-	}
-	tr := TruncateHead(strings.Join(all[startLine:end], "\n"), TruncationOptions{})
-	firstLineBytes := 0
-	if tr.FirstLineExceedsLimit {
-		firstLineBytes = len(all[startLine])
-	}
-	return selectedLines{totalFileLines: len(all), truncation: tr, firstLineBytes: firstLineBytes, userLimitedLines: userLimited}
+	return selectedLines{totalFileLines: lines, truncation: tr, firstLineBytes: firstLineBytes, userLimitedLines: userLimited}, nil
 }
 
 // detectImageMimeType 按文件内容（不看扩展名）识别 pi 支持的几种图片格式。

@@ -116,6 +116,7 @@ func (c *Client) run(ctx context.Context, model ai.Model, conv ai.Context, opts 
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		out.RetryAfter = ai.RetryAfterHeader(resp.Header)
 		// 错误响应体只读前 64KB：正常的错误 JSON 很小，限制一下防止异常的服务端返回超大内容。
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		if opts.OnRawEvent != nil {

@@ -8,7 +8,7 @@ package session
 //	ContinueRecent         ← SessionManager.continueRecent
 //	InMemory               ← SessionManager.inMemory
 //	newSession             ← newSession
-//	loadEntriesFromFile    ← loadEntriesFromFile
+//	scanSessionFile        ← loadEntriesFromFile / buildSessionInfo
 //	(*Manager).buildIndex  ← _buildIndex
 //	(*Manager).persist     ← _persist（第一条对话消息出现前不建文件）
 //	(*Manager).appendEntry ← _appendEntry（写失败时回滚内存）
@@ -17,6 +17,10 @@ package session
 //	GetBranch / Branch     ← getBranch / branch（从某个条目走到根 / 把叶子移到某个条目）
 //	ResetLeaf              ← resetLeaf
 //	AppendCompaction       ← appendCompaction
+//	OmitAttempt            ← AgentSession._omitRecoveryAttempt + appendContextEdit（只支持 replacement: null）
+//	Transcript             ← （goPi 新增）界面要显示的完整路径
+//	Usage                  ← AgentSession.getSessionStats 里的用量合计
+//	lockSession            ← （goPi 新增）跨进程写锁，pi 没有
 //	EntryMessages          ← sessionEntryToContextMessages
 //	ContextEntries         ← buildContextEntries（考虑压缩：最新的压缩条目 + 保留的条目 + 之后的条目）
 //	BuildSessionContext    ← buildSessionContext
@@ -25,7 +29,7 @@ package session
 //
 // 为什么是"树 + 只追加"：
 //   - 只追加：每条消息结束就往文件末尾写一行，进程随时被杀掉，已经写下的都在；从不改写旧行，
-//     所以不会出现写到一半的文件。代价是文件只增不减，这对对话记录正好合适。
+//     所以异常退出最多留下不完整的尾行。代价是文件只增不减，这对对话记录正好合适。
 //   - 树：每个条目记着父条目的 id。"从历史中某条消息重新开始"（分支，阶段 5）只要把叶子指针挪回去，
 //     接着追加就行，旧的那条路线原样留在文件里，随时能切回去。当前的对话 = 从叶子沿 parentId 走到根的那条路径。
 
@@ -58,6 +62,7 @@ type Manager struct {
 	persistent bool
 	// flushed 表示文件已经建好、之前的条目都写进去了。新会话在第一条对话消息出现前只在内存里（见 persist）。
 	flushed bool
+	size    int64
 	header  Header
 	entries []*Entry
 	byID    map[string]*Entry
@@ -85,11 +90,25 @@ func InMemory(cwd string) *Manager {
 // Open 打开一个已有的会话文件（pi 的 SessionManager.open），之后的条目接着追加到这个文件。
 // 文件不存在时报错（pi 会在这个路径上新建一个会话；goPi 只从列表里打开已有的会话，不存在就是出错了）。
 func Open(path string) (*Manager, error) {
-	header, entries, err := loadEntriesFromFile(path)
+	// 读文件（以及补尾行的换行）时拿着锁，免得另一个进程正好在追加。pi 没有这把锁，见 lockSession。
+	release, err := lockSession(path)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	var entries []*Entry
+	header, err := scanSessionFile(path, true, func(e *Entry) {
+		entries = append(entries, e)
+	})
 	if err != nil {
 		return nil, err
 	}
 	m := &Manager{cwd: header.Cwd, dir: filepath.Dir(path), file: path, persistent: true, flushed: true, header: header, entries: entries}
+	st, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	m.size = st.Size()
 	m.buildIndex()
 	return m, nil
 }
@@ -140,8 +159,12 @@ func (m *Manager) hasConversation() bool {
 
 // persist 把一个新条目写进文件（pi 的 _persist）。
 //
-// 第一次写（还没 flushed）：如果还没有对话，什么都不写，条目只留在内存里；有了对话，就用 O_EXCL 新建文件，
-// 把文件头和目前所有条目一次写进去（O_EXCL 保证不会覆盖一个已经存在的同名文件）。之后每次只追加一行。
+// 第一次写（还没 flushed）：如果还没有对话，什么都不写，条目只留在内存里；有了对话，先把文件头和目前所有条目
+// 写进一个临时文件，再用 os.Link 发布成正式文件名（pi 用 "wx" 打开：同名文件已存在就失败；Link 同样不会覆盖，
+// 而且别人永远看不到写了一半的文件）。之后每次只追加一行。
+//
+// 追加时拿着 lockSession 的锁，并检查文件长度还是不是我们上次写完时的长度：不是，说明另一个进程也在往
+// 这个会话里写（比如同一个会话在两个 gopi 里打开），继续追加会把树弄乱，所以报错。pi 没有这项检查。
 func (m *Manager) persist(e *Entry) error {
 	if !m.persistent {
 		return nil
@@ -159,33 +182,70 @@ func (m *Manager) persist(e *Entry) error {
 				return err
 			}
 		}
-		f, err := os.OpenFile(m.file, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		release, err := lockSession(m.file)
 		if err != nil {
 			return err
 		}
-		if _, err := f.Write(buf.Bytes()); err != nil {
-			f.Close()
+		defer release()
+		f, err := os.CreateTemp(m.dir, ".gopi-session-*")
+		if err != nil {
 			return err
 		}
-		if err := f.Close(); err != nil {
+		defer os.Remove(f.Name())
+		_, writeErr := f.Write(buf.Bytes())
+		if err := errors.Join(writeErr, f.Close()); err != nil {
+			return err
+		}
+		// Link publishes the complete file while preserving exclusive creation.
+		if err := os.Link(f.Name(), m.file); err != nil {
 			return err
 		}
 		m.flushed = true
+		m.size = int64(buf.Len())
 		return nil
 	}
 	var buf bytes.Buffer
 	if err := writeLine(&buf, e); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(m.file, os.O_WRONLY|os.O_APPEND, 0o600)
+	release, err := lockSession(m.file)
 	if err != nil {
 		return err
 	}
-	if _, err := f.Write(buf.Bytes()); err != nil {
-		f.Close()
+	defer release()
+	f, err := os.OpenFile(m.file, os.O_WRONLY, 0o600)
+	if err != nil {
 		return err
 	}
-	return f.Close()
+	defer f.Close()
+	end, err := f.Seek(0, io.SeekEnd)
+	if err != nil {
+		return err
+	}
+	if end != m.size {
+		return errors.New("session changed in another process; reopen it before continuing")
+	}
+	if _, err := f.Write(buf.Bytes()); err != nil {
+		return errors.Join(err, f.Truncate(m.size))
+	}
+	m.size += int64(buf.Len())
+	return nil
+}
+
+// lockSession 拿 <会话文件>.lock 上的排他锁（Windows 用 LockFileEx，Unix 用 flock，见 lock_*.go），
+// 返回释放函数；锁被别的进程拿着时立刻失败，不等待。关闭文件句柄就释放了锁。
+// pi 没有跨进程锁（goPi 新增）：CLAUDE.md 要求一个会话同一时刻只能被一个 agent 追加，进程内由 server 保证，
+// 跨进程（两个 gopi 打开同一个会话）靠这把锁和 persist 里的长度检查。
+func lockSession(path string) (func(), error) {
+	f, err := os.OpenFile(path+".lock", os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := lockFile(f); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("session is being written by another process: %w", err)
+	}
+	return func() { f.Close() }, nil
 }
 
 // writeLine 把 v 序列化成一行 JSON。
@@ -204,6 +264,11 @@ func writeLine(w io.Writer, v any) error {
 func (m *Manager) appendEntry(e *Entry) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.appendLocked(e)
+}
+
+// appendLocked 是 appendEntry 的主体，调用方已经拿着 m.mu（OmitAttempt 要在一把锁里连续追加几条）。
+func (m *Manager) appendLocked(e *Entry) (string, error) {
 	e.ID = generateID(m.byID)
 	e.ParentID = m.leafID
 	e.Timestamp = isoTime(time.Now())
@@ -223,6 +288,32 @@ func (m *Manager) appendEntry(e *Entry) (string, error) {
 // AppendMessage 追加一条消息（pi 的 appendMessage），返回条目 id。
 func (m *Manager) AppendMessage(msg ai.Message) (string, error) {
 	return m.appendEntry(&Entry{Type: TypeMessage, Message: msg})
+}
+
+// OmitAttempt 对应 pi 的 _omitRecoveryAttempt（agent-session.ts）+ appendContextEdit：
+// 为失败的回复 msg 和它后面的工具结果各追加一条 context_edit 条目（replacement 为 null，即"从上下文里去掉"），
+// 之后 ContextEntries 不再把它们发给模型。消息本身还在文件里（只追加，不删），界面照样能显示。
+//
+// 从叶子往回走：先收集路径末尾的 toolResult，遇到 msg 就连同它们一起排除；遇到别的消息说明 msg 不在末尾，什么都不做。
+func (m *Manager) OmitAttempt(msg *ai.AssistantMessage) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var results []string
+	for e := m.byID[m.leafID]; e != nil; e = m.byID[e.ParentID] {
+		if _, ok := e.Message.(*ai.ToolResultMessage); ok {
+			results = append(results, e.ID)
+		} else if e.Message == msg {
+			for _, id := range append(results, e.ID) {
+				if _, err := m.appendLocked(&Entry{Type: TypeContextEdit, OmitTargetID: id}); err != nil {
+					return err
+				}
+			}
+			break
+		} else if e.Message != nil {
+			break
+		}
+	}
+	return nil
 }
 
 // AppendModelChange 记下"从这里开始换成了这个模型"（pi 的 appendModelChange）。
@@ -299,6 +390,9 @@ func (m *Manager) GetBranch(fromID string) []*Entry {
 
 // Branch 把叶子移到 id（pi 的 branch）：之后追加的条目都挂在它下面，形成一条新的分支。
 // 旧的那条路线还在文件里，GetBranch 从它的叶子出发还能走出来。
+//
+// 和 pi 一样只改内存里的指针，不写文件：重新打开会话时叶子是文件里的最后一个条目，所以分支之后
+// 一条消息都没发就退出，等于没分支。界面上分支之后总是接着发一条消息，这正是 pi 的用法。
 func (m *Manager) Branch(id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -384,6 +478,57 @@ func EntryMessages(e *Entry) []ai.Message {
 // 再放它之前、从 firstKeptEntryId 开始的条目（压缩时决定原样保留的最近几轮），最后是压缩条目之后的所有条目。
 // firstKeptEntryId 之前的条目还在文件里，只是不再发给模型。
 func ContextEntries(path []*Entry) []*Entry {
+	entries := retainedEntries(path)
+	omitted := map[string]bool{}
+	for _, e := range path {
+		if e.OmitTargetID != "" {
+			omitted[e.OmitTargetID] = true
+		}
+	}
+	if len(omitted) == 0 {
+		return entries
+	}
+	return slices.DeleteFunc(slices.Clone(entries), func(e *Entry) bool { return omitted[e.ID] })
+}
+
+// Transcript 返回当前路径上的全部消息，包括压缩掉的和被 context_edit 排除的（给界面显示用，
+// 对应 pi 的 TUI 恢复会话时显示完整历史；发给模型的是 BuildSessionContext）。
+func (m *Manager) Transcript() []ai.Message {
+	var messages []ai.Message
+	for _, e := range m.GetBranch("") {
+		messages = append(messages, EntryMessages(e)...)
+	}
+	return messages
+}
+
+// Usage 对应 pi 的 getSessionStats（agent-session.ts）：整个文件（所有分支）里 assistant 消息和压缩条目的用量合计，
+// 以及每次压缩各自的用量。Inspector 的用量面板在恢复会话时用它显示之前的消耗。
+func (m *Manager) Usage() (ai.Usage, []ai.Usage) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var total ai.Usage
+	var compactions []ai.Usage
+	for _, e := range m.entries {
+		u := e.Usage
+		if a, ok := e.Message.(*ai.AssistantMessage); ok {
+			u = &a.Usage
+		}
+		if u != nil {
+			if e.Type == TypeCompaction {
+				compactions = append(compactions, *u)
+			}
+			total.Input += u.Input
+			total.Output += u.Output
+			total.CacheRead += u.CacheRead
+			total.CacheWrite += u.CacheWrite
+		}
+	}
+	total.TotalTokens = total.Input + total.Output + total.CacheRead + total.CacheWrite
+	return total, compactions
+}
+
+// retainedEntries 是 ContextEntries 原来的主体（pi 的 buildContextEntries）：只考虑压缩，不考虑 context_edit。
+func retainedEntries(path []*Entry) []*Entry {
 	ci := -1
 	for i, e := range path {
 		if e.Type == TypeCompaction {
@@ -448,56 +593,67 @@ func (m *Manager) LatestCompaction() *Entry {
 	return nil
 }
 
-// loadEntriesFromFile 读会话文件（pi 的 loadEntriesFromFile）：一行一个 JSON，空行和解析不了的行跳过。
+// scanSessionFile 逐行读会话文件，把每个条目交给 visit（pi 的 loadEntriesFromFile；列表用它代替 buildSessionInfo
+// 里的整文件读取，大文件不必整个放进内存）。一行一个 JSON，空行和解析不了的行跳过。
 //
-// 第一行必须是文件头，否则不是会话文件。最后一行没有换行符（上次写到一半进程被杀了）时，补一个换行，
-// 这样下一次追加的行不会和它粘在一起。半截的那一行解析失败，被跳过，前面的都还在：这就是只追加的好处。
-func loadEntriesFromFile(path string) (Header, []*Entry, error) {
-	data, err := os.ReadFile(path)
+// 第一行必须是文件头，否则不是会话文件。repair 为 true 且最后一行没有换行符（上次写到一半进程被杀了）时，
+// 补一个换行，这样下一次追加的行不会和它粘在一起。半截的那一行解析失败，被跳过，前面的都还在：这就是只追加的好处。
+// （pi 不补换行；goPi 多做这一步，否则下一行会和半截行粘成一行一起丢掉。）
+func scanSessionFile(path string, repair bool, visit func(*Entry)) (Header, error) {
+	file, err := os.Open(path)
 	if err != nil {
-		return Header{}, nil, err
+		return Header{}, err
 	}
 	var (
-		header  Header
-		entries []*Entry
-		first   = true
+		header Header
+		first  = true
 	)
-	sc := bufio.NewScanner(bytes.NewReader(data))
-	sc.Buffer(make([]byte, 0, 64*1024), 64*1024*1024) // 一行可能很大（工具输出、图片）
-	for sc.Scan() {
-		line := bytes.TrimSpace(sc.Bytes())
+	defer file.Close()
+	reader := bufio.NewReaderSize(file, 64*1024)
+	pending := false
+	for {
+		data, err := reader.ReadBytes('\n')
+		if err == io.EOF && len(data) == 0 {
+			break
+		}
+		if err != nil && err != io.EOF {
+			return Header{}, err
+		}
+		pending = err == io.EOF // 最后一行没有换行符
+		line := bytes.TrimSpace(data)
 		if len(line) == 0 {
 			continue
 		}
 		if first {
 			if json.Unmarshal(line, &header) != nil || header.Type != TypeSession || header.ID == "" {
-				return Header{}, nil, fmt.Errorf("%s is not a goPi/pi session file", path)
+				return Header{}, fmt.Errorf("%s is not a goPi/pi session file", path)
 			}
 			if header.Version != CurrentVersion {
-				return Header{}, nil, fmt.Errorf("%s: session version %d is not supported (want %d)", path, header.Version, CurrentVersion)
+				return Header{}, fmt.Errorf("%s: session version %d is not supported (want %d)", path, header.Version, CurrentVersion)
 			}
 			first = false
 			continue
 		}
 		var e Entry
 		if json.Unmarshal(line, &e) != nil || e.ID == "" {
-			continue // 损坏的行：跳过
+			continue // 损坏的行：跳过（pi 的 parseSessionEntryLine）
 		}
-		entries = append(entries, &e)
-	}
-	if err := sc.Err(); err != nil {
-		return Header{}, nil, err
+		visit(&e)
 	}
 	if first {
-		return Header{}, nil, fmt.Errorf("%s is empty", path)
+		return Header{}, fmt.Errorf("%s is empty", path)
 	}
-	if len(data) > 0 && data[len(data)-1] != '\n' {
-		if f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
-			f.Write([]byte("\n"))
-			f.Close()
+	if repair && pending {
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return Header{}, err
+		}
+		_, writeErr := f.Write([]byte("\n"))
+		if err := errors.Join(writeErr, f.Close()); err != nil {
+			return Header{}, err
 		}
 	}
-	return header, entries, nil
+	return header, nil
 }
 
 // DefaultRoot 是 goPi 存放会话的根目录：<用户配置目录>/gopi/sessions（pi 是 ~/.pi/agent/sessions）。

@@ -2,6 +2,7 @@ package env
 
 import (
 	"context"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -55,6 +56,14 @@ func (l *Local) ReadFile(ctx context.Context, path string) ([]byte, error) {
 		return nil, err
 	}
 	return os.ReadFile(l.Abs(path))
+}
+
+// Open 打开文件供流式读取（read 工具边读边选行用，对应 pi read.ts 里 selectLinesFromStream 读的那个流）。
+func (l *Local) Open(ctx context.Context, path string) (io.ReadCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return os.Open(l.Abs(path))
 }
 
 func (l *Local) WriteFile(ctx context.Context, path string, data []byte) error {

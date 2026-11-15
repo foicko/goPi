@@ -114,11 +114,15 @@ type Compactor interface {
 }
 
 // Brancher 是可以"从某条用户消息重新开始"的 Runner（coding.AgentSession 实现它）。
-// 用户消息用它的 timestamp 指明（前端从事件里拿到的消息只有这个能当 id 用）。
+// 用户消息用它的 timestamp 指明（前端从事件里拿到的消息只有这个能当 id 用）。pi 在 AgentSession 里用
+// "消息 → 条目 ID"的旁表（_entryIdsByMessage）找条目，不改消息类型；goPi 的旁表就是会话路径本身：按 timestamp 在路径上找。
 // 分支之后，那条消息和它之后的内容不再是当前的对话，但还留在会话文件里。
 type Brancher interface {
 	Branch(userMessageTimestamp int64) (BranchResult, error)
 }
+
+// ErrBranchMessageNotFound：当前对话路径上没有这个 timestamp 的用户消息（服务端据此回 404）。
+var ErrBranchMessageNotFound = errors.New("no user message with this timestamp on the current branch")
 
 // Queuer 是运行中可以插话、追加消息的 Runner（coding.AgentSession 实现它；pi 的 steer / followUp）。
 //
@@ -139,6 +143,23 @@ var ErrNotRunning = errors.New("not running")
 type BranchResult struct {
 	Text     string       // 那条用户消息的文字，前端放回输入框，用户改一改再发
 	Messages []ai.Message // 分支之后的全部消息（运行时用它发 session_loaded）
+}
+
+// UsageReporter 提供整个会话的用量，包括不在当前路径上、或已经不发给模型的消息（pi 的 getSessionStats）。
+// 运行时用它给 session_loaded 填 usage / compactionUsage。
+type UsageReporter interface {
+	SessionUsage() (total ai.Usage, compactions []ai.Usage)
+}
+
+// TranscriptReader 返回界面要显示的完整历史。事件日志太长时，运行时用它生成一个 session_loaded 快照，
+// 丢掉旧事件（goPi 扩展，pi 没有事件日志）。
+type TranscriptReader interface {
+	Transcript() []ai.Message
+}
+
+// ContextReloader 在空闲时重新读取 AGENTS.md / CLAUDE.md 并重建 system prompt（pi 的 /reload 里重载资源的部分）。
+type ContextReloader interface {
+	ReloadContextFiles() ([]string, error)
 }
 
 // Runner 是前端驱动 agent 的唯一入口，用户的 agent 实现它。

@@ -76,7 +76,7 @@ func TestSettingsRunnerAppliesSettingsEachRun(t *testing.T) {
 	if first.model.ID != config.Defaults().Model || first.opts.Reasoning != ai.ThinkingLow || first.model.MaxTokens != 16384 {
 		t.Fatalf("first run: %+v %+v", first.model, first.opts)
 	}
-	if second.model.ID != "deepseek-flash" || second.model.Provider != "deepseek" || second.model.BaseURL != base ||
+	if second.model.ID != "deepseek-flash" || second.model.Provider != base || second.model.BaseURL != base ||
 		second.opts.Reasoning != ai.ThinkingHigh || second.model.MaxTokens != 4096 {
 		t.Fatalf("second run: %+v %+v", second.model, second.opts)
 	}
@@ -84,9 +84,9 @@ func TestSettingsRunnerAppliesSettingsEachRun(t *testing.T) {
 
 func TestProviderName(t *testing.T) {
 	cases := map[string]string{
-		"https://api.anthropic.com":          "anthropic",
-		"https://api.deepseek.com/anthropic": "deepseek",
-		"http://localhost:8080":              "localhost",
+		"https://api.anthropic.com":          "https://api.anthropic.com",
+		"https://api.deepseek.com/anthropic": "https://api.deepseek.com/anthropic",
+		"http://localhost:8080":              "http://localhost:8080",
 		"::bad":                              "anthropic",
 	}
 	for in, want := range cases {

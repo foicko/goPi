@@ -360,3 +360,13 @@ pi 本身**没有给 agent 用的 Web 服务**（`chord` 里的 HTTP/WebSocket �
 - 长行：代码行 `whitespace-pre`，视口又是 `scrollbar-hide`，看不到也拖不动。`theme.css` 里改成 `pre-wrap` + `overflow-wrap: anywhere`（SVG 的 `d` 属性这种长串也能断开），行号列是 grid 的独立列，折行后对齐在第一行。
 
 验证时的坑：浏览器面板隐藏时不出帧，按帧合批的 SSE 不会更新界面，用定时器采样 `scrollTop` 全是 0；截图会强制出一帧，所以用"点一下、连拍几张"来看有没有滑动。
+
+## 底部输入栏的打磨
+
+> 2026-11-15 · 来源：用户截图"底部输入栏再优化打磨一下"
+
+- **文字被截掉下半截**（"goPi" 的 g）：beui 的 PromptInput 把 textarea 高度设成正好 n × 24px，但 textarea 是 border-box，`pt-1.5` 的 6px 也算在里面，内容区只剩 18px。在 `theme.css` 里把 padding 换成 margin。顺带把字号提到 15px，组件用来量行数的隐藏 div 也要一起改，不然折行位置不同、高度算错。
+- **覆盖写在哪个文件**：`layout.css` 是用 `@import … layer(components)` 引进来的，组件自己的 Tailwind 工具类（`border-border/80`、`pt-1.5`、`disabled:opacity-50`）在 utilities 层，层的顺序决定胜负，和选择器优先级无关，所以写在 layout.css 里的覆盖不生效。要覆盖 beui 组件的工具类，就写在不分层的 `theme.css` 里。goPi 自己的类名（`.ws-pill`、`.ws-hint`）放 layout.css 没问题。
+- **工具行**：左边一组是往消息里加东西的（+ 菜单、图片），竖线右边一组是这次怎么跑（思考强度、模型；运行中换成插话 / 追加）。按钮都做成有底色的胶囊。思考强度写中文档位并带图标（和设置页用同样的词）。模型按钮上只写模型名，服务商名只在下拉菜单里显示。没字时发送按钮是中性灰底，不是看着像坏掉的暗蓝色。
+- **提示行**：只留 Enter / Shift+Enter / `/`，运行中是 Enter / Alt+Enter / Esc。新会话、Inspector、粘贴图片这几条移到各自按钮的悬停提示里。键名改成无描边的浅底小块。
+- **手机**：插话 / 追加不折行（`flex-none whitespace-nowrap`）；模型按钮可以缩短，不压到停止按钮；标题栏的进度在手机上不显示，标题才不会被挤成"go…"。

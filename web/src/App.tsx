@@ -14,7 +14,7 @@
 // 快捷键用 Alt（Ctrl+N 之类被浏览器占用）：Alt+N 新会话，Alt+B 开关右栏，Alt+I 打开 Inspector；运行中 Esc 中断。
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import { ArrowLeft, CornerDownLeft, FileText, FlaskConical, FolderTree, ImagePlus, Menu, MessageSquare, PanelRight, Pencil, Plus, Settings } from "lucide-react";
+import { ArrowLeft, Brain, CornerDownLeft, FileText, FlaskConical, FolderTree, ImagePlus, Menu, MessageSquare, PanelRight, Pencil, Plus, Settings } from "lucide-react";
 import { AISidebar, type SidebarResource } from "./components/beui/components/agents/ai-sidebar";
 import { MessageScroller } from "./components/beui/components/agents/message-scroller";
 import { PromptInput, type PromptAction, type PromptModel } from "./components/beui/components/agents/prompt-input";
@@ -37,6 +37,8 @@ import type { Decision } from "./state/events";
 const DECISION_TEXT: Record<Decision, string> = { once: "已允许一次", always: "本会话总是允许", deny: "已拒绝" };
 const OPEN_SETTINGS = "__settings";
 const THINKING_CYCLE: ThinkingLevel[] = ["off", "low", "medium", "high", "xhigh"];
+/** 输入框里思考强度的中文档位（设置页的下拉框也是这几个词）。 */
+const THINKING_TEXT: Record<string, string> = { off: "关闭", low: "低", medium: "中", high: "高", xhigh: "很高" };
 
 /** 右栏开没开、在哪一页，记在 localStorage（只是这个浏览器的偏好；隐私模式下读写会失败，就用默认值）。 */
 function loadPref<T extends string>(key: string, fallback: T): T {
@@ -313,7 +315,7 @@ export function App() {
             label: (
               <span className="flex min-w-0 items-baseline gap-1.5" title={m.usable ? undefined : `${m.providerName} 还没有 API key`}>
                 <span className="truncate">{m.label}</span>
-                <span className="flex-none text-xs text-muted-foreground">{m.usable ? m.providerName : "缺 key"}</span>
+                <span className="ws-model-provider flex-none text-xs text-muted-foreground">{m.usable ? m.providerName : "缺 key"}</span>
               </span>
             ),
           })),
@@ -389,7 +391,7 @@ export function App() {
     ? "正在压缩上下文…（现在发的消息会在压缩结束后发出）"
     : view.running
       ? mode === "steer"
-        ? "插话：这一轮的工具做完后交给模型（Alt+Enter 追加）"
+        ? "插话：这一轮的工具做完后交给模型"
         : "追加：agent 全部做完后再处理"
       : "让 goPi 做点什么…";
 
@@ -680,54 +682,67 @@ export function App() {
                 minRows={1}
                 maxRows={10}
                 placeholder={placeholder}
+                // 工具行（2026-11-15 打磨）：左边是"往消息里加东西"（+ 菜单、图片），竖线后面是"这次用什么跑"
+                // （思考强度、模型；运行中换成插话 / 追加）。按钮都画成有底色的小胶囊，一眼看得出能点；
+                // 思考强度写中文档位并带图标，不再是"思考 high"这种中英混排。
                 leadingAction={
-                  <div className="flex items-center gap-1">
+                  <div className="ws-tools">
                     <button
                       type="button"
                       onClick={() => fileInput.current?.click()}
                       aria-label="附带图片"
                       title="附带图片（也可以直接粘贴或拖进来）"
-                      className="ws-icon-btn size-7 p-0"
+                      className="ws-icon-btn size-8 rounded-full p-0"
                     >
                       <ImagePlus className="size-4" aria-hidden />
                     </button>
+                    <span className="ws-tools-sep" aria-hidden />
                   {view.running ? (
-                    <div role="group" aria-label="运行中发送的方式" className="flex rounded-lg bg-muted p-0.5 text-xs">
+                    <div role="group" aria-label="运行中发送的方式" className="flex flex-none whitespace-nowrap rounded-full bg-muted p-0.5 text-xs">
                       {(["steer", "followUp"] as const).map((m) => (
                         <button
                           key={m}
                           type="button"
                           aria-pressed={mode === m}
                           onClick={() => setMode(m)}
-                          className={cn("rounded-md px-2 py-1 outline-none focus-visible:ring-2 focus-visible:ring-ring", mode === m ? "bg-background text-foreground shadow-sm" : "text-muted-foreground")}
+                          title={m === "steer" ? "这一轮的工具做完后交给模型（Enter）" : "agent 全部做完后再处理（Alt+Enter）"}
+                          className={cn("rounded-full px-2.5 py-1 outline-none focus-visible:ring-2 focus-visible:ring-ring", mode === m ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground")}
                         >
                           {m === "steer" ? "插话" : "追加"}
                         </button>
                       ))}
                     </div>
                   ) : canThink && thinking ? (
-                    <button
-                      type="button"
-                      onClick={cycleThinking}
-                      title="这个会话的思考强度：点一下换到下一档"
-                      className="rounded-md px-2 py-1 text-xs text-muted-foreground outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-                    >
-                      思考 {thinking}
+                    <button type="button" onClick={cycleThinking} title={`思考强度：${THINKING_TEXT[thinking] ?? thinking}（${thinking}）。点一下换到下一档`} className="ws-pill">
+                      <Brain className="size-3.5" aria-hidden />
+                      思考 · {THINKING_TEXT[thinking] ?? thinking}
                     </button>
                   ) : g.info.demo && thinking ? (
-                    <span className="px-2 py-1 text-xs text-muted-foreground">思考 {thinking}</span>
+                    <span className="ws-pill" data-static title="演示模式的思考强度是固定的">
+                      <Brain className="size-3.5" aria-hidden />
+                      思考 · {THINKING_TEXT[thinking] ?? thinking}
+                    </span>
                   ) : null}
                   </div>
                 }
               />
+              {/* 只留最常用的几个键；新会话、Inspector 的快捷键在各自按钮的悬停提示里，粘贴图片在图片按钮的提示里。 */}
               <p className="ws-hint">
                 {view.running ? (
                   <>
-                    <kbd>Enter</kbd> {mode === "steer" ? "插话" : "追加"} · <kbd>Alt+Enter</kbd> 追加 · <kbd>Esc</kbd> 中断 · 输入框为空时按钮是停止
+                    <kbd>Enter</kbd> {mode === "steer" ? "插话" : "追加"}
+                    <span aria-hidden>·</span>
+                    <kbd>Alt+Enter</kbd> 追加
+                    <span aria-hidden>·</span>
+                    <kbd>Esc</kbd> 中断
                   </>
                 ) : (
                   <>
-                    <kbd>Enter</kbd> 发送 · <kbd>Shift+Enter</kbd> 换行 · <kbd>/</kbd> 模板和技能 · 可以粘贴图片 · <kbd>Alt+N</kbd> 新会话 · <kbd>Alt+I</kbd> Inspector
+                    <kbd>Enter</kbd> 发送
+                    <span aria-hidden>·</span>
+                    <kbd>Shift+Enter</kbd> 换行
+                    <span aria-hidden>·</span>
+                    <kbd>/</kbd> 技能和模板
                   </>
                 )}
               </p>

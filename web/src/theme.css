@@ -44,3 +44,47 @@
    长行被截在右边、看不到也拖不动（2026-11-15 用户反馈）。改成在宽度内折行，长单词（路径、SVG 的 d 属性）
    也可以从中间断开；行号列是 grid 的独立列，折行后仍然对齐在第一行。 */
 .beui-scope [data-slot="file-diff-viewport"] .whitespace-pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* 输入框（beui 的 PromptInput，源码不改；2026-11-15 打磨）。写在这里而不是 layout.css：layout.css 在 components 层，
+   组件自己的 Tailwind 工具类（border-border/80、pt-1.5、disabled:opacity-50…）会压过它；这个文件不分层，能覆盖。 */
+/* 外框：描边在深色下几乎看不见，换成完整的 border 色加一点阴影；聚焦时用主色描边，清楚地表示"正在这里打字"。 */
+.ws-compose form {
+  border-color: var(--border);
+  background: color-mix(in oklab, var(--muted) 35%, var(--background));
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.06), 0 8px 24px -16px rgb(0 0 0 / 0.35);
+}
+.ws-compose form:focus-within {
+  border-color: color-mix(in oklab, var(--primary) 55%, var(--border));
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--primary) 14%, transparent), 0 8px 24px -16px rgb(0 0 0 / 0.35);
+}
+/* 文字被截掉一截（"goPi" 的 g 只剩上半）：组件把 textarea 的高度设成正好 n 行 × 24px，
+   可 textarea 是 border-box，上面 6px 的 padding 也算在这个高度里，内容区只剩 18px。
+   把 padding 换成 margin，内容区就是完整的 24px。 */
+.ws-compose form textarea {
+  padding-top: 0;
+  margin-top: 6px;
+  font-size: 15px;
+}
+/* 组件用一个隐藏的 div 量文字有几行，它的字号要和 textarea 一样，不然折行位置不同、高度算错。 */
+.ws-compose form > div[aria-hidden="true"] { font-size: 15px; }
+.ws-compose form textarea::placeholder { color: color-mix(in oklab, var(--muted-foreground) 85%, transparent); }
+/* 工具行和文字之间多留一点距离。 */
+.ws-compose form > div:last-child { margin-top: 8px; }
+/* 发送按钮：没字时不是"暗一点的蓝"（看起来像坏了），而是中性的灰底，有字时才是主色。 */
+.ws-compose form button[type="submit"]:disabled {
+  opacity: 1;
+  background: var(--muted);
+  color: var(--muted-foreground);
+}
+/* 模型按钮：菜单里每个模型后面写服务商名，按钮上只写模型名（不然是 "deepseek-flash  DeepSeek" 两段一样重的字）。
+   按钮做成和思考强度一样的小胶囊，看得出能点。 */
+.ws-compose button[aria-haspopup="listbox"] .ws-model-provider { display: none; }
+.ws-compose button[aria-haspopup="listbox"] {
+  height: 28px;
+  border-radius: 999px;
+  background: color-mix(in oklab, var(--muted) 70%, transparent);
+}
+.ws-compose button[aria-haspopup="listbox"]:hover { background: var(--muted); }
+/* 窄屏上工具行放不下时，模型按钮自己缩短（名字末尾省略号），不压到发送 / 停止按钮上。 */
+.ws-compose button[aria-haspopup="listbox"] { min-width: 0; max-width: 100%; }
+.ws-compose button[aria-haspopup="listbox"] .text-muted-foreground { color: var(--foreground); }

@@ -174,14 +174,48 @@ html.dark { color-scheme: dark; }
   box-shadow: 0 6px 24px -12px rgb(0 0 0 / 0.25);
 }
 
-.ws-hint { margin-top: 6px; font-size: 12px; color: var(--muted-foreground); text-align: center; }
-.ws-hint kbd, kbd {
-  padding: 0 4px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
+/* 输入框下面的按键提示：一行、居中，键名是没有边框的浅底小块（以前每个键一个描边框，一排框很吵）。 */
+.ws-hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 4px 6px;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+.ws-hint > span[aria-hidden] { opacity: 0.5; }
+kbd {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: color-mix(in oklab, var(--muted) 80%, transparent);
+  color: var(--foreground);
   font-family: var(--font-geist-mono, ui-monospace, monospace);
   font-size: 11px;
+  line-height: 1.4;
 }
+
+/* 工具行里 goPi 自己的那一组：图片按钮、竖线、思考强度（或运行中的插话 / 追加）。 */
+.ws-tools { display: flex; align-items: center; gap: 4px; }
+.ws-tools-sep { width: 1px; height: 16px; margin: 0 4px; background: var(--border); }
+.ws-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: color-mix(in oklab, var(--muted) 70%, transparent);
+  color: var(--foreground);
+  font-size: 12px;
+  white-space: nowrap;
+  outline: none;
+}
+.ws-pill svg { color: var(--muted-foreground); }
+button.ws-pill:hover { background: var(--muted); }
+button.ws-pill:focus-visible { box-shadow: 0 0 0 2px var(--ring); }
+.ws-pill[data-static] { background: transparent; color: var(--muted-foreground); }
 
 /* react-markdown 的输出（没有引入 typography 插件，只给常用元素排版）。默认不渲染原始 HTML。 */
 .gopi-markdown > * + * { margin-top: 0.75em; }
@@ -277,6 +311,9 @@ html.dark { color-scheme: dark; }
   .ws-head { padding-left: 12px; }
   .ws-head, .ws-compose { padding-right: 12px; }
   .ws-compose { padding-left: 12px; }
+  /* 标题栏放不下"等待你的审批 20.3s"这种进度：手机上不显示它（输入框的停止按钮和对话里的状态已经说明在运行），
+     标题才不会被挤成"go…"。 */
+  .ws-head [data-hub-component="beui:agent-progress"] { display: none; }
 }
 @media (max-width: 720px) and (prefers-reduced-motion: reduce) {
   .ws-side, .ws-nav-open .ws-side { transition: none; }

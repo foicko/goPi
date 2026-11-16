@@ -1,7 +1,7 @@
 // 右栏：答案旁边的"工作与证据"（UI Hub 配方 agent-workspace 的 activity / artifact 槽位），加上 goPi 的 Inspector。
 //
 //   活动       beui:agent-activity  每次运行一段，只追加的执行轨迹：思考、回答、读 / 改 / 运行了什么
-//   改动       beui:file-diff       本会话所有 write / edit 的改动，按发生顺序
+//   改动       beui:file-diff       本会话改过的文件，一个文件一项（多次 write / edit 合在一起），按最后一次改动排序
 //   Inspector （goPi 自己的）        事件、请求、原始响应、用量（学习用，见 Inspector.tsx）
 //
 // 三页用 beui:tabs 切换；当前页由 App 控制（Alt+I 直接跳到 Inspector）。右栏和对话并排，不用弹窗。
@@ -14,6 +14,8 @@ import { FileDiff } from "./beui/components/agents/file-diff";
 import type { SessionView } from "../state/reducer";
 import type { Envelope } from "../state/events";
 import { fileChange, runsOf } from "./adapters";
+import { FileLabel } from "./FileLabel";
+import type { FileDiffLine } from "./beui/components/agents/file-diff";
 import { Inspector, type InspectorTab } from "./Inspector";
 import type { SessionStats } from "../api";
 
@@ -47,13 +49,7 @@ export function SidePanel({
   onClose: () => void;
 }) {
   const runs = useMemo(() => runsOf(view, now), [view, now]);
-  const changes = useMemo(
-    () =>
-      Object.values(view.tools)
-        .map((t) => ({ t, c: t.status !== "error" ? fileChange(t) : undefined }))
-        .filter((x): x is { t: typeof x.t; c: NonNullable<typeof x.c> } => !!x.c),
-    [view.tools],
-  );
+  const changes = useMemo(() => changesByFile(view.tools), [view.tools]);
   return (
     <Tabs value={tab} onValueChange={(v) => onTab(v as PanelTab)} variant="pill" className="flex h-full min-h-0 flex-col">
       <div className="flex min-h-[52px] flex-none items-center justify-between gap-2 border-b border-border px-3 py-2">
@@ -102,15 +98,15 @@ export function SidePanel({
             <Empty icon={<FileDiffIcon className="size-4" aria-hidden />}>本会话还没有修改文件。write 和 edit 的改动会出现在这里。</Empty>
           ) : (
             <div className="flex flex-col gap-3">
-              {changes.map(({ t, c }, i) => (
+              {changes.map((f, i) => (
                 <FileDiff
-                  key={t.id}
-                  file={<span className="font-mono">{c.path}</span>}
-                  lines={c.lines}
-                  status={c.streaming ? "streaming" : "complete"}
+                  key={f.path}
+                  file={<FileLabel path={f.path} note={f.edits > 1 ? `${f.edits} 次` : undefined} />}
+                  lines={f.lines}
+                  status={f.streaming ? "streaming" : "complete"}
                   language="text"
                   defaultOpen={i === changes.length - 1}
-                  maxHeight={280}
+                  maxHeight={360}
                 />
               ))}
             </div>
@@ -131,4 +127,28 @@ function Empty({ icon, children }: { icon: ReactNode; children: string }) {
       <p className="max-w-[240px] text-sm leading-relaxed text-muted-foreground">{children}</p>
     </div>
   );
+}
+
+/**
+ * 改动页的数据：按文件合并本会话的 write / edit（goPi 自己的）。以前一次改动一项，同一个文件改四次就是四个
+ * 一模一样的标题（2026-11-15 用户反馈）。现在一个文件一项，各次改动的 diff 按顺序接在一起，中间插一行
+ * "第 N 次 · edit" 作分隔；+N −M 是这些改动的合计。文件按最后一次改动的先后排，最近改的在最下面、默认展开。
+ */
+function changesByFile(tools: SessionView["tools"]) {
+  type FileChanges = { path: string; lines: FileDiffLine[]; edits: number; streaming: boolean; last: number };
+  const files = new Map<string, FileChanges>();
+  let order = 0;
+  for (const t of Object.values(tools)) {
+    const c = t.status !== "error" ? fileChange(t) : undefined;
+    if (!c) continue;
+    const key = c.path.split("\\").join("/").toLowerCase();
+    let f = files.get(key);
+    if (!f) files.set(key, (f = { path: c.path, lines: [], edits: 0, streaming: false, last: 0 }));
+    f.edits++;
+    if (f.edits > 1) f.lines.push({ id: `${t.id}-sep`, type: "context", content: `── 第 ${f.edits} 次 · ${t.name} ──` });
+    f.lines.push(...c.lines.map((l) => ({ ...l, id: `${t.id}-${l.id}` })));
+    f.streaming ||= c.streaming;
+    f.last = order++;
+  }
+  return [...files.values()].sort((a, b) => a.last - b.last);
 }

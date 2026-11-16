@@ -13,7 +13,7 @@
 //
 // 快捷键用 Alt（Ctrl+N 之类被浏览器占用）：Alt+N 新会话，Alt+B 开关右栏，Alt+I 打开 Inspector；运行中 Esc 中断。
 
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { ArrowLeft, CornerDownLeft, FileText, FlaskConical, FolderTree, ImagePlus, Menu, MessageSquare, PanelRight, Pencil, Plus, Settings } from "lucide-react";
 import { AISidebar, type SidebarResource } from "./components/beui/components/agents/ai-sidebar";
 import { MessageScroller } from "./components/beui/components/agents/message-scroller";
@@ -29,6 +29,7 @@ import { api, type ImageAttachment, type ThinkingLevel } from "./api";
 import { AttachmentStrip, SlashMenu, matchCommands, readImages, slashQuery } from "./components/Composer";
 import type { InspectorTab } from "./components/Inspector";
 import { SessionMenu } from "./components/SessionMenu";
+import { CwdContext } from "./components/FileLabel";
 import { progressLabel, touchedFiles } from "./components/adapters";
 import type { ToolView } from "./state/reducer";
 import type { Decision } from "./state/events";
@@ -135,7 +136,29 @@ export function App() {
   // 运行中发出的消息是插话（这一轮的工具做完就交给模型）还是追加（全部做完再处理）。
   const [mode, setMode] = useState<"steer" | "followUp">("steer");
 
+  // 进入或切换会话时，对话要直接停在最底部（2026-11-15 用户反馈）。MessageScroller 在内容长高时平滑滚到底，
+  // 换会话时内容从空一下变成整段历史，于是会从第一条消息一路滑下去；从磁盘打开的会话要等一会儿才有内容，
+  // 按时间猜不准。所以：换会话后关掉平滑滚动，等这个会话的历史第一次画出来，在浏览器绘制之前（layout effect）
+  // 直接把滚动位置放到底，再过 500ms（图片、代码高亮让内容再长高一点）恢复平滑，之后的新输出照样平滑跟随。
+  // MessageScroller 也按会话重新挂载，"是否跟随底部"的状态不会从上一个会话带过来。
+  const scrollerRef = useRef<HTMLElement>(null);
+  const jumpPending = useRef(true);
+  const [instantScroll, setInstantScroll] = useState(true);
+  useLayoutEffect(() => {
+    jumpPending.current = true;
+    setInstantScroll(true);
+  }, [g.current]);
+  useLayoutEffect(() => {
+    const v = scrollerRef.current;
+    if (!jumpPending.current || !v || view.items.length === 0) return;
+    v.scrollTop = v.scrollHeight;
+    jumpPending.current = false;
+    // 不在 effect 的清理里取消：items 在 500ms 内再变一次时，清理会把计时器取消，平滑滚动就再也不恢复了。
+    window.setTimeout(() => setInstantScroll(false), 500);
+  }, [g.current, view.items]);
+
   // 运行中每秒刷新一次：进度条的计时、重试倒计时、活动面板的时长。
+
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
     if (!view.running) return;
@@ -371,6 +394,7 @@ export function App() {
       : "让 goPi 做点什么…";
 
   return (
+    <CwdContext.Provider value={g.info.cwd}>
     <div className={cn("ws", panel && page === "chat" && "ws-with-panel", nav && "ws-nav-open")}>
       {/* 手机宽度上左栏是抽屉：点外面的遮罩收起（更宽时 layout.css 把遮罩隐藏）。 */}
       {nav && <div className="ws-nav-backdrop" aria-hidden onClick={() => setNav(false)} />}
@@ -536,6 +560,9 @@ export function App() {
         ) : (
           <>
             <MessageScroller
+              key={g.current}
+              viewportRef={scrollerRef}
+              smooth={!instantScroll}
               busy={view.running}
               label="对话"
               className="min-h-0 flex-1"
@@ -545,7 +572,9 @@ export function App() {
               contentClassName="min-h-full"
               data-hub-component="beui:message-scroller"
             >
-              {view.items.length === 0 && !view.running ? (
+              {/* 有历史的会话（有标题或者服务器上已有事件）在事件回放到达之前先空着，不闪一下欢迎页：
+                  切换会话时 view 会清空、从第 1 个事件重新订阅（useGopi.ts）。 */}
+              {view.lastEventId === 0 && (current?.title || (current?.lastEventId ?? 0) > 0) ? null : view.items.length === 0 && !view.running ? (
                 <Welcome
                   cwd={g.info.cwd}
                   onPick={(text) => {
@@ -730,6 +759,7 @@ export function App() {
       {/* 放在右上角、标题栏下面：放右下角时会盖住输入框的发送 / 停止按钮（窗口窄时更明显） */}
       <AnimatedToastStack toasts={toasts} onDismiss={dismissToast} position="top-right" placement="fixed" className="top-14" />
     </div>
+    </CwdContext.Provider>
   );
 }
 

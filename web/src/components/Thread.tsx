@@ -10,6 +10,7 @@
 //
 // 跟随底部（往上翻就停止跟随、显示"跳到最新"）由 App 里包着它的 beui:message-scroller 负责。
 
+import { FileLabel } from "./FileLabel";
 import { memo, useState } from "react";
 import Markdown from "react-markdown";
 import { Check, ChevronRight, Copy, GitBranch, RotateCcw, Split } from "lucide-react";
@@ -233,7 +234,7 @@ function ToolBlock({ tool, onDecide }: { tool: ToolView; onDecide: (tool: ToolVi
     return (
       <div data-hub-component="beui:file-diff">
         <FileDiff
-          file={<span className="font-mono">{change.path}</span>}
+          file={<FileLabel path={change.path} />}
           lines={change.lines}
           status={change.streaming ? "streaming" : "complete"}
           language="text"

@@ -342,3 +342,21 @@ pi 本身**没有给 agent 用的 Web 服务**（`chord` 里的 HTTP/WebSocket �
 - 重复信息：去掉标题栏的"模型 · 思考"副标题、欢迎页的"模型"一行、标题栏的 Inspector 按钮（Alt+I 照旧）。
 - 左栏：选中的会话用主色淡底加左边线；长名字不再跑马灯，改成省略号（CSS 压住 motion 的行内 transform）。
 - 用时：reducer 记下等审批的时间（审批一次只问一个，一个起点 `approvalSince` 就够），显示成"用时 10秒（其中等你审批 8秒）"；恢复的会话只有总时长。
+
+## 换会话时从头滑到底、改动页看不清
+
+> 2026-11-15 · 来源：用户反馈"每次切换或进入会话都从第一条消息滑到最下面"，以及右栏"改动"页（截图里四项都显示成 `C:/Users/48174/Desktop/Temp/duck-…`，长行被截在右边）
+
+**滑动的原因**：换会话时 [useGopi.ts](../web/src/useGopi.ts) 把 view 清空、从第 1 个事件重新订阅，内容从空变成整段历史；beui 的 MessageScroller 用 ResizeObserver 盯着内容高度，一长高就 `scrollTo({behavior: "smooth"})`，于是从顶部一路滑下去。改法（[App.tsx](../web/src/App.tsx) 的 `jumpPending`）：
+- MessageScroller 按会话 `key` 重新挂载，"是否跟随底部"不从上一个会话带过来；
+- 换会话后 `smooth={false}`，等历史第一次画出来，在 `useLayoutEffect` 里（浏览器绘制之前）直接 `scrollTop = scrollHeight`，500ms 后再恢复平滑，之后的新输出照样平滑跟随；
+- 一开始按"事件安静 400ms、最多 2 秒"猜时间，从磁盘打开的会话要 1.5 秒以上才有内容，猜不准，所以改成"内容到了再跳"；
+- 定时器不放进 effect 的清理里：items 在 500ms 内再变一次，清理会把它取消，平滑就再也不恢复；
+- 有历史的会话（有标题或服务器上已有事件）在回放到达前先空着，不再闪一下欢迎页。
+
+**改动页**：
+- 路径：模型给的常是绝对路径，FileDiff 标题只有一行、末尾截断。[FileLabel.tsx](../web/src/components/FileLabel.tsx) 把文件名放前面、目录变淡放后面（在工作目录里写相对路径），截掉的是目录；工作目录用 React context 传，不用穿过 Thread 的每一层。
+- 同一个文件改几次就有几项、标题一模一样：[SidePanel.tsx](../web/src/components/SidePanel.tsx) 的 `changesByFile` 按文件合并，中间插"── 第 N 次 · edit ──"分隔，+N −M 是合计，标题后面写"4 次"。对话里的每次改动仍然各自显示。
+- 长行：代码行 `whitespace-pre`，视口又是 `scrollbar-hide`，看不到也拖不动。`theme.css` 里改成 `pre-wrap` + `overflow-wrap: anywhere`（SVG 的 `d` 属性这种长串也能断开），行号列是 grid 的独立列，折行后对齐在第一行。
+
+验证时的坑：浏览器面板隐藏时不出帧，按帧合批的 SSE 不会更新界面，用定时器采样 `scrollTop` 全是 0；截图会强制出一帧，所以用"点一下、连拍几张"来看有没有滑动。

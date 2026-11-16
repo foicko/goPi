@@ -39,3 +39,8 @@
 .beui-scope:not(.dark) [data-hub-component="beui:tool-result"] .text-rose-600 { color: var(--color-rose-700, oklch(51.4% 0.222 16.935)); }
 .beui-scope:not(.dark) [data-hub-component="beui:tool-result"] .text-blue-600 { color: var(--color-blue-700, oklch(48.8% 0.243 264.376)); }
 .beui-scope [data-hub-component="beui:tool-result"] .shrink-0.text-\[11px\].font-medium { font-size: 12px; }
+
+/* 文件改动（beui 的 FileDiff）：代码行是 whitespace-pre，视口又藏了滚动条（scrollbar-hide），右栏只有 400px，
+   长行被截在右边、看不到也拖不动（2026-11-15 用户反馈）。改成在宽度内折行，长单词（路径、SVG 的 d 属性）
+   也可以从中间断开；行号列是 grid 的独立列，折行后仍然对齐在第一行。 */
+.beui-scope [data-slot="file-diff-viewport"] .whitespace-pre { white-space: pre-wrap; overflow-wrap: anywhere; }

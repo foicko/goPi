@@ -24,3 +24,18 @@
   --primary: #3d9aff;
   --primary-foreground: #0b1220;
 }
+
+/* 工具结果的标题行：beui 的 ToolResult 把元信息（"已允许 · 113ms"）和工具名画成 muted-foreground 的
+   60% / 55%，11–12px 的字对比度只有约 2.5:1（WCAG 正文要 4.5:1）。这里恢复成完整的 muted-foreground、
+   工具名 12px。只改颜色和字号，组件源码不动（2026-11-15 设计检查）。 */
+.beui-scope [data-hub-component="beui:tool-result"] .text-muted-foreground\/60,
+.beui-scope [data-hub-component="beui:tool-result"] .text-muted-foreground\/55 {
+  color: var(--muted-foreground);
+}
+.beui-scope [data-hub-component="beui:tool-result"] .font-mono.text-\[11px\] { font-size: 12px; }
+/* 右边的状态字（"已完成"/"失败"/"进行中"）：11px 的 emerald-600 在浅色底上只有约 3.6:1。
+   浅色主题下换深一档（700），字号和标题行其他字一样 12px。深色主题用的 400 本来就够亮，不动。 */
+.beui-scope:not(.dark) [data-hub-component="beui:tool-result"] .text-emerald-600 { color: var(--color-emerald-700, oklch(50.8% 0.118 165.612)); }
+.beui-scope:not(.dark) [data-hub-component="beui:tool-result"] .text-rose-600 { color: var(--color-rose-700, oklch(51.4% 0.222 16.935)); }
+.beui-scope:not(.dark) [data-hub-component="beui:tool-result"] .text-blue-600 { color: var(--color-blue-700, oklch(48.8% 0.243 264.376)); }
+.beui-scope [data-hub-component="beui:tool-result"] .shrink-0.text-\[11px\].font-medium { font-size: 12px; }

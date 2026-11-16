@@ -99,8 +99,7 @@ describe("reducer: sessions and retries", () => {
     const notices = s.items.filter((i) => i.kind === "notice").map((i) => (i.kind === "notice" ? `${i.tone}:${i.text}` : ""));
     expect(notices).toEqual([
       "warn:请求失败，2 秒后自动重试（第 1/3 次）",
-      "warn:请求失败，4 秒后自动重试（第 2/3 次）",
-      "ok:第 2 次重试成功",
+      "ok:请求失败，已自动重试，第 2 次成功", // 成功改写在最近那条失败提示上，不追加在最后
       "warn:请求失败，2 秒后自动重试（第 1/3 次）",
       "error:已取消重试",
     ]);
@@ -159,6 +158,21 @@ describe("reducer: compaction and branching", () => {
     const s = evs.map((event, i): Envelope => ({ id: i + 1, at: 1000 + i * 1000, event })).reduce(reduce, initialView);
     expect(s.items.at(-1)).toEqual({ kind: "duration", key: "e7", ms: 6000 });
     expect(s.taskStartedAt).toBeUndefined();
+  });
+
+  it("task duration: time spent waiting for approval is reported separately, including an approval cut short by abort", () => {
+    const req = (id: string): Envelope["event"] => ({ type: "tool_approval_request", toolCallId: id, toolName: "bash", args: {} }) as Envelope["event"];
+    const evs: [number, Envelope["event"]][] = [
+      [0, { type: "agent_start" }],
+      [1000, req("a")],
+      [6000, { type: "tool_approval_resolved", toolCallId: "a", toolName: "bash", decision: "once" }],
+      [7000, req("b")],
+      [9000, { type: "agent_settled", aborted: true }], // 第二次审批还没答就中断了
+    ];
+    const s = evs.map(([at, event], i): Envelope => ({ id: i + 1, at, event })).reduce(reduce, initialView);
+    expect(s.items.at(-1)).toEqual({ kind: "duration", key: "e5", ms: 9000, outcome: "aborted", waitMs: 7000 });
+    expect(s.approvalSince).toBeUndefined();
+    expect(s.approvalWaitMs).toBeUndefined();
   });
 
   it("restored task durations go after each task, before the next prompt; steering does not split a task", () => {

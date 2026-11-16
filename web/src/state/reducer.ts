@@ -44,13 +44,14 @@ export type AssistantItem = {
 };
 /** 对话里的一行提示（目前只有自动重试用）。 */
 /** detail：可以展开看的全文（压缩摘要）；restore：可以放回输入框的文字（没送出去的排队消息）。 */
-export type NoticeItem = { kind: "notice"; key: string; tone: "warn" | "ok" | "error"; text: string; detail?: string; restore?: string };
+export type NoticeItem = { kind: "notice"; key: string; tone: "warn" | "ok" | "error"; text: string; detail?: string; restore?: string; retry?: boolean };
 /**
  * 一个任务（一次运行：agent_start 到 agent_settled，中间的自动重试、插话、追加都算在内）用了多久，
  * 显示在任务最后面。实时的从事件的 at 算；恢复的会话从 session_loaded 的 taskDurations 来。
  * outcome：任务被中断或出错结束（只有实时的知道；恢复的会话看不出来）。
  */
-export type DurationItem = { kind: "duration"; key: string; ms: number; outcome?: "aborted" | "error" };
+/** waitMs：其中等用户审批的时间（实时的任务才有；恢复的会话只知道总时长）。 */
+export type DurationItem = { kind: "duration"; key: string; ms: number; outcome?: "aborted" | "error"; waitMs?: number };
 export type Item = UserItem | AssistantItem | NoticeItem | DurationItem;
 
 /** 正在等待的自动重试（auto_retry_start 之后、重试的那次运行开始之前）。 */
@@ -63,6 +64,10 @@ export type SessionView = {
   turn: number; // 本次运行的第几个回合
   startedAt?: number; // 本次运行开始的时间（事件里的 at）
   taskStartedAt?: number; // 本次任务开始的时间：和 startedAt 不同，自动重试的 agent_start 不会重置它
+  // 本次任务里等审批的时间：审批一次只问一个（ApprovalGate），所以一个起点就够。"用时"里把它单独标出来，
+  // 不然一个 2 秒的任务等了 5 分钟审批，看起来就像跑了 5 分钟（2026-11-15 设计检查）。
+  approvalWaitMs?: number;
+  approvalSince?: number;
   streaming?: "thinking" | "text" | "tool"; // 正在流式输出的块类型（顶部的进度提示用）
   lastEventId: number;
   lastSettled?: { aborted: boolean; errorMessage?: string };
@@ -72,6 +77,12 @@ export type SessionView = {
 };
 
 export const initialView: SessionView = { items: [], tools: {}, running: false, turn: 0, lastEventId: 0, queue: { steering: [], followUp: [] } };
+
+/** 结束一段审批等待：把从 approvalSince 到 at 的时间加进 approvalWaitMs。 */
+function waited(s: SessionView, at: number): SessionView {
+  if (s.approvalSince === undefined) return s;
+  return { ...s, approvalWaitMs: (s.approvalWaitMs ?? 0) + Math.max(0, at - s.approvalSince), approvalSince: undefined };
+}
 
 const textOf = (content: Content[]) =>
   content.map((c) => (c.type === "text" ? c.text : "")).join("");
@@ -271,9 +282,9 @@ function reduceEvent(s: SessionView, ev: AgentEvent, at: number, key: string): S
     case "tool_execution_start":
       return updateTool(s, ev.toolCallId, (t) => ({ ...t, status: "running", args: ev.args, argsText: pretty(ev.args) }));
     case "tool_approval_request":
-      return updateTool(s, ev.toolCallId, (t) => ({ ...t, status: "waiting", approval: "pending" }));
+      return updateTool({ ...s, approvalSince: s.approvalSince ?? at }, ev.toolCallId, (t) => ({ ...t, status: "waiting", approval: "pending" }));
     case "tool_approval_resolved":
-      return updateTool(s, ev.toolCallId, (t) => ({
+      return updateTool(waited(s, at), ev.toolCallId, (t) => ({
         ...t,
         approval: ev.decision,
         status: ev.decision === "once" || ev.decision === "always" ? "running" : t.status,
@@ -291,10 +302,12 @@ function reduceEvent(s: SessionView, ev: AgentEvent, at: number, key: string): S
     case "agent_end":
       return { ...s, streaming: undefined };
     case "agent_settled": {
-      const settled = { ...s, running: false, streaming: undefined, retry: undefined, compacting: undefined, taskStartedAt: undefined, lastSettled: { aborted: ev.aborted, errorMessage: ev.errorMessage } };
+      const wait = waited(s, at).approvalWaitMs ?? 0; // 中断时可能还停在审批上
+      const settled = { ...s, running: false, streaming: undefined, retry: undefined, compacting: undefined, taskStartedAt: undefined, approvalWaitMs: undefined, approvalSince: undefined, lastSettled: { aborted: ev.aborted, errorMessage: ev.errorMessage } };
       // 只有真的跑过 agent 的操作才算任务（单独的手动压缩没有 agent_start，不显示用时）。
       if (s.taskStartedAt === undefined) return settled;
       const item: DurationItem = { kind: "duration", key, ms: Math.max(0, at - s.taskStartedAt) };
+      if (wait >= 1000) item.waitMs = wait;
       if (ev.aborted) item.outcome = "aborted";
       else if (ev.errorMessage) item.outcome = "error";
       return { ...settled, items: [...settled.items, item] };
@@ -320,11 +333,23 @@ function reduceEvent(s: SessionView, ev: AgentEvent, at: number, key: string): S
       const text = `请求失败，${seconds(ev.delayMs)} 秒后自动重试（第 ${ev.attempt}/${ev.maxAttempts} 次）`;
       return {
         ...s,
-        items: [...s.items, { kind: "notice", key, tone: "warn", text }],
+        items: [...s.items, { kind: "notice", key, tone: "warn", text, retry: true }],
         retry: { attempt: ev.attempt, maxAttempts: ev.maxAttempts, until: at + ev.delayMs, errorMessage: ev.errorMessage },
       };
     }
     case "auto_retry_end": {
+      // 成功时 auto_retry_end 要等重试的那次运行跑完才到，那时后面已经有工具调用和回复了；
+      // 追加在最后会让"重试成功"出现在一串工具之后。所以改写最近那条"请求失败，…自动重试"，
+      // 让结局写在失败的地方。失败和取消就是运行的结尾，照常追加。
+      if (ev.success) {
+        let i = s.items.length - 1;
+        while (i >= 0 && !(s.items[i].kind === "notice" && (s.items[i] as NoticeItem).retry)) i--;
+        if (i >= 0) {
+          const items = [...s.items];
+          items[i] = { ...(items[i] as NoticeItem), tone: "ok", text: `请求失败，已自动重试，第 ${ev.attempt} 次成功` };
+          return { ...s, items, retry: undefined };
+        }
+      }
       const text = ev.success
         ? `第 ${ev.attempt} 次重试成功`
         : ev.finalError === "Retry cancelled"

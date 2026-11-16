@@ -326,7 +326,8 @@ export function formatDuration(ms: number): string {
 
 function TaskDuration({ item, onClick }: { item: DurationItem; onClick?: () => void }) {
   const prefix = item.outcome === "aborted" ? "已中断 · " : item.outcome === "error" ? "出错 · " : "";
-  const text = `${prefix}用时 ${formatDuration(item.ms)}`;
+  const wait = item.waitMs ? `（其中等你审批 ${formatDuration(item.waitMs)}）` : "";
+  const text = `${prefix}用时 ${formatDuration(item.ms)}${wait}`;
   if (!onClick) return <p className="text-sm text-muted-foreground">{text}</p>;
   return (
     <button
@@ -345,7 +346,7 @@ function TurnFoot({ text, item }: { text: string; item: AssistantItem }) {
   const [copied, setCopied] = useState(false);
   const u = item.usage;
   return (
-    <div className="flex items-center gap-2 font-mono text-[11px] text-muted-foreground">
+    <div className="flex items-center gap-2 font-mono text-xs text-muted-foreground">
       <button
         type="button"
         aria-label="复制回复"

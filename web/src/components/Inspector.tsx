@@ -146,7 +146,7 @@ function EventsPanel({ log, version }: { log: Envelope[]; version: number }) {
             aria-pressed={visible.has(k.kind)}
             onClick={() => toggleKind(k.kind)}
             className={cn(
-              "inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 font-mono text-[11px] outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              "inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 font-mono text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring",
               visible.has(k.kind) ? "border-border text-foreground" : "border-transparent text-muted-foreground opacity-60",
             )}
           >
@@ -163,7 +163,7 @@ function EventsPanel({ log, version }: { log: Envelope[]; version: number }) {
               <button type="button" title="显示 delta 事件" onClick={() => toggleKind("delta")} className="flex w-full items-baseline gap-2 px-1 py-1 text-left text-muted-foreground hover:bg-muted">
                 <span className="w-12 flex-none text-right">#{r.id}</span>
                 <span className="flex-1 truncate">… {r.count} 个 message_update（delta）</span>
-                <span className="text-[10px]">显示</span>
+                <span className="text-[11px]">显示</span>
               </button>
             </li>
           ) : (
@@ -184,7 +184,7 @@ function EventsPanel({ log, version }: { log: Envelope[]; version: number }) {
                 <span className="w-12 flex-none text-right text-muted-foreground">#{r.env.id}</span>
                 <i className="size-1.5 flex-none self-center rounded-full" style={{ background: `var(--k-${r.k})` }} />
                 <span className="flex-1 truncate">{labelOf(r.env.event)}</span>
-                <span className="flex-none text-[10px] text-muted-foreground">{clock(r.env.at)}</span>
+                <span className="flex-none text-[11px] text-muted-foreground">{clock(r.env.at)}</span>
               </button>
               {open.has(r.env.id) && <pre className={cn(pre, "mb-1 max-h-72 rounded-md")}>{JSON.stringify(r.env.event, null, 2)}</pre>}
             </li>
@@ -354,7 +354,7 @@ function UsagePanel({
           <i key={k} style={{ width: `${(sum[k] / total) * 100}%`, background: `var(${c})` }} title={`${k}: ${fmtTok(sum[k])}`} />
         ))}
       </div>
-      <div className="flex flex-wrap gap-3 font-mono text-[11px] text-muted-foreground">
+      <div className="flex flex-wrap gap-3 font-mono text-xs text-muted-foreground">
         {parts.map(([k, c]) => (
           <span key={k} className="inline-flex items-center gap-1">
             <i className="size-2 rounded-sm" style={{ background: `var(${c})` }} />
@@ -363,7 +363,7 @@ function UsagePanel({
         ))}
       </div>
       <div className="overflow-x-auto">
-        <table className="w-full border-collapse font-mono text-[11px] tabular-nums">
+        <table className="w-full border-collapse font-mono text-xs tabular-nums">
           <thead className="text-muted-foreground">
             <tr className="border-b border-border">
               {["请求", "input", "cacheRead", "cacheWrite", "output"].map((h, i) => (
@@ -431,8 +431,8 @@ function ContextMeter({ stats, refresh }: { stats: () => Promise<SessionStats | 
   return (
     <div className="flex flex-col gap-1.5 rounded-lg border border-border px-2.5 py-2">
       <div className="flex items-baseline justify-between gap-2">
-        <span className="text-[11px] text-muted-foreground">上下文窗口</span>
-        <span className="font-mono text-[11px] tabular-nums text-muted-foreground">{pct.toFixed(1)}%</span>
+        <span className="text-xs text-muted-foreground">上下文窗口</span>
+        <span className="font-mono text-xs tabular-nums text-muted-foreground">{pct.toFixed(1)}%</span>
       </div>
       <b className="font-mono text-base tabular-nums">
         {fmtK(used)} <span className="font-normal text-muted-foreground">/ {fmtK(win)}</span>
@@ -443,7 +443,7 @@ function ContextMeter({ stats, refresh }: { stats: () => Promise<SessionStats | 
           <i className="absolute inset-y-0 w-px bg-foreground/60" style={{ left: `${(threshold / win) * 100}%` }} title={`自动压缩阈值：${fmtTok(threshold)}`} />
         )}
       </div>
-      <span className="text-[10px] leading-relaxed text-muted-foreground">
+      <span className="text-[11px] leading-relaxed text-muted-foreground">
         {st.autoCompaction
           ? over
             ? `已超过自动压缩阈值 ${fmtK(threshold)}，下一次发消息前会先压缩`
@@ -458,9 +458,9 @@ function ContextMeter({ stats, refresh }: { stats: () => Promise<SessionStats | 
 function Kpi({ label, value, sub }: { label: string; value: string; sub: string }) {
   return (
     <div className="flex flex-col gap-0.5 rounded-lg border border-border px-2.5 py-2">
-      <span className="text-[11px] text-muted-foreground">{label}</span>
+      <span className="text-xs text-muted-foreground">{label}</span>
       <b className="font-mono text-base tabular-nums">{value}</b>
-      <span className="truncate text-[10px] text-muted-foreground" title={sub}>
+      <span className="truncate text-[11px] text-muted-foreground" title={sub}>
         {sub}
       </span>
     </div>

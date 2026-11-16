@@ -28,9 +28,19 @@ export function toolTarget(t: ToolView): string {
   return str(a.path) ?? str(a.file_path) ?? t.name;
 }
 
+/**
+ * 中断造成的结果：agent 给中断后剩下的调用（tool_execution.go 的 msgOperationAborted），
+ * 和执行到一半发现 ctx 已取消的工具（read/grep/find/ls/write），都只回一条 pi 的 "Operation aborted"。
+ * 这不是工具自己失败，界面上和"审批时被中断"一样算已取消，不画成红色的"失败"。
+ */
+export function abortedResult(t: ToolView): boolean {
+  const c = t.result?.content;
+  return t.status === "error" && c?.length === 1 && c[0].type === "text" && c[0].text === "Operation aborted";
+}
+
 /** ToolResult 只有 running / success / error / cancelled 四态；审批中和执行中都算 running。 */
 export function toolStatus(t: ToolView): ToolResultStatus {
-  if (t.approval === "deny" || t.approval === "aborted") return "cancelled";
+  if (t.approval === "deny" || t.approval === "aborted" || abortedResult(t)) return "cancelled";
   if (t.status === "success") return "success";
   if (t.status === "error") return "error";
   return "running";

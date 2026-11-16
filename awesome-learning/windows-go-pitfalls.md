@@ -82,3 +82,11 @@ cmd 和部分程序在中文系统上按 CP936（GBK）输出，直接当 UTF-8 
 > 2026-11-14 · 来源：写 edit 工具的 `splitBom` 时编译失败
 
 Go 编译器只允许文件开头有 BOM（U+FEFF），出现在中间会报 `invalid BOM in the middle of the file`。要在字符串里表示它，写成转义：`"\xEF\xBB\xBF"`（UTF-8 字节）或 `"\uFEFF"`。看不见的字符（各种 Unicode 空格、弯引号）也最好写成 `\u` 转义，读代码的人才知道那里有什么（`tools/edit_diff.go` 的 `utf8BOM` 和宽松匹配的几个正则）。
+
+## Windows PowerShell 5.1 的管道会在两个程序之间加上 BOM
+
+> 2026-11-15 · 来源：检查 goPi 还有没有使用问题时，`gopi -json ... | go run ./cmd/eventcheck` 在 PowerShell 里报 `invalid character '﻿' looking for beginning of value`，同一条命令在 Git Bash 里通过
+
+- PowerShell 5.1 不把一个程序的字节原样交给下一个：它先按控制台编码把输出读成字符串，再按 `$OutputEncoding` 重新编码写进下一个程序的 stdin。`$OutputEncoding` 是带 BOM 的 UTF-8 时（用户的 profile 常这样设，好让中文不乱码），下一个程序收到的第一行就多出 `EF BB BF`。gopi 自己的输出没有 BOM（用 bash 的 `od -c` 看过）。
+- 读 JSONL 的程序应该容忍开头的 BOM：[cmd/eventcheck/main.go](../cmd/eventcheck/main.go) 的 `skipBOM` 用 `bufio.Reader.Peek(3)` 看一眼，是 BOM 就 `Discard(3)`。只去开头那一个，后面的行不会有。
+- 同类问题：PowerShell 5.1 里 `>` 写的文件是 UTF-16LE，`2>&1` 会把 native 程序的 stderr 包成错误记录。要原样传字节，用 Git Bash 或 `cmd /c "a | b"`。

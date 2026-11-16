@@ -104,7 +104,7 @@ export function NumberInput({
         placeholder={placeholder}
         onChange={(e) => onChange(e.target.value)}
       />
-      {reading && <span className="pointer-events-none absolute inset-y-0 right-3 flex items-center font-mono text-[11px] text-muted-foreground">{reading}</span>}
+      {reading && <span className="pointer-events-none absolute inset-y-0 right-3 flex items-center font-mono text-xs text-muted-foreground">{reading}</span>}
     </div>
   );
 }

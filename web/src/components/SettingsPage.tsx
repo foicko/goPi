@@ -178,7 +178,7 @@ export function SettingsPage({ demo, onSaved, onClose }: { demo?: boolean; onSav
         </section>
 
         <footer className="flex flex-wrap items-end justify-between gap-3 border-t border-border pt-4">
-          <p className={cn(help, "font-mono text-[11px]")}>
+          <p className={cn(help, "font-mono text-xs")}>
             <span className="font-sans">设置文件：</span>
             {settings.path}
             <br />
@@ -297,10 +297,10 @@ function ProviderCard({ provider: p, defaultModel, onEdit, onDelete }: { provide
     <article className="flex flex-col gap-3 rounded-2xl border border-border px-5 py-4" aria-label={p.name}>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <h4 className="text-[15px] font-semibold">{p.name}</h4>
-        <span className="rounded-md border border-border px-1.5 py-0.5 text-[11px] text-muted-foreground" title={APIS[p.api]?.label ?? p.api}>
+        <span className="rounded-md border border-border px-1.5 py-0.5 text-xs text-muted-foreground" title={APIS[p.api]?.label ?? p.api}>
           {APIS[p.api]?.short ?? p.api}
         </span>
-        {p.transient && <span className="rounded-md bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">命令行参数</span>}
+        {p.transient && <span className="rounded-md bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">命令行参数</span>}
         <span className={cn("flex min-w-0 items-center gap-1.5 text-xs", status.ok ? "text-success" : "text-destructive")}>
           <span className={cn("size-2 flex-none rounded-full", status.ok ? "bg-success" : "bg-destructive")} aria-hidden />
           <span className="truncate font-mono">{status.text}</span>
@@ -328,7 +328,7 @@ function ProviderCard({ provider: p, defaultModel, onEdit, onDelete }: { provide
           {p.models.map((m) => (
             <li key={m.id} className={cn("flex items-center gap-1.5 rounded-lg bg-muted/70 px-2 py-1 font-mono text-xs", m.id === defaultModel ? "text-foreground" : "text-muted-foreground")}>
               {m.name || m.id}
-              {m.id === defaultModel && <span className="rounded bg-primary/15 px-1 font-sans text-[10px] text-primary">默认</span>}
+              {m.id === defaultModel && <span className="rounded bg-primary/15 px-1 font-sans text-[11px] text-primary">默认</span>}
             </li>
           ))}
         </ul>
@@ -543,7 +543,7 @@ function ProviderEditor({ initial, existingIds, onCancel, onSaved }: { initial?:
           label="接口地址"
           help={
             <>
-              请求发到 <code className="break-all rounded-md bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground/80">{(baseUrl || "…").replace(/\/+$/, "")}{APIS[apiType]?.path ?? ""}</code>
+              请求发到 <code className="break-all rounded-md bg-muted px-1.5 py-0.5 font-mono text-xs text-foreground/80">{(baseUrl || "…").replace(/\/+$/, "")}{APIS[apiType]?.path ?? ""}</code>
             </>
           }
         >
@@ -650,7 +650,7 @@ function ModelsEditor({ rows, setRow, setRows }: { rows: ModelRow[]; setRow: (ke
       </span>
       <div className="overflow-x-auto">
         <div className="flex min-w-[25rem] flex-col gap-1.5">
-          <div className={cn(cols, "px-0.5 text-[11px] text-muted-foreground")} aria-hidden>
+          <div className={cn(cols, "px-0.5 text-xs text-muted-foreground")} aria-hidden>
             {header.map((h, i) => (
               <span key={i}>{h}</span>
             ))}

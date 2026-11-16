@@ -68,8 +68,42 @@ export function AttachmentStrip({ images, onRemove }: { images: ImageAttachment[
   );
 }
 
-export function SlashMenu({ items, active, onPick, onHover }: { items: Command[]; active: number; onPick: (c: Command) => void; onHover: (i: number) => void }) {
-  if (!items.length) return null;
+/**
+ * 斜杠命令菜单。open 表示输入框里正在输入 "/xxx"；这时即使没有可选的命令也显示一行说明，
+ * 否则输入框下方的提示写着"/ 模板和技能"，按下去却什么都不出现，看起来像坏了。
+ */
+export function SlashMenu({
+  open,
+  query,
+  total,
+  items,
+  active,
+  onPick,
+  onHover,
+}: {
+  open: boolean;
+  query: string;
+  total: number;
+  items: Command[];
+  active: number;
+  onPick: (c: Command) => void;
+  onHover: (i: number) => void;
+}) {
+  if (!open) return null;
+  if (!items.length) {
+    return (
+      <div className="ws-slash px-2.5 py-1.5 text-xs text-muted-foreground" role="status">
+        {total === 0 ? (
+          <>
+            还没有技能或模板。技能放在 <code className="font-mono">.gopi/skills/</code>，模板放在 <code className="font-mono">.gopi/prompts/</code>
+            （也可以放在用户配置目录的 gopi 下），放好后在输入框左下角的 + 菜单里点“重新读取项目资源”。
+          </>
+        ) : (
+          <>没有名字里带 “{query}” 的技能或模板。</>
+        )}
+      </div>
+    );
+  }
   return (
     <ul role="listbox" aria-label="斜杠命令" className="ws-slash">
       {items.map((c, i) => (
@@ -88,7 +122,7 @@ export function SlashMenu({ items, active, onPick, onHover }: { items: Command[]
             <span className="flex-none font-mono">/{c.name}</span>
             {c.argumentHint && <span className="flex-none font-mono text-xs text-muted-foreground">{c.argumentHint}</span>}
             <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{c.description}</span>
-            <span className="flex-none text-[10px] text-muted-foreground">{c.source === "skill" ? "技能" : "模板"}</span>
+            <span className="flex-none text-[11px] text-muted-foreground">{c.source === "skill" ? "技能" : "模板"}</span>
           </button>
         </li>
       ))}

@@ -14,7 +14,7 @@
 // 快捷键用 Alt（Ctrl+N 之类被浏览器占用）：Alt+N 新会话，Alt+B 开关右栏，Alt+I 打开 Inspector；运行中 Esc 中断。
 
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import { CornerDownLeft, FileText, FlaskConical, FolderTree, ImagePlus, MessageSquare, Microscope, PanelRight, Pencil, Plus, Settings } from "lucide-react";
+import { ArrowLeft, CornerDownLeft, FileText, FlaskConical, FolderTree, ImagePlus, Menu, MessageSquare, PanelRight, Pencil, Plus, Settings } from "lucide-react";
 import { AISidebar, type SidebarResource } from "./components/beui/components/agents/ai-sidebar";
 import { MessageScroller } from "./components/beui/components/agents/message-scroller";
 import { PromptInput, type PromptAction, type PromptModel } from "./components/beui/components/agents/prompt-input";
@@ -28,6 +28,7 @@ import { SettingsPage, useModelOptions } from "./components/SettingsPage";
 import { api, type ImageAttachment, type ThinkingLevel } from "./api";
 import { AttachmentStrip, SlashMenu, matchCommands, readImages, slashQuery } from "./components/Composer";
 import type { InspectorTab } from "./components/Inspector";
+import { SessionMenu } from "./components/SessionMenu";
 import { progressLabel, touchedFiles } from "./components/adapters";
 import type { ToolView } from "./state/reducer";
 import type { Decision } from "./state/events";
@@ -63,8 +64,9 @@ export function App() {
     if (g.info.hasApiKey === false) setPage("settings");
   }, [g.info.hasApiKey]);
 
-  // 右栏：宽屏默认打开（窄屏上它会盖住对话）。
-  const [panel, setPanelState] = useState(() => loadPref("gopi.panel", window.matchMedia("(min-width: 1101px)").matches ? "open" : "closed") === "open");
+  // 右栏：宽屏默认打开，记住上次开没开。窄屏（≤1100px）上它盖在对话上，所以每次打开页面都先关着，
+  // 不然在宽屏上开过一次，到手机上刷新就是一整屏的右栏（2026-11-15 设计检查）。
+  const [panel, setPanelState] = useState(() => window.matchMedia("(min-width: 1101px)").matches && loadPref("gopi.panel", "open") === "open");
   const setPanel = useCallback((open: boolean | ((o: boolean) => boolean)) => {
     setPanelState((prev) => {
       const next = typeof open === "function" ? open(prev) : open;
@@ -79,12 +81,16 @@ export function App() {
   }, []);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("events");
   const openInspector = useCallback(() => {
+    setPage("chat"); // 设置页上不显示右栏，Alt+I 先回到对话
     if (panel && panelTab === "inspector") setPanel(false);
     else {
       setPanel(true);
       setPanelTab("inspector");
     }
   }, [panel, panelTab, setPanel, setPanelTab]);
+
+  // 手机宽度（≤720px）上左栏是从左边滑出的抽屉，平时收起；更宽时 layout.css 不看这个状态。
+  const [nav, setNav] = useState(false);
 
   // 每个会话一份草稿：切走再切回来，没发出去的字还在。
   const [drafts, setDrafts] = useState<Record<string, string>>({});
@@ -115,7 +121,8 @@ export function App() {
   const [slashActive, setSlashActive] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState<string>();
   const query = slashQuery(draft);
-  const slashItems = query !== undefined && slashDismissed !== draft ? matchCommands(g.commands, query) : [];
+  const slashOpen = query !== undefined && slashDismissed !== draft;
+  const slashItems = slashOpen ? matchCommands(g.commands, query) : [];
   useEffect(() => setSlashActive(0), [query]);
   const pickCommand = (name: string) => {
     setDraft(`/${name} `);
@@ -221,11 +228,11 @@ export function App() {
     setPage("chat");
     showToast({ title: "已分叉为新会话", description: "原会话不变，可以在左栏切回去", status: "success" });
   };
-  /** 复制整个会话（clone）。 */
+  /** 克隆整个会话（pi 的 /clone）。界面上叫"克隆"，不叫"复制"：菜单里还有"复制会话 ID"（拷到剪贴板），同一个词两种意思会看错。 */
   const clone = async (id?: string) => {
     if (await g.fork(undefined, id)) {
       setPage("chat");
-      showToast({ title: "已复制会话", description: "新会话带着完整的对话，原会话不变", status: "success" });
+      showToast({ title: "已克隆会话", description: "新会话带着完整的对话，原会话不变", status: "success" });
     }
   };
   /** 导出成 HTML：让浏览器下载（cookie 会带上）。 */
@@ -248,25 +255,17 @@ export function App() {
     });
   };
 
+  // 输入框的 + 菜单只放和"这次对话的上下文"有关的操作；会话本身的操作（重命名、克隆、导出）在标题栏和左栏的会话菜单里，
+  // 新会话和设置在左栏。以前两处各放一份，菜单又长又重复（2026-11-15 设计检查）。说明都压成一行。
   const canCompact = view.items.some((i) => i.kind === "assistant");
   const hasMessages = view.items.length > 0;
   const actions: PromptAction[] = [
-    { value: "compact", label: "压缩上下文", description: "把较早的对话总结成摘要，腾出上下文（pi 的 /compact）", disabled: !canCompact },
-    { value: "reload", label: "重新读取项目资源", description: "AGENTS.md / CLAUDE.md、SYSTEM.md / APPEND_SYSTEM.md、技能、提示词模板改过之后用" },
-    { value: "rename", label: "重命名会话", description: "名字记在会话文件里，列表用它当标题" },
-    { value: "clone", label: "复制会话", description: "带着完整的对话开一个新会话（pi 的 /clone）", disabled: !hasMessages || view.running },
-    { value: "export", label: "导出为 HTML", description: "下载一个独立的网页，可以发给别人看", disabled: !hasMessages },
-    { value: "stats", label: "会话统计", description: "消息数、工具调用、token 用量、上下文大小" },
-    { value: "new", label: "新会话", description: "Alt+N" },
-    { value: "settings", label: "设置", description: "模型、接口、API key、自动压缩和重试" },
+    { value: "compact", label: "压缩上下文", description: "较早的对话换成摘要", disabled: !canCompact },
+    { value: "reload", label: "重新读取项目资源", description: "AGENTS.md、技能、模板改过后用" },
+    { value: "stats", label: "会话统计", description: "token 用量和上下文大小" },
   ];
   const onAction = async (action: string) => {
     if (action === "compact") g.compact();
-    else if (action === "new") g.newSession();
-    else if (action === "settings") setPage("settings");
-    else if (action === "rename") setRenaming(true);
-    else if (action === "clone") clone();
-    else if (action === "export") exportHTML();
     else if (action === "stats") showStats();
     else if (action === "reload") {
       const loaded = await g.reloadContext();
@@ -291,7 +290,7 @@ export function App() {
             label: (
               <span className="flex min-w-0 items-baseline gap-1.5" title={m.usable ? undefined : `${m.providerName} 还没有 API key`}>
                 <span className="truncate">{m.label}</span>
-                <span className="flex-none text-[11px] text-muted-foreground">{m.usable ? m.providerName : "缺 key"}</span>
+                <span className="flex-none text-xs text-muted-foreground">{m.usable ? m.providerName : "缺 key"}</span>
               </span>
             ),
           })),
@@ -309,6 +308,12 @@ export function App() {
   // 键盘：运行中 Alt+Enter 追加、Esc 中断；输入法组字时都不算。
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing) return;
+    // 菜单里没有可选的命令时只显示一行说明：Esc 收起它，其余按键照常（Enter 照样发送）。
+    if (slashOpen && !slashItems.length && e.key === "Escape") {
+      e.preventDefault();
+      setSlashDismissed(draft);
+      return;
+    }
     if (slashItems.length) {
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
@@ -366,7 +371,9 @@ export function App() {
       : "让 goPi 做点什么…";
 
   return (
-    <div className={cn("ws", panel && "ws-with-panel")}>
+    <div className={cn("ws", panel && page === "chat" && "ws-with-panel", nav && "ws-nav-open")}>
+      {/* 手机宽度上左栏是抽屉：点外面的遮罩收起（更宽时 layout.css 把遮罩隐藏）。 */}
+      {nav && <div className="ws-nav-backdrop" aria-hidden onClick={() => setNav(false)} />}
       <aside className="ws-side" aria-label="会话和文件">
         <div className="flex items-center justify-between gap-2 px-3 pb-2 pt-3">
           <div className="flex min-w-0 items-center gap-2">
@@ -376,16 +383,22 @@ export function App() {
             <div className="min-w-0">
               <p className="flex items-center gap-1.5 text-sm font-semibold">
                 {baseName(g.info.cwd)}
-                {g.info.demo && <span className="rounded bg-muted px-1 text-[10px] font-normal text-muted-foreground">演示</span>}
+                {g.info.demo && <span className="rounded bg-muted px-1 text-[11px] font-normal text-muted-foreground">演示</span>}
               </p>
-              <p className="truncate font-mono text-[11px] text-muted-foreground" title={g.info.cwd}>
+              <p className="truncate font-mono text-xs text-muted-foreground" title={g.info.cwd}>
                 {g.info.cwd ?? "…"}
               </p>
             </div>
           </div>
           <button
             type="button"
-            onClick={() => g.newSession().then((id) => id && setPage("chat"))}
+            onClick={() =>
+              g.newSession().then((id) => {
+                if (!id) return;
+                setPage("chat");
+                setNav(false);
+              })
+            }
             aria-label="新会话（Alt+N）"
             title="新会话（Alt+N）"
             className="ws-icon-btn flex-none"
@@ -402,6 +415,7 @@ export function App() {
               if (!id.startsWith("s:")) return;
               g.setCurrent(id.slice(2));
               setPage("chat");
+              setNav(false);
             }}
             renderIcon={(item) => (item.id.startsWith("f:") ? <FileText className="size-4" /> : item.id.startsWith("s:") ? <MessageSquare className="size-4" /> : undefined)}
             // 组件默认的行菜单是"重命名 / 移动"，goPi 的会话不支持这两件事，换成 goPi 自己的操作。
@@ -409,10 +423,6 @@ export function App() {
               <SidebarMenu
                 item={item}
                 close={close}
-                onOpen={(id) => {
-                  g.setCurrent(id);
-                  setPage("chat");
-                }}
                 onNew={() => g.newSession().then((id) => id && setPage("chat"))}
                 onCopied={() => showToast({ title: "已复制会话 ID", status: "success" })}
                 onRename={(id) => {
@@ -435,14 +445,17 @@ export function App() {
           <button
             type="button"
             aria-current={page === "settings" ? "page" : undefined}
-            onClick={() => setPage(page === "settings" ? "chat" : "settings")}
+            onClick={() => {
+              setPage(page === "settings" ? "chat" : "settings");
+              setNav(false);
+            }}
             className={cn("ws-icon-btn w-full justify-start px-2", page === "settings" && "bg-muted text-foreground")}
           >
             <Settings className="size-4" aria-hidden />
             设置
-            {g.info.hasApiKey === false && <span className="ml-auto rounded bg-warning/15 px-1.5 text-[11px] text-warning">缺 API key</span>}
+            {g.info.hasApiKey === false && <span className="ml-auto rounded bg-warning/15 px-1.5 text-xs text-warning">缺 API key</span>}
           </button>
-          <p className="flex items-center gap-2 px-2 text-[11px] text-muted-foreground">
+          <p className="flex items-center gap-2 px-2 text-xs text-muted-foreground">
             <span className={cn("size-1.5 rounded-full", g.connected ? "bg-success" : "bg-warning")} aria-hidden />
             {g.connected ? "SSE 已连接" : "连接中…"}
             <span className="ml-auto font-mono">{location.host}</span>
@@ -452,7 +465,10 @@ export function App() {
 
       <main className="ws-main">
         <header className="ws-head">
-          <div className="min-w-0">
+          <button type="button" onClick={() => setNav(true)} aria-label="会话列表" title="会话列表" className="ws-icon-btn ws-nav-btn flex-none">
+            <Menu className="size-4" aria-hidden />
+          </button>
+          <div className="min-w-0 flex-1">
             {page === "chat" && renaming && current ? (
               <RenameInput
                 initial={current.title}
@@ -471,31 +487,48 @@ export function App() {
                 )}
               </h1>
             )}
-            <p className="truncate font-mono text-[11px] text-muted-foreground">
-              {(page === "chat" && current?.model?.label) || g.info.model || "…"}
-              {page === "chat" && thinking ? ` · 思考 ${thinking}` : ""}
-            </p>
+            {/* 以前这里还有一行"模型 · 思考强度"，和输入框里的模型按钮、思考按钮重复，去掉了（2026-11-15 设计检查）。 */}
           </div>
-          <div className="flex items-center gap-2">
-            {page === "chat" && view.running && (
-              <div data-hub-component="beui:agent-progress" role="status" aria-live="polite">
-                <AgentProgress label={progressLabel(view, now)} running elapsedSeconds={view.startedAt ? Math.max(0, (now - view.startedAt) / 1000) : 0} className="text-sm" />
-              </div>
-            )}
-            <button
-              type="button"
-              onClick={openInspector}
-              aria-pressed={panel && panelTab === "inspector"}
-              title="Inspector：事件、请求、原始响应、用量（Alt+I）"
-              className="ws-icon-btn"
-            >
-              <Microscope className="size-4" aria-hidden />
-              <span className="hidden sm:inline">Inspector</span>
+          {page === "settings" ? (
+            // 设置页：右上角就能回到对话（以前只有页面最底部一个按钮）；右栏的按钮在这里没有意义，不显示。
+            <button type="button" onClick={() => setPage("chat")} className="ws-icon-btn flex-none px-2.5">
+              <ArrowLeft className="size-4" aria-hidden />
+              返回对话
             </button>
-            <button type="button" onClick={() => setPanel((p) => !p)} aria-pressed={panel} aria-label="右栏（Alt+B）" title="右栏：活动、改动、Inspector（Alt+B）" className="ws-icon-btn">
-              <PanelRight className="size-4" aria-hidden />
-            </button>
-          </div>
+          ) : (
+            <div className="flex flex-none items-center gap-1">
+              {view.running && (
+                <div data-hub-component="beui:agent-progress" role="status" aria-live="polite" className="mr-1">
+                  <AgentProgress label={progressLabel(view, now)} running elapsedSeconds={view.startedAt ? Math.max(0, (now - view.startedAt) / 1000) : 0} className="text-sm" />
+                </div>
+              )}
+              {current && (
+                <SessionMenu
+                  items={[
+                    { value: "rename", label: "重命名" },
+                    { value: "clone", label: "克隆会话", disabled: !hasMessages || view.running },
+                    { value: "export", label: "导出为 HTML", disabled: !hasMessages },
+                  ]}
+                  onPick={(v) => {
+                    if (v === "rename") setRenaming(true);
+                    else if (v === "clone") clone();
+                    else if (v === "export") exportHTML();
+                  }}
+                />
+              )}
+              {/* Inspector 不再单独占一个按钮：它是右栏的第三页，和右栏开关重复。Alt+I 照样直接跳到它。 */}
+              <button
+                type="button"
+                onClick={() => setPanel((p) => !p)}
+                aria-pressed={panel}
+                aria-label="右栏（Alt+B）"
+                title="右栏：活动、改动、Inspector（Alt+B；Alt+I 直接打开 Inspector）"
+                className="ws-icon-btn"
+              >
+                <PanelRight className="size-4" aria-hidden />
+              </button>
+            </div>
+          )}
         </header>
 
         {page === "settings" ? (
@@ -514,7 +547,6 @@ export function App() {
             >
               {view.items.length === 0 && !view.running ? (
                 <Welcome
-                  model={current?.model?.label ?? g.info.model}
                   cwd={g.info.cwd}
                   onPick={(text) => {
                     setDraft(text);
@@ -572,7 +604,7 @@ export function App() {
                 </ul>
               )}
               <AttachmentStrip images={attachments} onRemove={(i) => setAttachments((list) => list.filter((_, j) => j !== i))} />
-              <SlashMenu items={slashItems} active={slashActive} onPick={(c) => pickCommand(c.name)} onHover={setSlashActive} />
+              <SlashMenu open={slashOpen} query={query ?? ""} total={g.commands.length} items={slashItems} active={slashActive} onPick={(c) => pickCommand(c.name)} onHover={setSlashActive} />
               <input
                 ref={fileInput}
                 type="file"
@@ -676,8 +708,8 @@ export function App() {
       </main>
 
       {/* 窄屏上右栏盖在对话上：点外面的遮罩关掉它（宽屏时 layout.css 把遮罩隐藏）。 */}
-      {panel && <div className="ws-backdrop" aria-hidden onClick={() => setPanel(false)} />}
-      {panel && (
+      {panel && page === "chat" && <div className="ws-backdrop" aria-hidden onClick={() => setPanel(false)} />}
+      {panel && page === "chat" && (
         <aside className="ws-panel" aria-label="活动、改动和 Inspector" data-hub-component="beui:tabs">
           <SidePanel
             view={view}
@@ -695,7 +727,8 @@ export function App() {
         </aside>
       )}
 
-      <AnimatedToastStack toasts={toasts} onDismiss={dismissToast} position="bottom-right" placement="fixed" />
+      {/* 放在右上角、标题栏下面：放右下角时会盖住输入框的发送 / 停止按钮（窗口窄时更明显） */}
+      <AnimatedToastStack toasts={toasts} onDismiss={dismissToast} position="top-right" placement="fixed" className="top-14" />
     </div>
   );
 }
@@ -704,7 +737,6 @@ export function App() {
 function SidebarMenu({
   item,
   close,
-  onOpen,
   onNew,
   onCopied,
   onChanges,
@@ -714,7 +746,6 @@ function SidebarMenu({
 }: {
   item: SidebarResource;
   close: () => void;
-  onOpen: (id: string) => void;
   onNew: () => void;
   onCopied: () => void;
   onChanges: () => void;
@@ -731,14 +762,11 @@ function SidebarMenu({
     const id = item.id.slice(2);
     return (
       <>
-        <button type="button" className={cls} onClick={run(() => onOpen(id))}>
-          打开
-        </button>
         <button type="button" className={cls} onClick={run(() => onRename(id))}>
           重命名
         </button>
         <button type="button" className={cls} onClick={run(() => onClone(id))}>
-          复制会话
+          克隆会话
         </button>
         <button type="button" className={cls} onClick={run(() => onExport(id))}>
           导出为 HTML
@@ -770,7 +798,7 @@ const EXAMPLES: { icon: ReactNode; text: string }[] = [
   { icon: <FileText className="size-4" aria-hidden />, text: "检查 README 里有没有和代码对不上的地方" },
 ];
 
-function Welcome({ model, cwd, onPick }: { model?: string; cwd?: string; onPick: (text: string) => void }) {
+function Welcome({ cwd, onPick }: { cwd?: string; onPick: (text: string) => void }) {
   return (
     <div className="mx-auto flex min-h-full max-w-[560px] flex-col justify-center gap-6 py-10">
       <div className="flex flex-col gap-3">
@@ -797,9 +825,8 @@ function Welcome({ model, cwd, onPick }: { model?: string; cwd?: string; onPick:
           </li>
         ))}
       </ul>
+      {/* 模型不再列在这里：输入框里的模型按钮就在下面，同一件事不说三遍。 */}
       <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs text-muted-foreground">
-        <dt>模型</dt>
-        <dd className="truncate font-mono text-foreground/80">{model || "未知"}</dd>
         <dt>工作目录</dt>
         <dd className="truncate font-mono text-foreground/80" title={cwd}>
           {cwd || "…"}

@@ -100,8 +100,36 @@ html.dark { color-scheme: dark; }
 .ws-compose { flex: none; width: 100%; max-width: 808px; margin: 0 auto; padding: 8px 24px 12px; }
 
 .ws-panel { min-height: 0; border-left: 1px solid var(--border); background: var(--background); }
-/* 右栏盖在对话上时的遮罩：只在窄屏的媒体查询里显示。 */
-.ws-backdrop { display: none; }
+/* 右栏盖在对话上时的遮罩、手机宽度上左栏抽屉的遮罩和打开它的按钮：只在窄屏的媒体查询里显示。 */
+.ws-backdrop, .ws-nav-backdrop, .ws-icon-btn.ws-nav-btn { display: none; }
+
+/* 标题栏的会话菜单（components/SessionMenu.tsx）。 */
+.ws-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 30;
+  min-width: 160px;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--background);
+  box-shadow: 0 10px 32px -12px rgb(0 0 0 / 0.35);
+}
+
+/* 左栏当前会话：beui 默认用 bg-muted 标出选中，可左栏自己的底色就是 muted 混出来的，浅色下几乎看不出来。
+   换成带主色的底和一条左边线（aria-selected 只出现在会话行上，文件夹行没有）。 */
+.ws-side [role="treeitem"][aria-selected="true"] {
+  background: color-mix(in oklab, var(--primary) 13%, var(--background));
+  box-shadow: inset 2px 0 0 var(--primary);
+  color: var(--foreground);
+}
+
+/* 左栏的长名字：beui 在悬停时让它横向滚动（跑马灯），读起来晃。改成静止、末尾省略号；完整名字在标题栏里。
+   motion 写的是行内 transform，这里用 !important 压住；滚动时才出现的第二份文字也藏起来。 */
+.ws-side [role="treeitem"] .w-max { width: auto; max-width: 100%; transform: none !important; }
+.ws-side [role="treeitem"] .w-max > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ws-side [role="treeitem"] .w-max > span[aria-hidden="true"] { display: none; }
 
 .ws-icon-btn {
   display: inline-flex;
@@ -146,13 +174,13 @@ html.dark { color-scheme: dark; }
   box-shadow: 0 6px 24px -12px rgb(0 0 0 / 0.25);
 }
 
-.ws-hint { margin-top: 6px; font-size: 11px; color: var(--muted-foreground); text-align: center; }
+.ws-hint { margin-top: 6px; font-size: 12px; color: var(--muted-foreground); text-align: center; }
 .ws-hint kbd, kbd {
   padding: 0 4px;
   border: 1px solid var(--border);
   border-radius: 4px;
   font-family: var(--font-geist-mono, ui-monospace, monospace);
-  font-size: 10px;
+  font-size: 11px;
 }
 
 /* react-markdown 的输出（没有引入 typography 插件，只给常用元素排版）。默认不渲染原始 HTML。 */
@@ -228,8 +256,33 @@ html.dark { color-scheme: dark; }
     background: rgb(0 0 0 / 0.32);
   }
 }
+/* 手机宽度：左栏变成从左边滑出的抽屉（标题栏左边的菜单按钮打开，点遮罩或选中会话收起）。
+   以前是叠在对话上面的一条，固定占三分之一屏，又收不起来（2026-11-15 设计检查）。 */
 @media (max-width: 720px) {
-  .ws, .ws.ws-with-panel { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
-  .ws-side { max-height: 32dvh; border-right: 0; border-bottom: 1px solid var(--border); }
-  .ws-head, .ws-compose { padding-left: 16px; padding-right: 16px; }
+  .ws, .ws.ws-with-panel { grid-template-columns: minmax(0, 1fr); }
+  .ws-side {
+    position: fixed;
+    inset: 0 auto 0 0;
+    z-index: 41;
+    width: min(300px, 86vw);
+    background: var(--background);
+    box-shadow: 12px 0 32px rgb(0 0 0 / 0.18);
+    transform: translateX(-100%);
+    visibility: hidden;
+    transition: transform 180ms ease-out, visibility 0s linear 180ms;
+  }
+  .ws-nav-open .ws-side { transform: none; visibility: visible; transition: transform 180ms ease-out; }
+  .ws-nav-backdrop { display: block; position: fixed; inset: 0; z-index: 40; background: rgb(0 0 0 / 0.32); }
+  .ws-icon-btn.ws-nav-btn { display: inline-flex; margin-left: -6px; }
+  .ws-head { padding-left: 12px; }
+  .ws-head, .ws-compose { padding-right: 12px; }
+  .ws-compose { padding-left: 12px; }
+}
+@media (max-width: 720px) and (prefers-reduced-motion: reduce) {
+  .ws-side, .ws-nav-open .ws-side { transition: none; }
+}
+
+/* 触屏上没有键盘快捷键可按：输入框下面那行按键提示不显示。 */
+@media (hover: none) and (pointer: coarse) {
+  .ws-hint { display: none; }
 }

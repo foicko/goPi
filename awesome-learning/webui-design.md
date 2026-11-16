@@ -370,3 +370,10 @@ pi 本身**没有给 agent 用的 Web 服务**（`chord` 里的 HTTP/WebSocket �
 - **工具行**：左边一组是往消息里加东西的（+ 菜单、图片），竖线右边一组是这次怎么跑（思考强度、模型；运行中换成插话 / 追加）。按钮都做成有底色的胶囊。思考强度写中文档位并带图标（和设置页用同样的词）。模型按钮上只写模型名，服务商名只在下拉菜单里显示。没字时发送按钮是中性灰底，不是看着像坏掉的暗蓝色。
 - **提示行**：只留 Enter / Shift+Enter / `/`，运行中是 Enter / Alt+Enter / Esc。新会话、Inspector、粘贴图片这几条移到各自按钮的悬停提示里。键名改成无描边的浅底小块。
 - **手机**：插话 / 追加不折行（`flex-none whitespace-nowrap`）；模型按钮可以缩短，不压到停止按钮；标题栏的进度在手机上不显示，标题才不会被挤成"go…"。
+
+## 表格渲染和悬浮输入栏（2026-11-16）
+
+**问题**：模型回复里的 Markdown 表格显示成一串 `| 序号 | 任务 | … |`；输入栏固定在对话下面，不是悬浮的。
+
+- **表格为什么不显示**：react-markdown 默认只支持 CommonMark，表格、删除线、任务列表、裸链接都是 GFM（GitHub 风格）扩展，要加插件 `remark-gfm`（`remarkPlugins={[remarkGfm]}`）。插件数组和 `components` 写成模块级常量（[Thread.tsx](../web/src/components/Thread.tsx) 的 `MD_PLUGINS`/`MD_COMPONENTS`），不在每次渲染时新建。`components.table` 把表格包进 `.gopi-table`，列多的表格只在自己内部横向滚动，不把对话撑宽。
+- **悬浮输入栏的做法**：[App.tsx](../web/src/App.tsx) 里把对话滚动区和输入栏包进 `.ws-stage`（`position: relative`），输入栏 `position: absolute; bottom: 0` 浮在对话上，后面一段渐变遮罩让经过的文字淡出。关键是**给对话底部留出输入栏的高度**，否则最后一条消息被盖住：输入栏高度会变（多行、图片、排队消息、错误提示），所以用 `ResizeObserver` 量出来写成 CSS 变量 `--compose-h`。留白加在**内容**元素上而不是滚动视口的 padding 上：MessageScroller 观察的是内容的高度，内容变高它才会跟随滚到底。

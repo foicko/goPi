@@ -12,7 +12,8 @@
 
 import { FileLabel } from "./FileLabel";
 import { memo, useState } from "react";
-import Markdown from "react-markdown";
+import Markdown, { type Components } from "react-markdown";
+import remarkGfm from "remark-gfm";
 import { Check, ChevronRight, Copy, GitBranch, RotateCcw, Split } from "lucide-react";
 import { ReasoningText } from "./beui/components/agents/loading-states/reasoning-text";
 import { ToolApproval, ToolApprovalCode, type ToolApprovalParameter } from "./beui/components/agents/tool-approval";
@@ -148,13 +149,25 @@ function BlockView({ block, view, live, onDecide }: { block: Block; view: Sessio
     return (
       <div className="gopi-markdown text-[15px] leading-relaxed text-foreground">
         {/* react-markdown 默认不渲染原始 HTML（会被转义），模型输出里的 <script> 之类不会执行 */}
-        <Markdown>{block.text}</Markdown>
+        {/* remark-gfm：GitHub 风格的表格、删除线、任务列表和裸链接（2026-11-16 用户反馈：表格原样显示成一串 | ）。 */}
+        <Markdown remarkPlugins={MD_PLUGINS} components={MD_COMPONENTS}>{block.text}</Markdown>
       </div>
     );
   }
   const tool = view.tools[block.toolCallId];
   return tool ? <ToolBlock tool={tool} onDecide={onDecide} /> : null;
 }
+
+const MD_PLUGINS = [remarkGfm];
+/** 表格包一层可横向滚动的容器：列多的表格在窄栏里不撑破对话，只在自己内部左右滚。 */
+const MD_COMPONENTS: Components = {
+  table: ({ node: _node, ...props }) => (
+    <div className="gopi-table">
+      <table {...props} />
+    </div>
+  ),
+  a: ({ node: _node, ...props }) => <a {...props} target="_blank" rel="noreferrer noopener" />,
+};
 
 /** 思考是次要信息：流式输出时用 beui:reasoning-text 显示最近的一句；结束后收起成一行，点开看全文。 */
 function Thinking({ text, streaming }: { text: string; streaming: boolean }) {

@@ -97,7 +97,34 @@ html.dark { color-scheme: dark; }
 }
 .ws-head [data-hub-component="beui:agent-progress"] { flex: none; white-space: nowrap; }
 
-.ws-compose { flex: none; width: 100%; max-width: 808px; margin: 0 auto; padding: 8px 24px 12px; }
+/* 悬浮输入栏（2026-11-16 用户要求）：对话占满整个区域，输入栏绝对定位在底部、浮在对话上面；
+   对话内容底部按输入栏的高度留白（--compose-h，App 里用 ResizeObserver 量），滚到底时最后一条不会被盖住。
+   输入栏后面有一段从透明渐变到背景色的遮罩，滚动经过的文字在它下面淡出，而不是被一条硬边切开；
+   遮罩右边让出滚动条的宽度，不挡住拖动。 */
+.ws-stage { position: relative; display: flex; flex: 1; flex-direction: column; min-height: 0; }
+.ws-stage > [data-slot="message-scroller"] { flex: 1; }
+.ws-thread-content { padding-bottom: calc(var(--compose-h, 140px) + 16px); }
+.ws-compose {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 5;
+  width: 100%;
+  max-width: 808px;
+  margin: 0 auto;
+  padding: 8px 24px 12px;
+  pointer-events: none;
+}
+.ws-compose > * { pointer-events: auto; }
+.ws-compose::before {
+  content: "";
+  position: absolute;
+  inset: -24px 0 0;
+  z-index: -1;
+  background: linear-gradient(to bottom, transparent, var(--background) 32px);
+  pointer-events: none;
+}
 
 .ws-panel { min-height: 0; border-left: 1px solid var(--border); background: var(--background); }
 /* 右栏盖在对话上时的遮罩、手机宽度上左栏抽屉的遮罩和打开它的按钮：只在窄屏的媒体查询里显示。 */
@@ -240,8 +267,25 @@ button.ws-pill:focus-visible { box-shadow: 0 0 0 2px var(--ring); }
 }
 .gopi-markdown pre code { padding: 0; background: none; }
 .gopi-markdown a { color: var(--primary); text-decoration: underline; text-underline-offset: 2px; }
-.gopi-markdown table { border-collapse: collapse; font-size: 0.92em; }
-.gopi-markdown th, .gopi-markdown td { padding: 4px 8px; border: 1px solid var(--border); }
+.gopi-markdown ul.contains-task-list { padding-left: 0.25em; list-style: none; }
+.gopi-markdown .task-list-item input { margin-right: 6px; vertical-align: -1px; accent-color: var(--primary); }
+.gopi-markdown del { color: var(--muted-foreground); }
+/* GFM 表格（remark-gfm）：外层 .gopi-table 负责圆角边框和横向滚动，表头有底色，行之间只画横线，隔行浅底色。 */
+.gopi-markdown .gopi-table {
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.gopi-markdown table { width: max-content; min-width: 100%; border-collapse: collapse; font-size: 0.9em; line-height: 1.5; }
+.gopi-markdown th, .gopi-markdown td { padding: 7px 12px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--border); }
+.gopi-markdown td { max-width: 28em; }
+.gopi-markdown th { font-weight: 600; white-space: nowrap; background: color-mix(in oklab, var(--muted) 70%, var(--background)); }
+.gopi-markdown tbody tr:last-child td { border-bottom: 0; }
+.gopi-markdown tbody tr:nth-child(even) { background: color-mix(in oklab, var(--muted) 30%, transparent); }
+.gopi-markdown th + th, .gopi-markdown td + td { border-left: 1px solid color-mix(in oklab, var(--border) 60%, transparent); }
+.gopi-markdown th[align="center"], .gopi-markdown td[align="center"] { text-align: center; }
+.gopi-markdown th[align="right"], .gopi-markdown td[align="right"] { text-align: right; }
 .gopi-markdown blockquote { padding-left: 12px; border-left: 3px solid var(--border); color: var(--muted-foreground); }
 
 /* ToolArgs（审批卡里按工具显示的参数）。类名被 ToolArgs.test.tsx 检查，改名要一起改。 */

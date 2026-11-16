@@ -159,6 +159,19 @@ export function App() {
     window.setTimeout(() => setInstantScroll(false), 500);
   }, [g.current, view.items]);
 
+  // 悬浮输入栏（2026-11-16 用户要求）：输入栏的高度会变（多行、图片、排队的插话、错误提示），
+  // 用 ResizeObserver 量出来写成 ws-stage 上的 --compose-h，对话底部按它留白。
+  const stageRef = useRef<HTMLDivElement>(null);
+  const composeRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const stage = stageRef.current;
+    const box = composeRef.current;
+    if (!stage || !box) return;
+    const ro = new ResizeObserver(() => stage.style.setProperty("--compose-h", `${box.offsetHeight}px`));
+    ro.observe(box);
+    return () => ro.disconnect();
+  }, [page]);
+
   // 运行中每秒刷新一次：进度条的计时、重试倒计时、活动面板的时长。
 
   const [now, setNow] = useState(Date.now());
@@ -560,7 +573,7 @@ export function App() {
         {page === "settings" ? (
           <SettingsPage demo={g.info.demo} onSaved={g.settingsChanged} onClose={() => setPage("chat")} />
         ) : (
-          <>
+          <div className="ws-stage" ref={stageRef}>
             <MessageScroller
               key={g.current}
               viewportRef={scrollerRef}
@@ -570,8 +583,10 @@ export function App() {
               className="min-h-0 flex-1"
               // relative：让对话里绝对定位的元素（比如 file-diff 里给读屏用的 sr-only 文字）以滚动区域为参照、被它裁掉。
               // 不加的话它们以 body 为参照，停在长对话的末尾，把整个页面撑高，浏览器出现页面级滚动条，整页会偏移。
-              viewportClassName="relative px-6 py-6"
-              contentClassName="min-h-full"
+              viewportClassName="relative px-6 pt-6"
+              // 输入栏浮在对话上面（ws-stage 里绝对定位），对话底部留出它的高度（--compose-h，下面量出来），
+              // 最后一条消息才不会被盖住。留白加在内容上而不是视口上：内容变高，MessageScroller 的跟随才会照常滚到底。
+              contentClassName="ws-thread-content min-h-full"
               data-hub-component="beui:message-scroller"
             >
               {/* 有历史的会话（有标题或者服务器上已有事件）在事件回放到达之前先空着，不闪一下欢迎页：
@@ -596,6 +611,7 @@ export function App() {
             </MessageScroller>
 
             <div
+              ref={composeRef}
               className="ws-compose"
               data-hub-component="beui:prompt-input"
               onDragOver={(e) => {
@@ -747,7 +763,7 @@ export function App() {
                 )}
               </p>
             </div>
-          </>
+          </div>
         )}
       </main>
 

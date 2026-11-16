@@ -144,6 +144,10 @@ func demoStep(conv ai.Context) *ai.AssistantMessage {
 			"1. 模型一次发出了**两个**工具调用，agent 先逐个准备（shell 需要你审批），再并行执行；\n" +
 			"2. 结果按调用的顺序交还给模型；\n" +
 			"3. 模型看到结果后给出这段回答，没有再调用工具，循环结束。\n\n" +
+			"| 步骤 | 谁来做 | 需要审批 |\n|---|---|:-:|\n" +
+			"| 准备工具调用 | agent（逐个） | shell 要，read 不要 |\n" +
+			"| 执行工具 | agent（并行） | — |\n" +
+			"| 读结果、回答 | 模型 | — |\n\n" +
 			"```go\n// 对应 agent/loop.go 的 runLoop：没有工具调用、没有插话和追加时退出\n```"))
 	default:
 		return faux.Message(faux.Text("…"))

@@ -73,7 +73,8 @@ html.dark { color-scheme: dark; }
   background: var(--background);
   color: var(--foreground);
 }
-.ws.ws-with-panel { grid-template-columns: 264px minmax(0, 1fr) minmax(340px, 400px); }
+/* 右栏宽度可以拖（App 把拖出来的宽度写到 --panel-w 上，记在 localStorage 里）；对话列至少留 360px。 */
+.ws.ws-with-panel { grid-template-columns: 264px minmax(360px, 1fr) var(--panel-w, 400px); }
 
 .ws-side {
   display: flex;
@@ -126,7 +127,92 @@ html.dark { color-scheme: dark; }
   pointer-events: none;
 }
 
-.ws-panel { min-height: 0; border-left: 1px solid var(--border); background: var(--background); }
+.ws-panel { position: relative; min-height: 0; border-left: 1px solid var(--border); background: var(--background); }
+
+/* 右栏左边缘的拖动条：拖动改宽度，双击恢复默认，获得焦点时左右方向键也能调。 */
+.ws-panel-resize {
+  position: absolute;
+  inset: 0 auto 0 -3px;
+  z-index: 2;
+  width: 6px;
+  cursor: col-resize;
+  touch-action: none;
+}
+.ws-panel-resize:hover, .ws-panel-resize:focus-visible, .ws-panel-resize[data-dragging] {
+  outline: none;
+  background: linear-gradient(to right, transparent 2px, var(--ring) 2px, var(--ring) 4px, transparent 4px);
+}
+.ws-resizing { cursor: col-resize; user-select: none; }
+
+/* 右栏里"点了跳到对话"的文字：看起来还是原来的文字，悬停时才像链接。 */
+.ws-jump {
+  max-width: 100%;
+  border-radius: 4px;
+  color: inherit;
+  text-align: left;
+  outline: none;
+  cursor: pointer;
+}
+.ws-jump:hover { text-decoration: underline; text-underline-offset: 2px; color: var(--foreground); }
+.ws-jump:focus-visible { box-shadow: 0 0 0 2px var(--ring); }
+
+/* 活动页签上的"正在运行"小圆点。 */
+.ws-live-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-left: 4px;
+  border-radius: 999px;
+  background: var(--primary);
+  vertical-align: middle;
+  animation: ws-pulse 1.4s ease-in-out infinite;
+}
+@keyframes ws-pulse { 50% { opacity: 0.35; } }
+
+/* 从右栏跳过来时，对话里那一段闪一下。 */
+.ws-flash { animation: ws-flash 1.4s ease-out; border-radius: 12px; }
+@keyframes ws-flash { 0%, 30% { box-shadow: 0 0 0 3px color-mix(in oklab, var(--ring) 70%, transparent); } 100% { box-shadow: 0 0 0 3px transparent; } }
+@media (prefers-reduced-motion: reduce) { .ws-live-dot, .ws-flash { animation: none; } }
+
+/* 改动页总览里的文件按钮。 */
+.ws-file-chip {
+  display: inline-flex;
+  max-width: 220px;
+  align-items: baseline;
+  gap: 4px;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 12px;
+  outline: none;
+}
+.ws-file-chip:hover { background: var(--muted); }
+.ws-file-chip:focus-visible { box-shadow: 0 0 0 2px var(--ring); }
+
+/* Inspector 的搜索框和虚拟事件列表的行（行高固定 24px，和 Inspector.tsx 的 ROW_H 一致）。 */
+.ws-input {
+  width: 100%;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--background);
+  font-size: 12px;
+  outline: none;
+}
+.ws-input:focus-visible { border-color: var(--ring); box-shadow: 0 0 0 2px color-mix(in oklab, var(--ring) 30%, transparent); }
+.ws-ev-row {
+  position: absolute;
+  left: 0;
+  right: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 6px;
+  border-bottom: 1px solid color-mix(in oklab, var(--border) 60%, transparent);
+  text-align: left;
+  outline: none;
+}
+.ws-ev-row:hover, .ws-ev-row:focus-visible { background: var(--muted); }
 /* 右栏盖在对话上时的遮罩、手机宽度上左栏抽屉的遮罩和打开它的按钮：只在窄屏的媒体查询里显示。 */
 .ws-backdrop, .ws-nav-backdrop, .ws-icon-btn.ws-nav-btn { display: none; }
 
@@ -323,7 +409,7 @@ button.ws-pill:focus-visible { box-shadow: 0 0 0 2px var(--ring); }
     position: fixed;
     inset: 0 0 0 auto;
     z-index: 40;
-    width: min(400px, 100vw);
+    width: min(var(--panel-w, 400px), 100vw);
     box-shadow: -12px 0 32px rgb(0 0 0 / 0.14);
   }
   .ws-backdrop {

@@ -13,7 +13,7 @@
 //
 // 快捷键用 Alt（Ctrl+N 之类被浏览器占用）：Alt+N 新会话，Alt+B 开关右栏，Alt+I 打开 Inspector；运行中 Esc 中断。
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { ArrowLeft, Brain, CornerDownLeft, FileText, FlaskConical, FolderTree, ImagePlus, Menu, MessageSquare, PanelRight, Pencil, Plus, Settings } from "lucide-react";
 import { AISidebar, type SidebarResource } from "./components/beui/components/agents/ai-sidebar";
 import { MessageScroller } from "./components/beui/components/agents/message-scroller";
@@ -56,6 +56,9 @@ function savePref(key: string, value: string) {
   }
 }
 
+const PANEL_W = 400;
+const clampPanelW = (w: number) => (Number.isFinite(w) ? Math.round(Math.min(Math.max(w, 320), Math.min(760, window.innerWidth * 0.6))) : PANEL_W);
+
 export function App() {
   const g = useGopi();
   const { view } = g;
@@ -83,6 +86,50 @@ export function App() {
     savePref("gopi.panelTab", t);
   }, []);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("events");
+
+  // 右栏宽度（2026-11-16）：拖右栏左边缘改，记在 localStorage；写到 .ws 的 --panel-w 上，layout.css 用它排网格。
+  const [panelW, setPanelW] = useState(() => clampPanelW(Number(loadPref("gopi.panelWidth", String(PANEL_W)))));
+  const resizePanel = useCallback((w: number) => {
+    const next = clampPanelW(w);
+    setPanelW(next);
+    savePref("gopi.panelWidth", String(next));
+  }, []);
+  const startResize = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      const handle = e.currentTarget;
+      handle.setPointerCapture(e.pointerId);
+      handle.dataset.dragging = "";
+      document.body.classList.add("ws-resizing");
+      const move = (ev: PointerEvent) => resizePanel(window.innerWidth - ev.clientX);
+      const up = () => {
+        delete handle.dataset.dragging;
+        document.body.classList.remove("ws-resizing");
+        handle.removeEventListener("pointermove", move);
+        handle.removeEventListener("pointerup", up);
+        handle.removeEventListener("pointercancel", up);
+      };
+      handle.addEventListener("pointermove", move);
+      handle.addEventListener("pointerup", up);
+      handle.addEventListener("pointercancel", up);
+    },
+    [resizePanel],
+  );
+
+  // 右栏活动页点了一步：对话滚到它（Thread 里的 data-anchor），闪一下。窄屏上右栏盖着对话，先关掉。
+  const jumpTo = useCallback(
+    (anchor: string) => {
+      const el = document.querySelector<HTMLElement>(`.ws-stage [data-anchor="${CSS.escape(anchor)}"]`);
+      if (!el) return;
+      if (!window.matchMedia("(min-width: 1101px)").matches) setPanel(false);
+      el.scrollIntoView({ block: "center", behavior: "smooth" });
+      el.classList.remove("ws-flash");
+      void el.offsetWidth; // 重新触发动画
+      el.classList.add("ws-flash");
+      window.setTimeout(() => el.classList.remove("ws-flash"), 1500);
+    },
+    [setPanel],
+  );
   const openInspector = useCallback(() => {
     setPage("chat"); // 设置页上不显示右栏，Alt+I 先回到对话
     if (panel && panelTab === "inspector") setPanel(false);
@@ -410,7 +457,7 @@ export function App() {
 
   return (
     <CwdContext.Provider value={g.info.cwd}>
-    <div className={cn("ws", panel && page === "chat" && "ws-with-panel", nav && "ws-nav-open")}>
+    <div className={cn("ws", panel && page === "chat" && "ws-with-panel", nav && "ws-nav-open")} style={{ "--panel-w": `${panelW}px` } as CSSProperties}>
       {/* 手机宽度上左栏是抽屉：点外面的遮罩收起（更宽时 layout.css 把遮罩隐藏）。 */}
       {nav && <div className="ws-nav-backdrop" aria-hidden onClick={() => setNav(false)} />}
       <aside className="ws-side" aria-label="会话和文件">
@@ -771,6 +818,25 @@ export function App() {
       {panel && page === "chat" && <div className="ws-backdrop" aria-hidden onClick={() => setPanel(false)} />}
       {panel && page === "chat" && (
         <aside className="ws-panel" aria-label="活动、改动和 Inspector" data-hub-component="beui:tabs">
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="调整右栏宽度"
+            aria-valuenow={panelW}
+            aria-valuemin={320}
+            aria-valuemax={760}
+            tabIndex={0}
+            title="拖动调整右栏宽度，双击恢复默认"
+            className="ws-panel-resize"
+            onPointerDown={startResize}
+            onDoubleClick={() => resizePanel(PANEL_W)}
+            onKeyDown={(e) => {
+              if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+                e.preventDefault();
+                resizePanel(panelW + (e.key === "ArrowLeft" ? 24 : -24));
+              }
+            }}
+          />
           <SidePanel
             view={view}
             log={g.log}
@@ -783,6 +849,7 @@ export function App() {
             stats={g.stats}
             statsKey={`${sessionModel?.provider ?? ""}/${sessionModel?.model ?? ""}`}
             onClose={() => setPanel(false)}
+            onJump={jumpTo}
           />
         </aside>
       )}

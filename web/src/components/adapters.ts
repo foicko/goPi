@@ -92,8 +92,23 @@ export function parseDisplayDiff(diff: string): DiffSummary {
   return { lines, added, removed };
 }
 
+export type FileChange = DiffSummary & { path: string; streaming: boolean };
+
+/**
+ * 按 ToolView 对象缓存 fileChange 的结果（goPi 自己的）。reducer 不可变：工具没变，对象就是同一个，
+ * 解析好的 diff 直接复用。流式输出时 view.tools 每个 delta 都会换新，以前改动页和活动页每帧都把
+ * 每个 edit 的 diff 重新解析一遍。WeakMap 不挡垃圾回收：工具对象被替换后，旧结果跟着释放。
+ */
+const changeCache = new WeakMap<ToolView, FileChange | null>();
+
 /** 一个工具调用对文件的改动；不是 write / edit，或者还没有可显示的内容时返回 undefined。 */
-export function fileChange(t: ToolView): (DiffSummary & { path: string; streaming: boolean }) | undefined {
+export function fileChange(t: ToolView): FileChange | undefined {
+  let c = changeCache.get(t);
+  if (c === undefined) changeCache.set(t, (c = computeFileChange(t) ?? null));
+  return c ?? undefined;
+}
+
+function computeFileChange(t: ToolView): FileChange | undefined {
   const a = argsOf(t);
   const path = str(a.path);
   if (!path) return undefined;
@@ -126,7 +141,15 @@ export function touchedFiles(view: SessionView): { path: string; mark: "R" | "M"
   return [...out].map(([path, mark]) => ({ path, mark }));
 }
 
-export type Run = { key: string; prompt: string; items: AgentActivityItem[]; working: boolean; seconds?: number };
+/** 活动条目，多带一个 jump：点它时对话滚到哪里（"item:<key>" 是一条消息，"tool:<id>" 是一个工具卡片）。 */
+export type ActivityEntry = AgentActivityItem & { jump: string };
+
+/**
+ * 一段运行。deps 是它用到的 Item 和 ToolView 对象：都没换就说明这段没变（reducer 不可变），
+ * 右栏用它跳过重绘——以前运行中每秒一次的计时会让整个会话的每段活动都重绘。
+ * seconds：已结束的运行取对话里"用时"那一项；进行中的由右栏按当前时间算（见 SidePanel）。
+ */
+export type Run = { key: string; prompt: string; items: ActivityEntry[]; deps: unknown[]; working: boolean; seconds?: number; tools: number; files: number };
 
 const firstLine = (s: string, max = 80) => {
   const line = s.trim().split("\n")[0] ?? "";
@@ -137,50 +160,60 @@ const firstLine = (s: string, max = 80) => {
  * 把对话切成"运行"：每条用户消息开始一段，之后的回复、工具、提示都归它。
  * 每段变成 AgentActivity 的条目。条目只由事件推出，已经出现的条目内容不会被改写（只追加，
  * hub 的 activity-must-be-append-only）；工具的状态变化体现在同一条目的统计上。
+ * 不再依赖当前时间：进行中那段的秒数由调用方补上，这样计时不会让这里重算。
  */
-export function runsOf(view: SessionView, now: number): Run[] {
+export function runsOf(view: SessionView): Run[] {
   const runs: Run[] = [];
   let cur: Run | undefined;
-  const push = (item: AgentActivityItem) => {
-    if (!cur) {
-      cur = { key: "before", prompt: "（会话开始）", items: [], working: false };
-      runs.push(cur);
-    }
-    cur.items.push(item);
+  let changed = new Set<string>();
+  const open = (key: string, prompt: string, dep?: unknown) => {
+    cur = { key, prompt, items: [], deps: dep ? [dep] : [], working: false, tools: 0, files: 0 };
+    changed = new Set();
+    runs.push(cur);
+    return cur;
   };
+  const push = (item: ActivityEntry) => (cur ?? open("before", "（会话开始）")).items.push(item);
   view.items.forEach((it: Item) => {
     if (it.kind === "user") {
-      cur = { key: it.key, prompt: firstLine(it.text), items: [], working: false };
-      runs.push(cur);
+      open(it.key, firstLine(it.text), it);
       return;
     }
-    if (it.kind === "duration") return; // 用时只在对话里显示
+    const run = cur ?? open("before", "（会话开始）");
+    run.deps.push(it);
+    if (it.kind === "duration") {
+      run.seconds = it.ms / 1000; // 用时只在对话里显示一行，这里拿来做这段的时长
+      return;
+    }
     if (it.kind === "notice") {
-      push({ id: it.key, type: "trace", kind: "message", label: it.text });
+      push({ id: it.key, type: "trace", kind: "message", label: it.text, jump: `item:${it.key}` });
       return;
     }
+    const jump = `item:${it.key}`;
     it.blocks.forEach((b, i) => {
       const id = `${it.key}-${i}`;
-      if (b.kind === "thinking") push({ id, type: "trace", kind: "thinking", label: "思考", detail: `${b.text.length} 字` });
-      else if (b.kind === "text") push({ id, type: "trace", kind: "message", label: "回答", detail: firstLine(b.text, 48) });
+      if (b.kind === "thinking") push({ id, type: "trace", kind: "thinking", label: "思考", detail: `${b.text.length} 字`, jump });
+      else if (b.kind === "text") push({ id, type: "trace", kind: "message", label: "回答", detail: firstLine(b.text, 48), jump });
       else {
         const t = view.tools[b.toolCallId];
         if (!t) return;
+        run.deps.push(t);
         const change = fileChange(t);
+        if (change && t.status !== "error") changed.add(change.path.split("\\").join("/").toLowerCase());
+        run.tools++;
+        run.files = changed.size;
         const action = t.name === "read" ? "read" : t.name === "write" || t.name === "edit" ? "edit" : isShell(t.name) ? "run" : t.name;
-        push({ id, type: "tool", action, target: toolTarget(t), additions: change?.added, deletions: change?.removed });
+        push({ id, type: "tool", action, target: toolTarget(t), additions: change?.added, deletions: change?.removed, jump: `tool:${t.id}` });
       }
     });
-    if (it.errorMessage) push({ id: `${it.key}-err`, type: "trace", kind: "message", label: "出错", detail: it.errorMessage });
+    if (it.errorMessage) push({ id: `${it.key}-err`, type: "trace", kind: "message", label: "出错", detail: it.errorMessage, jump });
   });
   const last = runs.at(-1);
   if (last && view.running) {
     last.working = true;
-    if (view.startedAt) last.seconds = Math.max(0, (now - view.startedAt) / 1000);
+    last.seconds = undefined;
   }
   return runs;
 }
-
 /** 顶部进度条的动作文字（beui:agent-progress 的 label）：只在真实运行期间显示（hub 的 fake-loading 反例）。 */
 export function progressLabel(view: SessionView, now: number): string {
   const turn = view.turn > 1 ? ` · 第 ${view.turn} 轮` : "";

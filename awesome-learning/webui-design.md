@@ -377,3 +377,22 @@ pi 本身**没有给 agent 用的 Web 服务**（`chord` 里的 HTTP/WebSocket �
 
 - **表格为什么不显示**：react-markdown 默认只支持 CommonMark，表格、删除线、任务列表、裸链接都是 GFM（GitHub 风格）扩展，要加插件 `remark-gfm`（`remarkPlugins={[remarkGfm]}`）。插件数组和 `components` 写成模块级常量（[Thread.tsx](../web/src/components/Thread.tsx) 的 `MD_PLUGINS`/`MD_COMPONENTS`），不在每次渲染时新建。`components.table` 把表格包进 `.gopi-table`，列多的表格只在自己内部横向滚动，不把对话撑宽。
 - **悬浮输入栏的做法**：[App.tsx](../web/src/App.tsx) 里把对话滚动区和输入栏包进 `.ws-stage`（`position: relative`），输入栏 `position: absolute; bottom: 0` 浮在对话上，后面一段渐变遮罩让经过的文字淡出。关键是**给对话底部留出输入栏的高度**，否则最后一条消息被盖住：输入栏高度会变（多行、图片、排队消息、错误提示），所以用 `ResizeObserver` 量出来写成 CSS 变量 `--compose-h`。留白加在**内容**元素上而不是滚动视口的 padding 上：MessageScroller 观察的是内容的高度，内容变高它才会跟随滚到底。
+
+## 右栏的性能和重新设计（2026-11-16）
+
+> 来源：用户问"右侧栏怎么优化，提高性能，设计更合理方便"，然后要求"性能和设计一起"做。
+
+**性能：找到的几个热点和修法**
+- **隐藏的页签一直在渲染**：beui 的 `TabsContent` 为了让隐藏内容留在 DOM 里，不卸载不显示的页，只加 `hidden`。于是看"活动"时 Inspector 的事件列表每帧也重算。修法在宿主里，不改组件：[SidePanel.tsx](../web/src/components/SidePanel.tsx) 只给当前页传 children。教训：用第三方 Tabs 之前，先确认它会不会卸载隐藏的页。
+- **每秒的计时让整个会话重绘**：`runsOf(view, now)` 依赖 `now`，运行中每秒一次，所有段都重建。现在 `runsOf` 只依赖 view，进行中那段的秒数在外面算。每段是一个 `memo` 组件，比较的是 `run.deps`（这段用到的 Item 和 ToolView 对象）：reducer 不可变，引用没变就是内容没变。这和 Thread 的 `Turn` memo 是同一个思路。
+- **diff 每个 delta 都重新解析**：[adapters.ts](../web/src/components/adapters.ts) 的 `fileChange` 用 `WeakMap<ToolView, …>` 按对象缓存。同样是靠不可变性，WeakMap 也不挡垃圾回收。`useChangesByFile` 再记住上一次的输入，输入都没换就返回上次合并好的结果。
+- **只追加的日志要增量扫描**：Inspector 的 `useLogScan` 记住扫到了第几个，只处理新来的事件；log 被清空（第一个元素换了或者长度变短）时从头扫。行里只存 log **下标**，不存 Envelope：useGopi 会把旧的请求体换成 `omitted` 占位来省内存，行里留着旧对象就等于没省。
+- **虚拟列表**：事件行高固定为 24px，所以 `scrollTop / 24` 就是第一行可见的行号，前后各多画 12 行。用一个撑高度的 div 加绝对定位的行来实现，不需要库。停在底部时自动跟着新事件往下走，往上翻了就不动。
+
+**设计**
+- 活动页可以当目录用：点一步，对话滚到那一段并闪一下（Thread 里的 `data-anchor="item:<key>" / "tool:<id>"`，App 的 `jumpTo`）。窄屏上右栏盖着对话，所以先把右栏关掉。
+- Inspector 从"事件 / 请求 / 响应 / 用量"改成"事件 / 调用 / 用量"：一次模型调用是一页，请求体、原始流、usage 和耗时放在一起。配对规则是：`request_sent` 开始一次调用，之后同 turn 的第一个 `response_raw` 和第一个 assistant `message_end` 归它。事件页选中 request/response 可以直接跳过去。
+- 请求体是可折叠的 JSON 树，每层标出条数和序列化后的大小，一眼能看出上下文花在 system、tools 还是 messages 上。
+- 事件可以搜索（类型、工具名、toolCallId、#序号），选中一行在下面看 JSON，并且可以复制。
+- 改动页上面加了一行总览（几个文件、合计 +/−、每个文件一个按钮，点了展开并滚过去），还有全部展开 / 收起。
+- 右栏宽度可以拖（320–760px，不超过窗口的 60%），双击恢复默认，方向键也能调，宽度存在 `gopi.panelWidth`。运行中，活动页签上有一个小圆点。

@@ -84,7 +84,7 @@ function UserMessage({ item, canBranch, onBranch, onFork }: { item: UserItem; ca
   const action =
     "inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs text-muted-foreground opacity-0 outline-none transition-opacity hover:bg-muted hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring group-hover:opacity-100";
   return (
-    <div className="group flex flex-col items-end gap-1">
+    <div data-anchor={`item:${item.key}`} className="group flex flex-col items-end gap-1">
       {item.images && (
         <div className="flex max-w-[85%] flex-wrap justify-end gap-2">
           {item.images.map((img, i) => (
@@ -114,7 +114,7 @@ const Turn = memo(
   function Turn({ item, view, live, onDecide }: { item: AssistantItem; view: SessionView; live: boolean; onDecide: (tool: ToolView, d: Decision) => void }) {
     const text = item.blocks.map((b) => (b.kind === "text" ? b.text : "")).filter(Boolean).join("\n\n");
     return (
-      <article className="flex flex-col gap-3" aria-label="goPi 的回复">
+      <article data-anchor={`item:${item.key}`} className="flex flex-col gap-3" aria-label="goPi 的回复">
         <div className="flex items-center gap-2 text-xs text-muted-foreground">
           <span className="inline-flex size-5 items-center justify-center rounded-md bg-primary text-[11px] font-semibold text-primary-foreground" aria-hidden>
             π
@@ -155,7 +155,12 @@ function BlockView({ block, view, live, onDecide }: { block: Block; view: Sessio
     );
   }
   const tool = view.tools[block.toolCallId];
-  return tool ? <ToolBlock tool={tool} onDecide={onDecide} /> : null;
+  // data-anchor：右栏活动页点这一步时滚到这里（App 的 jumpTo）。
+  return tool ? (
+    <div data-anchor={`tool:${tool.id}`}>
+      <ToolBlock tool={tool} onDecide={onDecide} />
+    </div>
+  ) : null;
 }
 
 const MD_PLUGINS = [remarkGfm];
@@ -303,7 +308,7 @@ function Notice({ item, onRestore }: { item: NoticeItem; onRestore: (text: strin
   const [open, setOpen] = useState(false);
   const tone = item.tone === "error" ? "text-destructive" : item.tone === "warn" ? "text-warning" : "text-muted-foreground";
   return (
-    <div className="flex flex-col gap-1 border-y border-dashed border-border py-2 text-sm" role="status">
+    <div data-anchor={`item:${item.key}`} className="flex flex-col gap-1 border-y border-dashed border-border py-2 text-sm" role="status">
       <div className={cn("flex flex-wrap items-center gap-2", tone)}>
         <span>{item.text}</span>
         {item.detail && (

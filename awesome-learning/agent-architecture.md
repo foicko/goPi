@@ -215,3 +215,17 @@ pi 的链路（只读了代码，没有移植）：`AgentSession._preparePromptA
 > 2026-11-15 · 来源：用户说"如果已经实现了功能，就写一下入口吧"
 
 移植了 pi 的入口（[coding/system_prompt_files.go](../coding/system_prompt_files.go)）：命令行 `-system-prompt <文字|文件>`、`-append-system-prompt <文字|文件>`（可以写多次，Go 里用实现了 `flag.Value` 的 `stringList`）；没写时找 `<cwd>/.gopi/SYSTEM.md` / `APPEND_SYSTEM.md`，再找 `<用户配置目录>/gopi/` 下同名文件。参数"是存在的文件就读文件，否则当文字"是 pi 的 `resolvePromptInput`。和 pi 的差别：pi 只在项目受信任时读 `.pi/` 里的文件，goPi 没有信任机制，直接读。它们由 `LoadResources` 一起读，所以 Web 的"重新读取项目资源"改了文件也会生效；启动时 Web 模式会打印用了哪些。测试：[coding/system_prompt_files_test.go](../coding/system_prompt_files_test.go)。
+
+## 怎么检查"核心功能还有没有问题"：读代码 + 真实端到端冒烟
+
+> 2026-11-18 · 来源：用户问"核心功能还有问题吗"
+
+做法分三层，每层回答不同的问题：
+
+1. **单元测试和覆盖率**（`go test -race -count=1 -cover ./...`）：agent、coding、tools、ai 都在 80% 左右，中断（流式中、审批中、工具执行中）、截断的工具调用、重试、压缩、插话/追加都有专门的测试（[agent/agent_test.go](../agent/agent_test.go)、[coding/agent_session_test.go](../coding/agent_session_test.go)）。`cmd/gopi` 只有 25%，接线代码主要靠下面的端到端检查。
+2. **读关键路径**：[agent/loop.go](../agent/loop.go) 的三个退出条件、[agent/tool_execution.go](../agent/tool_execution.go) 的"每个工具调用都有结果"、[coding/agent_session.go](../coding/agent_session.go) 的 `Run` 里"重试 → 压缩 → 送迟到的队列消息"三层循环。这次没发现会出错的地方。
+3. **真实模型冒烟**（用 DeepSeek，会话放在临时目录）：
+   - 打印模式 `-no-session -yes -json`：写文件、改 CRLF 文件（`\r\n` 保留）、bash 输出中文、读文件，把输出交给 `cmd/eventcheck` 检查，结果符合契约。
+   - Web 模式走 HTTP：`/api/auth` 换 cookie → 建会话 → 订阅 SSE → prompt 让它 `sleep 30` → `approve`（decision 是 `once` / `always` / `deny`）→ 5 秒后 `abort`。结果：`sleep` 进程立刻被杀掉（Job Object），工具结果是 `Command aborted`，紧接着再发一条消息，模型正常回答，说明孤立的 tool_use 没有留下，下一次请求没有 400。
+
+还没覆盖到的：OpenAI Responses 中途切换协议的真实测试（`TestLiveSwitchProtocols`），以及 pi 的"两个回合之间检查压缩"（没移植，一次运行里上下文超长只能靠"超长 → 压缩 → 重试一次"兜底）。

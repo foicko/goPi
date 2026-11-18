@@ -82,10 +82,10 @@ func webMode(ctx context.Context, c options, store *config.Store) int {
 			}
 			return runnerFor(c, store, s, sm), nil
 		},
-		NeedsApproval: coding.NeedsApproval,
-		Addr:          ln.Addr().String(),
-		DevOrigins:    devOrigins,
-		Static:        static,
+		NeedsApproval:  coding.NeedsApproval,
+		Addr:           ln.Addr().String(),
+		DevOrigins:     devOrigins,
+		Static:         static,
 		Settings:       store,
 		DiscoverModels: discoverModels(store),
 		// Info 每次请求时现算：设置页面改了默认模型，界面上显示的也跟着变。每个会话自己的模型在会话摘要里（SessionInfo.model）。

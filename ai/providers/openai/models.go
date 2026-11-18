@@ -27,7 +27,7 @@ func ListModels(ctx context.Context, baseURL, apiKey string) ([]ai.ModelInfo, er
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
-		return nil, ai.ModelListError(resp)
+		return nil, ai.ModelListError(resp.StatusCode, resp.Status, resp.Body)
 	}
 	return ai.ParseModelList(resp.Body)
 }

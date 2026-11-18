@@ -145,3 +145,13 @@ pi 的 edit 工具用 npm 包 `diff`（jsdiff）生成展示用的 diff。goPi �
 | 与 LCS 对照的随机测试 | 固定随机种子，用动态规划的结果当标准答案验证 Myers 是最短的 | `tools/diff/diff_test.go` |
 
 注释只改了注释：用 `go/scanner` 对比改动前后去掉注释的 token 序列，全部一致。
+
+## ai 不依赖 net/http：接口写在使用方
+
+> 2026-11-18 · 来源：写第 1 课时发现 `go list -deps ./agent` 里有 `net/http`，用户说"现在修"
+
+- **问题**：`agent` 只 import `ai` 和 `protocol`，但 `ai` 为了读 `Retry-After` 收了 `http.Header`、为了拼模型列表的错误收了 `*http.Response`，于是 `net/http` 被间接带进 `agent`，违反了 CLAUDE.md 的规则。两个函数都只被 `ai/providers/*` 调用。
+- **修法**（[ai/retry.go](../ai/retry.go)、[ai/model_list.go](../ai/model_list.go)）：在 `ai` 里声明 `type Header interface{ Get(key string) string }`。`http.Header` 天然满足它，调用方不用改。`http.ParseTime` 换成按三种布局 `time.Parse` 的 `parseHTTPDate`。`ModelListError` 改收 `(statusCode int, status string, body io.Reader)`。
+- **为什么不把函数挪到 providers 的共用包**：也可以，但会多一个包，而且 `RetryAfterHeader` 的逻辑（先 `Retry-After-Ms` 再 `Retry-After`）属于"重试策略"，和 `RetryDelay` 放在一起更好读。用小接口切断依赖，改动最小。
+- **Go 的习惯**：接口由**使用方**定义，只包含它真正要用的方法（这里只有一个 `Get`）；实现方（`net/http`）完全不知道这个接口存在。这和 Java 那种"实现方声明 implements"正好相反。
+- **教训**：架构规则只写在文档里，坏了也没人发现；加了 [agent/deps_test.go](../agent/deps_test.go) 的 `TestNoHTTPDependency`，用 `go list -deps .` 检查。测试文件 import `net/http` 不影响，`_test.go` 不算进包的依赖。

@@ -57,3 +57,9 @@ pi 没有、而且会造成退化的（**已解决**，2026-11-14 按建议修�
 
 - [x] beUI 组件里写死的英文没有翻译：审批卡的 Allow once / Always allow / Deny / Approval required / View details，工具结果的 Completed / Running，活动面板的 Run / Read。UI Hub 的约定是不改组件源码。可选的做法：在 UI Hub 里给这些组件加文案 props（labels），再重新 scaffold；或者在 goPi 里接受英文。
   - 2026-11-14 已解决：直接把组件里的字符串换成中文，只换字符串，清单在 `web/src/components/beui/LOCAL-PATCHES.md`。理由见 [webui-design.md](webui-design.md) 的"打磨：原生控件、滚动条和中英混排"。以后如果 UI Hub 给组件加了文案 props，可以改回不动源码的做法。
+
+## `agent` 的依赖里出现了 `net/http`
+
+> 2026-11-18 · 来源：写第 1 课（包的分层）时用 `go list -deps ./agent` 核对
+
+- [x] ✅ 2026-11-18 已解决（用户说"现在修"）：`ai` 声明自己的 `Header` 接口（只有 `Get`），`http.ParseTime` 换成手写的 `parseHTTPDate`，`ModelListError` 改收普通参数；`agent/deps_test.go` 的 `TestNoHTTPDependency` 守住这条规则。讲解见 [第 1 课 1.1 节](gopi-tour/lesson1-overview.md)，设计理由见 [go-design.md](go-design.md#ai-不依赖-nethttp接口写在使用方)。

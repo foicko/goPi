@@ -7,6 +7,7 @@ package ai
 //	RetryDelay                ← retryDelayMs
 //	IsRetryableAssistantError ← isRetryableAssistantError
 //	RetryAfterHeader          ← utils/provider-retry.ts 的 getRetryDelayMs（只取服务端给的等待时间）
+//	Header / parseHTTPDate    ← goPi 自己的：代替 http.Header 和 http.ParseTime，让 ai 不依赖 net/http
 //	AssistantRetryDelay       ← （goPi 的组合）服务端给了等待时间就用它，否则 retryDelayMs
 //
 // 这里只有"判断"和"算延迟"，不负责真正去重试：重试的循环在 coding.AgentSession 里（pi 的 agent-session.ts），
@@ -16,7 +17,6 @@ package ai
 
 import (
 	"context"
-	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
@@ -59,8 +59,16 @@ func RetryDelay(p RetryPolicy, attempt int) time.Duration {
 	return min(d, limit)
 }
 
-// RetryAfterHeader 对应 pi 的 getRetryDelayMs，读取服务端给出的等待时间。
-func RetryAfterHeader(headers http.Header) time.Duration {
+// Header 是读响应头要用的那一个方法，*http.Header 满足它。
+// 这里不直接用 http.Header：ai 包不依赖 net/http，这样 agent（只 import ai 和 protocol）的依赖里也没有 net/http。
+// 发 HTTP 请求的是 ai/providers/* 里的客户端，它们把 resp.Header 原样传进来。
+type Header interface {
+	Get(key string) string
+}
+
+// RetryAfterHeader 对应 pi 的 getRetryDelayMs，读取服务端给出的等待时间：
+// 先看 Retry-After-Ms（毫秒），再看 Retry-After（秒数，或者 HTTP 日期）。都没有或解析不了时返回 0。
+func RetryAfterHeader(headers Header) time.Duration {
 	if ms, err := strconv.Atoi(headers.Get("Retry-After-Ms")); err == nil && ms > 0 {
 		return time.Duration(ms) * time.Millisecond
 	}
@@ -68,10 +76,28 @@ func RetryAfterHeader(headers http.Header) time.Duration {
 	if seconds, err := strconv.Atoi(value); err == nil && seconds > 0 {
 		return time.Duration(seconds) * time.Second
 	}
-	if date, err := http.ParseTime(value); err == nil {
+	if date, ok := parseHTTPDate(value); ok {
 		return max(0, time.Until(date))
 	}
 	return 0
+}
+
+// httpDateLayouts 是 HTTP 日期允许的三种写法（RFC 9110 第 5.6.7 节），和 net/http 的 ParseTime 认的一样：
+// IMF-fixdate（现在的标准写法），以及两种过时但仍要接受的 RFC 850 和 asctime 写法。
+var httpDateLayouts = []string{
+	"Mon, 02 Jan 2006 15:04:05 GMT", // net/http 的 TimeFormat
+	time.RFC850,
+	time.ANSIC,
+}
+
+// parseHTTPDate 是 net/http 的 ParseTime 的手写版（为了不 import net/http，见 Header 的注释）。
+func parseHTTPDate(value string) (time.Time, bool) {
+	for _, layout := range httpDateLayouts {
+		if t, err := time.Parse(layout, value); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
 }
 
 // AssistantRetryDelay 算第 attempt 次重试前等多久：响应带了 Retry-After 就照它等，否则指数退避（RetryDelay）。

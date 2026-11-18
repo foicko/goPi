@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/http"
 	"strings"
 )
 
@@ -67,14 +66,16 @@ func ParseModelList(r io.Reader) ([]ModelInfo, error) {
 
 // ModelListError 把非 2xx 的响应变成错误。服务端的错误说明通常是 {"error": {"message": …}}
 // （两种协议都是；和 providers 里的 parseErrorBody 同一个思路），能取出来就只显示这一句，
-// 取不出来才带上响应体开头。
-func ModelListError(resp *http.Response) error {
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+// 取不出来才用状态行（status，例如 "404 Not Found"）。
+//
+// 参数是状态码、状态行和响应体，而不是 *http.Response：ai 包不依赖 net/http（见 retry.go 的 Header）。
+func ModelListError(statusCode int, status string, body io.Reader) error {
+	b, _ := io.ReadAll(io.LimitReader(body, 2048))
 	msg := errorMessage(b)
 	if msg == "" {
-		msg = resp.Status
+		msg = status
 	}
-	return fmt.Errorf("获取模型列表失败（HTTP %d）：%s", resp.StatusCode, msg)
+	return fmt.Errorf("获取模型列表失败（HTTP %d）：%s", statusCode, msg)
 }
 
 // errorMessage 从错误响应体里取出说明：error.message、字符串形式的 error、顶层 message，都没有就是原文。

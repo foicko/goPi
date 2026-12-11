@@ -11,7 +11,9 @@
 //! - 每个工作区一个 `Workspace`，有自己的子进程、会话列表和 `SessionView`；不同工作区互不影响，可以同时运行。
 //! - 事件合批：通道里攒了多少记录就一次处理多少，最后只 `cx.notify()` 一次，流式输出时每帧最多重绘一次。
 //! - 回应按 id 对应：发命令时记下"回来后做什么"（`Pending`），回应到了按它更新状态。
-//! - 按需启动、空闲关闭：只启动用到的工作区；不是当前工作区、没在运行、空闲超过 `IDLE_STOP` 的进程关掉。
+//! - 按需启动、空闲关闭：只启动用到的工作区；不是当前工作区、没在运行、空闲超过 desktop.json 的
+//!   `idle_minutes`（默认 10 分钟，再用时重启约 80 ms）的进程关掉。
+//! - 设置页（settings.rs）的命令也走某个工作区的 gopi 进程：设置是所有工作区共用的 settings.json。
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -25,10 +27,7 @@ use serde_json::{Value, json};
 
 use crate::rpc::{Incoming, RpcClient, gopi_bin};
 use crate::state::SessionView;
-use crate::workspaces::{DesktopConfig, Last, WorkspaceEntry};
-
-/// 空闲多久关掉一个工作区的子进程（再用时重启，约 80 ms）。
-pub const IDLE_STOP: Duration = Duration::from_secs(10 * 60);
+use crate::workspaces::{DesktopConfig, Last, WorkspaceEntry, find_workspace};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
@@ -45,17 +44,22 @@ pub enum Status {
 
 /// 回应到了以后要做的事。
 #[derive(Clone, Debug)]
-enum Pending {
+pub(crate) enum Pending {
     ListSessions,
     State,
     Stats,
     Models,
+    SessionChange,
+    SessionDeleted,
     /// 只看成功与否，失败就显示错误。
     Plain,
+    /// 设置页的命令：回应交给 settings.rs（不显示在工作区的错误条上）。
+    Settings(crate::settings::SettingsReply),
 }
 
 #[derive(Clone, Debug)]
 pub struct SessionInfo {
+    pub id: String,
     pub path: String,
     pub title: String,
 }
@@ -107,6 +111,13 @@ pub struct Workspace {
     last_active: Instant,
 }
 
+/// 主区域显示什么。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum View {
+    Chat,
+    Settings,
+}
+
 /// 输入栏底部打开的菜单。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Menu {
@@ -130,6 +141,8 @@ pub struct DesktopApp {
     pub expanded: HashSet<String>,
     /// 读 desktop.json 出错时的说明（显示在侧栏，不覆盖用户的文件）。
     pub config_error: Option<String>,
+    pub view: View,
+    pub settings: crate::settings::SettingsState,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -145,11 +158,24 @@ impl Workspace {
     pub fn has_process(&self) -> bool {
         self.client.is_some()
     }
+
+    pub fn can_submit(&self) -> bool {
+        self.status == Status::Ready
+            && !self
+                .pending
+                .values()
+                .any(|kind| matches!(kind, Pending::SessionChange | Pending::SessionDeleted))
+    }
 }
 
 impl DesktopApp {
-    pub fn new(gopi_args: Vec<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let config_path = crate::workspaces::default_path();
+    pub fn new(
+        config_path: PathBuf,
+        folder: Option<PathBuf>,
+        gopi_args: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (config, load_error) = match DesktopConfig::load(&config_path) {
             Ok(c) => (c, None),
             Err(e) => (
@@ -161,19 +187,20 @@ impl DesktopApp {
             TextareaState::new(window, cx)
                 .auto_grow(1, 8)
                 .submit_on_enter(true)
-                .placeholder("输入消息，Enter 发送，Shift+Enter 换行；运行中 Enter 插话，Ctrl+Enter 追加，Esc 中断")
+                .placeholder("给 goPi 发消息（Enter 发送，Shift+Enter 换行）")
         });
         let sub = cx.subscribe_in(
             &input,
             window,
-            |this: &mut Self, _, ev: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter {
+            |this: &mut Self, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter {
                     secondary,
                     shift: false,
-                } = ev
-                {
+                } => {
                     this.submit(*secondary, window, cx);
                 }
+                InputEvent::Change => cx.notify(),
+                _ => {}
             },
         );
         let mut app = DesktopApp {
@@ -188,6 +215,8 @@ impl DesktopApp {
             menu: None,
             expanded: HashSet::new(),
             config_error: load_error,
+            view: View::Chat,
+            settings: Default::default(),
             _subscriptions: vec![sub],
         };
         for entry in config.workspaces.clone() {
@@ -196,16 +225,23 @@ impl DesktopApp {
         app.config = config;
         // 启动时只拉起上次用的工作区（没有记录就用第一个），并回到上次的会话。
         let last = app.config.last.clone();
-        let start = last
-            .as_ref()
-            .and_then(|l| app.workspaces.iter().find(|w| w.entry.path == l.workspace))
-            .or(app.workspaces.first())
-            .map(|w| w.id);
-        if let Some(id) = start {
-            if let Some(w) = app.ws_mut(id) {
-                w.want_session = last.and_then(|l| l.session);
+        let previous = last.and_then(|last| {
+            let index = find_workspace(app.workspaces.iter().map(|w| &w.entry), &last.workspace)?;
+            let w = &mut app.workspaces[index];
+            if app.config.restore_last != Some(false) {
+                w.want_session = last.session;
             }
+            Some(w.id)
+        });
+        if let Some(folder) = folder {
+            app.open_folder(folder, cx);
+        } else if let Some(id) = previous.or_else(|| app.workspaces.first().map(|w| w.id)) {
             app.select(id, cx);
+        }
+        // 冒烟测试：GOPI_DESKTOP_SETTINGS=providers|chat|workspaces|general 启动后直接打开设置页的那一页。
+        if let Ok(tab) = std::env::var("GOPI_DESKTOP_SETTINGS") {
+            app.settings.tab = crate::settings::Tab::from_name(&tab);
+            app.open_settings(cx);
         }
         app.start_idle_timer(cx);
         app
@@ -257,11 +293,15 @@ impl DesktopApp {
         self.current.and_then(|id| self.ws(id))
     }
 
-    fn save_config(&mut self) {
+    pub fn config_path(&self) -> &std::path::Path {
+        &self.config_path
+    }
+
+    pub(crate) fn save_config(&mut self) {
         self.config.workspaces = self.workspaces.iter().map(|w| w.entry.clone()).collect();
         self.config.last = self.current_ws().map(|w| Last {
             workspace: w.entry.path.clone(),
-            session: w.session_file.clone(),
+            session: w.session_file.clone().or_else(|| w.want_session.clone()),
         });
         if self.config_error.is_some() {
             return; // 读坏了的文件不要用空配置覆盖掉
@@ -274,7 +314,7 @@ impl DesktopApp {
     // ---- 子进程 ----
 
     /// 启动工作区的 gopi 子进程，并开一个任务把它的记录合批送进 `handle`。
-    fn start(&mut self, id: u64, cx: &mut Context<Self>) {
+    pub(crate) fn start(&mut self, id: u64, cx: &mut Context<Self>) {
         let args: Vec<String> = self.gopi_args.clone();
         let Some(w) = self.ws_mut(id) else { return };
         if w.client.is_some() || w.status == Status::Missing {
@@ -288,9 +328,8 @@ impl DesktopApp {
         let (client, mut rx) = match RpcClient::spawn(&gopi_bin(), &w.entry.path, &arg_refs) {
             Ok(x) => x,
             Err(e) => {
-                w.status = Status::Failed(format!(
-                    "启动 gopi 失败：{e}（设置 GOPI_BIN 或把 gopi 放到 PATH 上）"
-                ));
+                w.status =
+                    Status::Failed(format!("启动 gopi 失败：{e}（请检查配套后端或 GOPI_BIN）"));
                 return;
             }
         };
@@ -332,6 +371,7 @@ impl DesktopApp {
             if w.status != Status::Missing {
                 w.status = Status::Stopped;
             }
+            w.want_session = w.session_file.clone();
             w.view = SessionView::default();
             w.pending.clear();
         }
@@ -345,6 +385,9 @@ impl DesktopApp {
                     .timer(Duration::from_secs(60))
                     .await;
                 let alive = this.update(cx, |app, cx| {
+                    let Some(limit) = app.config.idle_limit() else {
+                        return;
+                    };
                     let idle: Vec<u64> = app
                         .workspaces
                         .iter()
@@ -352,7 +395,7 @@ impl DesktopApp {
                             Some(w.id) != app.current
                                 && w.client.is_some()
                                 && !w.view.running
-                                && w.last_active.elapsed() > IDLE_STOP
+                                && w.last_active.elapsed() > limit
                         })
                         .map(|w| w.id)
                         .collect();
@@ -370,7 +413,7 @@ impl DesktopApp {
     }
 
     /// 给工作区的子进程发命令；没有进程或写失败时把错误显示在界面上。
-    fn send(&mut self, id: u64, ty: &str, fields: Value, kind: Pending) {
+    pub(crate) fn send(&mut self, id: u64, ty: &str, fields: Value, kind: Pending) {
         let Some(w) = self.ws_mut(id) else { return };
         w.last_active = Instant::now();
         let Some(client) = w.client.clone() else {
@@ -401,25 +444,29 @@ impl DesktopApp {
                 w.view.apply(&ev, now_ms());
                 match ty.as_str() {
                     "session_loaded" => {
+                        let starting = w.status == Status::Starting;
                         w.status = Status::Ready;
                         w.error = None;
-                        // 第一次就绪：要回到上次的会话就切过去（会再来一个 session_loaded）。
-                        // 冒烟测试：GOPI_DESKTOP_PROMPT 设了的话，当前工作区第一次就绪时自动发这条消息。
-                        if is_current && w.generation == 1 {
-                            if let Ok(text) = std::env::var("GOPI_DESKTOP_PROMPT") {
-                                self.send(id, "prompt", json!({ "message": text }), Pending::Plain);
-                            }
-                        }
-                        let Some(w) = self.ws_mut(id) else { return };
+                        let smoke_prompt =
+                            starting && is_current && w.generation == 1 && w.want_session.is_none();
                         if let Some(path) = w.want_session.take() {
                             self.send(
                                 id,
                                 "switch_session",
                                 json!({ "sessionPath": path }),
-                                Pending::Plain,
+                                Pending::SessionChange,
                             );
                         }
                         self.refresh(id, true);
+                        // 设置页开着却还没读到设置（打开时没有就绪的进程）：现在读。
+                        if starting && self.view == View::Settings && self.settings.data.is_none() {
+                            self.load_settings();
+                        }
+                        if smoke_prompt {
+                            if let Ok(text) = std::env::var("GOPI_DESKTOP_PROMPT") {
+                                self.send(id, "prompt", json!({ "message": text }), Pending::Plain);
+                            }
+                        }
                         if is_current {
                             self.scroll.scroll_to_bottom();
                         }
@@ -442,6 +489,10 @@ impl DesktopApp {
                 let kind = cmd_id
                     .and_then(|c| w.pending.remove(&c))
                     .unwrap_or(Pending::Plain);
+                if let Pending::Settings(reply) = kind {
+                    self.on_settings_reply(reply, success, data, error);
+                    return;
+                }
                 if !success {
                     w.error = Some(format!("{command}：{}", error.unwrap_or_default()));
                     return;
@@ -454,6 +505,7 @@ impl DesktopApp {
                             .flatten()
                             .filter(|s| !s["archived"].as_bool().unwrap_or(false))
                             .map(|s| SessionInfo {
+                                id: s["id"].as_str().unwrap_or_default().into(),
                                 path: s["path"].as_str().unwrap_or_default().into(),
                                 title: s["name"]
                                     .as_str()
@@ -515,7 +567,8 @@ impl DesktopApp {
                             })
                             .collect();
                     }
-                    Pending::Plain => {}
+                    Pending::SessionDeleted => self.refresh(id, false),
+                    Pending::Plain | Pending::SessionChange | Pending::Settings(_) => {}
                 }
             }
             Incoming::Closed => {
@@ -532,7 +585,7 @@ impl DesktopApp {
     }
 
     /// 重新取侧栏和输入栏底部要的信息：会话列表、模型、上下文用量；`models` 为真时也取模型列表。
-    fn refresh(&mut self, id: u64, models: bool) {
+    pub(crate) fn refresh(&mut self, id: u64, models: bool) {
         self.send(id, "list_sessions", Value::Null, Pending::ListSessions);
         self.send(id, "get_state", Value::Null, Pending::State);
         self.send(id, "get_session_stats", Value::Null, Pending::Stats);
@@ -553,6 +606,7 @@ impl DesktopApp {
     /// 选中一个工作区（必要时启动它的子进程）。
     pub fn select(&mut self, id: u64, cx: &mut Context<Self>) {
         self.current = Some(id);
+        self.view = View::Chat;
         self.menu = None;
         self.start(id, cx);
         self.scroll.scroll_to_bottom();
@@ -567,8 +621,7 @@ impl DesktopApp {
 
     /// 在工作区里打开一个会话。运行中不能换（RPC 的 switch_session 也会拒绝）。
     pub fn open_session(&mut self, id: u64, path: String, cx: &mut Context<Self>) {
-        let started = self.ws(id).is_some_and(|w| w.client.is_some());
-        if !started {
+        if self.ws(id).is_some_and(|w| w.status != Status::Ready) {
             if let Some(w) = self.ws_mut(id) {
                 w.want_session = Some(path);
             }
@@ -577,7 +630,7 @@ impl DesktopApp {
         }
         self.select(id, cx);
         let Some(w) = self.ws_mut(id) else { return };
-        if w.session_file.as_deref() == Some(path.as_str()) {
+        if w.session_file.as_deref() == Some(path.as_str()) && w.can_submit() {
             return;
         }
         if w.view.running {
@@ -588,19 +641,41 @@ impl DesktopApp {
             id,
             "switch_session",
             json!({ "sessionPath": path }),
-            Pending::Plain,
+            Pending::SessionChange,
         );
     }
 
     pub fn new_session(&mut self, id: u64, cx: &mut Context<Self>) {
         self.select(id, cx);
-        if self.ws(id).is_some_and(|w| w.view.running) {
-            if let Some(w) = self.ws_mut(id) {
-                w.error = Some("这个工作区正在运行，等它结束或中断后再新建会话".into());
-            }
+        let Some(w) = self.ws_mut(id) else { return };
+        if w.view.running {
+            w.error = Some("请结束或停止运行，再新建会话。".into());
             return;
         }
-        self.send(id, "new_session", Value::Null, Pending::Plain);
+        w.expanded = true;
+        w.want_session = None;
+        if w.has_process() {
+            self.send(id, "new_session", Value::Null, Pending::SessionChange);
+        }
+    }
+
+    pub fn delete_session(&mut self, id: u64, session_id: &str, cx: &mut Context<Self>) {
+        self.select(id, cx);
+        let Some(w) = self.ws_mut(id) else { return };
+        if w.sessions
+            .iter()
+            .any(|s| s.id == session_id && w.want_session.as_deref() == Some(s.path.as_str()))
+        {
+            w.want_session = None;
+        }
+        if w.has_process() {
+            self.send(
+                id,
+                "delete_session",
+                json!({ "sessionId": session_id }),
+                Pending::SessionDeleted,
+            );
+        }
     }
 
     /// 系统的文件夹选择框；选中的加进工作区列表并切过去。
@@ -619,27 +694,35 @@ impl DesktopApp {
                 return;
             };
             let _ = this.update(cx, |app, cx| {
-                let id = match app.workspaces.iter().find(|w| w.entry.path == path) {
-                    Some(w) => w.id,
-                    None => {
-                        let mut c = DesktopConfig::default();
-                        c.add(path.clone());
-                        app.push_workspace(c.workspaces.remove(0))
-                    }
-                };
-                app.select(id, cx);
-                cx.notify();
+                app.open_folder(path, cx);
             });
         })
         .detach();
     }
 
+    pub fn open_folder(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let id = match find_workspace(self.workspaces.iter().map(|w| &w.entry), &path) {
+            Some(index) => {
+                self.workspaces[index].expanded = true;
+                self.workspaces[index].id
+            }
+            None => self.push_workspace(WorkspaceEntry::new(path)),
+        };
+        self.select(id, cx);
+        cx.notify();
+    }
+
     /// 从列表移除工作区（不删文件）。运行中的先中断：关 stdin 时 gopi 会中断并写完会话文件。
-    pub fn remove_workspace(&mut self, id: u64) {
+    pub fn remove_workspace(&mut self, id: u64, cx: &mut Context<Self>) {
         self.stop(id);
         self.workspaces.retain(|w| w.id != id);
         if self.current == Some(id) {
             self.current = self.workspaces.first().map(|w| w.id);
+            self.menu = None;
+            if let Some(next) = self.current {
+                self.start(next, cx);
+                self.scroll.scroll_to_bottom();
+            }
         }
         self.save_config();
     }
@@ -660,12 +743,15 @@ impl DesktopApp {
 
     /// Enter：空闲时发送；运行中插话（Ctrl+Enter 追加）。
     pub fn submit(&mut self, follow_up: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.current else { return };
+        let Some(w) = self.current_ws().filter(|w| w.can_submit()) else {
+            return;
+        };
+        let id = w.id;
         let text = self.input.read(cx).value().trim().to_string();
         if text.is_empty() {
             return;
         }
-        let running = self.ws(id).is_some_and(|w| w.view.running);
+        let running = w.view.running;
         let ty = match (running, follow_up) {
             (false, _) => "prompt",
             (true, false) => "steer",

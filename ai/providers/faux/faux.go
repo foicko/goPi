@@ -1,5 +1,5 @@
 // Package faux 是测试用的假 provider：按预先排好的剧本回放 assistant 消息，不联网、结果确定。
-// 对应 pi 的 packages/ai/src/providers/faux.ts（study/03-agent-loop/faux.ts）。
+// 对应 pi 的 packages/ai/src/providers/faux.ts。
 //
 // 用法：
 //

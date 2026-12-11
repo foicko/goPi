@@ -46,7 +46,7 @@ type Usage struct {
 	Cost        Cost `json:"cost"`
 }
 
-// Cost 是按单价算出的费用（美元）。goPi 没有模型目录，暂时总是 0，见 awesome-learning/open-questions.md。
+// Cost 是按单价算出的费用（美元）。goPi 没有模型目录，暂时总是 0。
 type Cost struct {
 	Input      float64 `json:"input"`
 	Output     float64 `json:"output"`

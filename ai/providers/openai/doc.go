@@ -1,6 +1,5 @@
 // Package openai 手写 OpenAI Responses 协议（POST /responses）的客户端，不用官方 SDK。
-// 对应 pi 的 packages/ai/src/api/openai-responses.ts 和 openai-responses-shared.ts
-// （study/07-openai-provider 里有带注释的副本）。
+// 对应 pi 的 packages/ai/src/api/openai-responses.ts 和 openai-responses-shared.ts。
 //
 //   - request.go：ai.Context → 请求体。历史拆成扁平的 item（reasoning / message / function_call /
 //     function_call_output），推理以 reasoning item 原样回放（store: false，服务端不保存对话）；

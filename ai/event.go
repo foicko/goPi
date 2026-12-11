@@ -1,6 +1,6 @@
 package ai
 
-// EventType 是流式事件的种类，对应 pi 的 AssistantMessageEvent（study/01-ai-types/types.ts）。
+// EventType 是流式事件的种类，对应 pi 的 AssistantMessageEvent（packages/ai/src/types.ts）。
 //
 // 一次流的顺序：start →（每个内容块：*_start → *_delta… → *_end）… → done 或 error。
 // 请求还没发出去就失败时，可能直接 error，没有 start。

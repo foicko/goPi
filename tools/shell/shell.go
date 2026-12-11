@@ -2,7 +2,7 @@
 // 它只是"管道"，不认识模型：输出怎么截断、怎么告诉模型，是 bash 工具（tools 包）的事。
 //
 // 对应 pi 的 packages/coding-agent/src/utils/shell.ts（getShellConfig、getPowerShellConfig、killProcessTree）
-// 和 study/04-tools/bash-executor.ts。和 pi 的区别：
+// 和 bash-executor.ts。和 pi 的区别：
 //   - Windows 上用 Job Object 杀进程树（pi 用 taskkill /F /T）：已经脱离父进程的孙进程也能杀掉；
 //   - 命令正常结束时不杀后台进程（和 pi 一样，例如 `npm run dev &` 会继续运行），只在超时或取消时杀；
 //   - 中文 Windows 上原生程序的输出是 GBK，按行判断：合法 UTF-8 的行原样保留，否则按系统代码页解码。

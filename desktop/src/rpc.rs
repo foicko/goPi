@@ -62,11 +62,19 @@ pub struct RpcClient {
     next_id: AtomicU64,
 }
 
-/// 找 gopi 可执行文件：环境变量 `GOPI_BIN`，否则 PATH 上的 `gopi`。
+/// 显式指定的后端优先，其次是发布目录里的后端和 Cargo 构建的配套后端。
 pub fn gopi_bin() -> PathBuf {
-    std::env::var_os("GOPI_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("gopi"))
+    if let Some(bin) = std::env::var_os("GOPI_BIN") {
+        return PathBuf::from(bin);
+    }
+    let bundled = PathBuf::from(env!("GOPI_BUILD_BIN"));
+    if let Ok(exe) = std::env::current_exe() {
+        let sibling = exe.with_file_name(bundled.file_name().unwrap());
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    bundled
 }
 
 impl RpcClient {

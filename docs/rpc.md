@@ -2,7 +2,7 @@
 
 > 【RPC 模式】2026-12-10 移植，开发分支 `rpc-mode`；需要回退时回到标签 `pre-rpc-mode`。
 > 代码：[`rpc/`](../rpc/)（协议和运行时，不依赖 HTTP）、[`cmd/gopi/rpc.go`](../cmd/gopi/rpc.go)（接线）。
-> pi 的原文档（中文译本）：[study/05-event-protocol/rpc.md](../study/05-event-protocol/rpc.md)。本文只写 goPi 的用法和与 pi 的差别。
+> pi 的原文档：`reference/pi-mono/packages/coding-agent/docs/rpc.md`。本文只写 goPi 的用法和与 pi 的差别。
 
 RPC 模式把 gopi 当成一个长期运行的子进程：宿主程序（桌面端界面、IDE 插件……）往它的 **stdin 写命令**，从 **stdout 读回应和事件**。和 Web 模式是同一个核心外面的两个适配器：Web 是"HTTP POST + SSE"，RPC 是"stdin + stdout"，没有端口、token 和 Origin 校验，进程跟着宿主走。
 
@@ -26,7 +26,7 @@ gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
 |---|---|---|
 | stdin | 命令 `{"id"?: string, "type": "...", ...}` | `id` 可选，回应里原样带回 |
 | stdout | 回应 `{"id"?, "type":"response", "command", "success", "data"?, "error"?}` | 命令是异步处理的，按 `id` 对应，不要按顺序对 |
-| stdout | 事件 `{"type":"agent_start", ...}` | 和 Web 的 SSE、`-json` 是同一套事件（[event-contract.md](event-contract.md)），**但没有 Envelope 外层**（和 pi 一样直接是事件对象） |
+| stdout | 事件 `{"type":"agent_start", ...}` | 和 [event-contract.md](event-contract.md) 是同一套事件（[event-contract.md](event-contract.md)），**但没有 Envelope 外层**（和 pi 一样直接是事件对象） |
 
 解析失败的行回 `{"type":"response","command":"parse","success":false,"error":"Failed to parse command: …"}`。
 
@@ -69,7 +69,14 @@ gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
 | **`branch`**（goPi） | `entryId` | `{text}` | Web 的"重新编辑"：同一个会话文件里从那条消息重新开始，之后发 `session_loaded` |
 | **`reload_context`**（goPi） | | `{files}` | 空闲时重读 AGENTS.md / CLAUDE.md、技能、模板 |
 | **`list_sessions`**（goPi） | | `{sessions}` | 这个工作目录保存过的会话（`path`、`id`、`title`、`archived`、时间、消息数），最近的在前 |
+| **`delete_session`**（goPi） | `sessionId` | | 删除这个工作目录里保存的会话。删除当前会话时须等运行结束，成功后切到新会话并发出 `session_loaded` |
 | **`set_approval_mode`**（goPi） | `mode` | | `default` / `turbo`；写进 `settings.json` 的 `approvalMode`（和 Web 设置页同一个开关，演示模式只改内存），下一个工具调用就生效；`get_state` 的 `approvalMode` 是现在生效的值（`-yes` 时是 `turbo`） |
+| **`get_settings`**（goPi） | | 整份设置 | `config.Public`（服务商、默认模型、开关、`path`）。**永远不带 key 本身**，只有 `hasApiKey` / `apiKeyHint` / `apiKeyEnv` / `keyError`。下面的设置命令都在 `rpc/settings.go`，宿主不实现 `rpc.SettingsHost` 时回 `success:false` |
+| **`set_defaults`**（goPi） | `defaults`（`config.DefaultsUpdate`：`defaultProvider`、`defaultModel`、`defaultThinkingLevel`、`autoCompaction`、`autoRetry`、`systemPrompt`、`approvalMode`，只改给了的字段） | 新的整份设置 | 所有工作区共用，其他 gopi 进程下次运行前重新读 |
+| **`put_provider`**（goPi） | `providerId`、`providerUpdate`（`name`、`api`、`baseUrl`、`apiKey`（空 = 保留原来的）、`clearApiKey`、`models[]`） | 新的整份设置 | 新建或整个替换，先校验整份结果再原子写入 |
+| **`delete_provider`**（goPi） | `providerId` | 新的整份设置 | 默认模型所在的服务商不能删 |
+| **`discover_models`**（goPi） | `providerId`、`api`、`baseUrl`、`apiKey`（空时用 `providerId` 已保存的 key） | `{models}` | 去服务商的 `/v1/models` 或 `/models` 查；等网络回来才回复，期间可以发别的命令 |
+| **`list_system_prompts`**（goPi） | | `{active, overridden, dirs, presets}` | 系统提示词预设（每次重新扫描），选哪个用 `set_defaults` 的 `systemPrompt` |
 
 **pi 有、goPi 没有实现的**：`cycle_model`、`set_steering_mode`、`set_follow_up_mode`、`bash`、`abort_bash`、`export_html`、`get_entries`、`get_tree`，以及扩展 UI 记录（`extension_ui_*`，goPi 没有扩展系统）。收到时回 `success:false`，`error` 是 `Command not supported by goPi: <type>`；完全不认识的命令是 `Unknown command: <type>`。
 
@@ -90,4 +97,4 @@ gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
 
 ## 检查事件流
 
-事件没有 Envelope，`cmd/eventcheck` 不能直接读。去掉回应、给每个事件包上 `{"id":n,"at":n,"event":…}` 后再交给它（`rpc/mode_test.go` 的 `checkEvents` 就是这样做的）。
+事件没有 Envelope。去掉回应、给每个事件包上 `{"id":n,"at":n,"event":…}` 后交给 `protocol.CheckStream`（`rpc/mode_test.go` 的 `checkEvents` 就是这样做的）。

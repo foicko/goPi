@@ -14,5 +14,4 @@
 //   - sse/         与协议无关的 SSE 切分
 //
 // 实现阶段：1（类型 + Anthropic，已完成），4（重试），8（加入 Responses 后完善 Provider 接口）。
-// 参考：study/01-ai-types、study/07-openai-provider；设计推导见 docs/notes/00-overview.md、01-anthropic-provider.md。
 package ai

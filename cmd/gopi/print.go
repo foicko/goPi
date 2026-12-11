@@ -4,14 +4,10 @@ package main
 //
 // 输出分两路：assistant 的回答文字写 stdout，其余的（思考、工具调用、审批、用量）写 stderr。
 // 这样 `gopi -p "..." > answer.md` 只得到回答本身。
-//
-// -json 时改为把每个事件包成 Envelope 写到 stdout，一行一个，和 Web 服务的 SSE 内容、
-// protocol/testdata 里的 golden 文件是同一种格式，可以直接用 protocol.CheckStream 检查。
 
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -24,18 +20,10 @@ import (
 	"gopi/protocol"
 )
 
-// sink 接收事件：agent.Event 或运行时自己的事件（protocol.*Event）。
-type sink interface{ handle(ev any) }
-
 // printMode 跑一次 runner（通常是包着 sess 的 settingsRunner），sess 用来在最后看结果。
 func printMode(ctx context.Context, c options, sess *coding.AgentSession, runner protocol.Runner) int {
-	var out sink
-	color := !c.noColor && !c.jsonOut
-	if c.jsonOut {
-		out = &jsonSink{w: bufio.NewWriter(os.Stdout)}
-	} else {
-		out = &printer{color: color}
-	}
+	color := !c.noColor
+	out := &printer{color: color}
 
 	// 事件可能来自不同的 goroutine（并行执行的工具），这里加锁，保证一个事件完整地输出完再输出下一个。
 	var mu sync.Mutex
@@ -59,9 +47,6 @@ func printMode(ctx context.Context, c options, sess *coding.AgentSession, runner
 		settled.ErrorMessage = err.Error()
 	}
 	emit(settled)
-	if f, ok := out.(interface{ flush() }); ok {
-		f.flush()
-	}
 
 	if err != nil {
 		return 1
@@ -74,29 +59,8 @@ func printMode(ctx context.Context, c options, sess *coding.AgentSession, runner
 	return 0
 }
 
-// jsonSink 把事件包成 Envelope，一行一个写出去（JSONL）。
-type jsonSink struct {
-	w  *bufio.Writer
-	id int64
-}
-
-func (s *jsonSink) handle(ev any) {
-	data, err := json.Marshal(ev)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "gopi: marshal event:", err)
-		return
-	}
-	s.id++
-	line, _ := json.Marshal(protocol.Envelope{ID: s.id, At: time.Now().UnixMilli(), Event: data})
-	s.w.Write(line)
-	s.w.WriteByte('\n')
-	s.w.Flush() // 每行都刷出去：读这个输出的程序（评测、调试）要实时看到事件
-}
-
-func (s *jsonSink) flush() { s.w.Flush() }
-
 // printer 把事件打印成人能读的样子。它不保存消息内容，只靠事件里的增量往终端追加：
-// 这和 Web 前端的做法一样，都是"界面 = 按顺序处理事件"。
+// 这和桌面端的做法一样，都是"界面 = 按顺序处理事件"。
 type printer struct {
 	color    bool
 	inLine   bool // stdout 当前行是否还没换行

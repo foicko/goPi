@@ -14,7 +14,7 @@ import (
 )
 
 // translator 把 Anthropic 的原始事件翻译成统一事件，同时就地构建 AssistantMessage。
-// 对应 pi 的 stream() 里那条 if/else 链（study/02-anthropic-provider/anthropic-messages.ts）。
+// 对应 pi 的 stream() 里那条 if/else 链（packages/ai/src/api/anthropic-messages.ts）。
 //
 // 文本、思考、工具参数都是一小段一小段到达的。如果每个 delta 都去拼接 Content 里的字符串，
 // 长回复会变成 O(n²) 的复制；所以增量先累积在 openBlock 的 strings.Builder 里，

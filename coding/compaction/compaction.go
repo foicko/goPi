@@ -1,7 +1,7 @@
 // Package compaction 压缩上下文：对话太长时，把较早的部分交给模型总结成一段摘要，
 // 之后的请求发送摘要、保留的用户原文和近期消息。
 //
-// 对应 pi 的 packages/coding-agent/src/core/compaction/compaction.ts（建议先读 study/08-context-management/compaction.md）：
+// 对应 pi 的 packages/coding-agent/src/core/compaction/compaction.ts（pi 的文档是 packages/coding-agent/docs/compaction.md）：
 //
 //	Settings / DefaultSettings        ← CompactionSettings / DEFAULT_COMPACTION_SETTINGS
 //	CalculateContextTokens            ← calculateContextTokens

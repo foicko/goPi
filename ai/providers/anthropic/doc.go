@@ -8,5 +8,4 @@
 // 测试数据在 testdata/（T0.4 从 DeepSeek 的 Anthropic 兼容端点录制）。
 // live_test.go 默认跳过，设 GOPI_LIVE_TEST=1 才真实调用。
 //
-// 实现阶段：1（已完成）。参考：study/02-anthropic-provider。
 package anthropic

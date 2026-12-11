@@ -4,7 +4,7 @@
 // Anthropic（阶段 1）和 OpenAI Responses（阶段 8）都用它。
 //
 // 对应 pi 的 consumeLine / decodeSseLine / flushSseEvent / iterateSseMessages
-// （study/02-anthropic-provider/anthropic-messages.ts）。
+// （packages/ai/src/api/anthropic-messages.ts）。
 package sse
 
 import (

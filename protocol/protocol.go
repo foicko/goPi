@@ -20,7 +20,7 @@ import (
 	"gopi/ai"
 )
 
-// 事件类型。前 10 个和 pi 的 AgentEvent（study/03-agent-loop/types.ts）同名同义。
+// 事件类型。前 10 个和 pi 的 AgentEvent（packages/agent/src/types.ts）同名同义。
 const (
 	AgentStart          = "agent_start"
 	AgentEnd            = "agent_end"

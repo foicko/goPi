@@ -6,7 +6,7 @@ import (
 )
 
 // Content 是内容块的封闭接口：只有本包里的四种块能实现它（isContent 未导出）。
-// 对应 pi 的 TextContent | ThinkingContent | ImageContent | ToolCall 联合类型（study/01-ai-types/types.ts）。
+// 对应 pi 的 TextContent | ThinkingContent | ImageContent | ToolCall 联合类型（packages/ai/src/types.ts）。
 //
 // 遍历时用 type switch，每个分支里得到具体类型：
 //

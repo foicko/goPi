@@ -1,6 +1,6 @@
 // Package tools 实现编码工具：read、write、edit、bash（Windows 上没有 Git Bash 时是 powershell），
 // 默认不启用的只读工具 grep、find、ls，以及输出截断和图片缩放。
-// 对应 pi 的 packages/coding-agent/src/core/tools（study/04-tools）。
+// 对应 pi 的 packages/coding-agent/src/core/tools。
 //
 // 文件和 pi 的对应：
 //

@@ -3,7 +3,7 @@
 > 代码：[`protocol/`](../protocol/)；样例：[`protocol/testdata/*.jsonl`](../protocol/testdata/)。
 > 规则改动时，三处一起改：本文、`protocol/check.go`、golden 文件（`go test ./protocol -run Golden -update`）。
 
-agent 和所有前端（Web 服务、CLI、评测）之间只通过两样东西交流：
+agent 和所有前端（RPC 模式 / 桌面端、CLI 打印模式）之间只通过两样东西交流：
 
 1. **事件**：agent 通过 `RunIO.Emit` 交出的 JSON 对象，前端只认这里定义的格式；
 2. **`protocol.Runner` 接口**：前端怎样驱动 agent。
@@ -20,7 +20,7 @@ err := myAgent.Run(ctx, protocol.RunRequest{Prompt: prompt}, protocol.RunIO{Emit
 
 ## 和 pi 的关系
 
-事件名和含义与 pi 的 `AgentEvent`（[`study/03-agent-loop/types.ts`](../study/03-agent-loop/types.ts) 末尾）一致，发出顺序与 pi 的 `runLoop` / `streamAssistantResponse` / `executeToolCalls`（[`study/03-agent-loop/agent-loop.ts`](../study/03-agent-loop/agent-loop.ts)）一致。传输形状参照 pi 的 JSON 模式（`modes/json-event.ts` 的 `toJsonEvent`）：**`message_update` 不带完整的 partial 消息，只带增量**。
+事件名和含义与 pi 的 `AgentEvent`（`packages/agent/src/types.ts` 末尾）一致，发出顺序与 pi 的 `runLoop` / `streamAssistantResponse` / `executeToolCalls`（`packages/agent/src/agent-loop.ts`）一致。传输形状参照 pi 的 JSON 模式（`modes/json-event.ts` 的 `toJsonEvent`）：**`message_update` 不带完整的 partial 消息，只带增量**。
 
 不同之处：
 
@@ -29,30 +29,24 @@ err := myAgent.Run(ctx, protocol.RunRequest{Prompt: prompt}, protocol.RunIO{Emit
 | `message_update` | 进程内带 `message`（partial 快照）；JSON 模式去掉它，加上 `usage` | 只有 `assistantMessageEvent`（goPi 的 `ai.Event` 本来就只带增量） |
 | `toolcall_start` | JSON 模式在增量事件上补 `id`、`toolName` | `assistantMessageEvent.toolCall` 带 `{id, name}`（`ai.Event` 原样） |
 | 审批 | 没有内置审批，靠扩展在 `beforeToolCall` 里实现 | `tool_approval_request` / `tool_approval_resolved`，由运行时发出 |
-| 请求体 | 没有 | `request_sent`（Inspector 用，可选） |
-| 原始响应 | 没有（`onProviderStreamEvent` 回调只在进程内） | `response_raw`（Inspector 用，可选）：一次请求收到的原始流，assistant 消息结束后一次发出 |
+| 请求体 | 没有 | `request_sent`（调试用，可选，默认不发） |
+| 原始响应 | 没有（`onProviderStreamEvent` 回调只在进程内） | `response_raw`（调试用，可选，默认不发）：一次请求收到的原始流，assistant 消息结束后一次发出 |
 | 运行结束 | `agent_end` 后 `agent_settled` | 相同；goPi 的 `agent_settled` 多一个可选的 `errorMessage` |
 | 自动重试 | `auto_retry_start` / `auto_retry_end`；被中断的回复（aborted）也算"重试成功" | 同名同字段，由 `coding.AgentSession` 发出；被中断的不算成功，发 `auto_retry_end {success: false, finalError: "Retry cancelled"}` |
 | 压缩 | `compaction_start` / `compaction_end`；在运行前后和回合之间检查阈值；摘要是单独的 `compactionSummary` 消息角色 | 同名同字段，同样在运行前后及回合之间检查；超长重试用尽时成对发 `compaction_start` / `compaction_end`；摘要是一条带固定前缀的 user 消息，会话文件里仍然是 `compaction` 条目 |
 | 插话和追加 | `queue_update {steering, followUp}`；按文字匹配哪条被送出了；运行结束后还留在队列里的消息等下一次 prompt；中断时由 TUI 把它们放回编辑器 | 同名同字段，按消息指针匹配；留在队列里的消息在 `Run` 返回前用一次新的运行送出（规则 30）；中断或出错时清空队列，`discarded` 带着文字，前端提供"放回输入框" |
-| 恢复会话 | 没有这个事件（TUI 启动时直接读会话文件画出历史；RPC 客户端用 `get_messages` 命令取） | `session_loaded`：带着恢复出来的消息。Web 订阅使用历史尾页 |
+| 恢复会话 | 没有这个事件（TUI 启动时直接读会话文件画出历史；RPC 客户端用 `get_messages` 命令取） | `session_loaded`：带着恢复出来的消息 |
 | 中断后剩下的工具调用 | `executeToolCallsSequential` / `Parallel` 在中断后 `break`，剩下的调用没有任何事件和结果；下一轮请求立刻以 aborted 结束，缺的结果等下次请求时由 `transformMessages` 合成 "No result provided" | 当轮补齐：剩下的每个调用也发 `tool_execution_start` / `end`（`isError: true`）和 toolResult 消息（规则 15，见 `abort.jsonl`）。会话文件和界面上不会留下没有结局的调用，`TransformMessages` 只是最后一道保险 |
 
 ## 外层：Envelope
 
-运行时（server）给每个事件编号、打时间戳，SSE 上传的是：
+golden 文件和契约检查用的外层：给每个事件编号、打时间戳（RPC 模式直接写裸事件，没有这一层）：
 
 ```json
 {"id": 12, "at": 1763000000084, "event": { "type": "message_update", ... }}
 ```
 
-- `id` 从 1 开始，每个事件加 1；重连时浏览器发 `Last-Event-ID`，服务器从下一个开始重放。
-- SSE 的 `id:` 行写成 `<epoch>-<id>`，epoch 是服务这次启动的随机标识。事件日志只在内存里，服务重启后从 1 重新编号；
-  `Last-Event-ID` 的 epoch 对不上时，服务器从第 1 个事件补发（对从磁盘恢复的会话，第一个事件是 `session_loaded`）。
-
-Web 使用 `GET /api/sessions/{id}/events?view=window`。首次订阅的 `session_loaded` 带历史尾页和其覆盖的最后一个 SSE 序号，断线后仍从收到的最后序号续传。正在运行的会话先发本次运行开始前的尾页，再补发本次运行的事件。分支后的 `session_loaded` 替换已加载的历史页。
-
-历史页的 `messageIds` 与 `messages` 一一对应，`durationAfter` 按消息 ID 标记任务结束后的用时。存在 `before` 时，调用 `GET /api/sessions/{id}/history?before=…` 获取更早一页。页内图片带 `url`，按需通过同源鉴权接口获取。普通 SSE 订阅仍返回完整快照。
+- `id` 从 1 开始，每个事件加 1。
 - `at` 是 Unix 毫秒，不倒退。
 - 一行一个 Envelope 写下来就是 golden 文件的格式（JSONL）。
 
@@ -229,4 +223,4 @@ type RunIO struct {
 | `queue.jsonl` | 一次运行里先插话、再追加；插话到得太晚，`agent_end` 之后直接开始第二次运行；排着队时被中断，`discarded` 带回没送出的消息 |
 | `compaction.jsonl` | 运行结束后超过阈值的压缩；上下文超长 → 压缩 → `willRetry` 重跑；手动压缩但已经压缩过（失败）；分支后的 `session_loaded` 和接着的对话 |
 
-它们由 [`protocol/golden_test.go`](../protocol/golden_test.go) 生成，消息 JSON 直接来自 `ai` 包的序列化，所以和真实 agent 发出的一致。Web 前端的 reducer 测试也回放这些文件。
+它们由 [`protocol/golden_test.go`](../protocol/golden_test.go) 生成，消息 JSON 直接来自 `ai` 包的序列化，所以和真实 agent 发出的一致。桌面端 `desktop/src/state.rs` 的测试也回放这些文件。

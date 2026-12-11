@@ -1,5 +1,5 @@
 // Package agent 是 agent 循环：流式获取 assistant 消息 → 执行工具调用 → 追加结果 → 重复。
-// 对应 pi 的 packages/agent（study/03-agent-loop）。
+// 对应 pi 的 packages/agent。
 //
 // 文件和 pi 的对应：
 //

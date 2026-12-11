@@ -7,9 +7,9 @@ import (
 )
 
 // EventStream 把 provider（生产者）和调用方（消费者）连接起来，对应 pi 的
-// AssistantMessageEventStream（study/01-ai-types/event-stream.ts）。
+// AssistantMessageEventStream（packages/ai/src/utils/event-stream.ts）。
 //
-// 设计（推导过程见 docs/notes/00-overview.md 的 T0.3）：
+// 设计：
 //   - 内部是一个无缓冲 channel，生产者在自己的 goroutine 里写；
 //   - 对外用 All() 返回 iter.Seq[Event]，消费者写 for ev := range s.All()；
 //     中途 break 会自动取消 ctx，生产者随之退出，不会泄漏 goroutine；

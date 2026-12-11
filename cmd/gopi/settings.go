@@ -21,7 +21,7 @@ import (
 	"gopi/coding"
 	"gopi/config"
 	"gopi/protocol"
-	"gopi/server"
+	"gopi/rpc"
 	"gopi/session"
 )
 
@@ -213,11 +213,6 @@ func (r *settingsRunner) SessionUsage() (ai.Usage, []ai.Usage) { return r.sess.S
 func (r *settingsRunner) Transcript() []ai.Message { return r.sess.Transcript() }
 
 func (r *settingsRunner) HistoryEntries() []session.HistoryEntry { return r.sess.HistoryEntries() }
-
-func (r *settingsRunner) HistoryImage(id string, part int) (ai.ImageContent, bool) {
-	return r.sess.HistoryImage(id, part)
-}
-
 func (r *settingsRunner) TaskDurations() map[int64]int64 { return r.sess.TaskDurations() }
 
 func (r *settingsRunner) ReloadContextFiles() ([]string, error) { return r.sess.ReloadContextFiles() }
@@ -269,8 +264,8 @@ func (r *settingsRunner) Fork(ts int64, clone bool) (protocol.ForkResult, error)
 
 // discoverModels 实现设置页面的"从接口获取模型列表"：按协议调 GET /v1/models（Anthropic）或 GET /models（OpenAI）。
 // 表单里没填新 key 时，用这个服务商已经保存的 key。
-func discoverModels(store *config.Store) func(context.Context, server.DiscoverRequest) ([]config.Model, error) {
-	return func(ctx context.Context, req server.DiscoverRequest) ([]config.Model, error) {
+func discoverModels(store *config.Store) func(context.Context, rpc.DiscoverRequest) ([]config.Model, error) {
+	return func(ctx context.Context, req rpc.DiscoverRequest) ([]config.Model, error) {
 		key := strings.TrimSpace(req.APIKey)
 		if key == "" && req.ProviderID != "" {
 			var err error

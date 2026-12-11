@@ -144,10 +144,6 @@ func (s *AgentSession) Transcript() []ai.Message { return s.session.Transcript()
 
 func (s *AgentSession) HistoryEntries() []session.HistoryEntry { return s.session.HistoryEntries() }
 
-func (s *AgentSession) HistoryImage(id string, part int) (ai.ImageContent, bool) {
-	return s.session.HistoryImage(id, part)
-}
-
 // ReloadContextFiles 重新读取说明文件、技能、提示词模板和自定义 / 追加的 system prompt，并重建 system prompt
 // （pi 的 reload 中资源重载的部分）。
 // 返回读到的说明文件路径。

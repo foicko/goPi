@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 
 	"gopi/ai"
+	"gopi/config"
 	"gopi/protocol"
 )
 
@@ -52,8 +53,18 @@ type Command struct {
 	// set_approval_mode（goPi）："default" 或 "turbo"
 	Mode string `json:"mode,omitempty"`
 
+	// 设置命令（goPi，见 settings.go）
+	Defaults       *config.DefaultsUpdate `json:"defaults,omitempty"`       // set_defaults：nil 字段不改
+	ProviderID     string                 `json:"providerId,omitempty"`     // put_provider / delete_provider / discover_models
+	ProviderUpdate *config.ProviderUpdate `json:"providerUpdate,omitempty"` // put_provider：整个替换；apiKey 为空表示不改
+	API            string                 `json:"api,omitempty"`            // discover_models：表单里当前的协议、地址和新填的 key
+	BaseURL        string                 `json:"baseUrl,omitempty"`
+	APIKey         string                 `json:"apiKey,omitempty"`
+
 	// switch_session
 	SessionPath string `json:"sessionPath,omitempty"`
+	// delete_session：list_sessions 返回的会话 ID。
+	SessionID string `json:"sessionId,omitempty"`
 	// fork / branch（goPi）：会话条目 ID，从 get_fork_messages 拿到
 	EntryID string `json:"entryId,omitempty"`
 	// set_session_name
@@ -138,6 +149,8 @@ type Host interface {
 	SwitchSession(path string) (protocol.Runner, error)
 	// ListSessions 列出这个工作目录保存过的会话，最近的在前（goPi）。
 	ListSessions(ctx context.Context) ([]SessionSummary, error)
+	// DeleteSession 删除这个工作目录里指定 ID 的磁盘会话。
+	DeleteSession(ctx context.Context, sessionID string) error
 	// AvailableModels 是设置里的全部模型（pi 的 modelRuntime.getAvailableSnapshot）。
 	AvailableModels() []ModelInfo
 	// ThinkingLevels 是某个模型可选的思考强度（pi 的 getAvailableThinkingLevels）。

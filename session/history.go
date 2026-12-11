@@ -17,26 +17,3 @@ func (m *Manager) HistoryEntries() []HistoryEntry {
 	}
 	return history
 }
-
-// HistoryImage finds an image in an immutable entry. Old branch entries remain
-// addressable for an image request already queued by the browser.
-func (m *Manager) HistoryImage(id string, part int) (ai.ImageContent, bool) {
-	m.mu.Lock()
-	entry := m.byID[id]
-	m.mu.Unlock()
-	if entry == nil {
-		return ai.ImageContent{}, false
-	}
-	var content []ai.Content
-	switch message := entry.Message.(type) {
-	case *ai.UserMessage:
-		content = message.Content
-	case *ai.ToolResultMessage:
-		content = message.Content
-	}
-	if part < 0 || part >= len(content) {
-		return ai.ImageContent{}, false
-	}
-	image, ok := content[part].(ai.ImageContent)
-	return image, ok
-}

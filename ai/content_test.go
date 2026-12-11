@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-// sampleMessages 按 study/00-overview/message-types.md 里的结构手写的几条消息。
+// sampleMessages 按 pi 的消息结构（packages/ai/src/types.ts）手写的几条消息。
 func sampleMessages() []Message {
 	return []Message{
 		&UserMessage{

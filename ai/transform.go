@@ -3,7 +3,7 @@ package ai
 import "time"
 
 // TransformMessages 在每次发请求前清洗历史，对应 pi 的 transformMessages
-// （study/07-openai-provider/transform-messages.ts）。和具体协议无关，各 provider 在转换格式前调用。
+// （packages/ai/src/api/transform-messages.ts）。和具体协议无关，各 provider 在转换格式前调用。
 //
 // 第一遍，逐条消息：
 //   - 判断 assistant 消息是不是"同一个模型"产生的（Provider、API、Model 都相同）；

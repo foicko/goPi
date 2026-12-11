@@ -2,7 +2,7 @@
 //
 // Package rpc 移植 pi 的 RPC 模式（packages/coding-agent/src/modes/rpc/rpc-mode.ts）：
 // 把 agent 当成一个长期运行的子进程，宿主程序（IDE 插件、桌面端界面……）往它的 stdin 写 JSONL 命令，
-// 从 stdout 读回应和事件。说明见 study/05-event-protocol/rpc.md（pi 文档的中文译本）。
+// 从 stdout 读回应和事件。pi 的文档是 packages/coding-agent/docs/rpc.md，goPi 的用法见 docs/rpc.md。
 //
 //	Run            ← runRpcMode
 //	(*mode).handle ← handleCommand（按命令类型分派）
@@ -12,7 +12,7 @@
 //
 // 它和 Web 模式（server 包）是同一个核心外面的两个"适配器"：Web 是 "HTTP POST 命令 + SSE 事件"，
 // 这里是 "stdin 命令 + stdout 事件"。所以运行生命周期的写法（一次只跑一个操作、Run 返回后发 agent_settled、
-// 审批挂起等回复、空闲时的插话当作 prompt）和 server/session.go 的 Session 一样，只是少了事件日志和多订阅者：
+// 审批挂起等回复、空闲时的插话当作 prompt）沿用了已归档的 Web 服务端（标签 archive/web-and-tutorials 的 server/session.go）的写法，只是少了事件日志和多订阅者：
 // RPC 只有一个客户端，进程跟着它走，不需要断线重连。
 //
 // 和 pi 的差别（有意的）：
@@ -166,6 +166,9 @@ func (m *mode) line(ctx context.Context, line []byte) {
 // （pi 里 prompt 返回 undefined、之后再 output 的写法）。
 func (m *mode) handle(ctx context.Context, cmd Command) (resp Response, ok bool) {
 	id, t := cmd.ID, cmd.Type
+	if isSettingsCommand(t) {
+		return m.settings(ctx, cmd)
+	}
 	switch t {
 	// ---------------- Prompting ----------------
 	case "prompt":
@@ -379,6 +382,8 @@ func (m *mode) handle(ctx context.Context, cmd Command) (resp Response, ok bool)
 			list = []SessionSummary{}
 		}
 		return success(id, t, map[string]any{"sessions": list}), true
+	case "delete_session":
+		return m.deleteSession(ctx, id, t, cmd.SessionID), true
 	}
 
 	if unsupported[t] {
@@ -388,7 +393,7 @@ func (m *mode) handle(ctx context.Context, cmd Command) (resp Response, ok bool)
 }
 
 // ---------------------------------------------------------------------------
-// 运行生命周期：和 server/session.go 的 Prompt / Compact / operate / Abort 一一对应
+// 运行生命周期：Prompt / Compact / operate / Abort（写法来自已归档的 server/session.go）
 // ---------------------------------------------------------------------------
 
 // current 返回当前会话的 Runner。
@@ -931,4 +936,33 @@ func nonNilModels(s []ModelInfo) []ModelInfo {
 		return []ModelInfo{}
 	}
 	return s
+}
+func (m *mode) deleteSession(ctx context.Context, id, t, sessionID string) Response {
+	if sessionID == "" {
+		return fail(id, t, errors.New("sessionId is required"))
+	}
+	if m.host == nil {
+		return fail(id, t, errNoHost)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var replacement protocol.Runner
+	if stats, ok := m.runner.(protocol.StatsReporter); ok && stats.SessionStats().SessionID == sessionID {
+		if m.running {
+			return fail(id, t, errRunning)
+		}
+		var err error
+		replacement, err = m.host.NewSession()
+		if err != nil {
+			return fail(id, t, err)
+		}
+	}
+	if err := m.host.DeleteSession(ctx, sessionID); err != nil {
+		return fail(id, t, err)
+	}
+	if replacement != nil {
+		m.setRunnerLocked(replacement)
+		m.emit(loadedEvent(replacement))
+	}
+	return success(id, t, nil)
 }

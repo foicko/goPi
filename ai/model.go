@@ -48,7 +48,7 @@ func (m Model) SupportsImages() bool {
 
 // ThinkingLevel 是与 provider 无关的思考强度，由各 provider 换算成自己的参数
 // （Anthropic：thinking.adaptive + output_config.effort）。
-// goPi 的界面只开放 low / medium / high / xhigh，见 awesome-learning/llm-provider-pitfalls.md。
+// goPi 的界面只开放 low / medium / high / xhigh。
 type ThinkingLevel string
 
 const (

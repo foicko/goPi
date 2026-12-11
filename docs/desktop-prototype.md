@@ -7,7 +7,7 @@
 
 ## 0. 现状（2026-12-11）
 
-代码在 [`desktop/`](../desktop/)（分支 `desktop-gpui`）。完成了 M0–M3，设置页除外。
+代码在 [`desktop/`](../desktop/)（分支 `desktop-gpui`）。完成了 M0–M3，包括设置页和一体化标题栏。
 
 **运行**
 
@@ -16,22 +16,23 @@ rustup update stable-x86_64-pc-windows-msvc            # 需要 Rust ≥ 1.100�
 cargo +stable-x86_64-pc-windows-msvc run --manifest-path desktop/Cargo.toml -- -demo   # "--" 之后的参数原样传给每个 gopi 子进程
 ```
 
-- 子进程默认用 PATH 上的 `gopi`。要用别的 gopi，设 `GOPI_BIN`；要用另一份工作区列表，设 `GOPI_DESKTOP_CONFIG`（测试时用，不碰真的 `desktop.json`）。
-- 新的 RPC 命令 `set_approval_mode` 要等 `go install ./cmd/gopi` 后，PATH 上的 gopi 才有。
+- Cargo 会从当前源码构建配套的 `gopi`。分发时把配套的 `gopi.exe` 放在桌面 exe 旁边。可用 `GOPI_BIN` 显式指定后端，或用 `GOPI_DESKTOP_CONFIG` 指定测试用的工作区列表。
+- 冒烟测试：`GOPI_DESKTOP_PROMPT=…` 启动后发一条消息；`GOPI_DESKTOP_SETTINGS=providers|chat|workspaces|general` 启动后直接打开设置页的那一页。给子进程加 `-settings <临时文件>`，就不会碰真的 `settings.json`。
 - `cargo test` 跑下面这些：
   - reducer 测试：读 `protocol/testdata/*.jsonl` 的黄金流，和 Web 的 `reducer.test.ts` 断言一致；
   - `desktop.json` 的读写测试；
   - 端到端测试：真的启动 `gopi -rpc -demo`，审批工具，一直跑到 `agent_settled`。找不到 gopi 时跳过。
 
-**依赖**：`gpui-kit` 0.13.0，它固定了 `gpui-pre` 0.3.16（Zed GPUI 的快照）和 `gpui-component`。界面里只用了它的 `Textarea`（输入框，`submit_on_enter`）和 `TextView::markdown`；其余是 GPUI 的 `div`，照原型的深色、素白强调色自己画。
+**依赖**：`gpui-kit` 0.13.0，它固定了 `gpui-pre` 0.3.16（Zed GPUI 的快照）和 `gpui-component`。界面里只用了它的 `Textarea`（输入框，`submit_on_enter`）、`Input`（设置页的单行输入，API key 用 `masked` + `mask_toggle`）、`TitleBar` 和 `TextView::markdown`；其余是 GPUI 的 `div`，照原型的深色、素白强调色自己画。
 
 | 文件 | 内容 |
 |---|---|
 | `rpc.rs` | `RpcClient`：`CREATE_NO_WINDOW` 启动 `gopi -rpc -cwd`。读线程按 `\n` 切行，送进通道。stderr 转到桌面端的 stderr。Drop 时关 stdin，1 秒还不退出就强杀 |
 | `state.rs` | `SessionView::apply(event)`，是 `reducer.ts` 的移植。RPC 事件没有 Envelope，所以不按 id 去重；时间用收到事件的时刻；不做分页历史 |
-| `workspaces.rs` | `desktop.json` 读写（先写临时文件再改名）。文件读坏了就在侧栏报错，不覆盖 |
-| `app.rs` | 工作区和子进程：只启动当前工作区，空闲 10 分钟关掉其他的。合批：一次取完通道里的记录，只 `notify` 一次。回应按 id 对应：记下"回来后做什么"。启动后回到上次的会话 |
-| `ui.rs` | 侧栏（工作区 ▸ 会话、状态点、移除、找不到文件夹）、对话（Markdown、可折叠思考、工具卡片 + 内嵌审批、提示、用时）、输入栏（模型菜单 + 思考强度、审批模式切换、上下文用量和"立即压缩"、发送 / 插话 / 停止） |
+| `workspaces.rs` | `desktop.json` 读写（先写临时文件再改名）。文件读坏了就在侧栏报错，不覆盖。还存 `idle_minutes`（空闲关闭，默认 10，0 = 从不）和 `restore_last`（启动时回到上次的会话，默认是） |
+| `app.rs` | 工作区和子进程：只启动当前工作区，空闲超过 `idle_minutes` 关掉其他的。合批：一次取完通道里的记录，只 `notify` 一次。回应按 id 对应：记下"回来后做什么"。启动后回到上次的会话 |
+| `settings.rs` | 设置页：模型服务商（卡片、就地编辑、从接口发现模型、两次点击确认删除，默认服务商不能删）、对话（系统提示词预设、Turbo / 自动压缩 / 自动重试）、工作区（列表、移除、空闲关闭时长）、通用（回到上次会话、关于）。前两页通过当前（或任一就绪的）工作区的 gopi 发设置命令，回应走 `Pending::Settings`，错误显示在设置页上；保存服务商后所有运行中的工作区重新取模型列表 |
+| `ui.rs` | 标题栏（自己画：左段和侧栏同宽同色，右段是"工作区 › 会话"和运行状态；整条是拖动区，不放按钮）、侧栏（工作区 ▸ 会话、状态点、箭头单独折叠、悬停才出现的 ✕ 移除、找不到文件夹、底部"设置"）、对话（Markdown、可折叠思考、工具卡片 + 内嵌审批、提示、用时）、输入栏（模型菜单 + 思考强度、审批模式切换、上下文用量和"立即压缩"、发送 / 插话 / 停止） |
 
 **实测**（Windows 11、调试版、演示模式）：
 
@@ -41,13 +42,14 @@ cargo +stable-x86_64-pc-windows-msvc run --manifest-path desktop/Cargo.toml -- -
 
 **和原型的差别 / 还没做**
 
-- 设置页：要先补 RPC 的设置命令（第 7 节）。现在模型和服务商只能在 Web UI 或 `settings.json` 里改。
+- 设置页没有改默认模型的控件（输入栏的模型菜单切换时会同时成为默认值），也没有模型的显示名称、最大输出和图片输入这几个字段（保存时原样保留）。
+- 设置命令要借一个工作区的 gopi 进程；一个工作区都没有时，模型和对话两页只显示提示。
 - 追加（follow_up）是 **Ctrl+Enter**，不是 Alt+Enter：输入框的 `PressEnter` 只区分 secondary（Ctrl/Cmd）和 Shift。
 - 模型菜单和上下文详情在输入栏上方就地展开，不是浮层。上下文只显示总量和压缩阈值，没有"指令和工具 / 对话"的拆分（`systemPromptTokens` 还没加）。
 - 对话用普通滚动容器，没有用虚拟列表；工具结果截断显示。长会话的性能留给 M4。
 - 没有 edit/write 的 diff 视图，参数按 JSON 显示。
 - 每个工作区只显示最近 30 个会话；不显示存档的会话。
-- 还没测：中文输入法、真实模型下改文件的完整流程。这两项都需要手动操作窗口。
+- 还没测：中文输入法、真实模型下改文件的完整流程，以及设置页的点击操作（编辑 / 保存服务商、从接口发现模型、切开关）。这些都需要手动操作窗口；设置命令本身有 Go 测试（`rpc/settings_test.go`），各页面的显示截图看过。
 
 ## 1. 原则
 
@@ -77,7 +79,7 @@ cargo +stable-x86_64-pc-windows-msvc run --manifest-path desktop/Cargo.toml -- -
 - **并发**：不同工作区可以同时运行（各是各的进程）；同一个工作区一次只运行一个会话，运行中不能在这个工作区里换会话（RPC 的 `switch_session` 本来就拒绝），但可以切到别的工作区。侧栏在运行中的会话旁加标记。
 - **会话只属于创建它的文件夹**，模型不能改变工作目录，只有用户（宿主）能选文件夹。这一点借鉴 dsh 的 `docs/subsystems/working-directory.md`（"A Session works in one directory"），goPi 的会话文件本来就按 cwd 分目录存放。
 - **文件夹不见了**（被删或移走）：侧栏里这个工作区标灰，提示"找不到文件夹"，可以移除或重新定位；不自动删会话文件。
-- 子进程用 `CREATE_NO_WINDOW` 启动，stderr 写到桌面端日志；`gopi.exe` 先在桌面端可执行文件旁边找，再找 PATH。
+- 子进程用 `CREATE_NO_WINDOW` 启动，stderr 写到桌面端日志。后端按 `GOPI_BIN`、桌面 exe 同目录、Cargo 构建产物的顺序选择。
 - 关闭窗口：关掉所有子进程的 stdin → gopi 中断运行、写完会话文件后自行退出（RPC 已保证）；3 秒没退出再强杀。
 - 子进程意外退出：那个工作区显示横幅和"重启"按钮，重启后 `session_loaded` 恢复界面，其他工作区不受影响。
 
@@ -103,11 +105,11 @@ cargo +stable-x86_64-pc-windows-msvc run --manifest-path desktop/Cargo.toml -- -
 
 | 区域 | 配方里的槽位 | 原型里做什么 | 用到的 RPC |
 |---|---|---|---|
-| 侧栏 | `nav.projects` | 工作区分组（可折叠）；添加文件夹（系统选择框）、从列表移除（不删文件）；每组下列会话，运行中的加标记；"新会话"建在当前工作区 | `list_sessions`、`new_session`、`switch_session` |
+| 侧栏 | `nav.projects` | 每个工作区都有新建入口。展开后可打开保存过的会话，删除会话须二次确认 | `list_sessions`、`new_session`、`switch_session`、`delete_session` |
 | 对话 | `main.activity` + `main.artifact` | 用户消息、助手文字（Markdown）、可折叠的思考、工具调用卡片（参数 + 结果，edit/write 显示 diff）、重试/压缩提示、"用时" | 事件流 |
 | 审批 | `approval.approve` | **内嵌在工具卡片里**（不弹窗）：允许一次 / 总是允许 / 拒绝 | `approve` |
 | 输入框 | 配方 `agent-chat` 的 `footer.composer` | 空闲时发送；运行中发送 = 插话（`steer`），Alt+Enter = 追加（`follow_up`）；Esc 中断 | `prompt`、`steer`、`follow_up`、`abort` |
-| 输入栏底部 | — | 左：模型菜单（按服务商分组，没 key 的灰掉；下方一排思考强度）。右：审批模式菜单（默认审批 / Turbo）、上下文圆环（点开：已用百分比、"指令和工具 / 对话 / 剩余"三段、自动压缩阈值线、"立即压缩"）、发送 / 停止 | `get_available_models`、`set_model`、`set_thinking_level`、**`set_approval_mode`（待加）**、`get_session_stats`、`compact` |
+| 输入栏底部 | — | 左：模型菜单（按服务商分组，没 key 的灰掉；下方一排思考强度）。右：审批模式菜单（默认审批 / Turbo）、上下文圆环（点开：已用百分比、"指令和工具 / 对话 / 剩余"三段、自动压缩阈值线、"立即压缩"）、发送 / 停止 | `get_available_models`、`set_model`、`set_thinking_level`、`set_approval_mode`、`get_session_stats`、`compact` |
 | 标题栏 | — | 工作区名 › 会话名、运行状态 | `get_state` |
 
 遵守配方里的两条约束：
@@ -119,16 +121,16 @@ cargo +stable-x86_64-pc-windows-msvc run --manifest-path desktop/Cargo.toml -- -
 
 ### 设置页
 
-从侧栏底部的"设置"进入，整页替换对话区，左边是分类，左上角"返回对话"。每个分类开头写明保存在哪里：gopi 的 `settings.json`（和 Web UI 共用，所有工作区共用）还是桌面端的 `desktop.json`。
+从侧栏底部的"设置"进入，整页替换对话区，左边是分类，左上角"返回对话"。每个分类开头写明保存在哪里：gopi 的 `settings.json`（所有工作区共用）还是桌面端的 `desktop.json`。
 
 | 分类 | 内容 | 保存在 | 用到的 RPC |
 |---|---|---|---|
-| 模型服务商 | 新会话的默认模型（只读显示，在输入栏切换）；服务商卡片：名称、协议、接口地址、key 状态（末四位或 `$环境变量`，缺 key 标黄）、模型数；"编辑"在卡片里展开表单：名称、协议（Anthropic Messages / OpenAI Responses）、接口地址、API Key（密码框，留空保持不变）、模型表（ID、窗口、思考开关、删除）、"从接口发现模型"；"保存"是唯一的主按钮；默认模型所在的服务商不能删 | settings.json | **`get_settings`、`put_provider`、`delete_provider`、`discover_models`（待加）** |
-| 对话 | 系统提示词预设（单选，显示文件名和说明）；Turbo 审批模式、自动压缩、自动重试三个开关 | settings.json | **`list_system_prompts`、`set_defaults`（待加）**；`set_auto_compaction`、`set_auto_retry` 已有 |
+| 模型服务商 | 新会话的默认模型（只读显示，在输入栏切换）；服务商卡片：名称、协议、接口地址、key 状态（末四位或 `$环境变量`，缺 key 标黄）、模型数；"编辑"在卡片里展开表单：名称、协议（Anthropic Messages / OpenAI Responses）、接口地址、API Key（密码框，留空保持不变）、模型表（ID、窗口、思考开关、删除）、"从接口发现模型"；"保存"是唯一的主按钮；默认模型所在的服务商不能删 | settings.json | `get_settings`、`put_provider`、`delete_provider`、`discover_models`（已加，见 rpc.md） |
+| 对话 | 系统提示词预设（单选，显示文件名和说明）；Turbo 审批模式、自动压缩、自动重试三个开关 | settings.json | `list_system_prompts`、`set_defaults`（已加；三个开关都走 `set_defaults`） |
 | 工作区 | 文件夹列表（路径、进程状态、移除）、添加文件夹；空闲进程多久关闭（5 / 10 / 30 分钟 / 从不） | desktop.json | 无（桌面端自己管） |
 | 通用 | 启动时回到上次的会话；外观（原型只有深色）；关于：gopi 路径、版本、设置文件、日志目录 | desktop.json | 无 |
 
-设置命令都是 Web 端已有接口的 RPC 版本：`server.SettingsStore` 由 `*config.Store` 实现，RPC 的 `Host` 接口加几个方法转给它即可，key 永远不回传（和 `Store.Public` 一样只给 `hasApiKey` / `apiKeyHint`）。
+设置命令在 `rpc/settings.go`：可选的 `rpc.SettingsHost` 接口，由 cmd/gopi 的 `rpcHost` 转给 `*config.Store`；key 永远不回传（`Store.Public` 只给 `hasApiKey` / `apiKeyHint`）。
 
 ## 4. Rust 代码结构
 

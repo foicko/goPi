@@ -1,23 +1,45 @@
 //! goPi 桌面端（docs/desktop-prototype.md）：GPUI 写的界面，每个工作区驱动一个 `gopi -rpc -cwd <文件夹>` 子进程。
 //!
 //! 用法：`gopi-desktop [给 gopi 的参数…]`，例如 `gopi-desktop -demo` 让每个工作区都用演示模型。
-//! gopi 可执行文件由 `GOPI_BIN` 指定，否则用 PATH 上的 `gopi`；工作区列表存在 `<用户配置目录>/gopi/desktop.json`
+//! gopi 由 Cargo 构建，发布时可放在桌面程序旁边，也可用 `GOPI_BIN` 指定；工作区列表存在 `<用户配置目录>/gopi/desktop.json`
 //! （`GOPI_DESKTOP_CONFIG` 可以换一个）。
 
-// 发布版不弹控制台窗口；调试版保留，方便看子进程的 stderr。
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod app;
+#[cfg(windows)]
+mod instance;
 mod rpc;
+mod settings;
 mod state;
 mod ui;
 mod workspaces;
 
+use futures::StreamExt;
+use gpui_kit::component::TitleBar;
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::*;
 
 fn main() {
-    let gopi_args: Vec<String> = std::env::args().skip(1).collect();
+    let mut gopi_args: Vec<String> = std::env::args().skip(1).collect();
+    let folder = if matches!(gopi_args.as_slice(), [arg] if arg == ".") {
+        gopi_args.clear();
+        Some(std::env::current_dir().expect("读取当前目录失败"))
+    } else {
+        None
+    };
+    let config = std::path::absolute(workspaces::default_path()).expect("解析桌面配置路径失败");
+    #[cfg(windows)]
+    let mut requests = match instance::listen_or_forward(&config, &folder) {
+        Ok(Some(requests)) => requests,
+        Ok(None) => return,
+        Err(error) => {
+            eprintln!("无法连接 goPi 窗口：{error}");
+            return;
+        }
+    };
+    #[cfg(not(windows))]
+    let mut requests = futures::stream::empty::<Option<std::path::PathBuf>>();
     let started = std::time::Instant::now();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -32,18 +54,34 @@ fn main() {
             })
             .detach();
             let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
+            // 标题栏由界面自己画（ui.rs 的 render_title_bar），和侧栏、对话区连成一体（原型的样子）。
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("goPi".into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
+                window_min_size: Some(size(px(760.), px(480.))),
+                ..TitleBar::window_options()
             };
-            gpui_kit::open_window(options, cx, move |window, cx| {
-                let view = cx.new(|cx| app::DesktopApp::new(gopi_args, window, cx));
+            let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+                let view = cx.new(|cx| app::DesktopApp::new(config, folder, gopi_args, window, cx));
                 eprintln!("窗口就绪：{} ms", started.elapsed().as_millis());
                 view
+            });
+            cx.spawn(async move |cx| {
+                let Ok((window, view)) = opening.await else {
+                    return;
+                };
+                while let Some(folder) = requests.next().await {
+                    if window
+                        .update(cx, |_, window, cx| {
+                            if let Some(path) = folder {
+                                view.update(cx, |app, cx| app.open_folder(path, cx));
+                            }
+                            window.activate_window();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
             })
             .detach();
             cx.activate(true);

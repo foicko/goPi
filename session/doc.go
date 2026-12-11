@@ -1,7 +1,7 @@
 // Package session 把会话存成只追加写入的 JSONL；每条记录带 id/parentId，构成一棵树。
 //
 // 对应 pi 的 packages/coding-agent/src/core/session-manager.ts，文件格式和 pi 的 v3 相同
-// （study/06-session/session-format.md）：
+// （pi 的文档是 packages/coding-agent/docs/session-format.md）：
 //
 //	entry.go     文件头和条目的类型、JSON 格式
 //	manager.go   Manager：内存里的树 + 追加写文件；从叶子走到根还原上下文（考虑压缩）

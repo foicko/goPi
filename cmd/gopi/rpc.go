@@ -124,6 +124,23 @@ func (h *rpcHost) ListSessions(ctx context.Context) ([]rpc.SessionSummary, error
 	return out, nil
 }
 
+func (h *rpcHost) DeleteSession(ctx context.Context, id string) error {
+	sessions, err := h.ListSessions(ctx)
+	if err != nil {
+		return err
+	}
+	for _, s := range sessions {
+		if s.ID == id {
+			if err := session.Delete(s.Path); err != nil {
+				return err
+			}
+			session.RemoveListIndex(s.Path)
+			return nil
+		}
+	}
+	return errors.New("这个工作区里找不到该会话")
+}
+
 func (h *rpcHost) AvailableModels() []rpc.ModelInfo {
 	if h.c.demo {
 		return []rpc.ModelInfo{{Provider: demoModel.Provider, ProviderName: "演示", API: demoModel.API, ID: demoModel.ID,
@@ -201,6 +218,25 @@ func (h *rpcHost) SetApprovalMode(mode string) error {
 	}
 	return h.store.SetDefaults(config.DefaultsUpdate{ApprovalMode: &mode})
 }
+
+// 设置命令（rpc.SettingsHost，桌面端的设置页用）：直接转给 *config.Store，
+// key 永远不回传（Store.Public 只给 hasApiKey / apiKeyHint）。
+var _ rpc.SettingsHost = (*rpcHost)(nil)
+
+func (h *rpcHost) Settings() config.Public                   { return h.store.Public() }
+func (h *rpcHost) SetDefaults(u config.DefaultsUpdate) error { return h.store.SetDefaults(u) }
+func (h *rpcHost) PutProvider(id string, u config.ProviderUpdate) error {
+	return h.store.PutProvider(id, u)
+}
+func (h *rpcHost) DeleteProvider(id string) error { return h.store.DeleteProvider(id) }
+
+// DiscoverModels 见 settings.go 的 discoverModels（GET /v1/models 或 /models）。
+func (h *rpcHost) DiscoverModels(ctx context.Context, req rpc.DiscoverRequest) ([]config.Model, error) {
+	return discoverModels(h.store)(ctx, req)
+}
+
+// SystemPrompts 见 sysprompts.go：每次现扫 system-prompts 目录。
+func (h *rpcHost) SystemPrompts() any { return listSystemPrompts(h.c, h.store) }
 
 func demoToggle(r protocol.Runner, set func(*coding.AgentSession)) error {
 	s, ok := r.(*coding.AgentSession)

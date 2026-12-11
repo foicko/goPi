@@ -1,25 +1,22 @@
 package main
 
-// 会话存在哪里、怎么打开：把 gopi/session（文件格式）、gopi/coding（AgentSession）和 server.SessionStore 接起来。
+// 会话存在哪里、怎么打开：把 gopi/session（文件格式）、gopi/coding（AgentSession）接起来，给打印模式和 RPC 模式用。
 //
 // 对应 pi 的 main.ts 里选会话的部分（--continue、--no-session、--session-dir 这几个参数和
 // SessionManager.create / continueRecent / inMemory 的选择）。Web 模式要同时管理很多会话，
 // 所以多了一个 fileStore，它让 server 能列出、打开保存过的会话。
 
 import (
-	"context"
 	"flag"
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"gopi/agent"
 	"gopi/ai"
 	"gopi/coding"
 	"gopi/config"
 	"gopi/protocol"
-	"gopi/server"
 	"gopi/session"
 )
 
@@ -65,7 +62,7 @@ func newSession(c options, store *config.Store, sm *session.Manager) (*coding.Ag
 		s, err := coding.NewSession(coding.Options{Model: demoModel, Provider: demoProvider(), Cwd: c.cwd, ThinkingLevel: ai.ThinkingLow,
 			ContextFiles: loaded.ContextFiles, Skills: loaded.Skills, PromptTemplates: loaded.PromptTemplates, LoadResources: load,
 			Preamble: loaded.Preamble, SystemPrompt: loaded.SystemPrompt, AppendSystemPrompt: loaded.AppendSystemPrompt,
-			EmitRequestSent: c.web, EmitResponseRaw: c.web, ToolExecution: toolExecution, Tools: toolNames}, sm, demoRetryPolicy)
+			ToolExecution: toolExecution, Tools: toolNames}, sm, demoRetryPolicy)
 		if err == nil {
 			s.SetCompactionSettings(demoCompaction)
 		}
@@ -87,11 +84,8 @@ func newSession(c options, store *config.Store, sm *session.Manager) (*coding.Ag
 		Preamble:           loaded.Preamble,
 		SystemPrompt:       loaded.SystemPrompt,
 		AppendSystemPrompt: loaded.AppendSystemPrompt,
-		// Web 界面的 Inspector 要看每次请求的请求体和原始响应；打印模式不需要（-raw 直接打印请求体）。
-		EmitRequestSent: c.web,
-		EmitResponseRaw: c.web,
-		ToolExecution:   toolExecution,
-		Tools:           toolNames,
+		ToolExecution:      toolExecution,
+		Tools:              toolNames,
 		// MaxTokens 不在这里给：留空时 provider 用 Model.MaxTokens，这样改设置时只要换模型（见 settings.go）。
 	}, sm, ai.DefaultRetryPolicy)
 }
@@ -172,81 +166,4 @@ func runnerFor(c options, store *config.Store, s *coding.AgentSession, sm *sessi
 		return res.Preamble, res.SystemPrompt, res.AppendSystemPrompt
 	}
 	return r
-}
-
-// fileStore 实现 server.SessionStore：会话是 dir 里的 JSONL 文件。
-type fileStore struct {
-	c     options
-	store *config.Store
-	dir   string
-	cwd   string
-}
-
-var _ server.SessionStore = (*fileStore)(nil)
-
-// Create 新建会话。文件要等第一条消息才创建（session.Manager 的约定），所以建了不说话的会话不会留下文件，
-// 服务重启后也就不会出现在列表里。
-func (f *fileStore) Create() (server.StoredSession, error) {
-	sm, err := session.Create(f.cwd, f.dir)
-	if err != nil {
-		return server.StoredSession{}, err
-	}
-	s, err := newSession(f.c, f.store, sm)
-	if err != nil {
-		return server.StoredSession{}, err
-	}
-	now := time.Now()
-	return server.StoredSession{ID: sm.ID(), Runner: runnerFor(f.c, f.store, s, sm), CreatedAt: now, UpdatedAt: now}, nil
-}
-
-// Open 按 id 找到会话文件并打开，历史交给 agent，也交给 server（放进 session_loaded 事件）。
-func (f *fileStore) Open(id string) (server.StoredSession, error) {
-	path := session.FindByID(f.dir, id)
-	if path == "" {
-		return server.StoredSession{}, server.ErrSessionNotFound
-	}
-	sm, err := session.Open(path)
-	if err != nil {
-		return server.StoredSession{}, err
-	}
-	s, err := newSession(f.c, f.store, sm)
-	if err != nil {
-		return server.StoredSession{}, err
-	}
-	info := sm.Info()
-	return server.StoredSession{
-		ID: id, Runner: runnerFor(f.c, f.store, s, sm), Title: info.Title(), Archived: info.Archived,
-		CreatedAt: info.Created, UpdatedAt: info.Modified,
-		History: sm.Transcript(),
-	}, nil
-}
-
-// List 列出 dir 里属于这个工作目录的会话。
-func (f *fileStore) List() ([]server.StoredInfo, error) {
-	return f.ListNonresident(context.Background(), nil)
-}
-
-func (f *fileStore) ListNonresident(ctx context.Context, resident map[string]struct{}) ([]server.StoredInfo, error) {
-	infos, err := session.ListIndexed(ctx, f.dir, f.cwd, resident)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]server.StoredInfo, len(infos))
-	for i, in := range infos {
-		out[i] = server.StoredInfo{ID: in.ID, Title: in.Title(), Archived: in.Archived, CreatedAt: in.Created, UpdatedAt: in.Modified}
-	}
-	return out, nil
-}
-
-// Delete 删除磁盘上对应的会话文件（尚未落盘的空会话直接返回 nil）。
-func (f *fileStore) Delete(id string) error {
-	path := session.FindByID(f.dir, id)
-	if path == "" {
-		return nil
-	}
-	if err := session.Delete(path); err != nil {
-		return err
-	}
-	session.RemoveListIndex(path)
-	return nil
 }

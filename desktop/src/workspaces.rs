@@ -17,6 +17,32 @@ pub struct WorkspaceEntry {
     pub name: String,
 }
 
+impl WorkspaceEntry {
+    pub fn new(path: PathBuf) -> Self {
+        let name = folder_name(&path);
+        Self { path, name }
+    }
+}
+
+/// 保留已保存的路径，比较时识别同一目录的不同写法与别名。
+pub fn find_workspace<'a>(
+    entries: impl Iterator<Item = &'a WorkspaceEntry>,
+    path: &Path,
+) -> Option<usize> {
+    let resolved = path.canonicalize().ok();
+    entries.enumerate().find_map(|(index, entry)| {
+        (entry.path == path
+            || resolved.as_ref().is_some_and(|target| {
+                entry
+                    .path
+                    .canonicalize()
+                    .as_ref()
+                    .is_ok_and(|saved| saved == target)
+            }))
+        .then_some(index)
+    })
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Last {
     /// 工作区的文件夹路径。
@@ -32,6 +58,12 @@ pub struct DesktopConfig {
     pub workspaces: Vec<WorkspaceEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<Last>,
+    /// 空闲多少分钟后关掉不是当前工作区的子进程；没写是 10，0 表示从不关。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_minutes: Option<u32>,
+    /// 启动时回到上次的会话；没写表示是。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_last: Option<bool>,
 }
 
 /// Go 的 `os.UserConfigDir`：Windows 是 %AppData%，macOS 是 ~/Library/Application Support，其他是 $XDG_CONFIG_HOME 或 ~/.config。
@@ -67,6 +99,14 @@ pub fn folder_name(path: &Path) -> String {
 }
 
 impl DesktopConfig {
+    /// 空闲关闭的时限；None 表示从不关。
+    pub fn idle_limit(&self) -> Option<std::time::Duration> {
+        match self.idle_minutes.unwrap_or(10) {
+            0 => None,
+            m => Some(std::time::Duration::from_secs(u64::from(m) * 60)),
+        }
+    }
+
     /// 读配置；文件不存在时返回空配置，格式坏了时报错（不悄悄覆盖用户的文件）。
     pub fn load(path: &Path) -> io::Result<DesktopConfig> {
         match std::fs::read(path) {
@@ -86,16 +126,6 @@ impl DesktopConfig {
         std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
         std::fs::rename(&tmp, path)
     }
-
-    /// 添加一个文件夹；已经在列表里就不重复添加。返回它在列表里的位置。
-    pub fn add(&mut self, path: PathBuf) -> usize {
-        if let Some(i) = self.workspaces.iter().position(|w| w.path == path) {
-            return i;
-        }
-        let name = folder_name(&path);
-        self.workspaces.push(WorkspaceEntry { path, name });
-        self.workspaces.len() - 1
-    }
 }
 
 #[cfg(test)]
@@ -112,9 +142,14 @@ mod tests {
         );
 
         let mut c = DesktopConfig::default();
-        assert_eq!(c.add(PathBuf::from("/x/goPi")), 0);
-        assert_eq!(c.add(PathBuf::from("/x/blog")), 1);
-        assert_eq!(c.add(PathBuf::from("/x/goPi")), 0);
+        c.workspaces
+            .push(WorkspaceEntry::new(PathBuf::from("/x/goPi")));
+        c.workspaces
+            .push(WorkspaceEntry::new(PathBuf::from("/x/blog")));
+        assert_eq!(
+            find_workspace(c.workspaces.iter(), Path::new("/x/goPi")),
+            Some(0)
+        );
         assert_eq!(c.workspaces[1].name, "blog");
         c.last = Some(Last {
             workspace: PathBuf::from("/x/blog"),
@@ -122,6 +157,14 @@ mod tests {
         });
         c.save(&file).unwrap();
         assert_eq!(DesktopConfig::load(&file).unwrap(), c);
+
+        let nested = dir.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let entry = WorkspaceEntry::new(dir.clone());
+        assert_eq!(
+            find_workspace([&entry].into_iter(), &nested.join("..")),
+            Some(0)
+        );
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

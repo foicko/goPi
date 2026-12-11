@@ -16,6 +16,7 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -53,7 +54,7 @@ func (s *Server) parseEventID(v string) int64 {
 // 也让服务器能及时发现客户端已经走了（写失败）。
 const heartbeatInterval = 15 * time.Second
 
-func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, sess *Session) {
+func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	// http.ResponseWriter 默认会缓冲输出；SSE 需要每条事件立刻发出去，所以要能 Flush。
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -69,6 +70,17 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, sess *Sess
 		after, _ = strconv.ParseInt(v, 10, 64)
 	}
 
+	lease := s.acquireSession(r.PathValue("id"))
+	defer lease.release()
+	sess := s.requestSession(w, lease.id)
+	if sess == nil {
+		return
+	}
+	window := r.URL.Query().Get("view") == "window"
+	backlog, events, unsubscribe := sess.subscribe(after, window)
+	defer unsubscribe()
+	lease.release()
+
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream; charset=utf-8")
 	h.Set("Cache-Control", "no-cache")
@@ -76,17 +88,29 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, sess *Sess
 	h.Set("X-Accel-Buffering", "no") // 告诉 nginx 之类的反向代理不要缓冲
 	w.WriteHeader(http.StatusOK)
 
-	backlog, events, unsubscribe := sess.Subscribe(after)
-	defer unsubscribe()
-
 	write := func(id int64, data []byte) error {
 		_, err := fmt.Fprintf(w, "id: %s-%d\ndata: %s\n\n", s.epoch, id, data)
 		return err
 	}
+	writeEvent := func(env sessionEnvelope) error {
+		wire := env.Envelope
+		if !window && env.legacySnapshot != nil {
+			data, err := json.Marshal(env.legacySnapshot)
+			if err != nil {
+				return err
+			}
+			wire.Event = data
+		}
+		data := mustMarshal(wire)
+		if env.isSnapshot {
+			slog.Info("session history snapshot", "session_id", sess.ID, "bytes", len(data), "window", window)
+		}
+		return write(wire.ID, data)
+	}
 	// 让浏览器断线后 1 秒重连（默认大约 3 秒）。
 	fmt.Fprint(w, "retry: 1000\n\n")
 	for _, env := range backlog {
-		if write(env.ID, mustMarshal(env)) != nil {
+		if writeEvent(env) != nil {
 			return
 		}
 	}
@@ -102,7 +126,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, sess *Sess
 			if !ok {
 				return // 订阅者太慢被断开了；浏览器会带着 Last-Event-ID 重连
 			}
-			if write(env.ID, mustMarshal(env)) != nil {
+			if writeEvent(env) != nil {
 				return
 			}
 			// 一次把 channel 里已经排着的事件都写掉再 Flush，减少系统调用。
@@ -113,7 +137,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, sess *Sess
 						flusher.Flush()
 						return
 					}
-					if write(env.ID, mustMarshal(env)) != nil {
+					if writeEvent(env) != nil {
 						return
 					}
 				default:

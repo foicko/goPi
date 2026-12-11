@@ -264,7 +264,7 @@ func TestCheckStreamRetryAndSessionRules(t *testing.T) {
 	cases["compaction inside a run"] = struct {
 		events []json.RawMessage
 		want   string
-	}{insert(comp, 2, json.RawMessage(`{"type":"compaction_start","reason":"threshold"}`)), "after agent_end or between runs"}
+	}{insert(comp, 2, json.RawMessage(`{"type":"compaction_start","reason":"threshold"}`)), "between turns"}
 	queue := streamEvents(t, "queue")
 	cases["second run without a queued message"] = struct {
 		events []json.RawMessage

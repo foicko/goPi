@@ -23,7 +23,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"math"
 	"regexp"
@@ -161,7 +160,8 @@ func (g *grepState) event(file string, lineNumber int, text string, isMatch bool
 	}
 }
 
-// searchFile 在一个文件里找匹配，按 rg 的样子产生匹配行和上下文行（重叠的上下文只出现一次）。
+// searchFile 流式扫描一个文件，按 rg 的样子产生匹配行和上下文行（重叠的上下文只出现一次）。
+// 用定长环形缓冲区保存最多 g.context 行前文，避免把整个大文件读进内存，且达到匹配上限或取消时立刻停读。
 func (g *grepState) searchFile(ctx context.Context, e env.Env, abs, display string, re *regexp.Regexp) {
 	f, err := e.Open(ctx, abs)
 	if err != nil {
@@ -173,43 +173,54 @@ func (g *grepState) searchFile(ctx context.Context, e env.Env, abs, display stri
 	if bytes.IndexByte(head, 0) >= 0 {
 		return // 二进制文件
 	}
-	var lines []string
-	for {
-		line, err := r.ReadString('\n')
-		if line != "" || err == nil {
-			// 只去掉行尾的换行（\r\n 或 \n）：行中间单独的 \r 是内容，和 read 工具一样。
-			line = strings.TrimSuffix(line, "\n")
-			line = strings.TrimSuffix(line, "\r")
-			lines = append(lines, line)
-		}
-		if err != nil {
-			if err != io.EOF {
-				return
-			}
-			break
-		}
+
+	type numberedLine struct {
+		num  int
+		text string
 	}
-	shownUntil := -1 // 已经输出到第几行（下标），避免重叠的上下文重复输出
-	for i, line := range lines {
+	var before []numberedLine
+	if g.context > 0 {
+		before = make([]numberedLine, g.context)
+	}
+	beforeHead, beforeCount := 0, 0
+	afterRemaining := 0
+	lineNum := 0
+
+	for {
 		if g.done || ctx.Err() != nil {
 			return
 		}
-		if !re.MatchString(line) {
-			continue
-		}
-		from := max(i-g.context, shownUntil+1)
-		for j := from; j < i; j++ {
-			g.event(display, j+1, lines[j], false)
-		}
-		g.event(display, i+1, line, true)
-		shownUntil = i
-		// 后文：遇到下一个匹配就停下，交给外层循环（它会作为匹配输出）。
-		for j := i + 1; j <= i+g.context && j < len(lines); j++ {
-			if re.MatchString(lines[j]) {
-				break
+		line, err := r.ReadString('\n')
+		if line != "" || err == nil {
+			lineNum++
+			// 只去掉行尾的换行（\r\n 或 \n）：行中间单独的 \r 是内容，和 read 工具一样。
+			line = strings.TrimSuffix(line, "\n")
+			line = strings.TrimSuffix(line, "\r")
+
+			if re.MatchString(line) {
+				// 输出此前尚未输出过的前文行。
+				for k := 0; k < beforeCount; k++ {
+					bl := before[(beforeHead+k)%len(before)]
+					g.event(display, bl.num, bl.text, false)
+				}
+				beforeHead, beforeCount = 0, 0
+				g.event(display, lineNum, line, true)
+				afterRemaining = g.context
+			} else if afterRemaining > 0 {
+				g.event(display, lineNum, line, false)
+				afterRemaining--
+			} else if len(before) > 0 {
+				if beforeCount < len(before) {
+					before[(beforeHead+beforeCount)%len(before)] = numberedLine{num: lineNum, text: line}
+					beforeCount++
+				} else {
+					before[beforeHead] = numberedLine{num: lineNum, text: line}
+					beforeHead = (beforeHead + 1) % len(before)
+				}
 			}
-			g.event(display, j+1, lines[j], false)
-			shownUntil = j
+		}
+		if err != nil {
+			return
 		}
 	}
 }
@@ -217,9 +228,9 @@ func (g *grepState) searchFile(ctx context.Context, e env.Env, abs, display stri
 // grepGlob 是 grep 的 glob 过滤（rg 的 --glob）：没有 / 的模式匹配文件名，有 / 的从搜索目录开始匹配；
 // 开头的 ! 表示排除。
 type grepGlob struct {
-	pattern string
-	negate  bool
-	path    bool
+	patterns [][]string
+	negate   bool
+	path     bool
 }
 
 func newGrepGlob(glob string) *grepGlob {
@@ -235,16 +246,27 @@ func newGrepGlob(glob string) *grepGlob {
 	for strings.HasPrefix(glob, "./") {
 		glob = glob[2:]
 	}
-	g.pattern = glob
 	g.path = strings.Contains(glob, "/")
+	expanded := expandBraces(glob)
+	g.patterns = make([][]string, len(expanded))
+	for i, p := range expanded {
+		g.patterns[i] = strings.Split(p, "/")
+	}
 	return g
 }
 
 func (g *grepGlob) matches(rel string) bool {
-	if g.path {
-		return matchGlob(g.pattern, rel, false)
+	target := rel
+	if !g.path {
+		target = rel[strings.LastIndex(rel, "/")+1:]
 	}
-	return matchGlob(g.pattern, rel[strings.LastIndex(rel, "/")+1:], false)
+	segs := strings.Split(target, "/")
+	for _, pat := range g.patterns {
+		if matchSegments(pat, segs, false) {
+			return true
+		}
+	}
+	return false
 }
 
 func executeGrep(ctx context.Context, e env.Env, p grepParams) (agent.ToolResult, error) {

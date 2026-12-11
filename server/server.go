@@ -44,6 +44,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -77,7 +78,48 @@ type Options struct {
 	Settings SettingsStore
 	// DiscoverModels 去服务商的接口上查模型列表；nil 时那个接口返回 501。
 	DiscoverModels func(ctx context.Context, req DiscoverRequest) ([]config.Model, error)
+	// SystemPrompts 返回 system-prompts/ 目录里可选的系统提示词 MD 列表；nil 时接口返回 501。
+	SystemPrompts func() SystemPromptsResponse
+	// ListFiles 列出工作目录（或其子目录）里的文件与文件夹；nil 时接口返回 501。
+	ListFiles func(relPath string) (FilesResponse, error)
+	// MaxCachedSessions 是持久化模式下内存中最多缓存的会话数（<= 0 时默认 64）；超出时按 LRU 卸载空闲且无订阅者的会话。
+	MaxCachedSessions int
 }
+
+// FileEntry 是工作目录浏览器里的一项（文件或文件夹）。
+type FileEntry struct {
+	Name  string `json:"name"`
+	Path  string `json:"path"`
+	IsDir bool   `json:"isDir"`
+	Size  int64  `json:"size,omitempty"`
+}
+
+// FilesResponse 是 GET /api/files 的响应。
+type FilesResponse struct {
+	Path    string      `json:"path"`
+	Entries []FileEntry `json:"entries"`
+}
+
+// SystemPromptPreset 是 GET /api/system-prompts 返回的单个系统提示词 MD 文件信息。
+type SystemPromptPreset struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Mode        string `json:"mode"`
+	Content     string `json:"content"`
+	FilePath    string `json:"filePath"`
+	Source      string `json:"source"`
+}
+
+// SystemPromptsResponse 是 GET /api/system-prompts 的响应。
+type SystemPromptsResponse struct {
+	Active     string               `json:"active"`
+	Overridden bool                 `json:"overridden,omitempty"`
+	Dirs       []string             `json:"dirs"`
+	Presets    []SystemPromptPreset `json:"presets"`
+}
+
+const defaultMaxCachedSessions = 64
 
 // SettingsStore 是 server 对设置的全部要求：读出给浏览器看的版本，校验并应用修改。
 // 写成接口，测试里可以换成别的实现，server 也不用关心设置存在哪里。
@@ -105,8 +147,11 @@ type Server struct {
 	// 浏览器带着上一次启动的 Last-Event-ID 重连时，epoch 对不上，就从头补发，而不是把新的事件当成已经收到过的。
 	epoch string
 
-	mu       sync.Mutex
-	sessions map[string]*Session // 这次启动后打开过的会话
+	mu           sync.Mutex
+	sessions     map[string]*Session // 这次启动后打开过的会话
+	lastAccess   map[string]int64    // LRU 序号，用于持久化模式下卸载空闲会话
+	accessSeq    int64
+	sessionGates map[string]*sessionGate
 }
 
 // New 创建 Server。
@@ -114,11 +159,14 @@ func New(o Options) *Server {
 	if o.Token == "" {
 		o.Token = randomHex(16)
 	}
+	if o.MaxCachedSessions <= 0 {
+		o.MaxCachedSessions = defaultMaxCachedSessions
+	}
 	store := o.Store
 	if store == nil {
 		store = memoryStore{newRunner: o.NewRunner}
 	}
-	return &Server{opts: o, store: store, epoch: randomHex(4), sessions: map[string]*Session{}}
+	return &Server{opts: o, store: store, epoch: randomHex(4), sessions: map[string]*Session{}, lastAccess: map[string]int64{}, sessionGates: map[string]*sessionGate{}}
 }
 
 // Token 返回启动 token（打印给用户的网址里要带上它）。
@@ -135,12 +183,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/settings/providers/{pid}", s.handlePutProvider)
 	mux.HandleFunc("DELETE /api/settings/providers/{pid}", s.handleDeleteProvider)
 	mux.HandleFunc("POST /api/settings/discover-models", s.handleDiscoverModels)
+	mux.HandleFunc("GET /api/system-prompts", s.handleSystemPrompts)
+	mux.HandleFunc("GET /api/files", s.handleListFiles)
 	mux.HandleFunc("POST /api/sessions", s.handleCreate)
 	mux.HandleFunc("GET /api/sessions", s.handleList)
 	mux.HandleFunc("GET /api/sessions/{id}", s.withSession(s.handleGet))
+	mux.HandleFunc("DELETE /api/sessions/{id}", s.handleDeleteSession)
 	mux.HandleFunc("POST /api/sessions/{id}/prompt", s.withSession(s.handlePrompt))
-	mux.HandleFunc("POST /api/sessions/{id}/steer", s.withSession(s.handleQueue(false)))
-	mux.HandleFunc("POST /api/sessions/{id}/follow_up", s.withSession(s.handleQueue(true)))
+	mux.HandleFunc("POST /api/sessions/{id}/steer", s.handleQueue(false))
+	mux.HandleFunc("POST /api/sessions/{id}/follow_up", s.handleQueue(true))
 	mux.HandleFunc("POST /api/sessions/{id}/abort", s.withSession(s.handleAbort))
 	mux.HandleFunc("POST /api/sessions/{id}/approve", s.withSession(s.handleApprove))
 	mux.HandleFunc("POST /api/sessions/{id}/compact", s.withSession(s.handleCompact))
@@ -150,11 +201,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/sessions/{id}/clear_queue", s.withSession(s.handleClearQueue))
 	mux.HandleFunc("POST /api/sessions/{id}/abort_retry", s.withSession(s.handleAbortRetry))
 	mux.HandleFunc("POST /api/sessions/{id}/name", s.withSession(s.handleName))
+	mux.HandleFunc("POST /api/sessions/{id}/archive", s.withSession(s.handleArchive))
 	mux.HandleFunc("POST /api/sessions/{id}/fork", s.withSession(s.handleFork))
 	mux.HandleFunc("GET /api/sessions/{id}/stats", s.withSession(s.handleStats))
 	mux.HandleFunc("GET /api/sessions/{id}/commands", s.withSession(s.handleCommands))
 	mux.HandleFunc("GET /api/sessions/{id}/export", s.withSession(s.handleExport))
-	mux.HandleFunc("GET /api/sessions/{id}/events", s.withSession(s.handleEvents))
+	mux.HandleFunc("GET /api/sessions/{id}/events", s.handleEvents)
+	mux.HandleFunc("GET /api/sessions/{id}/history", s.withSession(s.handleHistory))
+	mux.HandleFunc("GET /api/sessions/{id}/history/images/{entry}/{part}", s.withSession(s.handleHistoryImage))
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) { writeError(w, http.StatusNotFound, "no such API") })
 	if s.opts.Static != nil {
 		mux.Handle("/", staticHandler(s.opts.Static))
@@ -235,6 +289,27 @@ func (s *Server) handleDiscoverModels(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"models": models})
 }
 
+func (s *Server) handleSystemPrompts(w http.ResponseWriter, r *http.Request) {
+	if s.opts.SystemPrompts == nil {
+		writeError(w, http.StatusNotImplemented, "system prompts listing is not available")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.opts.SystemPrompts())
+}
+
+func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request) {
+	if s.opts.ListFiles == nil {
+		writeError(w, http.StatusNotImplemented, "workspace files listing is not available")
+		return
+	}
+	res, err := s.opts.ListFiles(r.URL.Query().Get("path"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 // handleSelectModel：{provider, model, thinkingLevel, persist} → 会话摘要（里面有新的 model）。
 // runner 不支持换模型（例如演示模式的假模型）时 501。
 func (s *Server) handleSelectModel(w http.ResponseWriter, r *http.Request, sess *Session) {
@@ -264,7 +339,7 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	sess := newSession(st, s.opts.NeedsApproval, false)
 	s.mu.Lock()
-	s.sessions[sess.ID] = sess
+	s.putSessionLocked(sess)
 	s.mu.Unlock()
 	writeJSON(w, http.StatusCreated, sess.Info())
 }
@@ -272,27 +347,34 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 // handleList 合并两种会话：这次启动后打开过的（信息最新，可能正在运行），和磁盘上保存的、还没打开的。
 // 最近活动的在前。
 func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
-	stored, err := s.store.List()
+	s.mu.Lock()
+	open := make([]*Session, 0, len(s.sessions))
+	resident := make(map[string]struct{}, len(s.sessions))
+	for _, sess := range s.sessions {
+		open = append(open, sess)
+		resident[sess.ID] = struct{}{}
+	}
+	s.mu.Unlock()
+
+	var stored []StoredInfo
+	var err error
+	if indexed, ok := s.store.(NonresidentSessionLister); ok {
+		stored, err = indexed.ListNonresident(r.Context(), resident)
+	} else {
+		stored, err = s.store.List()
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.mu.Lock()
-	open := make([]*Session, 0, len(s.sessions))
-	for _, sess := range s.sessions {
-		open = append(open, sess)
-	}
-	s.mu.Unlock()
 
 	list := make([]SessionInfo, 0, len(open)+len(stored))
-	seen := map[string]bool{}
 	for _, sess := range open {
 		list = append(list, sess.Info())
-		seen[sess.ID] = true
 	}
 	for _, st := range stored {
-		if !seen[st.ID] {
-			list = append(list, SessionInfo{ID: st.ID, Title: st.Title, CreatedAt: st.CreatedAt.UnixMilli(), UpdatedAt: st.UpdatedAt.UnixMilli()})
+		if _, exists := resident[st.ID]; !exists {
+			list = append(list, SessionInfo{ID: st.ID, Title: st.Title, Archived: st.Archived, CreatedAt: st.CreatedAt.UnixMilli(), UpdatedAt: st.UpdatedAt.UnixMilli()})
 		}
 	}
 	// 最近活动的在前；同时创建的（测试里常见）再按创建时间、id 排，保证顺序稳定。
@@ -305,15 +387,22 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 // session 找到 id 对应的会话：已经打开的直接返回；否则让 store 从磁盘打开（第一次访问时才读文件）。
 // 找不到返回 nil。
 //
-// 整个查找和打开都在 s.mu 里：两个请求同时访问同一个还没打开的会话时，只会打开一次，
-// 否则会有两个 agent 往同一个会话文件里追加，文件里的树就乱了。打开只是读一个文件，持锁的时间很短。
+// 调用方持有该会话的 gate，以免同时打开两个 runner 或在打开时删除。
 func (s *Server) session(id string) (*Session, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if sess := s.sessions[id]; sess != nil {
+		s.touchLocked(id)
+		s.mu.Unlock()
 		return sess, nil
 	}
+	s.mu.Unlock()
+	start := time.Now()
 	st, err := s.store.Open(id)
+	if !errors.Is(err, ErrSessionNotFound) {
+		defer func() {
+			slog.Info("session cold open", "session_id", id, "duration_ms", time.Since(start).Milliseconds(), "loaded", err == nil)
+		}()
+	}
 	if errors.Is(err, ErrSessionNotFound) {
 		return nil, nil
 	}
@@ -324,24 +413,116 @@ func (s *Server) session(id string) (*Session, error) {
 		st.UpdatedAt = time.Now()
 	}
 	sess := newSession(st, s.opts.NeedsApproval, true)
-	s.sessions[id] = sess
+	s.mu.Lock()
+	s.putSessionLocked(sess)
+	s.mu.Unlock()
 	return sess, nil
+}
+
+func (s *Server) touchLocked(id string) {
+	s.accessSeq++
+	s.lastAccess[id] = s.accessSeq
+}
+
+func (s *Server) putSessionLocked(sess *Session) {
+	s.sessions[sess.ID] = sess
+	s.touchLocked(sess.ID)
+	s.evictIdleLocked(sess.ID)
+}
+
+// evictIdleLocked 在有持久化 SessionStore 时，把超出上限的最久未访问的空闲会话从内存卸载（下次访问按需再 Open）。
+func (s *Server) evictIdleLocked(keepID string) {
+	if s.opts.Store == nil {
+		return
+	}
+	for len(s.sessions) > s.opts.MaxCachedSessions {
+		var victimID string
+		var oldest int64
+		for id, sess := range s.sessions {
+			if id == keepID || s.sessionGates[id] != nil || !sess.evictable() {
+				continue
+			}
+			seq := s.lastAccess[id]
+			if victimID == "" || seq < oldest {
+				victimID = id
+				oldest = seq
+			}
+		}
+		if victimID == "" {
+			return
+		}
+		delete(s.sessions, victimID)
+		delete(s.lastAccess, victimID)
+	}
 }
 
 // withSession 找到路径里的会话，找不到时返回 404。
 func (s *Server) withSession(h func(http.ResponseWriter, *http.Request, *Session)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		sess, err := s.session(r.PathValue("id"))
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+		lease := s.acquireSession(r.PathValue("id"))
+		defer lease.release()
+		sess := s.requestSession(w, lease.id)
+		if sess == nil {
 			return
 		}
-		if sess == nil {
-			writeError(w, http.StatusNotFound, "no such session")
-			return
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			lease.unlock()
 		}
 		h(w, r, sess)
 	}
+}
+
+func (s *Server) handleArchive(w http.ResponseWriter, r *http.Request, sess *Session) {
+	var body struct {
+		Archived bool `json:"archived"`
+	}
+	if !readJSON(w, r, &body) {
+		return
+	}
+	if err := sess.SetArchived(body.Archived); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, sess.Info())
+}
+
+// handleDeleteSession 删除会话：运行中返回 409；从持久化 store 与内存缓存里移除，断开订阅者。
+func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	start := time.Now()
+	status := http.StatusNoContent
+	defer func() {
+		slog.Info("session delete", "session_id", id, "duration_ms", time.Since(start).Milliseconds(), "status", status)
+	}()
+	lease := s.acquireSession(id)
+	defer lease.release()
+	s.mu.Lock()
+	sess := s.sessions[id]
+	s.mu.Unlock()
+	if sess != nil && sess.Running() {
+		status = http.StatusConflict
+		writeError(w, status, errRunning.Error())
+		return
+	}
+	if del, ok := s.store.(SessionDeleter); ok {
+		if err := del.Delete(id); err != nil {
+			status = http.StatusInternalServerError
+			writeError(w, status, err.Error())
+			return
+		}
+	} else if sess == nil {
+		status = http.StatusNotFound
+		writeError(w, status, "no such session")
+		return
+	}
+	if sess != nil {
+		s.mu.Lock()
+		delete(s.sessions, id)
+		delete(s.lastAccess, id)
+		s.mu.Unlock()
+		sess.CloseSubscribers()
+	}
+	w.WriteHeader(status)
 }
 
 func (s *Server) handleGet(w http.ResponseWriter, r *http.Request, sess *Session) {
@@ -400,13 +581,25 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request, sess *Sess
 }
 
 // handleQueue：{"text": …} → 202 {"queued": true}（进了队列）或 {"queued": false}（没在运行，当作 prompt 开始了一次运行）。
-func (s *Server) handleQueue(followUp bool) func(http.ResponseWriter, *http.Request, *Session) {
-	return func(w http.ResponseWriter, r *http.Request, sess *Session) {
+func (s *Server) handleQueue(followUp bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		body, ok := readMessage(w, r)
 		if !ok {
 			return
 		}
-		queued, err := sess.Queue(r.Context(), followUp, body.Text, body.Images)
+		lease := s.acquireSession(r.PathValue("id"))
+		defer lease.release()
+		sess := s.requestSession(w, lease.id)
+		if sess == nil {
+			return
+		}
+		queued, err := sess.queue(followUp, body.Text, body.Images, func(done <-chan struct{}) error {
+			return lease.waitForRun(r.Context(), sess, done)
+		})
+		if errors.Is(err, ErrSessionNotFound) {
+			writeError(w, http.StatusNotFound, "no such session")
+			return
+		}
 		if err != nil {
 			writeError(w, http.StatusConflict, err.Error())
 			return
@@ -563,7 +756,7 @@ func (s *Server) handleFork(w http.ResponseWriter, r *http.Request, sess *Sessio
 	now := time.Now()
 	forked := newSession(StoredSession{ID: res.SessionID, Runner: res.Runner, Title: clipTitle(res.Title), CreatedAt: now, UpdatedAt: now, History: res.History}, s.opts.NeedsApproval, true)
 	s.mu.Lock()
-	s.sessions[forked.ID] = forked
+	s.putSessionLocked(forked)
 	s.mu.Unlock()
 	writeJSON(w, http.StatusCreated, map[string]any{"session": forked.Info(), "text": res.Text})
 }

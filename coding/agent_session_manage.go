@@ -23,10 +23,11 @@ import (
 )
 
 var (
-	_ protocol.RetryAborter  = (*AgentSession)(nil)
-	_ protocol.SessionNamer  = (*AgentSession)(nil)
-	_ protocol.StatsReporter = (*AgentSession)(nil)
-	_ protocol.Forker        = (*AgentSession)(nil)
+	_ protocol.RetryAborter    = (*AgentSession)(nil)
+	_ protocol.SessionNamer    = (*AgentSession)(nil)
+	_ protocol.SessionArchiver = (*AgentSession)(nil)
+	_ protocol.StatsReporter   = (*AgentSession)(nil)
+	_ protocol.Forker          = (*AgentSession)(nil)
 )
 
 // SetAutoCompactionEnabled 打开或关闭自动压缩（pi 的 setAutoCompactionEnabled）。手动压缩不受影响。
@@ -63,6 +64,15 @@ func (s *AgentSession) SessionName() string { return s.session.SessionName() }
 // 名字先留在内存里，和第一条消息一起写进文件。
 func (s *AgentSession) SetSessionName(name string) error {
 	_, err := s.session.AppendSessionInfo(name)
+	return err
+}
+
+// Archived 返回会话是否已归档。
+func (s *AgentSession) Archived() bool { return s.session.Archived() }
+
+// SetArchived 更新会话的归档状态。
+func (s *AgentSession) SetArchived(archived bool) error {
+	_, err := s.session.AppendArchived(archived)
 	return err
 }
 
@@ -117,6 +127,7 @@ func (s *AgentSession) Fork(userMessageTimestamp int64, clone bool) (protocol.Fo
 	opts := s.opts
 	s.mu.Lock()
 	opts.ContextFiles, opts.Skills, opts.PromptTemplates = s.prompt.ContextFiles, s.skills, s.templates
+	opts.Preamble, opts.SystemPrompt, opts.AppendSystemPrompt = s.prompt.Preamble, s.prompt.CustomPrompt, s.prompt.AppendSystemPrompt
 	retry, comp := s.retry, s.compaction
 	s.mu.Unlock()
 	// 新会话从这个会话现在的模型开始（运行前 settingsRunner 还会按设置再设一次）。

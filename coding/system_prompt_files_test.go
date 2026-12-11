@@ -84,4 +84,55 @@ func TestAgentSessionUsesAndReloadsSystemPrompts(t *testing.T) {
 	if !strings.HasPrefix(sys, "You are a reviewer.") || strings.Contains(sys, "<tools>") || strings.Contains(sys, "<rules>") || !strings.Contains(sys, "<addendum>") {
 		t.Fatalf("custom prompt not applied after reload:\n%s", sys)
 	}
+
+	// Reload 之后 Fork/Clone 出的新会话也应该继承重载后的 SYSTEM.md 和 APPEND_SYSTEM.md。
+	forked, err := s.Fork(0, true)
+	if err != nil {
+		t.Fatalf("Fork clone: %v", err)
+	}
+	forkedSys := forked.Runner.(*AgentSession).Agent().State().SystemPrompt
+	if !strings.HasPrefix(forkedSys, "You are a reviewer.") || !strings.Contains(forkedSys, "<addendum>\nAlways answer in Chinese.\n</addendum>") {
+		t.Fatalf("forked session lost reloaded system prompts:\n%s", forkedSys)
+	}
+}
+
+func TestSystemPromptPresetsLoadingAndModes(t *testing.T) {
+	cwd, global := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(global, "system-prompts", "default.md"), "---\nname: Global Default\n---\nGlobal intro")
+	writeFile(t, filepath.Join(cwd, "system-prompts", "default.md"), "---\nname: Project Default\ndescription: Project desc\nmode: preamble\n---\nProject intro")
+	writeFile(t, filepath.Join(cwd, "system-prompts", "strict.md"), "---\nname: Strict Reviewer\nmode: replace\n---\nOnly review.")
+	writeFile(t, filepath.Join(cwd, "system-prompts", "extra.md"), "---\nname: Extra Rules\nmode: append\n---\nAlways use Go 1.27.")
+
+	presets, diags := LoadSystemPromptPresets(cwd, global)
+	if len(presets) != 3 {
+		t.Fatalf("presets = %d, want 3", len(presets))
+	}
+	if presets[0].ID != "default" || presets[0].Name != "Project Default" || presets[0].Source != "project" {
+		t.Fatalf("default preset should be first and project wins: %+v", presets[0])
+	}
+	if len(diags) != 1 {
+		t.Fatalf("expected 1 collision diagnostic, got %+v", diags)
+	}
+
+	// preamble 模式：替换开场白但保留 <tools> 和 <rules>
+	r := LoadResources(cwd, global, ResourceOptions{})
+	if r.Preamble != "Project intro" || r.SystemPrompt != "" {
+		t.Fatalf("default preamble load: %+v", r)
+	}
+	built := BuildSystemPrompt(SystemPromptOptions{Preamble: r.Preamble, ToolSnippets: map[string]string{"read": "Read"}})
+	if !strings.HasPrefix(built, "Project intro") || !strings.Contains(built, "<tools>") || !strings.Contains(built, "<rules>") {
+		t.Fatalf("preamble mode should keep tools & rules:\n%s", built)
+	}
+
+	// replace 模式：进入 SystemPrompt（CustomPrompt），不生成 <tools>/<rules>
+	r = LoadResources(cwd, global, ResourceOptions{SystemPromptPreset: "strict"})
+	if r.SystemPrompt != "Only review." || r.Preamble != "" {
+		t.Fatalf("replace preset load: %+v", r)
+	}
+
+	// append 模式：追加到 AppendSystemPrompt
+	r = LoadResources(cwd, global, ResourceOptions{SystemPromptPreset: "extra"})
+	if r.AppendSystemPrompt != "Always use Go 1.27." || r.SystemPrompt != "" {
+		t.Fatalf("append preset load: %+v", r)
+	}
 }

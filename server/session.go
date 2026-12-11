@@ -58,15 +58,18 @@ type Session struct {
 	gate   *protocol.ApprovalGate
 
 	mu              sync.Mutex
+	loaded          bool
 	title           string
+	archived        bool
 	updatedAt       time.Time // 最后一次发消息的时间，列表按它排序
-	log             []protocol.Envelope
+	log             []sessionEnvelope
 	diagnostics     []int
 	diagnosticBytes int
 	logBytes        int
 	snapshotBytes   int
 	lastEventID     int64
-	subs            map[chan protocol.Envelope]struct{}
+	subs            map[chan sessionEnvelope]struct{}
+	runCheckpoint   sessionEnvelope
 	running         bool
 	cancel          context.CancelFunc
 	// done 在当前操作结束（running 变回 false、agent_settled 发出）时关闭。Queue 用它等"刚好在结束"的那次运行。
@@ -76,6 +79,12 @@ type Session struct {
 	lastAt  int64
 }
 
+type sessionEnvelope struct {
+	protocol.Envelope
+	isSnapshot     bool
+	legacySnapshot *protocol.SessionLoadedEvent
+}
+
 // newSession 创建会话运行时。loaded 为 true 表示这是从磁盘打开的会话：先发一个 session_loaded，
 // 带着恢复出来的消息，让前端（包括之后重连的）能从第 1 个事件开始还原界面。
 func newSession(st StoredSession, needs func(string) bool, loaded bool) *Session {
@@ -83,9 +92,11 @@ func newSession(st StoredSession, needs func(string) bool, loaded bool) *Session
 		ID:        st.ID,
 		CreatedAt: st.CreatedAt,
 		runner:    st.Runner,
+		loaded:    loaded,
 		title:     st.Title,
+		archived:  st.Archived,
 		updatedAt: st.UpdatedAt,
-		subs:      map[chan protocol.Envelope]struct{}{},
+		subs:      map[chan sessionEnvelope]struct{}{},
 		pending:   map[string]chan protocol.Decision{},
 	}
 	if s.CreatedAt.IsZero() {
@@ -106,12 +117,23 @@ func newSession(st StoredSession, needs func(string) bool, loaded bool) *Session
 type SessionInfo struct {
 	ID          string `json:"id"`
 	Title       string `json:"title"`
+	Archived    bool   `json:"archived,omitempty"`
 	CreatedAt   int64  `json:"createdAt"`
 	UpdatedAt   int64  `json:"updatedAt"`
 	Running     bool   `json:"running"`
 	LastEventID int64  `json:"lastEventId"`
 	// Model 是这个会话下一次运行会用的模型（runner 实现 protocol.ModelSelector 时才有）。
 	Model *protocol.ModelChoice `json:"model,omitempty"`
+}
+
+// evictable 报告这个会话现在能不能从内存缓存里卸载：不在运行、没有活跃 SSE 订阅者，
+// 并且已经落盘（从磁盘打开的，或者至少产生过事件）。新建后还没发过消息的空会话不卸载，免得再访问时 404。
+func (s *Session) evictable() bool {
+	if !s.mu.TryLock() {
+		return false
+	}
+	defer s.mu.Unlock()
+	return !s.running && len(s.subs) == 0 && (s.loaded || s.lastEventID > 0)
 }
 
 // Info 返回会话的摘要。
@@ -124,7 +146,37 @@ func (s *Session) Info() SessionInfo {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return SessionInfo{ID: s.ID, Title: s.title, CreatedAt: s.CreatedAt.UnixMilli(), UpdatedAt: s.updatedAt.UnixMilli(), Running: s.running, LastEventID: s.lastEventID, Model: model}
+	return SessionInfo{ID: s.ID, Title: s.title, Archived: s.archived, CreatedAt: s.CreatedAt.UnixMilli(), UpdatedAt: s.updatedAt.UnixMilli(), Running: s.running, LastEventID: s.lastEventID, Model: model}
+}
+
+// SetArchived 更新会话的归档状态；如果 runner 支持 protocol.SessionArchiver，同步写入会话文件。
+func (s *Session) SetArchived(archived bool) error {
+	if a, ok := s.runner.(protocol.SessionArchiver); ok {
+		if err := a.SetArchived(archived); err != nil {
+			return err
+		}
+	}
+	s.mu.Lock()
+	s.archived = archived
+	s.mu.Unlock()
+	return nil
+}
+
+// Running 报告会话当前是否在运行。
+func (s *Session) Running() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.running
+}
+
+// CloseSubscribers 断开这个会话的所有 SSE 订阅者（删除会话前调用）。
+func (s *Session) CloseSubscribers() {
+	s.mu.Lock()
+	for ch := range s.subs {
+		delete(s.subs, ch)
+		close(ch)
+	}
+	s.mu.Unlock()
 }
 
 // SelectModel 让这个会话改用别的模型或思考强度（见 protocol.ModelSelector），运行中也可以改，下一次运行生效。
@@ -183,6 +235,7 @@ func (s *Session) Compact(instructions string) error {
 // startLocked 标记一次操作开始，返回它的 ctx。调用时持有 s.mu，并且 running 为 false。
 // ctx 不从 HTTP 请求派生：请求很快就返回了，运行还要继续。只有 Abort 能取消它。
 func (s *Session) startLocked() (context.Context, context.CancelFunc) {
+	s.runCheckpoint = s.windowCheckpoint()
 	s.running = true
 	s.done = make(chan struct{})
 	ctx, cancel := context.WithCancel(context.Background())
@@ -197,6 +250,10 @@ func (s *Session) startLocked() (context.Context, context.CancelFunc) {
 // ErrNotRunning：等这次操作结束（done 关闭）再来一遍，那时就会走 prompt。手动压缩进行中也是这样，
 // 消息等压缩结束后作为 prompt 发出。ctx 是 HTTP 请求的 ctx，客户端断开就不等了。
 func (s *Session) Queue(ctx context.Context, followUp bool, text string, images []ai.ImageContent) (queued bool, err error) {
+	return s.queue(followUp, text, images, func(done <-chan struct{}) error { return waitForRun(ctx, done) })
+}
+
+func (s *Session) queue(followUp bool, text string, images []ai.ImageContent, wait func(<-chan struct{}) error) (queued bool, err error) {
 	q, ok := s.runner.(protocol.Queuer)
 	for {
 		s.mu.Lock()
@@ -220,11 +277,18 @@ func (s *Session) Queue(ctx context.Context, followUp bool, text string, images 
 		if !errors.Is(err, protocol.ErrNotRunning) {
 			return err == nil, err
 		}
-		select {
-		case <-done:
-		case <-ctx.Done():
-			return false, ctx.Err()
+		if err := wait(done); err != nil {
+			return false, err
 		}
+	}
+}
+
+func waitForRun(ctx context.Context, done <-chan struct{}) error {
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -389,15 +453,17 @@ func (s *Session) operate(ctx context.Context, cancel context.CancelFunc, op fun
 	//   - 新一次运行的 agent_start 也不可能插到这个 settled 前面（契约规则 23）。
 	s.mu.Lock()
 	s.running = false
+	s.runCheckpoint = sessionEnvelope{}
 	s.cancel = nil
 	s.emitLocked(settled)
 	if err == nil && (len(s.log) > replayEventLimit || s.logBytes-s.snapshotBytes > replayBudget) {
 		if reader, ok := s.runner.(protocol.TranscriptReader); ok {
-			data, marshalErr := json.Marshal(s.loadedEvent(reader.Transcript()))
-			if marshalErr == nil {
-				s.log = []protocol.Envelope{{ID: s.lastEventID, At: s.lastAt, Event: data}}
-				s.logBytes = len(data)
-				s.snapshotBytes = len(data)
+			snapshot := s.encodeEvent(s.loadedEvent(reader.Transcript()))
+			snapshot.ID, snapshot.At = s.lastEventID, s.lastAt
+			if snapshot.isSnapshot {
+				s.log = []sessionEnvelope{snapshot}
+				s.logBytes = len(snapshot.Event)
+				s.snapshotBytes = len(snapshot.Event)
 				s.diagnostics = nil
 				s.diagnosticBytes = 0
 			}
@@ -464,16 +530,13 @@ func (s *Session) emit(ev any) {
 
 // emitLocked 是 emit 的实现，调用时必须持有 s.mu。
 func (s *Session) emitLocked(ev any) {
-	data, err := json.Marshal(ev)
-	if err != nil {
-		// 序列化失败说明代码有 bug；丢掉这个事件比让整个运行崩溃好，但要让人看见。
-		data, _ = json.Marshal(map[string]string{"type": "marshal_error", "error": err.Error()})
-	}
+	env := s.encodeEvent(ev)
+	data := env.Event
 	// at 不能倒退（契约规则 22）：系统时钟被往回调时，沿用上一个时间。
 	at := max(time.Now().UnixMilli(), s.lastAt)
 	s.lastAt = at
 	s.lastEventID++
-	env := protocol.Envelope{ID: s.lastEventID, At: at, Event: data}
+	env.ID, env.At = s.lastEventID, at
 	s.log = append(s.log, env)
 	s.logBytes += len(data)
 	switch protocol.TypeOf(data) {
@@ -508,18 +571,53 @@ func (s *Session) emitLocked(ev any) {
 	}
 }
 
-// Subscribe 返回 ID 大于 after 的历史事件，以及之后新事件的 channel。
+func (s *Session) encodeEvent(event any) sessionEnvelope {
+	loaded, isSnapshot := event.(protocol.SessionLoadedEvent)
+	if isSnapshot {
+		if data, ok := s.historySnapshot(loaded); ok {
+			return sessionEnvelope{Envelope: protocol.Envelope{Event: data}, isSnapshot: true, legacySnapshot: &loaded}
+		}
+	}
+	data, err := json.Marshal(event)
+	if err != nil {
+		data, _ = json.Marshal(map[string]string{"type": "marshal_error", "error": err.Error()})
+	}
+	return sessionEnvelope{Envelope: protocol.Envelope{Event: data}, isSnapshot: isSnapshot && err == nil}
+}
+
+// windowCheckpoint represents the persisted history before an operation or
+// at an idle subscription, with the same sequence as the last covered event.
+func (s *Session) windowCheckpoint() sessionEnvelope {
+	if _, ok := s.runner.(historyReader); !ok {
+		return sessionEnvelope{}
+	}
+	data, _ := s.historySnapshot(s.loadedEvent(nil))
+	at := max(s.lastAt, s.CreatedAt.UnixMilli())
+	return sessionEnvelope{Envelope: protocol.Envelope{ID: s.lastEventID, At: at, Event: data}, isSnapshot: len(data) > 0}
+}
+
+// subscribe 返回 ID 大于 after 的历史事件，以及之后新事件的 channel。
 // 取历史和登记订阅在同一把锁里完成，所以既不会漏掉事件，也不会重复。
 // unsubscribe 可以多次调用。
-func (s *Session) Subscribe(after int64) (backlog []protocol.Envelope, events <-chan protocol.Envelope, unsubscribe func()) {
-	ch := make(chan protocol.Envelope, subscriberBuffer)
+func (s *Session) subscribe(after int64, window bool) (backlog []sessionEnvelope, events <-chan sessionEnvelope, unsubscribe func()) {
+	ch := make(chan sessionEnvelope, subscriberBuffer)
 	s.mu.Lock()
 	if after < 0 {
 		after = 0
 	}
+	if window && (after == 0 || after > s.lastEventID) {
+		checkpoint := s.runCheckpoint
+		if !s.running {
+			checkpoint = s.windowCheckpoint()
+		}
+		if len(checkpoint.Event) > 0 {
+			backlog = append(backlog, checkpoint)
+			after = checkpoint.ID
+		}
+	}
 	if len(s.log) > 0 && after < s.lastEventID {
 		start := max(int64(0), after-s.log[0].ID+1)
-		backlog = append([]protocol.Envelope(nil), s.log[start:]...)
+		backlog = append(backlog, s.log[start:]...)
 	}
 	s.subs[ch] = struct{}{}
 	s.mu.Unlock()

@@ -30,7 +30,6 @@ export default defineConfig({
   },
   test: {
     environment: "node",
-    // web/prototype-hub 是独立的原型工程（有自己的 node_modules），不跑它的文件。
-    exclude: ["**/node_modules/**", "prototype-hub/**", "prototype/**"],
+    exclude: ["**/node_modules/**"],
   },
 });

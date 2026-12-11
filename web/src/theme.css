@@ -88,3 +88,12 @@
 /* 窄屏上工具行放不下时，模型按钮自己缩短（名字末尾省略号），不压到发送 / 停止按钮上。 */
 .ws-compose button[aria-haspopup="listbox"] { min-width: 0; max-width: 100%; }
 .ws-compose button[aria-haspopup="listbox"] .text-muted-foreground { color: var(--foreground); }
+
+/* 设置页系统提示词预设卡片：单层表面 + 选中态细微光晕，遵循 ui-hub-mcp 反嵌套卡片规范。 */
+.ws-preset-card {
+  cursor: pointer;
+}
+.ws-preset-card:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}

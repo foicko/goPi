@@ -1,4 +1,4 @@
-// 适配层（原型 web/prototype-hub/src/gopi/adapters.ts 搬过来的）：把 reducer 算出的 SessionView（goPi 的概念）翻译成 UI Hub 组件的 props（组件的概念）。
+// 适配层：把 reducer 算出的 SessionView（goPi 的概念）翻译成 UI Hub 组件的 props（组件的概念）。
 //
 // 组件源码不改（UI Hub 的约定：换肤只改 theme.css，行为只改宿主；唯一的例外是把写死的英文换成中文，
 // 清单在 beui/LOCAL-PATCHES.md），所有"goPi 语义 → 组件语义"

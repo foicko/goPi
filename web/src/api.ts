@@ -1,14 +1,16 @@
 // 和 Go 服务通信：命令走 fetch（POST），事件走 EventSource（SSE）。
 // 认证靠 cookie：打开 gopi 打印的 /api/auth?token=… 网址时服务器设置的，之后同源请求自动带上。
 
-import type { Decision, Envelope } from "./state/events";
+import type { Decision, Envelope, HistoryPage } from "./state/events";
 
 /** 一个会话用的模型（服务器的 protocol.ModelChoice）。label 是显示用的 "DeepSeek · deepseek-flash"。 */
 export type ModelChoice = { provider: string; model: string; thinkingLevel?: ThinkingLevel; label?: string };
 
-export type SessionInfo = { id: string; title: string; createdAt: number; updatedAt: number; running: boolean; lastEventId: number; model?: ModelChoice };
+export type ApprovalMode = "default" | "turbo";
+
+export type SessionInfo = { id: string; title: string; archived?: boolean; createdAt: number; updatedAt: number; running: boolean; lastEventId: number; model?: ModelChoice };
 /** model / thinkingLevel 是新会话的默认模型；hasApiKey 表示默认模型能用（有模型，它的服务商有 key）。 */
-export type ServerInfo = { model?: string; cwd?: string; thinkingLevel?: string; demo?: boolean; hasApiKey?: boolean; contextFiles?: string[] };
+export type ServerInfo = { model?: string; cwd?: string; thinkingLevel?: string; demo?: boolean; hasApiKey?: boolean; contextFiles?: string[]; systemPrompt?: string; approvalMode?: ApprovalMode };
 
 export type ThinkingLevel = "off" | "low" | "medium" | "high" | "xhigh";
 
@@ -41,10 +43,41 @@ export type Settings = {
   /** 自动压缩、自动重试的开关（pi settings.json 的 compaction.enabled / retry.enabled）。 */
   autoCompaction: boolean;
   autoRetry: boolean;
+  /** 选中的 system-prompts/<id>.md 系统提示词预设 ID；空表示自动（优先 default.md）。 */
+  systemPrompt: string;
+  /** 工具审批模式："default"（白名单外需手动批准）或 "turbo"（全部自动放行）。 */
+  approvalMode: ApprovalMode;
 };
 
 /** PUT /api/settings 的请求体：没写的字段不改。 */
-export type DefaultsUpdate = { defaultProvider?: string; defaultModel?: string; defaultThinkingLevel?: ThinkingLevel; autoCompaction?: boolean; autoRetry?: boolean };
+export type DefaultsUpdate = {
+  defaultProvider?: string;
+  defaultModel?: string;
+  defaultThinkingLevel?: ThinkingLevel;
+  autoCompaction?: boolean;
+  autoRetry?: boolean;
+  systemPrompt?: string;
+  approvalMode?: ApprovalMode;
+};
+
+/** GET /api/system-prompts 返回的单个系统提示词 MD 文件。 */
+export type SystemPromptPreset = {
+  id: string;
+  name: string;
+  description: string;
+  mode: "preamble" | "replace" | "append";
+  content: string;
+  filePath: string;
+  source: "project" | "global";
+};
+
+/** GET /api/system-prompts 的响应。 */
+export type SystemPromptsResponse = {
+  active: string;
+  overridden?: boolean;
+  dirs: string[];
+  presets: SystemPromptPreset[];
+};
 
 /** 消息里附带的一张图片（ai.ImageContent）：base64，不带 data: 前缀。服务器负责缩放。 */
 export type ImageAttachment = { type: "image"; data: string; mimeType: string };
@@ -70,17 +103,32 @@ export type SessionStats = {
   autoRetry: boolean;
 };
 
+/** GET /api/files 返回的工作目录条目。 */
+export type WorkspaceFileEntry = {
+  name: string;
+  path: string;
+  isDir: boolean;
+  size?: number;
+};
+
+/** GET /api/files 的响应。 */
+export type WorkspaceFilesResponse = {
+  path: string;
+  entries: WorkspaceFileEntry[];
+};
+
 /** PUT /api/settings/providers/{id} 的请求体：apiKey 为空表示不改（新建时表示没有 key），clearApiKey 才删除。 */
 export type ProviderUpdate = { name: string; api: string; baseUrl: string; apiKey?: string; clearApiKey?: boolean; models: ModelConfig[] };
 
 export class UnauthorizedError extends Error {}
 export class NotFoundError extends Error {}
 
-async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function call<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const res = await fetch(path, {
     method,
     headers: body === undefined ? undefined : { "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
+    signal,
   });
   if (res.status === 401) throw new UnauthorizedError("unauthorized");
   if (!res.ok) {
@@ -99,6 +147,8 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
 export const api = {
   info: () => call<ServerInfo>("GET", "/api/info"),
   settings: () => call<Settings>("GET", "/api/settings"),
+  systemPrompts: () => call<SystemPromptsResponse>("GET", "/api/system-prompts"),
+  files: (path = "") => call<WorkspaceFilesResponse>("GET", path ? `/api/files?path=${encodeURIComponent(path)}` : "/api/files"),
   saveDefaults: (u: DefaultsUpdate) => call<Settings>("PUT", "/api/settings", u),
   putProvider: (id: string, u: ProviderUpdate) => call<Settings>("PUT", `/api/settings/providers/${encodeURIComponent(id)}`, u),
   deleteProvider: (id: string) => call<Settings>("DELETE", `/api/settings/providers/${encodeURIComponent(id)}`),
@@ -109,6 +159,8 @@ export const api = {
   selectModel: (id: string, choice: Partial<ModelChoice> & { persist?: boolean }) => call<SessionInfo>("POST", `/api/sessions/${id}/model`, choice),
   sessions: () => call<SessionInfo[]>("GET", "/api/sessions"),
   session: (id: string) => call<SessionInfo>("GET", `/api/sessions/${id}`),
+  history: (id: string, before: string, signal: AbortSignal) =>
+    call<HistoryPage>("GET", `/api/sessions/${id}/history?before=${encodeURIComponent(before)}`, undefined, signal),
   createSession: () => call<SessionInfo>("POST", "/api/sessions"),
   prompt: (id: string, text: string, images?: ImageAttachment[]) => call<SessionInfo>("POST", `/api/sessions/${id}/prompt`, { text, images }),
   abort: (id: string) => call<void>("POST", `/api/sessions/${id}/abort`),
@@ -125,6 +177,10 @@ export const api = {
   abortRetry: (id: string) => call<{ cancelled: boolean }>("POST", `/api/sessions/${id}/abort_retry`),
   /** 给会话起名字（空字符串清除）。 */
   rename: (id: string, name: string) => call<SessionInfo>("POST", `/api/sessions/${id}/name`, { name }),
+  /** 存档或取消存档会话。 */
+  archiveSession: (id: string, archived: boolean) => call<SessionInfo>("POST", `/api/sessions/${id}/archive`, { archived }),
+  /** 删除会话（运行中返回 409）。 */
+  deleteSession: (id: string) => call<void>("DELETE", `/api/sessions/${id}`),
   /** 从某条用户消息分出新会话（clone 时复制整个会话）；text 是那条消息的文字。 */
   fork: (id: string, req: { timestamp?: number; clone?: boolean }) => call<{ session: SessionInfo; text: string }>("POST", `/api/sessions/${id}/fork`, req),
   stats: (id: string) => call<SessionStats>("GET", `/api/sessions/${id}/stats`),
@@ -149,7 +205,7 @@ export function subscribe(
   onStatus: (connected: boolean) => void,
   onClosed?: () => void,
 ): () => void {
-  const es = new EventSource(`/api/sessions/${id}/events`);
+  const es = new EventSource(`/api/sessions/${id}/events?view=window`);
   es.onopen = () => onStatus(true);
   es.onerror = () => {
     onStatus(false);

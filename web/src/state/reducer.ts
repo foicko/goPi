@@ -9,7 +9,7 @@
 // 从磁盘恢复的会话，第一个事件是 session_loaded：它带的是消息（结果），不是生成消息的过程，
 // fromMessages 把消息直接变成界面状态。之后的事件照常增量处理。
 
-import { COMPACTION_SUMMARY_PREFIX, COMPACTION_SUMMARY_SUFFIX, type AgentEvent, type AssistantMessage, type BlockEvent, type Content, type Envelope, type ImageContent, type Message, type ToolResult, type UserMessage } from "./events";
+import { COMPACTION_SUMMARY_PREFIX, COMPACTION_SUMMARY_SUFFIX, type AgentEvent, type AssistantMessage, type BlockEvent, type Content, type Envelope, type HistoryPage, type ImageContent, type Message, type ToolResult, type UserMessage } from "./events";
 
 export type ToolStatus = "pending" | "waiting" | "running" | "success" | "error";
 
@@ -70,6 +70,8 @@ export type SessionView = {
   approvalSince?: number;
   streaming?: "thinking" | "text" | "tool"; // 正在流式输出的块类型（顶部的进度提示用）
   lastEventId: number;
+  before?: string;
+  historyRevision?: number;
   lastSettled?: { aborted: boolean; errorMessage?: string };
   retry?: RetryView; // 正在等待重试
   compacting?: string; // 正在压缩（值是原因）
@@ -136,7 +138,12 @@ function userItem(key: string, m: UserMessage): UserItem {
  * 工具卡片的结果从对应的 toolResult 消息里取。恢复出来的工具都已经结束了：有结果的按 isError 显示成功或失败，
  * 没有结果的（那条回复出错或被中断了，工具根本没执行）显示为失败。
  */
-export function fromMessages(messages: Message[], durations: Record<string, number> = {}): Pick<SessionView, "items" | "tools"> {
+export function fromMessages(
+  messages: Message[],
+  durations: Record<string, number> = {},
+  messageIds?: string[],
+  durationAfter?: Record<string, number>,
+): Pick<SessionView, "items" | "tools"> {
   const items: Item[] = [];
   let tools: Record<string, ToolView> = {};
   // 用时显示在一个任务的最后面，也就是下一个开始任务的用户消息之前（或者全部消息之后）。
@@ -148,7 +155,8 @@ export function fromMessages(messages: Message[], durations: Record<string, numb
     pending = undefined;
   };
   messages.forEach((m, i) => {
-    const key = `h${i}`;
+    const id = messageIds?.[i];
+    const key = id === undefined ? `h${i}` : `h:${id}`;
     if (m.role === "user") {
       const text = textOf(m.content);
       const summary = summaryOf(text);
@@ -167,12 +175,21 @@ export function fromMessages(messages: Message[], durations: Record<string, numb
       const t = tools[m.toolCallId];
       if (t) tools = { ...tools, [t.id]: { ...t, status: m.isError ? "error" : "success", result: { content: m.content, details: m.details } } };
     }
+    if (id !== undefined && durationAfter?.[id]) {
+      items.push({ kind: "duration", key: `${key}-t`, ms: durationAfter[id] });
+    }
   });
   flush();
   for (const [id, t] of Object.entries(tools)) {
     if (t.status === "pending") tools = { ...tools, [id]: { ...t, status: "error" } };
   }
   return { items, tools };
+}
+
+export function prependHistory(s: SessionView, before: string, page: HistoryPage): SessionView {
+  if (s.before !== before) return s;
+  const older = fromMessages(page.messages, undefined, page.messageIds, page.durationAfter);
+  return { ...s, before: page.before, items: [...older.items, ...s.items], tools: { ...older.tools, ...s.tools } };
 }
 
 /** 替换最后一个 item（必须是正在流式输出的 assistant 消息）。 */
@@ -263,7 +280,12 @@ function finalizeAssistant(s: SessionView, m: AssistantMessage): SessionView {
 function reduceEvent(s: SessionView, ev: AgentEvent, at: number, key: string): SessionView {
   switch (ev.type) {
     case "session_loaded":
-      return { ...initialView, ...fromMessages(ev.messages, ev.taskDurations) };
+      return {
+        ...initialView,
+        ...fromMessages(ev.messages, ev.taskDurations, ev.messageIds, ev.durationAfter),
+        before: ev.before,
+        historyRevision: (s.historyRevision ?? 0) + 1,
+      };
     case "agent_start":
       // 自动重试会再发一次 agent_start（同一个任务里），所以任务的开始时间只在第一次记。
       return { ...s, running: true, turn: 0, startedAt: at, taskStartedAt: s.taskStartedAt ?? at, lastSettled: undefined, retry: undefined };

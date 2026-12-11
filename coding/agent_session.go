@@ -68,6 +68,8 @@ type AgentSession struct {
 	// overflowRecoveryAttempted：已经因为上下文超长压缩并重试过一次（pi 的 _overflowRecoveryAttempted）。
 	// 再超长就不再试了，免得"压缩 → 还是超长 → 再压缩"无限循环。拿到一条正常的回复后清零。
 	overflowRecoveryAttempted bool
+	// Only the active Run or Compact accesses the last ordinary model request.
+	lastModelRequest *compaction.RequestSnapshot
 	// retryCancel 在等待重试时不为 nil，AbortRetry 关闭它（pi 的 _retryAbortController）。
 	retryCancel chan struct{}
 	// busy：Run 或 Compact 正在进行。server 已经保证同一时刻只有一个，这里再防一次（Branch 要检查它）。
@@ -124,6 +126,12 @@ func (s *AgentSession) TaskDurations() map[int64]int64 { return s.session.TaskDu
 // Transcript 实现 protocol.TranscriptReader：界面要显示的完整历史（见 session.Manager.Transcript）。
 func (s *AgentSession) Transcript() []ai.Message { return s.session.Transcript() }
 
+func (s *AgentSession) HistoryEntries() []session.HistoryEntry { return s.session.HistoryEntries() }
+
+func (s *AgentSession) HistoryImage(id string, part int) (ai.ImageContent, bool) {
+	return s.session.HistoryImage(id, part)
+}
+
 // ReloadContextFiles 重新读取说明文件、技能、提示词模板和自定义 / 追加的 system prompt，并重建 system prompt
 // （pi 的 reload 中资源重载的部分）。
 // 返回读到的说明文件路径。
@@ -136,7 +144,7 @@ func (s *AgentSession) ReloadContextFiles() ([]string, error) {
 		r := s.loadResources()
 		s.mu.Lock()
 		s.prompt.ContextFiles, s.prompt.Skills = r.ContextFiles, r.Skills
-		s.prompt.CustomPrompt, s.prompt.AppendSystemPrompt = r.SystemPrompt, r.AppendSystemPrompt
+		s.prompt.Preamble, s.prompt.CustomPrompt, s.prompt.AppendSystemPrompt = r.Preamble, r.SystemPrompt, r.AppendSystemPrompt
 		s.skills, s.templates = r.Skills, r.PromptTemplates
 		s.mu.Unlock()
 		s.agent.SetSystemPrompt(BuildSystemPrompt(s.prompt))
@@ -146,6 +154,17 @@ func (s *AgentSession) ReloadContextFiles() ([]string, error) {
 		paths = append(paths, file.Path)
 	}
 	return paths, nil
+}
+
+// ApplySystemPrompt 更新当前会话的系统提示词部分并重建 system prompt（用于设置页切换 system-prompts/*.md 后在下次 Run 生效）。
+func (s *AgentSession) ApplySystemPrompt(preamble, custom, appendText string) {
+	s.mu.Lock()
+	s.prompt.Preamble = preamble
+	s.prompt.CustomPrompt = custom
+	s.prompt.AppendSystemPrompt = appendText
+	opts := s.prompt
+	s.mu.Unlock()
+	s.agent.SetSystemPrompt(BuildSystemPrompt(opts))
 }
 
 // Run 实现 protocol.Runner：跑一次 agent，消息随时写进会话文件；最后一条回复是临时性错误时，
@@ -193,6 +212,16 @@ func (s *AgentSession) Run(ctx context.Context, req protocol.RunRequest, io prot
 		if output != nil {
 			output(ev)
 		}
+	}
+	observeRequest := io.OnModelRequest
+	io.OnModelRequest = func(model ai.Model, conv ai.Context, opts ai.StreamOptions) {
+		s.lastModelRequest = compaction.SnapshotRequest(model, conv, opts)
+		if observeRequest != nil {
+			observeRequest(model, conv, opts)
+		}
+	}
+	io.PrepareNextTurn = func(ctx context.Context, model ai.Model, reasoning ai.ThinkingLevel) []ai.Message {
+		return s.compactBeforeNextTurn(ctx, io, model, reasoning)
 	}
 
 	// 订阅 agent 的进程内事件：它在 io.Emit 之后调用（agent.processEvent 先发给运行时，再通知订阅者），

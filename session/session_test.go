@@ -254,3 +254,46 @@ func TestCreateBranchedSessionAndStats(t *testing.T) {
 		t.Fatalf("stats = %+v", st)
 	}
 }
+
+func TestArchivePreservesNameAndDelete(t *testing.T) {
+	dir := t.TempDir()
+	m, err := Create("/work", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.AppendMessage(user("hello", 1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.AppendSessionInfo("My Chat"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.AppendArchived(true); err != nil {
+		t.Fatal(err)
+	}
+	if m.SessionName() != "My Chat" || !m.Archived() {
+		t.Fatalf("in-memory name=%q archived=%v", m.SessionName(), m.Archived())
+	}
+
+	infos, err := List(dir, "/work")
+	if err != nil || len(infos) != 1 || infos[0].Title() != "My Chat" || !infos[0].Archived {
+		t.Fatalf("List = %+v, err=%v", infos, err)
+	}
+
+	if _, err := m.AppendArchived(false); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(m.File())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopened.SessionName() != "My Chat" || reopened.Archived() {
+		t.Fatalf("reopened name=%q archived=%v", reopened.SessionName(), reopened.Archived())
+	}
+
+	if err := Delete(m.File()); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if _, err := os.Stat(m.File()); !os.IsNotExist(err) {
+		t.Fatalf("session file still exists after Delete: %v", err)
+	}
+}

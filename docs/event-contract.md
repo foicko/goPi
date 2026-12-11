@@ -1,6 +1,6 @@
 # 线上事件契约
 
-> 2026-11-13 定稿第一版（批次 1）；2026-11-14 阶段 4 加了 `auto_retry_*`、`session_loaded` 和规则 24–27。代码：[`protocol/`](../protocol/)；样例：[`protocol/testdata/*.jsonl`](../protocol/testdata/)。
+> 代码：[`protocol/`](../protocol/)；样例：[`protocol/testdata/*.jsonl`](../protocol/testdata/)。
 > 规则改动时，三处一起改：本文、`protocol/check.go`、golden 文件（`go test ./protocol -run Golden -update`）。
 
 agent 和所有前端（Web 服务、CLI、评测）之间只通过两样东西交流：
@@ -33,9 +33,9 @@ err := myAgent.Run(ctx, protocol.RunRequest{Prompt: prompt}, protocol.RunIO{Emit
 | 原始响应 | 没有（`onProviderStreamEvent` 回调只在进程内） | `response_raw`（Inspector 用，可选）：一次请求收到的原始流，assistant 消息结束后一次发出 |
 | 运行结束 | `agent_end` 后 `agent_settled` | 相同；goPi 的 `agent_settled` 多一个可选的 `errorMessage` |
 | 自动重试 | `auto_retry_start` / `auto_retry_end`；被中断的回复（aborted）也算"重试成功" | 同名同字段，由 `coding.AgentSession` 发出；被中断的不算成功，发 `auto_retry_end {success: false, finalError: "Retry cancelled"}` |
-| 压缩 | `compaction_start` / `compaction_end`；除了运行前后，回合之间也检查阈值（`prepareNextTurn`）；摘要是单独的 `compactionSummary` 消息角色 | 同名同字段，只在运行前和运行结束后检查；超长重跑已经试过一次又失败时，pi 只发一个 `compaction_end`，goPi 成对发 `compaction_start` / `compaction_end`（规则 28）；摘要是一条带固定前缀的 user 消息，会话文件里仍然是 pi 的 `compaction` 条目 |
+| 压缩 | `compaction_start` / `compaction_end`；在运行前后和回合之间检查阈值；摘要是单独的 `compactionSummary` 消息角色 | 同名同字段，同样在运行前后及回合之间检查；超长重试用尽时成对发 `compaction_start` / `compaction_end`；摘要是一条带固定前缀的 user 消息，会话文件里仍然是 `compaction` 条目 |
 | 插话和追加 | `queue_update {steering, followUp}`；按文字匹配哪条被送出了；运行结束后还留在队列里的消息等下一次 prompt；中断时由 TUI 把它们放回编辑器 | 同名同字段，按消息指针匹配；留在队列里的消息在 `Run` 返回前用一次新的运行送出（规则 30）；中断或出错时清空队列，`discarded` 带着文字，前端提供"放回输入框" |
-| 恢复会话 | 没有这个事件（TUI 启动时直接读会话文件画出历史；RPC 客户端用 `get_messages` 命令取） | `session_loaded`：从磁盘打开的会话，事件日志的第一个事件，带着恢复出来的全部消息 |
+| 恢复会话 | 没有这个事件（TUI 启动时直接读会话文件画出历史；RPC 客户端用 `get_messages` 命令取） | `session_loaded`：带着恢复出来的消息。Web 订阅使用历史尾页 |
 | 中断后剩下的工具调用 | `executeToolCallsSequential` / `Parallel` 在中断后 `break`，剩下的调用没有任何事件和结果；下一轮请求立刻以 aborted 结束，缺的结果等下次请求时由 `transformMessages` 合成 "No result provided" | 当轮补齐：剩下的每个调用也发 `tool_execution_start` / `end`（`isError: true`）和 toolResult 消息（规则 15，见 `abort.jsonl`）。会话文件和界面上不会留下没有结局的调用，`TransformMessages` 只是最后一道保险 |
 
 ## 外层：Envelope
@@ -49,6 +49,10 @@ err := myAgent.Run(ctx, protocol.RunRequest{Prompt: prompt}, protocol.RunIO{Emit
 - `id` 从 1 开始，每个事件加 1；重连时浏览器发 `Last-Event-ID`，服务器从下一个开始重放。
 - SSE 的 `id:` 行写成 `<epoch>-<id>`，epoch 是服务这次启动的随机标识。事件日志只在内存里，服务重启后从 1 重新编号；
   `Last-Event-ID` 的 epoch 对不上时，服务器从第 1 个事件补发（对从磁盘恢复的会话，第一个事件是 `session_loaded`）。
+
+Web 使用 `GET /api/sessions/{id}/events?view=window`。首次订阅的 `session_loaded` 带历史尾页和其覆盖的最后一个 SSE 序号，断线后仍从收到的最后序号续传。正在运行的会话先发本次运行开始前的尾页，再补发本次运行的事件。分支后的 `session_loaded` 替换已加载的历史页。
+
+历史页的 `messageIds` 与 `messages` 一一对应，`durationAfter` 按消息 ID 标记任务结束后的用时。存在 `before` 时，调用 `GET /api/sessions/{id}/history?before=…` 获取更早一页。页内图片带 `url`，按需通过同源鉴权接口获取。普通 SSE 订阅仍返回完整快照。
 - `at` 是 Unix 毫秒，不倒退。
 - 一行一个 Envelope 写下来就是 golden 文件的格式（JSONL）。
 
@@ -123,7 +127,7 @@ type RunIO struct {
 
 | 事件 | 字段 | 说明 |
 |---|---|---|
-| `compaction_start` | `reason` | 开始压缩上下文。`reason` 是 `manual`（用户点了"压缩"，`POST …/compact`）、`threshold`（运行结束后上下文超过 `contextWindow - reserveTokens`）或 `overflow`（模型报上下文超长） |
+| `compaction_start` | `reason` | 开始压缩上下文。`reason` 是 `manual`（`POST …/compact`）、`threshold`（上下文超过 `contextWindow - reserveTokens`）或 `overflow`（模型报上下文超长） |
 | `compaction_end` | `reason`, `result`, `aborted`, `willRetry`, `errorMessage?` | `reason` 和 `compaction_start` 的相同。成功时 `result` 是 `{summary, firstKeptEntryId, tokensBefore, details}`，失败或被中断时为 `null`，`errorMessage` 说明原因（例如 `Nothing to compact (session too small)`）。`willRetry: true` 只在 `overflow` 压缩成功后出现：接下来重跑刚才失败的那一回合，没有新的用户消息 |
 
 摘要在上下文里是一条 user 消息，文字以 `The conversation history before this point was compacted into the following summary:` 开头、摘要包在 `<summary>` 里（pi 的 `compactionSummary` 角色，goPi 没有新增消息角色，见 `session.SummaryOf`）。前端用同样的前缀认出它，显示成一条提示而不是用户消息。
@@ -138,7 +142,7 @@ type RunIO struct {
 
 ### 保留了名字、没有实现的
 
-`context_usage`、`model_change`、`thinking_level_change`。名字取自 pi 的 `AgentSessionEvent` 和 [`docs/webui-prototype.md`](webui-prototype.md) 的草案。8 个阶段做完后仍然没有用到：模型和思考强度的变化只作为条目写进会话文件（`coding.AgentSession` 在运行前记录），不作为线上事件发出；界面上也没有上下文用量的圆环。要加时先改本文和 `protocol`，`Check` 会拒绝未登记的事件类型。
+`context_usage`、`model_change`、`thinking_level_change`。名字取自 pi 的 `AgentSessionEvent`。目前未作为线上事件发出：模型和思考强度的变化只作为条目写进会话文件（`coding.AgentSession` 在运行前记录），界面上也没有上下文用量的圆环。要加时先改本文和 `protocol`，`Check` 会拒绝未登记的事件类型。
 
 ## 顺序规则
 
@@ -194,7 +198,7 @@ type RunIO struct {
 
 **压缩**
 
-28. `compaction_start` / `compaction_end` 成对、不嵌套，`reason` 是 `manual` / `threshold` / `overflow` 之一，两者相同；`compaction_end` 带 `aborted`。`compaction_start` 只能在一次运行的 `agent_end` 之后（不在一轮重试中间），或者两次操作之间（手动压缩是一次单独的操作，结束后同样发 `agent_settled`）。压缩必须在 `agent_settled` 之前结束。（`compactions do not nest`、`must come after agent_end or between runs`、`compaction_end missing`）
+28. `compaction_start` / `compaction_end` 成对、不嵌套，两者的 `reason` 相同，`compaction_end` 带 `aborted`。一次运行中只有 `threshold` 压缩可以出现在 `turn_end` 之后和下一次 `turn_start` 之前，`willRetry` 为 false。运行前后也可压缩，等待重试和重试中的压缩受同一事件顺序约束。压缩必须在 `agent_settled` 之前结束。
 29. `willRetry: true` 要求压缩成功（`result` 不为 `null`）并且在 `agent_end` 之后；它后面紧跟重跑的那次运行的 `agent_start`。（`willRetry needs a successful compaction`、`expected agent_start after compaction_end with willRetry`）
 
 **队列**

@@ -1,6 +1,6 @@
 # Web UI 设计
 
-完整的原型说明（借鉴了哪些组件、事件契约草案）见 [docs/webui-prototype.md](../docs/webui-prototype.md)。这里只记录背后的原则。
+这里记录 goPi Web UI 的设计原则与演进决策；正式实现位于 [web/src/](../web/src/)，线上事件契约见 [docs/event-contract.md](../docs/event-contract.md)。
 
 ## 用 SSE + POST，不用 WebSocket
 
@@ -111,7 +111,7 @@ Go 1.22 起，`net/http` 的 ServeMux 已经支持按方法和路径参数路由
 - **慢订阅者：断开，而不是丢事件**。一个事件发给多个订阅者时，给每个订阅者一个带缓冲的 channel，满了就断开它，不能阻塞 agent。不要只丢掉几个事件：丢了一个 delta，浏览器拼出来的消息就是错的，而且自己察觉不到；断开后 `EventSource` 会自动重连，配合 `Last-Event-ID` 补发（阶段 4）就能恢复到正确状态。
 - **agent 用会话自己的 context**：`POST /prompt` 立即返回 202，agent 在新的 goroutine 里运行，不能用 `r.Context()`，否则请求一结束 agent 就被取消了。
 
-相关：[docs/learning-tasks.md](../docs/learning-tasks.md) 的阶段 3（T3.2、T3.4、T3.5）、`study/05-event-protocol/rpc-mode.ts` 的命令分派
+相关：`study/05-event-protocol/rpc-mode.ts` 的命令分派、[docs/event-contract.md](../docs/event-contract.md)
 
 ## goPi 的 Web 层哪些对齐 pi，哪些是自己的设计
 
@@ -129,13 +129,13 @@ pi 本身**没有给 agent 用的 Web 服务**（`chord` 里的 HTTP/WebSocket �
 
 还有两个 pi 有、goPi 阶段 3 先不做的：`agent_settled` 事件（pi 用它区分"底层运行结束"和"连重试、压缩、排队消息都处理完了"，goPi 在阶段 3 没有这些自动续跑，`agent_end` 就够了）；`new_session` / `switch_session` 之类的会话命令（goPi 用 URL 里的会话 id 代替）。
 
-相关：[docs/learning-tasks.md](../docs/learning-tasks.md) 阶段 3 开头的"和 pi 的对应"、`study/05-event-protocol/`
+相关：`study/05-event-protocol/`、[docs/event-contract.md](../docs/event-contract.md)
 
 ## 前端技术栈：React + TypeScript + Vite，构建产物打进可执行文件
 
-> 2026-11-13 · 来源：用户问"前端你打算使用什么技术栈"，随后说"我想使用 React 技术栈"。2026-11-14 按 UI Hub 原型重做后加上了 Tailwind 4 和 beUI 组件（版本见 CLAUDE.md 的 `web/` 一条）。
+> 2026-11-13 · 来源：用户问"前端你打算使用什么技术栈"，随后说"我想使用 React 技术栈"。随后重做时加上了 Tailwind 4 和 beUI 组件（版本见 [web/package.json](../web/package.json)）。
 
-最初的方案是沿用第一版原型（`web/prototype/`）的原生 HTML + ES modules、不要构建步骤，用户选了 React 后作废，原型只保留作参照。现在的做法和代价：
+最初曾尝试原生 HTML + ES modules（无构建步骤）的原型方案，确定改用 React 后作废并由正式前端取代。现在的做法和代价：
 
 - **仍然是单个可执行文件**：`web/dist/` 用 `go:embed` 打进二进制，但 `go build` 之前要先 `npm run build`。`dist/` 不进 git，只提交一个占位文件，让没有构建过的 `go build` 也能通过，运行时提示"先构建前端"。
 - **开发时**跑 Vite 的开发服务器（热更新），把 `/api` 代理到 Go 服务；token 和 Origin 校验要把开发服务器的源也考虑进去（`-dev-origin`）。
@@ -143,7 +143,7 @@ pi 本身**没有给 agent 用的 Web 服务**（`chord` 里的 HTTP/WebSocket �
 - **不要用 `innerHTML` 插入模型输出**：模型输出（或被提示注入的文件内容）就能往页面里塞脚本，而这个页面能调用 bash。Markdown 用 react-markdown，它生成 React 元素而不是 HTML 字符串，默认不渲染原始 HTML。
 - **依赖固定版本，不走 CDN**：本地工具要能离线用；字体也打包进来（`@fontsource-variable`）。
 
-相关：[docs/harness-plan.md](../docs/harness-plan.md) 的 A7
+相关：[web/package.json](../web/package.json)、[server/static.go](../server/static.go)
 
 ## 实现时的四个细节：token 换 cookie、settled 和 running 同锁、慢订阅者直接断开、只认事件
 
@@ -247,12 +247,12 @@ pi 本身**没有给 agent 用的 Web 服务**（`chord` 里的 HTTP/WebSocket �
 
 ## 用 UI Hub 的真组件搭第二版原型
 
-> 2026-11-14 · 来源：用户说"我的 UI hub mcp 中有很多 agent 可以使用的组件，参考借鉴和使用，在当前 web 端 UI 的基础上设计一个新的原型"。结果在 `web/prototype-hub/`，过程和取舍见 [docs/webui-prototype.md 的"第二版原型"](../docs/webui-prototype.md#第二版原型webprototype-hub2026-11-14)。
+> 2026-11-14 · 来源：用户说"我的 UI hub mcp 中有很多 agent 可以使用的组件，参考借鉴和使用，在当前 web 端 UI 的基础上设计一个新的原型"。该方案最终被采纳并落地为正式前端 [web/src/](../web/src/)。
 
-![第二版原型，浅色](images/gopi-prototype-hub-light.png)
+![UI Hub 设计效果，浅色](images/gopi-prototype-hub-light.png)
 
-- **"借鉴"和"使用"的区别**：第一版原型照着 UI Hub 的设计用原生 JS 重写；第二版用 `ui_hub_scaffold` 把 React 源码拷进来直接用。直接用的好处是交互细节（测量高度的动画、减少动效、焦点管理）都是现成的；代价是多了一套依赖（React 19、Tailwind 4、motion），而且组件里写死的英文改不了，除非改源码。
-- **数据层不动，只换画法**：原型 import 正式前端的 `api.ts` 和 `reducer.ts`。这再次验证了"界面 = reduce(事件)"的好处：换一整套界面，状态的来源一行都不用重写，golden 事件流的测试照样覆盖。
+- **"借鉴"和"使用"的区别**：第一版原型照着 UI Hub 的设计用原生 JS 重写；第二版直接用 `ui_hub_scaffold` 把 React 源码拷进来使用。直接用的好处是交互细节（测量高度的动画、减少动效、焦点管理）都是现成的；代价是多了一套依赖（React 19、Tailwind 4、motion），而且组件里写死的英文需要维护本地汉化补丁。
+- **数据层不动，只换画法**：界面重做时直接复用了 `api.ts` 和 `reducer.ts`。这再次验证了"界面 = reduce(事件)"的好处：换一整套界面，状态的来源一行都不用重写，golden 事件流的测试照样覆盖。
 - **映射集中在一个文件**：组件说的是 running / success / pending，goPi 说的是 pending / waiting / approval。`adapters.ts` 是唯一翻译的地方，读它就知道两套概念怎么对应。
 - **组件状态不够用时，宁可少画也不要画错**：`tool-result` 没有"排队中"，用 running 会让排队的工具看起来在跑。这是 UI Hub 自己写下的反例 `fake-loading`。
 - **demo 是参考，不是模板**：UI Hub 的记录里 `demo.tuning` 列出官方预览为了自己的容器写死的值，`demo.omitted` 列出它没传的可选 prop。照抄 tuning 的值，在别的容器里会坏。

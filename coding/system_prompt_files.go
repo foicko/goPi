@@ -18,13 +18,164 @@ package coding
 
 import (
 	"bytes"
+	"cmp"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
 // projectConfigDir 是工作目录里放 goPi 配置的目录名（pi 的 CONFIG_DIR_NAME ".pi"）。技能、提示词模板也在这里。
 const projectConfigDir = ".gopi"
+
+// systemPromptsDirName 是存放多个系统提示词 MD 文件的独立文件夹名。
+const systemPromptsDirName = "system-prompts"
+
+// SystemPromptPreset 是 system-prompts/ 文件夹里的一个系统提示词 MD 文件。
+type SystemPromptPreset struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	// Mode 决定这个提示词如何参与拼装：
+	//   - "preamble"（默认）：替换开场白，保留 <tools> 和 <rules>；
+	//   - "replace"：完全替换开场白，不再生成 <tools> 和 <rules>（同 SYSTEM.md / -system-prompt）；
+	//   - "append"：保留默认开场白与工具/规则，追加到 <addendum> 段。
+	Mode     string `json:"mode"`
+	Content  string `json:"content"`
+	FilePath string `json:"filePath"`
+	Source   string `json:"source"` // "project" 或 "global"
+}
+
+// SystemPromptPresetDirs 返回存放系统提示词 MD 文件的目录（优先级从高到低）：
+//  1. <cwd>/system-prompts
+//  2. <cwd>/.gopi/system-prompts
+//  3. <用户配置目录>/gopi/system-prompts
+func SystemPromptPresetDirs(cwd, agentDir string) []string {
+	dirs := []string{
+		filepath.Join(cwd, systemPromptsDirName),
+		filepath.Join(cwd, projectConfigDir, systemPromptsDirName),
+	}
+	if agentDir != "" {
+		dirs = append(dirs, filepath.Join(agentDir, systemPromptsDirName))
+	}
+	return dirs
+}
+
+// LoadSystemPromptPresets 从 system-prompts 目录加载所有顶层 .md 文件（不递归子目录）。
+// 同 ID 以先找到的为准（项目目录优先于全局目录），返回结果把 default 排在最前，其余按 ID 排序。
+func LoadSystemPromptPresets(cwd, agentDir string) ([]SystemPromptPreset, []Diagnostic) {
+	type dirSpec struct {
+		path   string
+		source string
+	}
+	specs := []dirSpec{
+		{filepath.Join(cwd, systemPromptsDirName), "project"},
+		{filepath.Join(cwd, projectConfigDir, systemPromptsDirName), "project"},
+	}
+	if agentDir != "" {
+		specs = append(specs, dirSpec{filepath.Join(agentDir, systemPromptsDirName), "global"})
+	}
+
+	var out []SystemPromptPreset
+	var diags []Diagnostic
+	seen := map[string]string{}
+	for _, spec := range specs {
+		entries, err := os.ReadDir(spec.path)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if !strings.HasSuffix(e.Name(), ".md") {
+				continue
+			}
+			p := filepath.Join(spec.path, e.Name())
+			st, err := os.Stat(p)
+			if err != nil || !st.Mode().IsRegular() {
+				continue
+			}
+			preset, err := loadSystemPromptPresetFile(p, spec.source)
+			if err != nil {
+				diags = append(diags, Diagnostic{Message: err.Error(), Path: p})
+				continue
+			}
+			if first, ok := seen[preset.ID]; ok {
+				diags = append(diags, Diagnostic{Message: "system prompt \"" + preset.ID + "\" collision (using " + first + ")", Path: p})
+				continue
+			}
+			seen[preset.ID] = preset.FilePath
+			out = append(out, preset)
+		}
+	}
+	slices.SortFunc(out, func(a, b SystemPromptPreset) int {
+		if a.ID == "default" && b.ID != "default" {
+			return -1
+		}
+		if b.ID == "default" && a.ID != "default" {
+			return 1
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
+	return out, diags
+}
+
+// FindSystemPromptPreset 按 ID 查找系统提示词预设。
+func FindSystemPromptPreset(presets []SystemPromptPreset, id string) (SystemPromptPreset, bool) {
+	for _, p := range presets {
+		if p.ID == id {
+			return p, true
+		}
+	}
+	return SystemPromptPreset{}, false
+}
+
+func loadSystemPromptPresetFile(path, source string) (SystemPromptPreset, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return SystemPromptPreset{}, err
+	}
+	abs := path
+	if a, err := filepath.Abs(path); err == nil {
+		abs = a
+	}
+	text := string(bytes.TrimPrefix(raw, utf8BOM))
+	fm, body := parseFrontmatter(text)
+	id := strings.TrimSuffix(filepath.Base(path), ".md")
+	name := strings.TrimSpace(frontmatterString(fm, "name"))
+	if name == "" {
+		name = id
+	}
+	desc := strings.TrimSpace(frontmatterString(fm, "description"))
+	if desc == "" {
+		for _, line := range strings.Split(body, "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			r := []rune(line)
+			if len(r) > 80 {
+				desc = string(r[:80]) + "..."
+			} else {
+				desc = line
+			}
+			break
+		}
+	}
+	mode := strings.ToLower(strings.TrimSpace(frontmatterString(fm, "mode")))
+	switch mode {
+	case "replace", "append":
+	default:
+		mode = "preamble"
+	}
+	return SystemPromptPreset{
+		ID:          id,
+		Name:        name,
+		Description: desc,
+		Mode:        mode,
+		Content:     strings.TrimSpace(body),
+		FilePath:    abs,
+		Source:      source,
+	}, nil
+}
 
 // ResolvePromptInput 对应 pi 的 resolvePromptInput：input 是一个存在的文件时返回文件内容（去掉 UTF-8 BOM），
 // 否则 input 本身就是要用的文字。读文件失败时也当成文字（pi 打印警告后同样如此），并返回错误让调用方提示。

@@ -337,14 +337,29 @@ func (a *Agent) createLoopConfig(io protocol.RunIO, skipInitialSteeringPoll bool
 	}
 	opts := a.opts.StreamOptions
 	opts.Reasoning = a.state.ThinkingLevel
+	model := a.state.Model
+	var prepareNextTurn func(context.Context) []ai.Message
+	if io.PrepareNextTurn != nil {
+		prepareNextTurn = func(ctx context.Context) []ai.Message {
+			messages := io.PrepareNextTurn(ctx, model, opts.Reasoning)
+			if messages != nil {
+				a.mu.Lock()
+				a.state.Messages = slices.Clone(messages)
+				a.mu.Unlock()
+			}
+			return messages
+		}
+	}
 	return LoopConfig{
-		Model:               a.state.Model,
+		Model:               model,
 		Provider:            a.opts.Provider,
 		StreamOptions:       opts,
 		EmitRequestSent:     a.opts.EmitRequestSent,
 		EmitResponseRaw:     a.opts.EmitResponseRaw,
 		ConvertToLLM:        a.opts.ConvertToLLM,
 		TransformContext:    a.opts.TransformContext,
+		PrepareNextTurn:     prepareNextTurn,
+		OnModelRequest:      io.OnModelRequest,
 		GetSteeringMessages: steering,
 		GetFollowUpMessages: a.followUps.drain,
 		ToolExecution:       a.opts.ToolExecution,

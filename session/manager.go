@@ -337,7 +337,13 @@ func (m *Manager) AppendThinkingLevelChange(level string) (string, error) {
 // AppendSessionInfo 给会话起名字（pi 的 appendSessionInfo）；空字符串表示清除名字。换行换成空格。
 func (m *Manager) AppendSessionInfo(name string) (string, error) {
 	name = strings.TrimSpace(regexp.MustCompile(`[\r\n]+`).ReplaceAllString(name, " "))
-	return m.appendEntry(&Entry{Type: TypeSessionInfo, Name: name})
+	return m.appendEntry(&Entry{Type: TypeSessionInfo, Name: name, HasName: true})
+}
+
+// AppendArchived 更新会话的归档状态（goPi 扩展，以 session_info 条目只追加写入，不影响会话名字）。
+func (m *Manager) AppendArchived(archived bool) (string, error) {
+	v := archived
+	return m.appendEntry(&Entry{Type: TypeSessionInfo, Archived: &v})
 }
 
 // AppendCompaction 追加一个压缩条目（pi 的 appendCompaction）。之后 BuildSessionContext 就从它开始：
@@ -351,11 +357,41 @@ func (m *Manager) SessionName() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for i := len(m.entries) - 1; i >= 0; i-- {
-		if m.entries[i].Type == TypeSessionInfo {
+		if m.entries[i].Type == TypeSessionInfo && (m.entries[i].HasName || m.entries[i].Archived == nil) {
 			return strings.TrimSpace(m.entries[i].Name)
 		}
 	}
 	return ""
+}
+
+// Archived 返回最新的 session_info 里的归档状态。
+func (m *Manager) Archived() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := len(m.entries) - 1; i >= 0; i-- {
+		if m.entries[i].Type == TypeSessionInfo && m.entries[i].Archived != nil {
+			return *m.entries[i].Archived
+		}
+	}
+	return false
+}
+
+// Delete 安全删除一个会话文件（持跨进程锁后删除 .jsonl，释放锁后尽力清理 .lock）。
+func Delete(path string) error {
+	if path == "" {
+		return nil
+	}
+	release, err := lockSession(path)
+	if err != nil {
+		return err
+	}
+	rmErr := os.Remove(path)
+	release()
+	_ = os.Remove(path + ".lock")
+	if os.IsNotExist(rmErr) {
+		return nil
+	}
+	return rmErr
 }
 
 // ID 是会话 id（文件头里的 id）。

@@ -145,7 +145,7 @@ func convertMessages(model ai.Model, c ai.Context) []any {
 		items = append(items, roleMessage{Role: role, Content: c.SystemPrompt})
 	}
 
-	msgs := ai.TransformMessages(c.Messages, model, normalizeToolCallID(model))
+	msgs := limitRequestImages(ai.TransformMessages(c.Messages, model, normalizeToolCallID(model)))
 	// msgIndex 只给"真的转出了 item"的消息计数（pi 在 continue 时也不加），用来生成 msg_pi_N 这样的备用 id。
 	msgIndex := 0
 	for _, msg := range msgs {

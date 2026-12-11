@@ -69,6 +69,8 @@ type Entry struct {
 	ModelID       string     // model_change
 	ThinkingLevel string     // thinking_level_change
 	Name          string     // session_info：用户给会话起的名字；空表示清除
+	HasName       bool       // session_info：这条记录是否携带了 name 字段（区分"清除名字"和"仅更新 archived"）
+	Archived      *bool      // session_info：归档状态（goPi 扩展，nil 表示这条记录未修改归档状态）
 	OmitTargetID  string     // context_edit：只支持 pi 的 replacement: null
 
 	// compaction（pi 的 CompactionEntry）：
@@ -94,6 +96,7 @@ type entryJSON struct {
 	ModelID       string          `json:"modelId,omitempty"`
 	ThinkingLevel string          `json:"thinkingLevel,omitempty"`
 	Name          *string         `json:"name,omitempty"`
+	Archived      *bool           `json:"archived,omitempty"`
 	TargetID      string          `json:"targetId,omitempty"`
 	Replacement   json.RawMessage `json:"replacement,omitempty"`
 
@@ -131,8 +134,11 @@ func (e Entry) MarshalJSON() ([]byte, error) {
 	case TypeThinkingLevelChange:
 		j.ThinkingLevel = e.ThinkingLevel
 	case TypeSessionInfo:
-		name := e.Name
-		j.Name = &name
+		if e.HasName || e.Archived == nil {
+			name := e.Name
+			j.Name = &name
+		}
+		j.Archived = e.Archived
 	case TypeCompaction:
 		tokens := e.TokensBefore
 		j.Summary, j.FirstKeptEntryID, j.TokensBefore = e.Summary, e.FirstKeptEntryID, &tokens
@@ -166,7 +172,9 @@ func (e *Entry) UnmarshalJSON(b []byte) error {
 	case TypeSessionInfo:
 		if j.Name != nil {
 			e.Name = *j.Name
+			e.HasName = true
 		}
+		e.Archived = j.Archived
 	case TypeCompaction:
 		e.Summary, e.FirstKeptEntryID, e.Details, e.Usage, e.FromHook = j.Summary, j.FirstKeptEntryID, j.Details, j.Usage, j.FromHook
 		if j.TokensBefore != nil {

@@ -118,6 +118,7 @@ func AssistantRetryDelay(p RetryPolicy, attempt int, m *AssistantMessage) (time.
 // 它们常常也是 HTTP 429，但几小时内都不会恢复，重试只是白等，所以先排除。
 // 每一项和 pi 的列表一一对应，注释保留了 pi 写下的出处。
 var nonRetryableProviderLimitErrorPattern = regexp.MustCompile(`(?i)` + join(
+	`^OpenAI Responses HTTP 413:`,
 	// OpenCode Go / 免费档的额度用完（429 的 JSON 错误类型）
 	`GoUsageLimitError`,
 	`FreeUsageLimitError`,

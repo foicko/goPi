@@ -105,6 +105,11 @@ type RunIO struct {
 	// Approve 在工具执行前调用（在 tool_execution_start 之后、真正执行之前，对应 pi 的
 	// prepareToolCall / beforeToolCall）。为 nil 表示全部自动允许。
 	Approve ApproveFunc
+	// PrepareNextTurn optionally replaces the context after turn_end and before the next turn_start.
+	// A nil result keeps the existing messages.
+	PrepareNextTurn func(context.Context, ai.Model, ai.ThinkingLevel) []ai.Message
+	// OnModelRequest observes the ordinary request after agent-side context conversion.
+	OnModelRequest func(ai.Model, ai.Context, ai.StreamOptions)
 }
 
 // Compactor 是可以手动压缩上下文的 Runner（coding.AgentSession 实现它）。运行时保证调用时没有 Run 在跑。
@@ -244,6 +249,12 @@ type TranscriptReader interface {
 // ContextReloader 在空闲时重新读取 AGENTS.md / CLAUDE.md 并重建 system prompt（pi 的 /reload 里重载资源的部分）。
 type ContextReloader interface {
 	ReloadContextFiles() ([]string, error)
+}
+
+// SessionArchiver 读写会话的归档状态（goPi 扩展）。
+type SessionArchiver interface {
+	Archived() bool
+	SetArchived(archived bool) error
 }
 
 // ModelChoice 是一个会话用的模型：服务商 ID、模型 ID、思考强度（已经按模型能力调整过）。

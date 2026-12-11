@@ -31,6 +31,7 @@ type Info struct {
 	ID                string
 	Cwd               string
 	Name              string // session_info 起的名字；没有时为空
+	Archived          bool   // session_info 里的归档状态
 	ParentSessionPath string
 	Created           time.Time
 	Modified          time.Time // 最后一条用户或 assistant 消息的时间
@@ -55,15 +56,9 @@ func List(dir, cwd string) ([]Info, error) {
 	}
 	var out []Info
 	for _, f := range files {
-		info, ok := buildInfo(f)
+		info, ok := listInfo(f)
 		if !ok {
-			// Keep a recognizable broken session accessible so Open can report its error.
-			header, valid := readHeader(f)
-			if !valid {
-				continue
-			}
-			created, _ := time.Parse(time.RFC3339Nano, header.Timestamp)
-			info = Info{Path: f, ID: header.ID, Cwd: header.Cwd, Created: created, Modified: created, Name: "会话文件读取失败"}
+			continue
 		}
 		if cwd != "" && !samePath(info.Cwd, cwd) {
 			continue
@@ -72,6 +67,19 @@ func List(dir, cwd string) ([]Info, error) {
 	}
 	slices.SortFunc(out, func(a, b Info) int { return b.Modified.Compare(a.Modified) })
 	return out, nil
+}
+
+func listInfo(path string) (Info, bool) {
+	if info, ok := buildInfo(path); ok {
+		return info, true
+	}
+	// Keep a recognizable broken session accessible so Open can report its error.
+	header, ok := readHeader(path)
+	if !ok {
+		return Info{}, false
+	}
+	created, _ := time.Parse(time.RFC3339Nano, header.Timestamp)
+	return Info{Path: path, ID: header.ID, Cwd: header.Cwd, Created: created, Modified: created, Name: "会话文件读取失败"}, true
 }
 
 // sessionFiles 返回 dir 里的 .jsonl 文件。
@@ -103,40 +111,67 @@ func ReadInfo(path string) (Info, error) {
 
 // buildInfo 读一个会话文件，算出列表要显示的信息（pi 的 buildSessionInfo）。不是会话文件时 ok 为 false。
 func buildInfo(path string) (info Info, ok bool) {
-	var lastActivity int64
-	header, err := scanSessionFile(path, false, func(e *Entry) {
-		switch e.Type {
-		case TypeSessionInfo:
-			info.Name = strings.TrimSpace(e.Name) // 用最后一次的（包括清除）
-		case TypeMessage:
-			info.MessageCount++
-			if e.Message == nil {
-				return
-			}
-			var ts int64
-			var text string
-			switch m := e.Message.(type) {
-			case *ai.UserMessage:
-				ts, text = m.Timestamp, textOf(m.Content)
-				if info.FirstMessage == "" {
-					info.FirstMessage = strings.TrimSpace(text)
-				}
-			case *ai.AssistantMessage:
-				ts = m.Timestamp
-			default:
-				return // toolResult 不算"活动"
-			}
-			lastActivity = max(lastActivity, ts)
-		}
-	})
+	var summary infoSummary
+	header, err := scanSessionFile(path, false, summary.add)
 	if err != nil {
 		return Info{}, false
 	}
+	return summary.finish(path, header), true
+}
+
+// Info describes an already opened file without reading it again.
+func (m *Manager) Info() Info {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var summary infoSummary
+	for _, entry := range m.entries {
+		summary.add(entry)
+	}
+	return summary.finish(m.file, m.header)
+}
+
+type infoSummary struct {
+	Info
+	lastActivity int64
+}
+
+func (info *infoSummary) add(e *Entry) {
+	switch e.Type {
+	case TypeSessionInfo:
+		if e.HasName || e.Archived == nil {
+			info.Name = strings.TrimSpace(e.Name) // 用最后一次的（包括清除）
+		}
+		if e.Archived != nil {
+			info.Archived = *e.Archived
+		}
+	case TypeMessage:
+		info.MessageCount++
+		if e.Message == nil {
+			return
+		}
+		var ts int64
+		var text string
+		switch m := e.Message.(type) {
+		case *ai.UserMessage:
+			ts, text = m.Timestamp, textOf(m.Content)
+			if info.FirstMessage == "" {
+				info.FirstMessage = strings.TrimSpace(text)
+			}
+		case *ai.AssistantMessage:
+			ts = m.Timestamp
+		default:
+			return // toolResult 不算"活动"
+		}
+		info.lastActivity = max(info.lastActivity, ts)
+	}
+}
+
+func (info infoSummary) finish(path string, header Header) Info {
 	info.Path, info.ID, info.Cwd, info.ParentSessionPath = path, header.ID, header.Cwd, header.ParentSession
 	info.Created, _ = time.Parse(time.RFC3339Nano, header.Timestamp)
 	switch {
-	case lastActivity > 0:
-		info.Modified = time.UnixMilli(lastActivity)
+	case info.lastActivity > 0:
+		info.Modified = time.UnixMilli(info.lastActivity)
 	case !info.Created.IsZero():
 		info.Modified = info.Created
 	default:
@@ -147,7 +182,7 @@ func buildInfo(path string) (info Info, ok bool) {
 	if info.FirstMessage == "" {
 		info.FirstMessage = "(no messages)"
 	}
-	return info, true
+	return info.Info
 }
 
 // textOf 把文字块用空格连起来（pi 的 extractTextContent）。

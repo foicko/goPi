@@ -156,6 +156,9 @@ func matchClass(pat string, r rune, fold bool) (matched bool, width int, valid b
 // expandBraces 把 {a,b} 展开："src/{a,b}/*.go" → ["src/a/*.go", "src/b/*.go"]。可以嵌套；
 // 没有逗号的 {x} 和不配对的 { 保持原样。
 func expandBraces(p string) []string {
+	if !strings.ContainsRune(p, '{') {
+		return []string{p}
+	}
 	depth, start := 0, -1
 	for i := 0; i < len(p); i++ {
 		switch p[i] {
@@ -213,11 +216,11 @@ func splitTopLevel(s string) []string {
 // ignoreFileNames 是 fd / rg 都认识的忽略文件（pi 的 skills.ts 也读这几个）。
 var ignoreFileNames = []string{".gitignore", ".ignore", ".fdignore"}
 
-// ignoreRule 是忽略文件里的一行，已经换成相对遍历起点的模式。
+// ignoreRule 是忽略文件里的一行，已经换成相对遍历起点的预切分模式。
 type ignoreRule struct {
-	pattern string // 相对 ignoreRules 的根目录的 glob
-	negate  bool   // !pattern：重新包含
-	dirOnly bool   // 以 / 结尾：只匹配目录
+	patterns [][]string // 预先展开花括号并按 / 切段，避免每个文件重复解析
+	negate   bool       // !pattern：重新包含
+	dirOnly  bool       // 以 / 结尾：只匹配目录
 }
 
 // ignoreRules 是遍历过程中累积的忽略规则，后读到的（更深的目录、更靠后的行）优先。
@@ -256,34 +259,66 @@ func parseIgnoreLine(line, prefix string) (ignoreRule, bool) {
 	} else {
 		line = "**/" + line
 	}
-	r.pattern = prefix + line
+	expanded := expandBraces(prefix + line)
+	r.patterns = make([][]string, len(expanded))
+	for i, p := range expanded {
+		r.patterns[i] = strings.Split(p, "/")
+	}
 	return r, true
 }
 
 // add 读 dir 里的忽略文件，规则追加在后面。prefix 是 dir 相对根目录的路径（空或以 / 结尾）。
 func (ig *ignoreRules) add(ctx context.Context, e env.Env, dir, prefix string) {
 	for _, name := range ignoreFileNames {
-		data, err := e.ReadFile(ctx, joinPath(dir, name))
-		if err != nil {
-			continue
-		}
-		for _, line := range strings.Split(string(data), "\n") {
-			if r, ok := parseIgnoreLine(line, prefix); ok {
-				ig.rules = append(ig.rules, r)
+		ig.addFile(ctx, e, joinPath(dir, name), prefix)
+	}
+}
+
+// addFromEntries 只读目录里实际存在的忽略文件，避免对每个子目录做三次无效的 Open 系统调用。
+func (ig *ignoreRules) addFromEntries(ctx context.Context, e env.Env, dir, prefix string, entries []fs.DirEntry) {
+	has := func(name string) bool {
+		for _, ent := range entries {
+			if ent.Name() == name && !ent.IsDir() {
+				return true
 			}
+		}
+		return false
+	}
+	for _, name := range ignoreFileNames {
+		if has(name) {
+			ig.addFile(ctx, e, joinPath(dir, name), prefix)
+		}
+	}
+}
+
+func (ig *ignoreRules) addFile(ctx context.Context, e env.Env, filePath, prefix string) {
+	data, err := e.ReadFile(ctx, filePath)
+	if err != nil {
+		return
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if r, ok := parseIgnoreLine(line, prefix); ok {
+			ig.rules = append(ig.rules, r)
 		}
 	}
 }
 
 // ignored 报告相对根目录的路径 rel 是否被忽略：最后一条匹配的规则说了算。
 func (ig *ignoreRules) ignored(rel string, isDir bool) bool {
+	if len(ig.rules) == 0 {
+		return false
+	}
+	segs := strings.Split(rel, "/")
 	result := false
 	for _, r := range ig.rules {
 		if r.dirOnly && !isDir {
 			continue
 		}
-		if matchGlob(r.pattern, rel, false) {
-			result = !r.negate
+		for _, pat := range r.patterns {
+			if matchSegments(pat, segs, false) {
+				result = !r.negate
+				break
+			}
 		}
 	}
 	return result
@@ -343,7 +378,6 @@ func walkTree(ctx context.Context, e env.Env, root string, o walkOptions, visit 
 		if rel != "" {
 			relPrefix += rel + "/"
 		}
-		rules.add(ctx, e, dir, relPrefix)
 		entries, err := e.ReadDir(ctx, dir)
 		if err != nil {
 			if rel == "" {
@@ -351,6 +385,7 @@ func walkTree(ctx context.Context, e env.Env, root string, o walkOptions, visit 
 			}
 			return nil // 读不了的子目录跳过（权限不够等），和 fd / rg 一样不算整体失败
 		}
+		rules.addFromEntries(ctx, e, dir, relPrefix, entries)
 		for _, d := range entries {
 			if stopped {
 				return nil
@@ -378,8 +413,8 @@ func walkTree(ctx context.Context, e env.Env, root string, o walkOptions, visit 
 				return err
 			}
 			if isDir {
-				// 每个子目录拿一份规则的副本：兄弟目录里的忽略文件互不影响。
-				child := ignoreRules{rules: append([]ignoreRule(nil), rules.rules...)}
+				// 用三下标切片限制容量：子目录没有忽略文件时零拷贝共享，有忽略文件时 append 自动分配新底层数组，兄弟目录互不影响。
+				child := ignoreRules{rules: rules.rules[:len(rules.rules):len(rules.rules)]}
 				if err := walk(joinPath(dir, name), childRel, child); err != nil {
 					return err
 				}

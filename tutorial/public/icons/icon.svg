@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2563eb" />
+      <stop offset="100%" stop-color="#1e40af" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)" />
+  <rect x="40" y="40" width="432" height="432" rx="88" fill="none" stroke="rgba(255,255,255,0.18)" stroke-width="6" />
+  <text x="256" y="242" text-anchor="middle" dominant-baseline="central" fill="#ffffff" font-family="Consolas, 'Cascadia Code', monospace" font-size="152" font-weight="700" letter-spacing="-4">goPi</text>
+  <text x="256" y="362" text-anchor="middle" dominant-baseline="central" fill="rgba(255,255,255,0.88)" font-family="'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="52" font-weight="700">Harness</text>
+</svg>

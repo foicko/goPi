@@ -229,3 +229,16 @@ pi 的链路（只读了代码，没有移植）：`AgentSession._preparePromptA
    - Web 模式走 HTTP：`/api/auth` 换 cookie → 建会话 → 订阅 SSE → prompt 让它 `sleep 30` → `approve`（decision 是 `once` / `always` / `deny`）→ 5 秒后 `abort`。结果：`sleep` 进程立刻被杀掉（Job Object），工具结果是 `Command aborted`，紧接着再发一条消息，模型正常回答，说明孤立的 tool_use 没有留下，下一次请求没有 400。
 
 还没覆盖到的：OpenAI Responses 中途切换协议的真实测试（`TestLiveSwitchProtocols`），以及 pi 的"两个回合之间检查压缩"（没移植，一次运行里上下文超长只能靠"超长 → 压缩 → 重试一次"兜底）。
+
+## RPC 模式：把 agent 当成一个用 stdin/stdout 控制的子进程
+
+> 2026-12-10 · 问题："RPC 模式是啥？"（讨论桌面端用 GPUI 做界面、Go 做后端时提出）
+
+pi 的 RPC 模式（`pi --mode rpc`，代码在 `modes/rpc/rpc-mode.ts`，中文文档见 [study/05-event-protocol/rpc.md](../study/05-event-protocol/rpc.md)）让 agent 作为长期运行的子进程，宿主程序往它的 **stdin 写命令**、从它的 **stdout 读回应和事件**，每条记录是一行 JSON（JSONL，只按 `\n` 切分）：
+
+- 命令：`{"id":"req-1","type":"prompt","message":"..."}`，另有 `steer`、`follow_up`、`abort`、`compact`、`set_model`、`fork`、`get_messages`、`get_session_stats` 等约 30 种（`rpc-mode.ts` 里的 `switch`）。
+- 回应：`{"id":"req-1","type":"response","command":"prompt","success":true,...}`，按 `id` 对应命令（命令是异步处理的，不能按顺序对）。`prompt` 成功只表示"已接受"，要等 `agent_settled` 才算做完。
+- 事件：和 Web 的 SSE、`-json` 输出是同一套事件（见 [docs/event-contract.md](../docs/event-contract.md)），没有 id。
+- stdout 只放协议记录，日志一律写 stderr。
+
+它和 goPi 现有入口的关系：本质上就是 **把 Web 模式的 "POST 命令 + SSE 事件" 换成 "stdin 命令 + stdout 事件"**，核心（`protocol.Runner`）完全不变，又一个"适配器"。比 HTTP 少了端口、token、Origin 校验，生命周期跟着父进程走，适合 IDE 插件和桌面壳（例如 Rust/GPUI 界面 + Go 后端）。goPi 现在只有单向的 `-json`（只出事件、不收命令）；移植时还要加 goPi 特有的 `approve` 命令（pi 没有工具审批，`tool_approval_request` 是 goPi 的事件）。

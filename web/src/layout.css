@@ -1,5 +1,5 @@
 /* goPi 工作台的骨架和少量自有样式。只用 beui 的 token（--background、--border、--muted…）；换肤在 theme.css。
-   区域语义沿用 UI Hub 配方 agent-workspace：nav（左）、main（中）、work（右）。原型见 web/prototype-hub。 */
+   区域语义沿用 UI Hub 配方 agent-workspace：nav（左）、main（中）、work（右）。 */
 
 html, body, #root { height: 100%; }
 /* 页面本身永远不滚动：滚动只发生在各栏自己的滚动区域里。#root 设成定位元素并 overflow: clip，
@@ -75,6 +75,10 @@ html.dark { color-scheme: dark; }
 }
 /* 右栏宽度可以拖（App 把拖出来的宽度写到 --panel-w 上，记在 localStorage 里）；对话列至少留 360px。 */
 .ws.ws-with-panel { grid-template-columns: 264px minmax(360px, 1fr) var(--panel-w, 400px); }
+/* 桌面端折叠左侧栏：主区占满左侧空间。 */
+.ws.ws-side-collapsed { grid-template-columns: minmax(0, 1fr); }
+.ws.ws-side-collapsed.ws-with-panel { grid-template-columns: minmax(360px, 1fr) var(--panel-w, 400px); }
+.ws.ws-side-collapsed .ws-side { display: none; }
 
 .ws-side {
   display: flex;
@@ -287,18 +291,35 @@ html.dark { color-scheme: dark; }
   box-shadow: 0 6px 24px -12px rgb(0 0 0 / 0.25);
 }
 
-/* 输入框下面的按键提示：一行、居中，键名是没有边框的浅底小块（以前每个键一个描边框，一排框很吵）。 */
-.ws-hint {
+/* 输入框底部状态栏：左边是快捷键提示，右边是实时上下文窗口与缓存命中率。 */
+.ws-compose-foot {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: center;
-  gap: 4px 6px;
+  justify-content: space-between;
+  gap: 6px 12px;
   margin-top: 8px;
   font-size: 12px;
   color: var(--muted-foreground);
 }
+.ws-hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+}
 .ws-hint > span[aria-hidden] { opacity: 0.5; }
+.ws-ctx-meter {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  font-family: var(--font-geist-mono, ui-monospace, monospace);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.ws-ctx-sep { opacity: 0.45; }
 kbd {
   padding: 1px 5px;
   border-radius: 5px;
@@ -329,6 +350,12 @@ kbd {
 button.ws-pill:hover { background: var(--muted); }
 button.ws-pill:focus-visible { box-shadow: 0 0 0 2px var(--ring); }
 .ws-pill[data-static] { background: transparent; color: var(--muted-foreground); }
+.ws-pill-turbo {
+  background: color-mix(in oklab, var(--warning) 18%, transparent);
+  color: var(--warning);
+}
+.ws-pill-turbo svg { color: var(--warning); }
+button.ws-pill-turbo:hover { background: color-mix(in oklab, var(--warning) 26%, transparent); }
 
 /* react-markdown 的输出（没有引入 typography 插件，只给常用元素排版）。默认不渲染原始 HTML。 */
 .gopi-markdown > * + * { margin-top: 0.75em; }
@@ -405,6 +432,7 @@ button.ws-pill:focus-visible { box-shadow: 0 0 0 2px var(--ring); }
 @media (max-width: 1100px) {
   .ws.ws-with-panel { grid-template-columns: 240px minmax(0, 1fr); }
   .ws { grid-template-columns: 240px minmax(0, 1fr); }
+  .ws.ws-side-collapsed, .ws.ws-side-collapsed.ws-with-panel { grid-template-columns: minmax(0, 1fr); }
   .ws-panel {
     position: fixed;
     inset: 0 0 0 auto;
@@ -423,7 +451,8 @@ button.ws-pill:focus-visible { box-shadow: 0 0 0 2px var(--ring); }
 /* 手机宽度：左栏变成从左边滑出的抽屉（标题栏左边的菜单按钮打开，点遮罩或选中会话收起）。
    以前是叠在对话上面的一条，固定占三分之一屏，又收不起来（2026-11-15 设计检查）。 */
 @media (max-width: 720px) {
-  .ws, .ws.ws-with-panel { grid-template-columns: minmax(0, 1fr); }
+  .ws, .ws.ws-with-panel, .ws.ws-side-collapsed, .ws.ws-side-collapsed.ws-with-panel { grid-template-columns: minmax(0, 1fr); }
+  .ws.ws-side-collapsed .ws-side { display: flex; }
   .ws-side {
     position: fixed;
     inset: 0 auto 0 0;

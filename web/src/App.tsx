@@ -1,20 +1,20 @@
-// goPi 的 Web 界面。设计来自 UI Hub 原型（web/prototype-hub，2026-11-14 定稿），骨架是 UI Hub 配方 agent-workspace：
+// goPi 的 Web 界面，骨架来自 UI Hub 配方 agent-workspace：
 //
 //   ┌ 左栏 nav ──────────┬ 中栏 main ───────────────────────────┬ 右栏 work ─────────────┐
 //   │ 工作区、新会话       │ 标题 + beui:agent-progress            │ beui:tabs               │
-//   │ beui:ai-sidebar     │ beui:message-scroller（对话 Thread）   │  活动  agent-activity    │
-//   │  会话 / 碰过的文件   │ 排队的插话 / 追加                      │  改动  file-diff         │
-//   │ 设置、连接状态       │ beui:prompt-input                     │  Inspector（事件/请求/…）│
+//   │ beui:ai-sidebar     │ beui:message-scroller（对话 Thread）   │  文件  工作目录文件树     │
+//   │  会话（含已存档）    │ 排队的插话 / 追加                      │  活动  agent-activity    │
+//   │ 设置、连接状态       │ beui:prompt-input（审批模式切换）      │                         │
 //   └─────────────────────┴───────────────────────────────────────┴─────────────────────────┘
 //   beui:animated-toast-stack：只用于短暂的确认（已允许、已回退……）；需要处理的错误显示在输入框上方，不用 toast。
 //
 // 状态从哪来见 useGopi.ts（界面 = reduce(事件)）；goPi 概念到组件 props 的映射见 components/adapters.ts。
 // 组件源码（components/beui）不改，换肤只在 theme.css。
 //
-// 快捷键用 Alt（Ctrl+N 之类被浏览器占用）：Alt+N 新会话，Alt+B 开关右栏，Alt+I 打开 Inspector；运行中 Esc 中断。
+// 快捷键用 Alt（Ctrl+N 之类被浏览器占用）：Alt+N 新会话，Alt+B 开关右栏，Alt+S 开关左栏；运行中 Esc 中断。
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
-import { ArrowLeft, Brain, CornerDownLeft, FileText, FlaskConical, FolderTree, ImagePlus, Menu, MessageSquare, PanelRight, Pencil, Plus, Settings } from "lucide-react";
+import { ArrowLeft, Brain, CornerDownLeft, FileText, FlaskConical, FolderTree, ImagePlus, Menu, MessageSquare, PanelLeft, PanelRight, Pencil, Plus, Settings, Shield, Sparkles, Zap } from "lucide-react";
 import { AISidebar, type SidebarResource } from "./components/beui/components/agents/ai-sidebar";
 import { MessageScroller } from "./components/beui/components/agents/message-scroller";
 import { PromptInput, type PromptAction, type PromptModel } from "./components/beui/components/agents/prompt-input";
@@ -24,13 +24,12 @@ import { cn } from "./components/beui/lib/utils";
 import { useGopi } from "./useGopi";
 import { Thread } from "./components/Thread";
 import { SidePanel, type PanelTab } from "./components/SidePanel";
-import { SettingsPage, useModelOptions } from "./components/SettingsPage";
-import { api, type ImageAttachment, type ThinkingLevel } from "./api";
+import { SettingsPage, type SettingsTab, useModelOptions } from "./components/SettingsPage";
+import { api, type ImageAttachment, type SessionInfo, type SessionStats, type ThinkingLevel } from "./api";
 import { AttachmentStrip, SlashMenu, matchCommands, readImages, slashQuery } from "./components/Composer";
-import type { InspectorTab } from "./components/Inspector";
 import { SessionMenu } from "./components/SessionMenu";
 import { CwdContext } from "./components/FileLabel";
-import { progressLabel, touchedFiles } from "./components/adapters";
+import { progressLabel } from "./components/adapters";
 import type { ToolView } from "./state/reducer";
 import type { Decision } from "./state/events";
 
@@ -66,9 +65,14 @@ export function App() {
 
   // 主区显示对话还是设置页。设置页不影响会话：切回来时对话还在（事件订阅一直开着）。还没有 API key 时先打开设置页。
   const [page, setPage] = useState<"chat" | "settings">("chat");
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("models");
+  const openSettings = useCallback((tab: SettingsTab = "models") => {
+    setSettingsTab(tab);
+    setPage("settings");
+  }, []);
   useEffect(() => {
-    if (g.info.hasApiKey === false) setPage("settings");
-  }, [g.info.hasApiKey]);
+    if (g.info.hasApiKey === false) openSettings("models");
+  }, [g.info.hasApiKey, openSettings]);
 
   // 右栏：宽屏默认打开，记住上次开没开。窄屏（≤1100px）上它盖在对话上，所以每次打开页面都先关着，
   // 不然在宽屏上开过一次，到手机上刷新就是一整屏的右栏（2026-11-15 设计检查）。
@@ -80,12 +84,14 @@ export function App() {
       return next;
     });
   }, []);
-  const [panelTab, setPanelTabState] = useState<PanelTab>(() => loadPref<PanelTab>("gopi.panelTab", "activity"));
+  const [panelTab, setPanelTabState] = useState<PanelTab>(() => {
+    const saved = loadPref<string>("gopi.panelTab", "files");
+    return saved === "activity" ? "activity" : "files";
+  });
   const setPanelTab = useCallback((t: PanelTab) => {
     setPanelTabState(t);
     savePref("gopi.panelTab", t);
   }, []);
-  const [inspectorTab, setInspectorTab] = useState<InspectorTab>("events");
 
   // 右栏宽度（2026-11-16）：拖右栏左边缘改，记在 localStorage；写到 .ws 的 --panel-w 上，layout.css 用它排网格。
   const [panelW, setPanelW] = useState(() => clampPanelW(Number(loadPref("gopi.panelWidth", String(PANEL_W)))));
@@ -130,17 +136,17 @@ export function App() {
     },
     [setPanel],
   );
-  const openInspector = useCallback(() => {
-    setPage("chat"); // 设置页上不显示右栏，Alt+I 先回到对话
-    if (panel && panelTab === "inspector") setPanel(false);
-    else {
-      setPanel(true);
-      setPanelTab("inspector");
-    }
-  }, [panel, panelTab, setPanel, setPanelTab]);
 
-  // 手机宽度（≤720px）上左栏是从左边滑出的抽屉，平时收起；更宽时 layout.css 不看这个状态。
+  // 手机宽度（≤720px）上左栏是从左边滑出的抽屉，平时收起；桌面端支持折叠隐藏，记住上次状态。
   const [nav, setNav] = useState(false);
+  const [sideOpen, setSideOpenState] = useState(() => loadPref<string>("gopi.side", "open") !== "closed");
+  const setSideOpen = useCallback((open: boolean | ((o: boolean) => boolean)) => {
+    setSideOpenState((prev) => {
+      const next = typeof open === "function" ? open(prev) : open;
+      savePref("gopi.side", next ? "open" : "closed");
+      return next;
+    });
+  }, []);
 
   // 每个会话一份草稿：切走再切回来，没发出去的字还在。
   const [drafts, setDrafts] = useState<Record<string, string>>({});
@@ -192,11 +198,21 @@ export function App() {
   // MessageScroller 也按会话重新挂载，"是否跟随底部"的状态不会从上一个会话带过来。
   const scrollerRef = useRef<HTMLElement>(null);
   const jumpPending = useRef(true);
+  const historyAnchor = useRef<{ element: Element; top: number } | null>(null);
   const [instantScroll, setInstantScroll] = useState(true);
   useLayoutEffect(() => {
+    historyAnchor.current = null;
     jumpPending.current = true;
     setInstantScroll(true);
-  }, [g.current]);
+  }, [g.current, view.historyRevision]);
+  useLayoutEffect(() => {
+    const anchor = historyAnchor.current;
+    const viewport = scrollerRef.current;
+    if (anchor && viewport?.contains(anchor.element)) {
+      viewport.scrollTop += anchor.element.getBoundingClientRect().top - anchor.top;
+    }
+    historyAnchor.current = null;
+  }, [view.before]);
   useLayoutEffect(() => {
     const v = scrollerRef.current;
     if (!jumpPending.current || !v || view.items.length === 0) return;
@@ -205,6 +221,11 @@ export function App() {
     // 不在 effect 的清理里取消：items 在 500ms 内再变一次时，清理会把计时器取消，平滑滚动就再也不恢复了。
     window.setTimeout(() => setInstantScroll(false), 500);
   }, [g.current, view.items]);
+
+  const loadOlder = () => void g.loadOlder(() => {
+    const element = scrollerRef.current?.querySelector("[data-thread]")?.firstElementChild;
+    if (element) historyAnchor.current = { element, top: element.getBoundingClientRect().top };
+  });
 
   // 悬浮输入栏（2026-11-16 用户要求）：输入栏的高度会变（多行、图片、排队的插话、错误提示），
   // 用 ResizeObserver 量出来写成 ws-stage 上的 --compose-h，对话底部按它留白。
@@ -239,35 +260,32 @@ export function App() {
       } else if (k === "b") {
         e.preventDefault();
         setPanel((p) => !p);
-      } else if (k === "i") {
+      } else if (k === "s") {
         e.preventDefault();
-        openInspector();
+        setSideOpen((o) => !o);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [g.newSession, setPanel, openInspector]);
+  }, [g.newSession, setPanel, setSideOpen]);
 
-  // 左栏：会话 + 本会话读过（R）/ 改过（M）的文件。树由宿主拥有（选中和展开状态放在这里，不放在组件里）。
-  const files = useMemo(() => touchedFiles(view), [view]);
+  // 左栏：活跃会话 +（如有）已存档会话。树由宿主拥有（选中和展开状态放在这里，不放在组件里）。
   const modelOptions = useModelOptions(g.settings);
-  const sidebarItems = useMemo<SidebarResource[]>(
-    () => [
-      {
-        id: "sessions",
-        label: "会话",
-        kind: "folder",
-        children: g.sessions.map((s) => ({ id: `s:${s.id}`, label: `${s.running ? "● " : ""}${s.title || "新会话"} · ${when(s.updatedAt || s.createdAt)}`, kind: "file" as const })),
-      },
-      {
-        id: "files",
-        label: `本会话的文件${files.length ? `（${files.length}）` : ""}`,
-        kind: "folder",
-        children: files.map((f) => ({ id: `f:${f.path}`, label: `${f.mark} · ${f.path}`, kind: "file" as const, disabled: true })),
-      },
-    ],
-    [g.sessions, files],
-  );
+  const sessionById = useMemo(() => new Map(g.sessions.map((s) => [s.id, s])), [g.sessions]);
+  const sidebarItems = useMemo<SidebarResource[]>(() => {
+    const toNode = (s: SessionInfo) => ({
+      id: `s:${s.id}`,
+      label: `${s.running ? "● " : ""}${s.title || "新会话"} · ${g.deleting.has(s.id) ? "删除中" : when(s.updatedAt || s.createdAt)}`,
+      kind: "file" as const,
+    });
+    const active = g.sessions.filter((s) => !s.archived).map(toNode);
+    const archived = g.sessions.filter((s) => s.archived).map(toNode);
+    const groups: SidebarResource[] = [{ id: "sessions", label: "会话", kind: "folder", children: active }];
+    if (archived.length > 0) {
+      groups.push({ id: "archived", label: `已存档（${archived.length}）`, kind: "folder", children: archived });
+    }
+    return groups;
+  }, [g.sessions, g.deleting]);
 
   const sending = useRef(false);
   const send = async (text: string, followUp = false) => {
@@ -390,6 +408,32 @@ export function App() {
     g.selectModel({ thinkingLevel: THINKING_CYCLE[(i + 1) % THINKING_CYCLE.length] });
   };
 
+  const approvalMode = g.settings?.approvalMode ?? g.info.approvalMode ?? "default";
+  const toggleApprovalMode = async () => {
+    const next = approvalMode === "turbo" ? "default" : "turbo";
+    if (await g.setApprovalMode(next)) {
+      showToast({
+        title: next === "turbo" ? "已切换为 Turbo 模式" : "已切换为默认审批模式",
+        description: next === "turbo" ? "所有命令与文件修改将自动放行，无需审批" : "白名单外的命令和修改操作需要手动批准",
+        status: next === "turbo" ? "info" : "success",
+      });
+    }
+  };
+  const archiveOne = async (id: string, archived: boolean) => {
+    if (await g.archiveSession(archived, id)) {
+      showToast({ title: archived ? "已存档会话" : "已取消存档", status: "success" });
+    }
+  };
+  const deleteOne = async (id: string) => {
+    try {
+      if (await g.deleteSession(id)) {
+        showToast({ title: "已删除会话", status: "neutral" });
+      }
+    } catch (e) {
+      showToast({ title: "删除会话失败", description: e instanceof Error ? e.message : String(e), status: "error" });
+    }
+  };
+
   // 键盘：运行中 Alt+Enter 追加、Esc 中断；输入法组字时都不算。
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing) return;
@@ -457,10 +501,10 @@ export function App() {
 
   return (
     <CwdContext.Provider value={g.info.cwd}>
-    <div className={cn("ws", panel && page === "chat" && "ws-with-panel", nav && "ws-nav-open")} style={{ "--panel-w": `${panelW}px` } as CSSProperties}>
+    <div className={cn("ws", panel && page === "chat" && "ws-with-panel", !sideOpen && "ws-side-collapsed", nav && "ws-nav-open")} style={{ "--panel-w": `${panelW}px` } as CSSProperties}>
       {/* 手机宽度上左栏是抽屉：点外面的遮罩收起（更宽时 layout.css 把遮罩隐藏）。 */}
       {nav && <div className="ws-nav-backdrop" aria-hidden onClick={() => setNav(false)} />}
-      <aside className="ws-side" aria-label="会话和文件">
+      <aside className="ws-side" aria-label="会话列表">
         <div className="flex items-center justify-between gap-2 px-3 pb-2 pt-3">
           <div className="flex min-w-0 items-center gap-2">
             <span className="inline-flex size-7 flex-none items-center justify-center rounded-lg bg-primary text-sm font-semibold text-primary-foreground" aria-hidden>
@@ -496,18 +540,20 @@ export function App() {
           <AISidebar
             items={sidebarItems}
             activeId={page === "chat" && g.current ? `s:${g.current}` : null}
-            defaultExpandedIds={["sessions", "files"]}
+            defaultExpandedIds={["sessions"]}
             onActiveChange={(id) => {
               if (!id.startsWith("s:")) return;
               g.setCurrent(id.slice(2));
               setPage("chat");
               setNav(false);
             }}
-            renderIcon={(item) => (item.id.startsWith("f:") ? <FileText className="size-4" /> : item.id.startsWith("s:") ? <MessageSquare className="size-4" /> : undefined)}
+            renderIcon={(item) => (item.id.startsWith("s:") ? <MessageSquare className="size-4" /> : undefined)}
             // 组件默认的行菜单是"重命名 / 移动"，goPi 的会话不支持这两件事，换成 goPi 自己的操作。
             renderMenu={(item, { close }) => (
               <SidebarMenu
                 item={item}
+                session={item.id.startsWith("s:") ? sessionById.get(item.id.slice(2)) : undefined}
+                deleting={item.id.startsWith("s:") && g.deleting.has(item.id.slice(2))}
                 close={close}
                 onNew={() => g.newSession().then((id) => id && setPage("chat"))}
                 onCopied={() => showToast({ title: "已复制会话 ID", status: "success" })}
@@ -518,13 +564,11 @@ export function App() {
                 }}
                 onClone={(id) => clone(id)}
                 onExport={(id) => exportHTML(id)}
-                onChanges={() => {
-                  setPanel(true);
-                  setPanelTab("changes");
-                }}
+                onArchive={(id, archived) => void archiveOne(id, archived)}
+                onDelete={(id) => void deleteOne(id)}
               />
             )}
-            ariaLabel="会话和文件"
+            ariaLabel="会话列表"
           />
         </div>
         <div className="flex flex-col gap-1 border-t border-border p-2">
@@ -532,7 +576,8 @@ export function App() {
             type="button"
             aria-current={page === "settings" ? "page" : undefined}
             onClick={() => {
-              setPage(page === "settings" ? "chat" : "settings");
+              if (page === "settings") setPage("chat");
+              else openSettings("models");
               setNav(false);
             }}
             className={cn("ws-icon-btn w-full justify-start px-2", page === "settings" && "bg-muted text-foreground")}
@@ -553,6 +598,16 @@ export function App() {
         <header className="ws-head">
           <button type="button" onClick={() => setNav(true)} aria-label="会话列表" title="会话列表" className="ws-icon-btn ws-nav-btn flex-none">
             <Menu className="size-4" aria-hidden />
+          </button>
+          <button
+            type="button"
+            onClick={() => setSideOpen((o) => !o)}
+            aria-pressed={sideOpen}
+            aria-label={sideOpen ? "隐藏左侧栏（Alt+S）" : "显示左侧栏（Alt+S）"}
+            title={sideOpen ? "隐藏左侧栏（Alt+S）" : "显示左侧栏（Alt+S）"}
+            className="ws-icon-btn hidden flex-none md:inline-flex"
+          >
+            <PanelLeft className="size-4" aria-hidden />
           </button>
           <div className="min-w-0 flex-1">
             {page === "chat" && renaming && current ? (
@@ -588,27 +643,40 @@ export function App() {
                   <AgentProgress label={progressLabel(view, now)} running elapsedSeconds={view.startedAt ? Math.max(0, (now - view.startedAt) / 1000) : 0} className="text-sm" />
                 </div>
               )}
+              <button
+                type="button"
+                onClick={() => openSettings("prompts")}
+                aria-label="切换系统提示词"
+                title={`当前系统提示词：${g.info.systemPrompt || "default"}（点击切换）`}
+                className="ws-prompt-pill hidden items-center gap-1.5 rounded-full border border-border bg-muted/60 px-2.5 py-1 text-xs text-muted-foreground transition-colors hover:border-(--color-border-strong) hover:bg-muted hover:text-foreground sm:inline-flex"
+              >
+                <Sparkles className="size-3 text-primary" aria-hidden />
+                <span className="max-w-[120px] truncate font-mono">{g.info.systemPrompt || "default"}</span>
+              </button>
               {current && (
                 <SessionMenu
                   items={[
                     { value: "rename", label: "重命名" },
+                    { value: "archive", label: current.archived ? "取消存档" : "存档会话" },
                     { value: "clone", label: "克隆会话", disabled: !hasMessages || view.running },
                     { value: "export", label: "导出为 HTML", disabled: !hasMessages },
+                    { value: "delete", label: g.deleting.has(current.id) ? "删除中" : "删除会话", disabled: view.running || g.deleting.has(current.id) },
                   ]}
                   onPick={(v) => {
                     if (v === "rename") setRenaming(true);
+                    else if (v === "archive") void archiveOne(current.id, !current.archived);
                     else if (v === "clone") clone();
                     else if (v === "export") exportHTML();
+                    else if (v === "delete" && window.confirm("确定要永久删除这个会话吗？")) void deleteOne(current.id);
                   }}
                 />
               )}
-              {/* Inspector 不再单独占一个按钮：它是右栏的第三页，和右栏开关重复。Alt+I 照样直接跳到它。 */}
               <button
                 type="button"
                 onClick={() => setPanel((p) => !p)}
                 aria-pressed={panel}
                 aria-label="右栏（Alt+B）"
-                title="右栏：活动、改动、Inspector（Alt+B；Alt+I 直接打开 Inspector）"
+                title="右栏：当前目录文件与活动（Alt+B）"
                 className="ws-icon-btn"
               >
                 <PanelRight className="size-4" aria-hidden />
@@ -618,7 +686,13 @@ export function App() {
         </header>
 
         {page === "settings" ? (
-          <SettingsPage demo={g.info.demo} onSaved={g.settingsChanged} onClose={() => setPage("chat")} />
+          <SettingsPage
+            demo={g.info.demo}
+            initialTab={settingsTab}
+            onSaved={g.settingsChanged}
+            onNotify={(text, kind) => showToast({ title: text, status: kind === "error" ? "error" : "success" })}
+            onClose={() => setPage("chat")}
+          />
         ) : (
           <div className="ws-stage" ref={stageRef}>
             <MessageScroller
@@ -636,8 +710,19 @@ export function App() {
               contentClassName="ws-thread-content min-h-full"
               data-hub-component="beui:message-scroller"
             >
-              {/* 有历史的会话（有标题或者服务器上已有事件）在事件回放到达之前先空着，不闪一下欢迎页：
-                  切换会话时 view 会清空、从第 1 个事件重新订阅（useGopi.ts）。 */}
+              {view.before && (
+                <div className="mx-auto mb-5 flex justify-center">
+                  <button
+                    type="button"
+                    className="rounded-lg border border-border px-3 py-1.5 text-sm text-muted-foreground hover:bg-muted disabled:opacity-50"
+                    disabled={g.loadingOlder}
+                    onClick={loadOlder}
+                  >
+                    {g.loadingOlder ? "加载中…" : "加载更早消息"}
+                  </button>
+                </div>
+              )}
+              {/* 有历史的会话在首个历史页送达前先空着，避免欢迎页闪一下。 */}
               {view.lastEventId === 0 && (current?.title || (current?.lastEventId ?? 0) > 0) ? null : view.items.length === 0 && !view.running ? (
                 <Welcome
                   cwd={g.info.cwd}
@@ -786,29 +871,47 @@ export function App() {
                       思考 · {THINKING_TEXT[thinking] ?? thinking}
                     </span>
                   ) : null}
+                    <button
+                      type="button"
+                      onClick={() => void toggleApprovalMode()}
+                      aria-pressed={approvalMode === "turbo"}
+                      aria-label={approvalMode === "turbo" ? "当前为 Turbo 模式，点击切回默认审批" : "当前为默认审批模式，点击切换 Turbo 模式"}
+                      title={
+                        approvalMode === "turbo"
+                          ? "Turbo 模式：所有命令与工具自动允许，无需审批（点击切回默认）"
+                          : "默认审批：白名单外命令运行前需要手动批准（点击切换 Turbo 模式）"
+                      }
+                      className={cn("ws-pill", approvalMode === "turbo" && "ws-pill-turbo")}
+                    >
+                      {approvalMode === "turbo" ? <Zap className="size-3.5" aria-hidden /> : <Shield className="size-3.5" aria-hidden />}
+                      {approvalMode === "turbo" ? "Turbo" : "默认审批"}
+                    </button>
                   </div>
                 }
               />
-              {/* 只留最常用的几个键；新会话、Inspector 的快捷键在各自按钮的悬停提示里，粘贴图片在图片按钮的提示里。 */}
-              <p className="ws-hint">
-                {view.running ? (
-                  <>
-                    <kbd>Enter</kbd> {mode === "steer" ? "插话" : "追加"}
-                    <span aria-hidden>·</span>
-                    <kbd>Alt+Enter</kbd> 追加
-                    <span aria-hidden>·</span>
-                    <kbd>Esc</kbd> 中断
-                  </>
-                ) : (
-                  <>
-                    <kbd>Enter</kbd> 发送
-                    <span aria-hidden>·</span>
-                    <kbd>Shift+Enter</kbd> 换行
-                    <span aria-hidden>·</span>
-                    <kbd>/</kbd> 技能和模板
-                  </>
-                )}
-              </p>
+              {/* 底部状态行：左侧快捷键提示，右侧实时上下文窗口与缓存命中率。 */}
+              <div className="ws-compose-foot">
+                <p className="ws-hint">
+                  {view.running ? (
+                    <>
+                      <kbd>Enter</kbd> {mode === "steer" ? "插话" : "追加"}
+                      <span aria-hidden>·</span>
+                      <kbd>Alt+Enter</kbd> 追加
+                      <span aria-hidden>·</span>
+                      <kbd>Esc</kbd> 中断
+                    </>
+                  ) : (
+                    <>
+                      <kbd>Enter</kbd> 发送
+                      <span aria-hidden>·</span>
+                      <kbd>Shift+Enter</kbd> 换行
+                      <span aria-hidden>·</span>
+                      <kbd>/</kbd> 技能和模板
+                    </>
+                  )}
+                </p>
+                <ContextUsageStatus stats={g.sessionStats} />
+              </div>
             </div>
           </div>
         )}
@@ -817,7 +920,7 @@ export function App() {
       {/* 窄屏上右栏盖在对话上：点外面的遮罩关掉它（宽屏时 layout.css 把遮罩隐藏）。 */}
       {panel && page === "chat" && <div className="ws-backdrop" aria-hidden onClick={() => setPanel(false)} />}
       {panel && page === "chat" && (
-        <aside className="ws-panel" aria-label="活动、改动和 Inspector" data-hub-component="beui:tabs">
+        <aside className="ws-panel" aria-label="文件和活动" data-hub-component="beui:tabs">
           <div
             role="separator"
             aria-orientation="vertical"
@@ -839,17 +942,17 @@ export function App() {
           />
           <SidePanel
             view={view}
-            log={g.log}
-            logVersion={g.logVersion}
+            cwd={g.info.cwd}
             now={now}
             tab={panelTab}
             onTab={setPanelTab}
-            inspectorTab={inspectorTab}
-            onInspectorTab={setInspectorTab}
-            stats={g.stats}
-            statsKey={`${sessionModel?.provider ?? ""}/${sessionModel?.model ?? ""}`}
             onClose={() => setPanel(false)}
             onJump={jumpTo}
+            onPickFile={(filePath) => {
+              const prefix = draft && !draft.endsWith(" ") && !draft.endsWith("\n") ? `${draft} ` : draft;
+              setDraft(`${prefix}@${filePath} `);
+              requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>(".ws-compose textarea")?.focus());
+            }}
           />
         </aside>
       )}
@@ -861,37 +964,87 @@ export function App() {
   );
 }
 
+/** 输入栏右下角的实时上下文窗口与缓存命中率状态条。 */
+function ContextUsageStatus({ stats }: { stats?: SessionStats }) {
+  if (!stats) return null;
+  const ctx = stats.contextTokens;
+  const win = stats.contextWindow;
+  const pct = win > 0 ? Math.min(999, Math.round((ctx / win) * 100)) : 0;
+  const threshold = win > 0 && stats.reserveTokens > 0 ? Math.max(0, win - stats.reserveTokens) : 0;
+  const warn = win > 0 && ((threshold > 0 && ctx >= threshold * 0.85) || pct >= 80);
+  const danger = win > 0 && ((threshold > 0 && ctx >= threshold) || pct >= 95);
+
+  const u = stats.tokens;
+  const prompt = u.input + u.cacheRead + u.cacheWrite;
+  const hitRate = prompt > 0 ? ((u.cacheRead / prompt) * 100).toFixed(1) : undefined;
+
+  const tip = [
+    win > 0 ? `上下文：${ctx.toLocaleString("en-US")} / ${win.toLocaleString("en-US")} token（${pct}%）` : `上下文：${ctx.toLocaleString("en-US")} token`,
+    threshold > 0 ? `自动压缩阈值：${threshold.toLocaleString("en-US")}（预留 ${stats.reserveTokens.toLocaleString("en-US")}）` : "",
+    prompt > 0
+      ? `缓存命中：${hitRate}%（读缓存 ${u.cacheRead.toLocaleString("en-US")} / 总输入 ${prompt.toLocaleString("en-US")}，写缓存 ${u.cacheWrite.toLocaleString("en-US")}，输出 ${u.output.toLocaleString("en-US")}）`
+      : "缓存命中：暂无请求数据",
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  return (
+    <div className="ws-ctx-meter" title={tip} aria-label="上下文窗口与缓存命中率">
+      <span className={cn(danger ? "text-destructive" : warn ? "text-warning" : undefined)}>
+        上下文 {fmtTokens(ctx)}
+        {win > 0 ? ` / ${fmtTokens(win)} (${pct}%)` : ""}
+      </span>
+      <span className="ws-ctx-sep" aria-hidden>
+        ·
+      </span>
+      <span>缓存 {hitRate !== undefined ? `${hitRate}%` : "—"}</span>
+    </div>
+  );
+}
+
 /** 左栏的行菜单（AISidebar 的 renderMenu）。 */
 function SidebarMenu({
   item,
+  session,
+  deleting,
   close,
   onNew,
   onCopied,
-  onChanges,
   onRename,
   onClone,
   onExport,
+  onArchive,
+  onDelete,
 }: {
   item: SidebarResource;
+  session?: SessionInfo;
+  deleting: boolean;
   close: () => void;
   onNew: () => void;
   onCopied: () => void;
-  onChanges: () => void;
   onRename: (id: string) => void;
   onClone: (id: string) => void;
   onExport: (id: string) => void;
+  onArchive: (id: string, archived: boolean) => void;
+  onDelete: (id: string) => void;
 }) {
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const run = (f: () => void) => () => {
     close();
     f();
   };
-  const cls = "flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-sm outline-none hover:bg-muted focus-visible:bg-muted";
+  const cls = "flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-sm outline-none hover:bg-muted focus-visible:bg-muted disabled:pointer-events-none disabled:opacity-45";
   if (item.id.startsWith("s:")) {
     const id = item.id.slice(2);
+    const archived = !!session?.archived;
+    const running = !!session?.running;
     return (
       <>
         <button type="button" className={cls} onClick={run(() => onRename(id))}>
           重命名
+        </button>
+        <button type="button" className={cls} onClick={run(() => onArchive(id, !archived))}>
+          {archived ? "取消存档" : "存档"}
         </button>
         <button type="button" className={cls} onClick={run(() => onClone(id))}>
           克隆会话
@@ -902,19 +1055,27 @@ function SidebarMenu({
         <button type="button" className={cls} onClick={run(() => navigator.clipboard?.writeText(id).then(onCopied))}>
           复制会话 ID
         </button>
+        <button
+          type="button"
+          disabled={running || deleting}
+          className={cn(cls, confirmDelete ? "bg-destructive text-white hover:bg-destructive/90" : "text-destructive hover:bg-destructive/10")}
+          onClick={() => {
+            if (!confirmDelete) {
+              setConfirmDelete(true);
+              return;
+            }
+            close();
+            onDelete(id);
+          }}
+        >
+          {deleting ? "删除中" : confirmDelete ? "确认删除" : "删除会话"}
+        </button>
       </>
     );
   }
-  if (item.id === "sessions") {
-    return (
-      <button type="button" className={cls} onClick={run(onNew)}>
-        新会话
-      </button>
-    );
-  }
   return (
-    <button type="button" className={cls} onClick={run(onChanges)}>
-      在右栏查看改动
+    <button type="button" className={cls} onClick={run(onNew)}>
+      新会话
     </button>
   );
 }
@@ -935,7 +1096,7 @@ function Welcome({ cwd, onPick }: { cwd?: string; onPick: (text: string) => void
         </span>
         <h2 className="text-2xl font-semibold tracking-tight">让 goPi 做点什么</h2>
         <p className="text-sm leading-relaxed text-muted-foreground">
-          它可以读文件、改代码、运行命令。会改动东西的工具（write、edit、bash）运行前会在对话里问你；右栏记录它做的每一步和改过的每个文件，Inspector 里能看到每次实际发给模型的请求。
+          它可以读文件、改代码、运行命令。会改动东西的工具（write、edit、bash）运行前会在对话里问你；右栏可以浏览当前目录文件并查看每次运行的执行步骤。
         </p>
       </div>
       <ul className="flex flex-col gap-2" aria-label="试试这些">

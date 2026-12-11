@@ -1,36 +1,59 @@
 // 数据层：界面 = reduce(事件)。这里只管"状态从哪来"，不管"怎么画"（画法在 App.tsx 和 components/）。
 //
 //   - 启动：GET /api/info 和会话列表，一个会话都没有就新建一个；
-//   - 切换会话：清空 view，从第 1 个事件重新订阅 SSE，服务器补发全部历史，reduce 一遍就还原了对话；
+//   - 切换会话：清空 view，订阅 SSE 获取历史尾页和实时事件，旧消息按需加载；
 //   - 事件先攒到下一帧再一起 reduce（流式输出时每秒几百个 message_update，逐个 setState 太慢）；
 //   - Inspector 的事件日志存在 ref 里原地追加，request_sent / response_raw 只留最近 32 个、合计 4 MiB，
 //     更早的换成 omitted 占位（服务器那边也有同样的上限，见 server/session.go）；
 //   - 命令走 POST（api.ts），结果从事件流里看，不从响应里看。
-//
-// UI Hub 原型（web/prototype-hub/src/gopi/useGopi.ts）就是从这里拆出来的，两边保持一致。
 
-import { useCallback, useEffect, useReducer, useRef, useState } from "react";
-import { api, subscribe, NotFoundError, UnauthorizedError, type Command, type ImageAttachment, type ModelChoice, type ServerInfo, type SessionInfo, type Settings } from "./api";
-import { initialView, reduce, type SessionView } from "./state/reducer";
-import type { Decision, Envelope } from "./state/events";
+import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
+import { api, subscribe, NotFoundError, UnauthorizedError, type ApprovalMode, type Command, type ImageAttachment, type ModelChoice, type ServerInfo, type SessionInfo, type SessionStats, type Settings } from "./api";
+import { initialView, prependHistory, reduce, type SessionView } from "./state/reducer";
+import type { Decision, Envelope, HistoryPage } from "./state/events";
 
-type Action = { type: "reset" } | { type: "events"; events: Envelope[] };
+type Action = { type: "reset" } | { type: "events"; events: Envelope[] } | { type: "older"; before: string; page: HistoryPage };
 
 function viewReducer(s: SessionView, a: Action): SessionView {
-  return a.type === "reset" ? initialView : a.events.reduce(reduce, s);
+  switch (a.type) {
+    case "reset": return initialView;
+    case "events": return a.events.reduce(reduce, s);
+    case "older": return prependHistory(s, a.before, a.page);
+  }
 }
 
 export type Gopi = ReturnType<typeof useGopi>;
 
+type SessionSelection = { sessions: SessionInfo[]; current?: string; needsSession?: boolean };
+
+function removeSession(state: SessionSelection, id: string): SessionSelection {
+  const sessions = state.sessions.filter((session) => session.id !== id);
+  if (state.current !== id) return { ...state, sessions };
+  return { sessions, current: (sessions.find((s) => !s.archived) ?? sessions[0])?.id, needsSession: sessions.length === 0 };
+}
+
 export function useGopi() {
   const [info, setInfo] = useState<ServerInfo>({});
-  const [sessions, setSessions] = useState<SessionInfo[]>([]);
-  const [current, setCurrent] = useState<string>();
+  const [selection, setSelection] = useState<SessionSelection>({ sessions: [] });
+  const { sessions, current, needsSession } = selection;
+  const setCurrent = useCallback((id: string) => {
+    setSelection((state) => ({ ...state, current: id, needsSession: false }));
+  }, []);
+  const deletions = useRef(new Set<string>());
+  const [deleting, setDeleting] = useState<ReadonlySet<string>>(() => new Set());
+  const creatingReplacement = useRef(false);
   const [view, dispatch] = useReducer(viewReducer, initialView);
   const [connected, setConnected] = useState(false);
   const [error, setError] = useState<string>();
   const [unauthorized, setUnauthorized] = useState(false);
   const [subscription, reconnect] = useReducer((n: number) => n + 1, 0);
+  const olderRequest = useRef<AbortController | null>(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const resetOlder = useCallback(() => {
+    olderRequest.current?.abort();
+    olderRequest.current = null;
+    setLoadingOlder(false);
+  }, []);
 
   // Inspector 的事件日志：按 id 去重（重连补发的会重复），每帧最多通知一次重绘。
   const log = useRef<Envelope[]>([]);
@@ -73,11 +96,12 @@ export function useGopi() {
   }, []);
 
   const updateSession = useCallback((session: SessionInfo) => {
-    setSessions((list) =>
-      list
+    setSelection((state) => ({
+      ...state,
+      sessions: state.sessions
         .map((entry) => (entry.id === session.id && entry.lastEventId <= session.lastEventId ? session : entry))
         .sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt),
-    );
+    }));
   }, []);
 
   const refreshInfo = useCallback(() => api.info().then(setInfo).catch(fail), [fail]);
@@ -94,22 +118,24 @@ export function useGopi() {
         setInfo(await api.info());
         let list = await api.sessions();
         if (list.length === 0) list = [await api.createSession()];
-        setSessions(list);
-        setCurrent(list[0].id);
+        const firstActive = list.find((s) => !s.archived) ?? list[0];
+        setSelection({ sessions: list, current: firstActive.id });
       } catch (e) {
         fail(e);
       }
     })();
   }, [fail, refreshSettings]);
 
-  // 切换会话：清空 view，从第 1 个事件重新订阅。
-  useEffect(() => {
-    if (!current) return;
+  // 切换会话：清空 view，订阅该会话的历史尾页和实时事件。
+  useLayoutEffect(() => {
     dispatch({ type: "reset" });
+    setConnected(false);
+    resetOlder();
     log.current = [];
     diagnostics.current = [];
     diagnosticChars.current = 0;
     setLogVersion((v) => v + 1);
+    if (!current) return;
     let refresh: number | undefined;
     let retry: number | undefined;
     let active = true;
@@ -118,6 +144,7 @@ export function useGopi() {
     const close = subscribe(
       current,
       (env) => {
+        if (env.event.type === "session_loaded") resetOlder();
         pending.push(env);
         if (!viewFrame) {
           viewFrame = requestAnimationFrame(() => {
@@ -136,6 +163,7 @@ export function useGopi() {
       // 连接被服务器拒绝（例如 404）：服务重启后，一个从没说过话、因此没有存盘的会话就不存在了。
       // 重新取列表，换到最近的会话；一个都没有就新建一个。
       async () => {
+        if (!active || deletions.current.has(current)) return;
         try {
           try {
             const session = await api.session(current);
@@ -148,12 +176,14 @@ export function useGopi() {
             if (!(e instanceof NotFoundError)) throw e;
           }
           let list = await api.sessions();
-          if (!active) return;
+          if (!active || deletions.current.has(current)) return;
           if (list.length === 0) list = [await api.createSession()];
-          if (!active) return;
-          setSessions(list);
-          if (list.some((s) => s.id === current)) retry = window.setTimeout(reconnect, 1000);
-          else setCurrent(list[0].id);
+          if (!active || deletions.current.has(current)) return;
+          const stillExists = list.some((s) => s.id === current);
+          setSelection((state) => state.current === current ? {
+            sessions: list, current: stillExists ? current : list[0].id,
+          } : state);
+          if (stillExists) retry = window.setTimeout(reconnect, 1000);
         } catch (e) {
           if (!active) return;
           fail(e);
@@ -163,12 +193,35 @@ export function useGopi() {
     );
     return () => {
       active = false;
+      olderRequest.current?.abort();
       window.clearTimeout(refresh);
       window.clearTimeout(retry);
       cancelAnimationFrame(viewFrame);
       close();
     };
-  }, [current, subscription, updateSession, fail, record]);
+  }, [current, subscription, updateSession, fail, record, resetOlder]);
+
+  const loadOlder = useCallback(async (beforePrepend: () => void) => {
+    const before = view.before;
+    if (!current || !before || olderRequest.current) return;
+    const request = new AbortController();
+    olderRequest.current = request;
+    setLoadingOlder(true);
+    try {
+      const page = await api.history(current, before, request.signal);
+      if (!request.signal.aborted) {
+        beforePrepend();
+        dispatch({ type: "older", before, page });
+      }
+    } catch (e) {
+      if (!request.signal.aborted) fail(e);
+    } finally {
+      if (olderRequest.current === request) {
+        olderRequest.current = null;
+        setLoadingOlder(false);
+      }
+    }
+  }, [current, view.before, fail]);
 
   // 别的会话在后台运行时，隔一会儿刷新它的状态（列表里的运行标记）。
   useEffect(() => {
@@ -187,14 +240,29 @@ export function useGopi() {
   const newSession = useCallback(async () => {
     try {
       const s = await api.createSession();
-      setSessions((list) => [s, ...list]);
-      setCurrent(s.id);
+      setSelection((state) => ({ sessions: [s, ...state.sessions], current: s.id }));
       return s.id;
     } catch (e) {
       fail(e);
       return undefined;
     }
   }, [fail]);
+
+  useEffect(() => {
+    if (!needsSession || creatingReplacement.current) return;
+    creatingReplacement.current = true;
+    api.createSession().then((created) => {
+      setSelection((state) => ({
+        sessions: [created, ...state.sessions],
+        current: state.current ?? created.id,
+      }));
+    }).catch((e) => {
+      setSelection((state) => ({ ...state, needsSession: false }));
+      fail(e);
+    }).finally(() => {
+      creatingReplacement.current = false;
+    });
+  }, [needsSession, fail]);
 
   /** 没在运行：普通 prompt；运行中：steer（插话）或 followUp（追加）。失败时抛出，调用方把文字和图片放回输入框。 */
   const send = useCallback(
@@ -307,8 +375,10 @@ export function useGopi() {
       if (!id) return undefined;
       try {
         const r = await api.fork(id, timestamp === undefined ? { clone: true } : { timestamp });
-        setSessions((list) => [r.session, ...list.filter((x) => x.id !== r.session.id)]);
-        setCurrent(r.session.id);
+        setSelection((state) => ({
+          sessions: [r.session, ...state.sessions.filter((x) => x.id !== r.session.id)],
+          current: r.session.id,
+        }));
         return { id: r.session.id, text: r.text };
       } catch (e) {
         fail(e);
@@ -320,6 +390,88 @@ export function useGopi() {
 
   const stats = useCallback(async () => (current ? api.stats(current).catch(() => undefined) : undefined), [current]);
 
+  // 当前会话的实时统计（上下文窗口占用与累计缓存命中率）：随会话切换、消息结束、压缩与模型切换自动刷新。
+  const [sessionStats, setSessionStats] = useState<SessionStats>();
+  const statsEpoch = useRef(0);
+  const refreshSessionStats = useCallback(() => {
+    if (!current) {
+      setSessionStats(undefined);
+      return;
+    }
+    const id = current;
+    const seq = ++statsEpoch.current;
+    api
+      .stats(id)
+      .then((st) => {
+        if (statsEpoch.current === seq) setSessionStats(st);
+      })
+      .catch(() => {
+        if (statsEpoch.current === seq) setSessionStats(undefined);
+      });
+  }, [current]);
+
+  const currentModelKey = sessions.find((s) => s.id === current)?.model;
+  const statsSignal = log.current.reduce(
+    (n, e) => (e.event.type === "message_end" || e.event.type === "compaction_end" || e.event.type === "session_loaded" || e.event.type === "agent_settled" ? n + 1 : n),
+    0,
+  );
+  useEffect(() => {
+    refreshSessionStats();
+  }, [refreshSessionStats, statsSignal, currentModelKey?.provider, currentModelKey?.model, settings?.defaultProvider, settings?.defaultModel]);
+
+  /** 存档或取消存档会话。 */
+  const archiveSession = useCallback(
+    async (archived: boolean, id = current) => {
+      if (!id) return false;
+      try {
+        const updated = await api.archiveSession(id, archived);
+        updateSession(updated);
+        return true;
+      } catch (e) {
+        fail(e);
+        return false;
+      }
+    },
+    [current, updateSession, fail],
+  );
+
+  /** 删除会话：若删的是当前会话，切到下一条未存档会话，没有则新建一个。 */
+  const deleteSession = useCallback(
+    async (id = current) => {
+      if (!id || deletions.current.has(id)) return false;
+      deletions.current.add(id);
+      setDeleting(new Set(deletions.current));
+      try {
+        await api.deleteSession(id);
+        setSelection((state) => removeSession(state, id));
+        return true;
+      } catch (e) {
+        if (e instanceof UnauthorizedError) fail(e);
+        throw e;
+      } finally {
+        deletions.current.delete(id);
+        setDeleting(new Set(deletions.current));
+      }
+    },
+    [current, fail],
+  );
+
+  /** 切换审批模式（default / turbo）并持久化到 settings.json。 */
+  const setApprovalMode = useCallback(
+    async (mode: ApprovalMode) => {
+      try {
+        const next = await api.saveDefaults({ approvalMode: mode });
+        setSettings(next);
+        setInfo((prev) => ({ ...prev, approvalMode: next.approvalMode }));
+        return true;
+      } catch (e) {
+        fail(e);
+        return false;
+      }
+    },
+    [fail],
+  );
+
   return {
     info,
     refreshInfo,
@@ -330,6 +482,8 @@ export function useGopi() {
     current,
     setCurrent,
     view,
+    loadOlder,
+    loadingOlder,
     connected,
     error,
     clearError: useCallback(() => setError(undefined), []),
@@ -347,7 +501,12 @@ export function useGopi() {
     clearQueue,
     abortRetry,
     rename,
+    archiveSession,
+    deleting,
+    deleteSession,
+    setApprovalMode,
     fork,
     stats,
+    sessionStats,
   };
 }

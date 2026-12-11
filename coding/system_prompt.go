@@ -34,6 +34,8 @@ type ContextFile struct {
 
 // SystemPromptOptions 是 BuildSystemPrompt 的输入。
 type SystemPromptOptions struct {
+	// Preamble 不为空时替换默认的开场白，但仍保留 <tools> 和 <rules> 段（用于 system-prompts/*.md 的 preamble 模式）。
+	Preamble string
 	// CustomPrompt 不为空时替换默认的 preamble，并且不再生成 tools / rules 段（和 pi 相同）。
 	CustomPrompt string
 	// SelectedTools 是启用的工具名，按这个顺序列出。nil 时默认 read、bash、edit、write。
@@ -86,7 +88,11 @@ func buildSystemPromptSections(o SystemPromptOptions) []section {
 	if o.CustomPrompt != "" {
 		sections = append(sections, section{"preamble", o.CustomPrompt})
 	} else {
-		sections = append(sections, section{"preamble", preamble})
+		intro := preamble
+		if strings.TrimSpace(o.Preamble) != "" {
+			intro = strings.TrimSpace(o.Preamble)
+		}
+		sections = append(sections, section{"preamble", intro})
 
 		var lines []string
 		for _, name := range selected {

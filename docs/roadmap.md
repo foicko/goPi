@@ -1,81 +1,112 @@
 # goPi 路线图
 
-每个阶段的流程都一样：先读 `study/` 里对应的材料，再动手实现，最后把心得写进 `docs/notes/`。拆成具体小任务的版本见 [learning-tasks.md](learning-tasks.md)。
+goPi 围绕"先能用、再安全、再好用、最后补学习调试与多协议扩展"的顺序完成全部 8 个阶段，并补齐了 pi 的外围常用功能；学习材料分为交互式原理教程（[tutorial/](../tutorial/README.md)）与持续更新的 Go 源码逐课带读（[lessons/gopi-tour.md](../lessons/gopi-tour.md)）。
 
-**排序原则**（2026-11-13 调整）：先让它能用，再让它安全，再让它好用，最后补学习和扩展用的功能。
-- 工具审批提前到工具和 Web 页面出现的同一阶段：bash 一能跑，就得先问用户。
-- 上下文管理（AGENTS.md、压缩）提前到会话持久化之后：会话一能存下来，就会越来越长。
-- Inspector 和第二种协议不影响能不能用，放到最后。
-
-**分工**（2026-11-14 改，见 [harness-plan.md](harness-plan.md) 开头）：全部代码由 Claude 写，按 pi 的结构和行为一一移植；用户读 Go 代码学习，讲解在 [awesome-learning/gopi-tour.md](../awesome-learning/gopi-tour.md)。8 个阶段已经全部完成（2026-11-14），接下来是带读。下面各阶段里"用户写 / Claude 提供"的说法是 2026-11-13 的分工，留作记录。
-
-| 阶段 | 做完后能干什么 |
-|---|---|
-| 1 ✅ | 能和模型对话、看到工具调用，但不会动手 |
-| 2 ✅ | **命令行可用**：`gopi -p "..."` 能自己读文件、改代码、跑命令，危险操作前会问你 |
-| 3 ✅ | **浏览器可用且安全**：Web 里对话、看工具卡片、审批、中断；刷新不丢事件（内存日志补发），但重启会丢会话 |
-| 4 ✅ | **日常可用**：会话能保存、恢复，刷新不丢内容，遇到 429 / 529 会自动重试 |
-| 5 ✅ | **长任务可用**：读项目的 AGENTS.md，上下文快满时自动压缩 |
-| 6 ✅ | **好用**：运行中插话纠偏、排队追加，工具并行执行 |
-| 7 ✅ | 能看到每轮实际发出的请求和用量（学习、调试用） |
-| 8 ✅ | 能接 OpenAI Responses 协议的模型，并在会话中途切换 |
+| 阶段 | 状态 | 能力里程碑 |
+|---|---|---|
+| 1 | ✅ | 模型对话与流式工具调用解析（`ai/`、`ai/providers/anthropic`） |
+| 2 | ✅ | **命令行可用**：`gopi -p "..."` 读写改文件、跑命令，危险操作前终端审批 |
+| 3 | ✅ | **浏览器可用且安全**：Web UI 对话、工具卡片、审批、中断与断线补发 |
+| 4 | ✅ | **日常可用**：JSONL v3 会话持久化、服务重启恢复、429 / 529 自动重试 |
+| 5 | ✅ | **长任务可用**：`AGENTS.md` / `CLAUDE.md` 加载、自动与手动压缩、会话分支 |
+| 6 | ✅ | **运行交互完善**：运行中插话纠偏（steer）、排队追加（follow-up）、工具并行执行 |
+| 7 | ✅ | **学习与调试视图**：Inspector 面板（事件流、请求体、原始响应、Token 用量） |
+| 8 | ✅ | **多协议支持**：OpenAI Responses 协议与会话中途切换协议 |
+| 补齐 | ✅ | pi 外围常用能力（只读搜索工具、图片输入、skills/模板、会话管理） |
 
 ---
 
+## 各阶段实现详情
+
 - [x] **阶段 1：ai 类型 + Anthropic provider**（`ai/`、`ai/providers/anthropic`）
-  读：`study/00-overview`、`study/01-ai-types`、`study/02-anthropic-provider`。
-  做完的标准：写一个小的 CLI 程序，能流式打印模型回复，也能解析出工具调用。
-  完成情况（2026-11-13）：`go run ./cmd/gopi -p "..."`，笔记见 [notes/01-anthropic-provider.md](notes/01-anthropic-provider.md)。
-- [x] **阶段 2：agent 循环 + 工具 + 最简单的 system prompt + 命令行审批**（`agent/`、`tools/`）
-  读：`study/03-agent-loop`、`study/04-tools`；`study/08-context-management/system-prompt.ts` 只看基础指令部分。
-  做完的标准：在 CLI 的打印模式下，agent 能连续调用多次工具，完成一个小改动；执行 write / edit / bash 前在终端里确认；用假 provider 写的单元测试能通过。
-  完成情况（2026-11-14，Claude 实现）：`agent/`、`tools/`、`coding/`、`cmd/gopi` 的打印模式（终端审批、`-json`）。用 DeepSeek 真实跑过"新建文件 → edit 修改 → go run"，`-json` 的输出通过 `protocol.CheckStream`。
-  用户写：agent 循环和事件（实现 `protocol.Runner`，通过 `protocol.Check`）、四个工具、截断、system prompt。Claude 提供（批次 1 ✅）：`ai.Provider`、`faux`、`ai.ValidateToolCall`、`tools/env`、`tools/shell`、`tools/diff`、`protocol` 和 [event-contract.md](event-contract.md)；（批次 2）CLI 接线和终端确认。
-- [x] **阶段 3：HTTP + SSE + 聊天页面 + Web 审批与中断**（`server/`、`web/`）
-  读：`study/05-event-protocol`。
-  做完的标准：浏览器里能对话，能看到工具执行的事件；审批弹窗会让 agent 暂停，用户确认后继续；中断后再发下一条消息不会报 400；agent 核心不引用任何 HTTP 代码。
-  完成情况（2026-11-14，Claude 实现）：`server/`、`web/`（React）、`gopi -web`（`-demo` 不需要 key）。浏览器面板里验证了审批、等审批时中断后再发消息、刷新后按事件补发还原对话；`go list -deps ./agent` 不含 `net/http`。会话还只在内存里（阶段 4 存盘）。
-  用户写：agent 一侧的中断。Claude 提供（批次 2）：会话运行时、HTTP API、SSE、安全中间件、Web 审批、React 前端。
-- [x] **阶段 4：JSONL 会话 + 断线重连 + 重试**（`session/`、`ai/`）
-  读：`study/06-session`。
-  完成情况（2026-11-14，Claude 实现）：`session/`（pi 的 v3 格式，树 + 只追加，第一条消息出现时才建文件）、`ai/retry.go`（可重试错误的判断、指数退避）、`coding.AgentSession`（message_end 时写文件；临时性错误自动重试，发 `auto_retry_*`）、server 的 `SessionStore`（列出、按需打开保存过的会话，第一个事件是 `session_loaded`；SSE id 带启动 epoch）、CLI 的 `-c` / `-no-session` / `-session-dir`。浏览器面板里验证了演示模式的模拟 529 → 自动重试成功、重启服务后会话恢复并能接着对话（恢复的流通过 `eventcheck`）。
-  做完的标准：刷新浏览器后，用 Last-Event-ID 能把漏掉的事件补回来；重启服务后能恢复会话；provider 遇到 429 / 529 / 网络错误时按退避重试，重试过程在界面上可见。
-  用户写：从会话树的路径拼出上下文（属于 Context）。Claude 提供：JSONL 存储、事件补发、重试。
-- [x] **阶段 5：上下文管理**（AGENTS.md、system prompt、压缩、分支）
-  读：`study/08-context-management`。
-  做完的标准：启动时加载工作区的 AGENTS.md；上下文快满时会自动压缩，压缩后对话能继续进行；能从历史中某条消息开一个分支。
-  完成情况（2026-11-14，Claude 实现）：`coding/resource_loader.go`（全局目录 + 从根到 cwd 的 AGENTS.md / CLAUDE.md，`-no-context-files` 关掉）；`coding/compaction/`（pi 的 compaction.ts + utils.ts：估算 token、找切点、拆开的回合单独总结、文件清单、摘要提示词原文）；`session` 的 `compaction` 条目和 `ContextEntries`；`coding.AgentSession` 的运行前 / 运行后检查、上下文超长时压缩后重跑一次、手动 `Compact` 和 `Branch`；`ai/overflow.go`（pi 的 `isContextOverflow`）；`POST …/compact`、`POST …/branch`；设置页的"上下文窗口"；界面上的"压缩"按钮、摘要提示和用户消息上的"重新编辑"。浏览器面板里验证了手动压缩、超过阈值自动压缩（12153 → 8254 token）、分支、重启后恢复出摘要，两段流都通过 `eventcheck`。没有移植：回合之间的检查、`branch_summary`（分支时总结被放弃的那条路线）、分支树的浏览界面。
-  模型元数据：goPi 没有模型目录，上下文窗口由设置页填写（默认 200000）。
-- [x] **阶段 6：插话、追加、并行执行工具**（`agent/`、`server/`）
-  读：重读 `study/03-agent-loop` 里的 steering / follow-up 部分和 `executeToolCallsParallel`。
-  做完的标准：运行中发的消息能作为插话（当前轮结束后马上生效）或追加（全部做完后再处理）；同一轮的多个只读工具调用并行执行，结果按原顺序记录。
-  完成情况（2026-11-14，Claude 实现）：并行执行在阶段 2 就做了（`agent/tool_execution.go`，默认并行）。这一阶段补上：`agent.Agent.Continue` 的队列分支和 `ClearAllQueues`（pi 的 `continue` / `clearAllQueues`）；`coding/agent_session_queue.go`（`Steer` / `FollowUp`、`queue_update`、运行快结束时才到的消息用 `Continue` 再送一次、中断时清空并带回 `discarded`）；`protocol.Queuer` 和契约规则 30；`POST …/steer`、`POST …/follow_up`（没在运行时等于 prompt；运行刚好在结束时等它结束再发）；输入框上方的排队提示、运行中 Enter 插话 / Alt+Enter 追加、"放回输入框"。浏览器面板里验证了等审批时插话和追加、两条都按顺序送进对话、中断后放回输入框，流通过 `eventcheck`。
-- [x] **阶段 7：Inspector 面板**（`web/`）
-  做完的标准：能看到每一轮实际发出的请求、原始 SSE 数据，以及 token 和缓存用量。（数据从阶段 1 起就由 `StreamOptions.OnRequest` / `OnRawEvent` 保留着；在这之前可以用 `gopi -raw` 看请求体。）
-  完成情况（2026-11-14，Claude 实现）：agent 的 `response_raw` 事件（`EmitResponseRaw`，和 `request_sent` 一样默认关闭，Web 模式打开）；faux 把自己的事件当作原始流交出；`web/src/components/Inspector.tsx`（原型的四个页签：事件筛选和 delta 折叠、请求体、原始响应、用量和缓存命中率），顶栏按钮和 Alt+I。（同一天按 UI Hub 原型重做前端后，Inspector 成了右栏的第三页，顶栏按钮和 Alt+I 直接跳过去。）没有费用：goPi 没有价格表。浏览器面板里用演示模式验证了四个页签，流通过 `eventcheck`。
-- [x] **阶段 8：OpenAI Responses + 重构 ai 抽象**（`ai/providers/openai`）
-  goPi 只支持两种线上协议：Anthropic Messages（阶段 1）和 OpenAI Responses。Chat Completions 暂不实现（没有块边界，各家兼容差异太多），以后需要再加。不做厂商目录，任何兼容端点都通过配置 baseUrl + key + 协议类型接入，但它必须支持这两种协议之一。
-  读：`study/07-openai-provider` 的 `openai-responses.ts`、`openai-responses-shared.ts` 和 `transform-messages.ts`（`openai-completions.ts` 选读）。
-  做完的标准：同一个会话中途在两种协议的模型之间来回切换后，还能继续正常对话。
-  完成情况（2026-11-14，Claude 实现）：`ai/providers/openai`（request.go ← `buildParams` / `convertResponsesMessages`，stream.go ← `processResponsesStream`，client.go）；两个 provider 共用的 `ai.ParseToolArguments`；设置里的接口协议（`api`，`-api` 参数，设置页面可选，换协议时接口地址跟着换）；`settingsProvider` 按 `Model.API` 从 `ai.Registry` 里选 provider，所以会话中途换协议从下一条消息起生效。验收：离线测试 `TestSwitchProtocolsMidConversation`（Anthropic → Responses → Anthropic，两个本地服务回放录好的响应，并像真的服务端那样检查工具调用配对、id 格式、不带别的协议的签名）；第二轮请求的 input 和录制时 DeepSeek 接受的完全一致。真实端点的 `TestLiveSwitchProtocols` 写好了，但这次机器上没有 key，**没有跑过**（命令见 CLAUDE.md）。没有移植：OpenAI 自家后端才用的 grammar 工具、tool_search、configuration_update、prompt cache key、service tier。
+  - 阅读材料：`study/00-overview`、`study/01-ai-types`、`study/02-anthropic-provider`。
+  - 实现：`ai` 统一消息与内容块类型、`EventStream`、通用 `ai/sse` 切分器、Anthropic Messages 请求构造与流式解析；记录笔记 [notes/01-anthropic-provider.md](notes/01-anthropic-provider.md)。
+- [x] **阶段 2：agent 循环 + 工具 + 命令行审批**（`agent/`、`tools/`、`coding/`、`cmd/gopi`）
+  - 阅读材料：`study/03-agent-loop`、`study/04-tools`、`study/08-context-management/system-prompt.ts`。
+  - 实现：`runLoop`、工具执行链与 `Agent` 状态机（不依赖 `net/http`），`read` / `write` / `edit` / `bash`、输出截断、基础 system prompt、`faux` 假 provider、`protocol` 契约校验（[event-contract.md](event-contract.md)）及 CLI 打印模式（终端审批、`-json`）。
+- [x] **阶段 3：HTTP + SSE + Web UI 与审批中断**（`server/`、`web/`）
+  - 阅读材料：`study/05-event-protocol`。
+  - 实现：事件日志与 SSE 扇出、HTTP 命令 API、本地安全防护（仅回环监听、启动 token 换 cookie、Origin/Host 校验）、React 前端（状态 = `reduce(events)`，内嵌审批与中断后历史补齐）。
+- [x] **阶段 4：JSONL 会话 + 断线重连 + 自动重试**（`session/`、`ai/`、`coding/`）
+  - 阅读材料：`study/06-session`。
+  - 实现：pi v3 只追加会话树（首次写入消息时创建文件，带跨进程文件锁）、`ai/retry.go` 指数退避与 `retry-after` 解析、`AgentSession` 的 `auto_retry_*` 事件、`SessionStore` 按需恢复会话（`session_loaded`）与带启动 epoch 的 SSE 重连补发、CLI `-c` / `-no-session` / `-session-dir`。
+- [x] **阶段 5：上下文管理**（`coding/`、`coding/compaction/`、`ai/overflow.go`）
+  - 阅读材料：`study/08-context-management`。
+  - 实现：`LoadProjectContextFiles`（全局目录与工作目录向上查找 `AGENTS.md` / `CLAUDE.md`，`-no-context-files` 关闭）、token 估算与切点查找、`Summarizer.Compact`、运行前/后自动阈值压缩与溢出重跑、手动 `Compact` 与按用户消息 `Branch`。
+- [x] **阶段 6：插话、追加、并行执行工具**（`agent/`、`coding/`、`server/`）
+  - 阅读材料：`study/03-agent-loop`（steering / follow-up 与 `executeToolCallsParallel`）。
+  - 实现：默认并行执行工具、运行中 `Steer` / `FollowUp` 队列与 `queue_update` 事件、运行末尾补发窗口期到达的消息、中断或失败后清空队列并由前端"放回输入框"。
+- [x] **阶段 7：Inspector 面板**（`agent/`、`web/`）
+  - 实现：`EmitRequestSent` / `EmitResponseRaw` 可选事件（Web 模式开启）、右栏 Inspector（事件筛选与搜索、按调用聚合请求体 JSON 树与原始响应流、Token 与缓存命中用量图）。（后来右栏改成"文件 / 活动"，Inspector 组件暂时没有挂载，见下文。）
+- [x] **阶段 8：OpenAI Responses + 协议切换**（`ai/providers/openai`、`config/`）
+  - 阅读材料：`study/07-openai-provider`。
+  - 实现：OpenAI Responses 请求与流式解析、共享工具参数宽松解析 `ai.ParseToolArguments`、多服务商设置页（`config/`，支持 `$ENV_VAR` 引用与接口模型发现）、会话内切换模型与协议（靠 `ai.TransformMessages` 清洗跨模型历史）。离线测试 `TestSwitchProtocolsMidConversation` 验证了 Anthropic → Responses → Anthropic 来回切换的工具调用配对与签名隔离；真实端点的 `TestLiveSwitchProtocols` 需手工配置 key 运行（见 [CLAUDE.md](../CLAUDE.md)）。
+- [x] **补齐：pi 常用外围功能**
+  - 只读搜索工具 `grep` / `find` / `ls`（`tools/grep.go`、`find.go`、`ls.go`、`glob.go`，通过 `-tools` 启用，免审批）。
+  - 图片输入与缩放：`tools.ProcessImage`（限制在 2000×2000 与 4.5MB 以内）、模型 `input` 能力标记（默认 `["text"]`，不支持图片时由 `ai.TransformMessages` 替换为占位文本）、Web 端粘贴/拖放/按钮附图。
+  - Skills 与提示词模板（`coding/skills.go`、`prompt_templates.go`、`frontmatter.go`）：system prompt 的 `<skills>` 段、消息开头 `/skill:name` 与 `/template args` 展开、Web 输入框 `/` 菜单，以及 `-system-prompt` / `-append-system-prompt` 与 `SYSTEM.md` / `APPEND_SYSTEM.md` 支持。
+  - 会话管理与统计：`SetSessionName`、`Fork` / `Clone`、`ClearQueue`、`AbortRetry`、`SessionStats`、无脚本 HTML 导出、`compaction.enabled` / `retry.enabled` 开关；`contextWindow` 默认值统一为 pi 的 128000（旧版配置迁移仍保留原 200000 语义）。
+  - 回合之间的压缩检查（pi 的 `prepareNextTurn`）：`agent.Config.PrepareNextTurn` / `protocol.RunIO.PrepareNextTurn` 钩子，`AgentSession.compactBeforeNextTurn` 在工具结果写入后、下一个 `turn_start` 前按阈值压缩并替换 agent 的上下文（契约规则 28 已相应放宽）。
 
-- [x] **补齐：pi 有、八个阶段之外的功能**（2026-11-15，Claude 实现；起因是用户问"还差 pi 什么"，清单见 `awesome-learning/pi-codebase-map.md`）
-  - 只读工具 grep / find / ls（`tools/grep.go`、`find.go`、`ls.go`、`glob.go`）：pi 调用 ripgrep 和 fd，goPi 自己遍历 `env.Env`、手写 glob 和 .gitignore；默认不启用，`-tools read,bash,edit,write,grep,find,ls` 打开，不需要审批。
-  - 图片：read 读到的和用户贴进对话的图片都经过 `tools.ProcessImage`（缩到 2000×2000、4.5MB 以内，pi 的 processImage）；模型设置里的 `input`（pi 的默认 `["text"]`）决定图片发不发给模型，不能看图时 `ai.TransformMessages` 换成占位文字（pi 的 downgradeUnsupportedImages）。Web 里可以粘贴、拖放、点按钮附带图片。
-  - 技能和提示词模板（`coding/skills.go`、`prompt_templates.go`、`frontmatter.go`）：system prompt 的 `<skills>` 段，消息开头的 `/skill:名字` 和 `/模板名 参数` 在 `AgentSession` 里展开；Web 输入框打 / 弹出命令菜单。
-  - 会话管理（`coding/agent_session_manage.go`、`session.CreateBranchedSession`、server 的新接口）：起名字、fork（从某条用户消息分出新会话）和 clone、清空排队、取消重试、会话统计、导出 HTML、自动压缩和自动重试的开关（设置页面）。
-  - 小问题：`contextWindow` 的默认值统一成 pi 的 128000（环境变量组成的模型不再写死 200000；迁移旧设置时仍写明 200000，压缩时机不变）。
-  - 仍然没做：`TestLiveSwitchProtocols` 要真实的 key，还没跑过；单价（费用）仍没有来源。
+## goPi 自己加的（pi 没有）
 
-## 阶段和 study/ 目录的对应
+这些是为了 Web 端日常使用加的，不是移植；代码注释里都标了"goPi 扩展"。
 
-`study/` 的目录按主题编号，2026-11-13 调整顺序后，和阶段编号不再一一对应：
+- **系统提示词预设**：`system-prompts/*.md`（项目根、`.gopi/system-prompts`、`<UserConfigDir>/gopi/system-prompts`），frontmatter 的 `mode` 是 `preamble`（默认，只换开场白，保留工具和规则）/ `replace` / `append`；设置页选择后存为 `systemPrompt`，下一条消息生效（`coding/system_prompt_files.go`、`GET /api/system-prompts`）。仓库自带 `default`、`architect`、`code-review`、`concise-cn` 四个。
+- **审批模式**：`approvalMode` 为 `turbo` 时 Web 模式下所有工具自动放行；输入框上有切换按钮。打印模式不受影响（仍用 `-yes`）。
+- **会话存档与删除**：存档状态以 `session_info` 条目追加写入（`archived`），侧栏单独分组；删除在文件锁下删除 `.jsonl`（`DELETE /api/sessions/{id}`，运行中返回 409）。
+- **大会话性能**：会话列表索引（`<会话目录>/.gopi-index/`，按大小和修改时间失效）、服务端最多缓存 64 个打开的会话（LRU 卸载空闲的）、每个会话一个 `sessionGate` 串行化加载/修改/删除；SSE 的 `?view=window` 只发历史尾页，更早的按 50 条一页通过 `GET …/history` 拉取，图片按需加载。
+- **压缩复用请求前缀**：摘要请求在条件满足时直接复用上一次普通请求的消息前缀（`coding/compaction/prefix.go`），让服务端的 prompt cache 命中。
+- **OpenAI Responses 图片预算**：单次请求图片总量超过 16 MiB 时，按 4 MiB 一批丢掉最早的图片（只影响请求，不影响会话文件）；HTTP 413 给出可读的错误。
+- **右栏文件树**：右栏改为"文件 / 活动"两页，文件页浏览工作目录（`GET /api/files`），点击文件把 `@路径` 插入输入框。Inspector 组件（`web/src/components/Inspector.tsx`）目前**没有挂载**到界面上，代码保留。
 
-| study 目录 | 用在哪个阶段 |
+## 故意未移植的范围
+
+- pi 的 TUI、扩展系统、`chord` / `durable` / `telemetry` / `evals` / 远程 `env`。
+- OpenAI Chat Completions 协议（不同厂商兼容差异大，仅保留 study 材料与 testdata 备查）、OpenAI 独占扩展字段（`grammar`、`tool_search`、`configuration_update`、`prompt_cache_key`、`service_tier`）。
+- pi 内置模型目录与价格表（因此不计算费用）、`branch_summary` 与会话树可视化浏览器。
+
+## 下一步：桌面端
+
+目标：把现有的 Web UI 做成桌面应用。**还没有开始写代码**，下面是根据现有代码整理的起点和待决定的问题。
+
+### 现在已经具备的
+
+- **前后端已经解耦**：`server/` 只认识 `protocol.Runner`，前端只通过 HTTP + SSE 和它交流；`agent/` 不依赖 `net/http`（`agent/deps_test.go` 保证）。桌面壳不需要改 Harness 核心。
+- **单个二进制**：前端由 `go:embed` 打进 `gopi.exe`，`server.Handler` 就是完整的应用。
+- **本地安全模型可直接沿用**：只监听回环地址、启动 token 换 HttpOnly cookie、校验 `Origin` / `Host`。
+- **Windows 子进程不弹黑窗**：`tools/shell/proc_windows.go` 已经用 `CREATE_NO_WINDOW` + Job Object，GUI 进程里跑 bash 工具不会闪控制台。
+- **数据都在用户目录**：设置在 `<UserConfigDir>/gopi/settings.json`，会话在 `<UserConfigDir>/gopi/sessions/`，跨进程追加有文件锁，CLI 和桌面端可以共用。
+
+### 最小可行路线
+
+Go 写的壳进程：在 `127.0.0.1:0`（随机端口）启动现有的 `server`，再开一个原生 WebView 窗口，直接导航到 `/api/auth?token=…`，token 不打印到终端。候选：
+
+| 方案 | 做法 | 优点 | 代价 |
+|---|---|---|---|
+| Wails（v2 / v3） | Go + 系统 WebView（Windows 上是 WebView2） | 全 Go，有托盘、菜单、文件夹选择、打包工具 | 引入框架；它自带的资源服务器对 SSE 流式响应的支持需要验证，稳妥起见仍走本地回环端口 |
+| go-webview2 / webview 绑定 | 只拿一个 WebView 窗口，其余自己写 | 依赖最少，最符合"手写、少依赖"的学习目标 | 托盘、通知、对话框都要自己接 Win32 |
+| Tauri / Electron + gopi 作为 sidecar | 壳启动 `gopi -web -addr 127.0.0.1:0`，读出地址和 token | 生态成熟 | 多一套 Rust 或 Node 工具链，安装包更大 |
+
+### 需要先改的地方（不论选哪种壳）
+
+1. **工作目录**：现在一个 `gopi -web` 进程只服务一个 cwd（`fileStore`、`ListFiles`、`LoadResources`、系统提示词预设都按 cwd 建）。从开始菜单启动的桌面程序没有有意义的 cwd，需要"打开文件夹 / 最近的工作区"，以及决定是一个进程一个工作区，还是服务端按会话持有 cwd（多工作区）。这是改动最大的一项。
+2. **启动与退出**：随机端口、token 直接交给窗口；关闭窗口时中断正在运行的任务、等会话文件写完再退出；单实例（第二次启动时激活已有窗口）。
+3. **原生能力**：审批或任务完成时的系统通知、托盘、在编辑器 / 资源管理器里打开文件、文件夹选择对话框。
+4. **打包**：`npm --prefix web run build` → `go build -ldflags "-H windowsgui"`、应用图标、安装包；WebView2 运行时（Windows 11 自带）。
+5. **界面**：去掉只对浏览器有意义的部分（开发模式提示、打开链接的说明），决定 Inspector 是否重新挂上作为调试视图。
+
+待决定的问题记在 [awesome-learning/open-questions.md](../awesome-learning/open-questions.md)。
+
+## 阶段和 `study/` 目录的对应
+
+`study/` 目录按主题编号，与阶段编号的对应关系如下：
+
+| `study/` 目录 | 对应阶段 |
 |---|---|
-| `00-overview`、`01-ai-types`、`02-anthropic-provider` | 1 |
-| `03-agent-loop`、`04-tools` | 2（并行、插话部分在 6） |
-| `05-event-protocol` | 3 |
-| `06-session` | 4 |
-| `08-context-management` | 5（`system-prompt.ts` 的基础部分在 2） |
-| `07-openai-provider` | 8（`transform-messages.ts` 阶段 1 已经移植成 `ai.TransformMessages`） |
+| `00-overview`、`01-ai-types`、`02-anthropic-provider` | 阶段 1 |
+| `03-agent-loop`、`04-tools` | 阶段 2（并行与插话/追加在阶段 6） |
+| `05-event-protocol` | 阶段 3 |
+| `06-session` | 阶段 4 |
+| `08-context-management` | 阶段 5（`system-prompt.ts` 基础部分在阶段 2） |
+| `07-openai-provider` | 阶段 8（`transform-messages.ts` 已在阶段 1 移植为 `ai.TransformMessages`） |

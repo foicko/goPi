@@ -66,8 +66,8 @@
 - **工具按坑的多少排序**：read → write → edit（`edit-diff`，含 CRLF）→ truncate → bash（Git Bash/PowerShell、进程树、GBK 最多坑，放最后）。
 - **两件事要提前做**，不要等到它们所在的阶段：`context.Context` 从阶段 1 就贯穿到底（阶段 3 的中断依赖它）；provider 从阶段 1 就保留原始请求和原始 SSE（阶段 7 的 Inspector 依赖它，平时调试也最有用）。
 - **Provider 接口分两步**：阶段 2 加假 provider 时先抽一个最小的接口（agent 需要它），阶段 8 加 Responses 时再根据两种真实协议完善（见 [llm-provider-pitfalls.md](llm-provider-pitfalls.md) 的"Provider 要手写"）。
-- **Web 层复用原型**：阶段 3 的事件契约和 reducer 直接参考 `web/prototype/` 与 [docs/webui-prototype.md](../docs/webui-prototype.md)；安全措施（127.0.0.1、启动 token、Origin 校验）在第一个接口就加上。
-- （同日补充，来源：用户说"以给我一些任务的形式，让我开始学习"）这套顺序已经拆成带编号的任务清单 [docs/learning-tasks.md](../docs/learning-tasks.md)，目前展开到阶段 1（T0.1–T0.4、T1.1–T1.8）。录制 SSE 测试数据时注意：当前 API 版本头是 `anthropic-version: 2026-10-21`；Claude Opus 5.5 总是会思考（`thinking` 只能是 adaptive 或不写，深度用 `output_config.effort` 控制），思考文本默认为空，要设 `display: "summarized"` 才看得到摘要；工具定义加 `eager_input_streaming: true` 能看到参数一小段一小段地流式到达。
+- **Web 层**：阶段 3 的事件契约和 reducer 见 [docs/event-contract.md](../docs/event-contract.md) 与 [webui-design.md](webui-design.md)；安全措施（127.0.0.1、启动 token、Origin 校验）在第一个接口就加上。
+- 录制 SSE 测试数据时注意：当前 API 版本头是 `anthropic-version: 2026-10-21`；Claude Opus 5.5 总是会思考（`thinking` 只能是 adaptive 或不写，深度用 `output_config.effort` 控制），思考文本默认为空，要设 `display: "summarized"` 才看得到摘要；工具定义加 `eager_input_streaming: true` 能看到参数一小段一小段地流式到达。
 
 相关：[study/README.md](../study/README.md)（每个文件夹的阅读路线）
 
@@ -112,7 +112,7 @@
 | `server/` HTTP + SSE + 重连重放 + 安全 + CLI | 1000–1400 |
 | **Go 合计** | **约 7500–10000** |
 
-另外：测试大约和源码一样多（5000–8000 行，加上 testdata）；前端按 `web/prototype/` 的规模约 2500 行 JS/CSS/HTML，接真实事件后可能到 3000 行。全部加起来 1.5 万–2 万行。Go 写同样的逻辑通常比 TS 长 1.2–1.5 倍（错误处理、类型定义），但 goPi 砍掉了厂商目录、OAuth、TUI、扩展系统，所以总量只有 pi 的二十分之一左右。按阶段看，阶段 1（类型 + Anthropic）大约 1500–2000 行，就占了 Go 部分的五分之一。
+另外：测试大约和源码一样多（5000–8000 行，加上 testdata）；早期前端规模估算约 2500–3000 行。全部加起来 1.5 万–2 万行。Go 写同样的逻辑通常比 TS 长 1.2–1.5 倍（错误处理、类型定义），但 goPi 砍掉了厂商目录、OAuth、TUI、扩展系统，所以总量只有 pi 的二十分之一左右。按阶段看，阶段 1（类型 + Anthropic）大约 1500–2000 行，就占了 Go 部分的五分之一。
 
 相关：[docs/roadmap.md](../docs/roadmap.md)、本文件"值得精读的文件和大小"
 
@@ -187,16 +187,16 @@ goPi 不要的部分（约 2/3）：OAuth 与 Claude Code 伪装（`toClaudeCode
 
 最有效的几个练习：用 `gopi -raw` 看每一轮实际发出的请求；故意破坏一个不变量（例如不调用 `TransformMessages`）看真实 API 怎么报错；改工具的 description 或 system prompt，观察模型的行为变化。
 
-相关：[docs/roadmap.md](../docs/roadmap.md)、[docs/learning-tasks.md](../docs/learning-tasks.md)、[agent-architecture.md](agent-architecture.md)
+相关：[docs/roadmap.md](../docs/roadmap.md)、[agent-architecture.md](agent-architecture.md)
 
-## 分工计划草案：Claude 写基础设施，用户只研究四个核心模块
+## 接口边界设计（历史记录：为什么通过五个接口解耦）
 
-> 2026-11-13 · 来源：用户要求"把通用工程和学习价值低的部分都写好，后面只研究 Agent Loop、Tool Use、Context、Event，做一个和 pi 效果一样好的 harness"
+> 2026-11-13 · 来源：初期分工设计（后来改为全部由 Claude 用 Go 实现、用户通过 [gopi-tour.md](../lessons/gopi-tour.md) 学习；接口结构保留至今）
 
-完整计划见 [docs/harness-plan.md](../docs/harness-plan.md)（草案，待确认）。要点：
-- 两边通过五个固定接口接上：`ai.Provider`、`tools.Env`、线上事件格式（pi 的 JSON 事件流 + goPi 扩展）、`server.Runner`、`session.Store`。用户模块写好之前，用假实现跑通整条链路。
-- **"效果一样好"主要取决于用户那四块里的文字和行为**：system prompt、工具描述、截断提示、错误信息、压缩提示词。pi 是 MIT 许可，可以直接移植这些文字（注明出处）。
-- pi 的 `evals` 包主要评测文档，没有编码能力的基准，所以 goPi 要自己建一组小任务来量化效果，每改一处提示词或工具行为就跑一遍。
+要点：
+- 核心与基础设施之间通过五个固定接口解耦：`ai.Provider`、`tools/env.Env`、线上事件格式（pi 的 JSON 事件流 + goPi 扩展）、`protocol.Runner`、`session` 存储。
+- **"效果一样好"主要取决于提示词文字和工具行为**：system prompt、工具描述、截断提示、错误信息、压缩提示词。pi 是 MIT 许可，goPi 直接移植这些英文原文。
+- 当初还规划了独立的 `evals/` 评测任务集，目前尚未构建，当前主要靠离线测试和 `protocol/testdata` 回归验证。
 
 ## 阶段 2 的阅读顺序：先看"要交付什么"，再看 pi 怎么做
 

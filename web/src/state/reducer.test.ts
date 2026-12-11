@@ -4,7 +4,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { AssistantMessage, Envelope } from "./events";
-import { initialView, reduce, resultText, type AssistantItem, type SessionView } from "./reducer";
+import { initialView, prependHistory, reduce, resultText, type AssistantItem, type SessionView } from "./reducer";
 
 function replay(name: string): SessionView {
   const url = new URL(`../../../protocol/testdata/${name}.jsonl`, import.meta.url);
@@ -13,6 +13,28 @@ function replay(name: string): SessionView {
 }
 
 const assistants = (s: SessionView) => s.items.filter((i): i is AssistantItem => i.kind === "assistant");
+
+it("prepends stable history items without rewinding the live event cursor", () => {
+  const tail = reduce(initialView, {
+    id: 20, at: 20, event: {
+      type: "session_loaded", sessionId: "s", before: "tail", messageIds: ["tail"],
+      messages: [{ role: "user", timestamp: 20, content: [{ type: "text", text: "recent" }] }],
+    },
+  });
+  const older = {
+    messageIds: ["older"],
+    messages: [{ role: "user" as const, timestamp: 10, content: [{ type: "text" as const, text: "older" }] }],
+    durationAfter: { older: 500 },
+  };
+  const combined = prependHistory(tail, "tail", older);
+  expect(combined.items.map((item) => item.key)).toEqual(["h:older", "h:older-t", "h:tail"]);
+  expect(combined.items.at(-1)).toBe(tail.items[0]);
+  expect(combined.lastEventId).toBe(20);
+  const branched = reduce(combined, {
+    id: 21, at: 21, event: { type: "session_loaded", sessionId: "s", messages: [] },
+  });
+  expect(prependHistory(branched, "tail", older)).toBe(branched);
+});
 
 describe("reducer over golden streams", () => {
   it("text: thinking + answer", () => {

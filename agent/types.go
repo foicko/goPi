@@ -131,8 +131,6 @@ type AfterToolCallResult struct {
 // LoopConfig 是循环的配置，对应 pi 的 AgentLoopConfig。
 //
 // pi 的 AgentLoopConfig 还继承了 SimpleStreamOptions（apiKey、reasoning……），这里把它们放进 StreamOptions。
-// pi 新加的 finishTurn / prepareNextTurn / prepareRequest 三个钩子 goPi 暂时没有：
-// 阶段 2、3 用不到，阶段 5 做压缩时再按需要加。
 type LoopConfig struct {
 	Model    ai.Model
 	Provider ai.Provider // pi 的 streamFn
@@ -150,6 +148,9 @@ type LoopConfig struct {
 	// TransformContext 在 ConvertToLLM 之前改写消息（例如裁剪、压缩）。可以为 nil。
 	// 返回 error 时这一回合以一条 stopReason 为 error 的 assistant 消息结束。
 	TransformContext func(ctx context.Context, messages []ai.Message) ([]ai.Message, error)
+	// PrepareNextTurn runs only when another turn is about to start. Nil keeps the current messages.
+	PrepareNextTurn func(context.Context) []ai.Message
+	OnModelRequest  func(ai.Model, ai.Context, ai.StreamOptions)
 
 	// GetSteeringMessages 在每个回合结束后调用，返回的消息（插话）在下一次请求模型之前注入。可以为 nil。
 	GetSteeringMessages func() []ai.Message

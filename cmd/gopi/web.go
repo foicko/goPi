@@ -3,6 +3,7 @@ package main
 // Web 模式：在 127.0.0.1 上启动 server，打印带启动 token 的网址。
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,9 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	"gopi/ai"
@@ -82,12 +86,19 @@ func webMode(ctx context.Context, c options, store *config.Store) int {
 			}
 			return runnerFor(c, store, s, sm), nil
 		},
-		NeedsApproval:  coding.NeedsApproval,
+		NeedsApproval: func(toolName string) bool {
+			if store.ApprovalMode() == config.ApprovalModeTurbo {
+				return false
+			}
+			return coding.NeedsApproval(toolName)
+		},
 		Addr:           ln.Addr().String(),
 		DevOrigins:     devOrigins,
 		Static:         static,
 		Settings:       store,
 		DiscoverModels: discoverModels(store),
+		SystemPrompts:  systemPromptsProvider(c, cwd, store),
+		ListFiles:      workspaceFilesProvider(cwd),
 		// Info 每次请求时现算：设置页面改了默认模型，界面上显示的也跟着变。每个会话自己的模型在会话摘要里（SessionInfo.model）。
 		Info: func() map[string]any {
 			model, thinking, hasKey := displayModel(c, store)
@@ -95,7 +106,7 @@ func webMode(ctx context.Context, c options, store *config.Store) int {
 			for _, f := range contextFiles(c) {
 				files = append(files, f.Path)
 			}
-			return map[string]any{"model": model, "cwd": cwd, "thinkingLevel": thinking, "demo": c.demo, "hasApiKey": hasKey, "contextFiles": files}
+			return map[string]any{"model": model, "cwd": cwd, "thinkingLevel": thinking, "demo": c.demo, "hasApiKey": hasKey, "contextFiles": files, "systemPrompt": store.SystemPrompt(), "approvalMode": store.ApprovalMode()}
 		},
 	})
 
@@ -115,7 +126,7 @@ func webMode(ctx context.Context, c options, store *config.Store) int {
 	for _, f := range contextFiles(c) {
 		fmt.Fprintln(os.Stderr, "项目说明："+f.Path)
 	}
-	printSystemPromptSources(c)
+	printSystemPromptSources(c, store)
 	if !hasKey {
 		fmt.Fprintln(os.Stderr, "默认模型还不能用（没有配置模型，或者它的服务商没有 API key）：打开页面后点左下角的「设置」填写。")
 	}
@@ -154,9 +165,96 @@ func displayModel(c options, store *config.Store) (model, thinking string, usabl
 	return modelLabel(res), string(level), res.Key != ""
 }
 
+// workspaceFilesProvider 列出工作目录（或其子目录）里的文件与文件夹，供右栏文件树浏览。
+func workspaceFilesProvider(cwd string) func(string) (server.FilesResponse, error) {
+	absRoot, err := filepath.Abs(cwd)
+	if err != nil {
+		absRoot = cwd
+	}
+	return func(rel string) (server.FilesResponse, error) {
+		rel = strings.TrimSpace(rel)
+		target := absRoot
+		cleanRel := ""
+		if rel != "" && rel != "." {
+			target = filepath.Join(absRoot, filepath.FromSlash(rel))
+			r, err := filepath.Rel(absRoot, target)
+			if err != nil || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) || filepath.IsAbs(r) {
+				return server.FilesResponse{}, errors.New("path outside workspace")
+			}
+			if r != "." {
+				cleanRel = filepath.ToSlash(r)
+			}
+		}
+		entries, err := os.ReadDir(target)
+		if err != nil {
+			return server.FilesResponse{}, err
+		}
+		out := make([]server.FileEntry, 0, len(entries))
+		for _, e := range entries {
+			name := e.Name()
+			if name == ".git" {
+				continue
+			}
+			isDir := e.IsDir()
+			p := name
+			if cleanRel != "" {
+				p = cleanRel + "/" + name
+			}
+			var size int64
+			if !isDir {
+				if info, err := e.Info(); err == nil {
+					size = info.Size()
+				}
+			}
+			out = append(out, server.FileEntry{Name: name, Path: p, IsDir: isDir, Size: size})
+		}
+		slices.SortFunc(out, func(a, b server.FileEntry) int {
+			if a.IsDir != b.IsDir {
+				if a.IsDir {
+					return -1
+				}
+				return 1
+			}
+			return cmp.Or(cmp.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)), cmp.Compare(a.Name, b.Name))
+		})
+		return server.FilesResponse{Path: cleanRel, Entries: out}, nil
+	}
+}
+
+// systemPromptsProvider 返回 system-prompts/ 文件夹里的所有系统提示词 MD 预设（每次请求实时扫描，编辑文件后刷新即见）。
+func systemPromptsProvider(c options, cwd string, store *config.Store) func() server.SystemPromptsResponse {
+	return func() server.SystemPromptsResponse {
+		presets, _ := coding.LoadSystemPromptPresets(cwd, agentDir())
+		out := make([]server.SystemPromptPreset, 0, len(presets))
+		for _, p := range presets {
+			out = append(out, server.SystemPromptPreset{
+				ID:          p.ID,
+				Name:        p.Name,
+				Description: p.Description,
+				Mode:        p.Mode,
+				Content:     p.Content,
+				FilePath:    p.FilePath,
+				Source:      p.Source,
+			})
+		}
+		active := store.SystemPrompt()
+		if active == "" {
+			if _, ok := coding.FindSystemPromptPreset(presets, "default"); ok {
+				active = "default"
+			}
+		}
+		return server.SystemPromptsResponse{
+			Active:     active,
+			Overridden: c.systemPrompt != "",
+			Dirs:       coding.SystemPromptPresetDirs(cwd, agentDir()),
+			Presets:    out,
+		}
+	}
+}
+
 // printSystemPromptSources 在启动时说明用了哪些自定义 / 追加的 system prompt，免得用户不知道它们在起作用。
-func printSystemPromptSources(c options) {
-	r := resources(c)
+func printSystemPromptSources(c options, store *config.Store) {
+	r := resources(c, store)
 	for _, f := range r.SystemPromptFiles {
 		fmt.Fprintln(os.Stderr, "system prompt 文件："+f)
 	}

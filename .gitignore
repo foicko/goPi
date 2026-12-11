@@ -12,7 +12,5 @@ reference/
 /web/node_modules/
 /web/dist/*
 !/web/dist/.keep
-
-# prototype-hub (UI Hub scaffold)
-/web/prototype-hub/node_modules/
-/web/prototype-hub/dist/
+/tutorial/node_modules/
+/tutorial/dist/

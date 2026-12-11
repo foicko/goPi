@@ -3,7 +3,9 @@
 这里收集对话里出现的、值得学习的内容：概念讲解、提问和解答、设计决策和理由、踩过的坑、与 pi 的对比，以及还没解决的问题。
 
 和其他目录的分工：
-- `docs/notes/` 是你自己写的阶段笔记；
+- `tutorial/` 是 6 章交互式 Agent Harness 入门教程；
+- `lessons/` 是逐文件精读 Go 源码的带读课程（[gopi-tour.md](../lessons/gopi-tour.md)）；
+- `docs/notes/` 是你早期写的阶段笔记；
 - `docs/` 下其他文件是项目文档；
 - `study/README.md` 是 pi 源码的阅读指南。
 
@@ -22,8 +24,6 @@
 | [windows-go-pitfalls.md](windows-go-pitfalls.md) | 在 Windows 上用 Go 写编码工具会遇到的坑 |
 | [webui-design.md](webui-design.md) | Web UI 的设计原则：事件驱动、SSE + POST、本地服务的安全问题、工作区、设置页面和多个模型服务商 |
 | [sessions-and-retry.md](sessions-and-retry.md) | 会话文件（只追加的 JSONL 树）、重启后恢复、自动重试的判断和事件顺序，以及和 pi 的差别 |
-| [gopi-tour.md](gopi-tour.md) | goPi 源码带读（Go 版）的目录：2026-11-14 起全部代码由 Claude 按 pi 移植，用户读 Go 代码学习；每课一个文件，在 [gopi-tour/](gopi-tour/) |
-| [pi-source-tour.md](pi-source-tour.md) | pi 源码带读（TS 版，已暂停）的目录：一课一课读 `study/` 里的代码，配图；每课一个文件，在 [pi-source-tour/](pi-source-tour/) |
 | [open-questions.md](open-questions.md) | 还没解决的问题 |
 
 ## 条目格式

@@ -255,3 +255,29 @@ func TestIDFromURL(t *testing.T) {
 		}
 	}
 }
+
+func TestApprovalModePersistenceAndValidation(t *testing.T) {
+	clearEnv(t)
+	s, path := load(t, twoProviders, Overrides{})
+	if s.ApprovalMode() != ApprovalModeDefault || s.Public().ApprovalMode != ApprovalModeDefault {
+		t.Fatalf("default approvalMode = %q", s.ApprovalMode())
+	}
+	turbo := ApprovalModeTurbo
+	if err := s.SetDefaults(DefaultsUpdate{ApprovalMode: &turbo}); err != nil {
+		t.Fatalf("set turbo: %v", err)
+	}
+	if s.ApprovalMode() != ApprovalModeTurbo {
+		t.Fatalf("expected turbo, got %q", s.ApprovalMode())
+	}
+	reloaded, err := Load(path, Overrides{})
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if reloaded.ApprovalMode() != ApprovalModeTurbo {
+		t.Fatalf("reloaded approvalMode = %q", reloaded.ApprovalMode())
+	}
+	bad := "yolo"
+	if err := s.SetDefaults(DefaultsUpdate{ApprovalMode: &bad}); err == nil {
+		t.Fatal("invalid approvalMode should fail")
+	}
+}

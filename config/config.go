@@ -58,6 +58,22 @@ type Settings struct {
 	// set_auto_retry 改的就是它们）。goPi 只移植开关，阈值和重试次数用 pi 的默认值。不写时都是开启。
 	Compaction *Toggle `json:"compaction,omitempty"`
 	Retry      *Toggle `json:"retry,omitempty"`
+	// SystemPrompt 是设置页面选中的 system-prompts/<id>.md 预设 ID；空表示自动（优先 default.md，否则内置默认）。
+	SystemPrompt string `json:"systemPrompt,omitempty"`
+	// ApprovalMode 是工具审批模式："default"（白名单外需手动批准）或 "turbo"（全部自动放行，无需审批）。
+	ApprovalMode string `json:"approvalMode,omitempty"`
+}
+
+const (
+	ApprovalModeDefault = "default"
+	ApprovalModeTurbo   = "turbo"
+)
+
+func normalizeApprovalMode(m string) string {
+	if strings.EqualFold(strings.TrimSpace(m), ApprovalModeTurbo) {
+		return ApprovalModeTurbo
+	}
+	return ApprovalModeDefault
 }
 
 // Toggle 是 {"enabled": true/false}。Enabled 为 nil 表示没写，按开启处理（pi 的默认值）。
@@ -76,6 +92,20 @@ func (s *Store) AutoCompaction() bool {
 
 // AutoRetry 报告临时性错误要不要自动重试（pi 的 getRetryEnabled）。
 func (s *Store) AutoRetry() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.saved.Retry.on() }
+
+// SystemPrompt 返回设置里选中的系统提示词预设 ID（空表示默认）。
+func (s *Store) SystemPrompt() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saved.SystemPrompt
+}
+
+// ApprovalMode 返回当前的工具审批模式（"default" 或 "turbo"）。
+func (s *Store) ApprovalMode() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return normalizeApprovalMode(s.saved.ApprovalMode)
+}
 
 // Choice 是"用哪个模型、什么思考强度"：设置里的默认值，或者某个会话自己选的。
 type Choice struct {
@@ -377,6 +407,8 @@ type Public struct {
 	Providers            []PublicProvider `json:"providers"`
 	AutoCompaction       bool             `json:"autoCompaction"`
 	AutoRetry            bool             `json:"autoRetry"`
+	SystemPrompt         string           `json:"systemPrompt"`
+	ApprovalMode         string           `json:"approvalMode"`
 }
 
 // PublicProvider 是一个服务商给浏览器看的样子。Models 里的上下文窗口和最大输出已经填上默认值。
@@ -399,7 +431,7 @@ func (s *Store) Public() Public {
 	defer s.mu.Unlock()
 	def := s.defaultLocked()
 	out := Public{Path: s.path, Overrides: s.overrides, DefaultProvider: def.Provider, DefaultModel: def.Model, DefaultThinkingLevel: def.ThinkingLevel,
-		AutoCompaction: s.saved.Compaction.on(), AutoRetry: s.saved.Retry.on()}
+		AutoCompaction: s.saved.Compaction.on(), AutoRetry: s.saved.Retry.on(), SystemPrompt: s.saved.SystemPrompt, ApprovalMode: normalizeApprovalMode(s.saved.ApprovalMode)}
 	for _, p := range s.providersLocked() {
 		pp := PublicProvider{ID: p.ID, Name: p.DisplayName(), API: p.API, BaseURL: p.BaseURL, Transient: p.ID == cliProviderID, APIKeyEnv: envName(p.APIKey)}
 		for _, m := range p.Models {
@@ -439,6 +471,8 @@ type DefaultsUpdate struct {
 	DefaultThinkingLevel *ai.ThinkingLevel `json:"defaultThinkingLevel"`
 	AutoCompaction       *bool             `json:"autoCompaction"`
 	AutoRetry            *bool             `json:"autoRetry"`
+	SystemPrompt         *string           `json:"systemPrompt"`
+	ApprovalMode         *string           `json:"approvalMode"`
 }
 
 // SetDefaults 改默认模型和思考强度（pi 的 setDefaultModelAndProvider / setDefaultThinkingLevel），
@@ -459,6 +493,20 @@ func (s *Store) SetDefaults(u DefaultsUpdate) error {
 		}
 		if u.AutoRetry != nil {
 			next.Retry = &Toggle{Enabled: u.AutoRetry}
+		}
+		if u.SystemPrompt != nil {
+			next.SystemPrompt = strings.TrimSpace(*u.SystemPrompt)
+		}
+		if u.ApprovalMode != nil {
+			m := strings.ToLower(strings.TrimSpace(*u.ApprovalMode))
+			switch m {
+			case "", ApprovalModeDefault:
+				next.ApprovalMode = ApprovalModeDefault
+			case ApprovalModeTurbo:
+				next.ApprovalMode = ApprovalModeTurbo
+			default:
+				return fmt.Errorf("不认识的审批模式 %q（可选 %s 或 %s）", *u.ApprovalMode, ApprovalModeDefault, ApprovalModeTurbo)
+			}
 		}
 		// 明确指定的默认模型必须存在（update 里的 fixDefaults 只为删除服务商之类的情况兜底，不能把写错的值悄悄换掉）。
 		if u.DefaultProvider != nil || u.DefaultModel != nil {

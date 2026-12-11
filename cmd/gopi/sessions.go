@@ -7,6 +7,7 @@ package main
 // 所以多了一个 fileStore，它让 server 能列出、打开保存过的会话。
 
 import (
+	"context"
 	"flag"
 	"os"
 	"path/filepath"
@@ -53,7 +54,7 @@ func flagGiven(name string) bool {
 // newSession 用会话管理器 sm 创建一个 AgentSession：模型、provider、工具、项目说明文件（AGENTS.md 等）、
 // 技能和提示词模板，加上 sm 里保存的历史。这些资源在创建或显式重载（reload_context）时读取。
 func newSession(c options, store *config.Store, sm *session.Manager) (*coding.AgentSession, error) {
-	load := func() coding.Resources { return resources(c) }
+	load := func() coding.Resources { return resources(c, store) }
 	loaded := load()
 	var toolExecution agent.ToolExecutionMode
 	if c.sequentialTools {
@@ -63,7 +64,7 @@ func newSession(c options, store *config.Store, sm *session.Manager) (*coding.Ag
 	if c.demo {
 		s, err := coding.NewSession(coding.Options{Model: demoModel, Provider: demoProvider(), Cwd: c.cwd, ThinkingLevel: ai.ThinkingLow,
 			ContextFiles: loaded.ContextFiles, Skills: loaded.Skills, PromptTemplates: loaded.PromptTemplates, LoadResources: load,
-			SystemPrompt: loaded.SystemPrompt, AppendSystemPrompt: loaded.AppendSystemPrompt,
+			Preamble: loaded.Preamble, SystemPrompt: loaded.SystemPrompt, AppendSystemPrompt: loaded.AppendSystemPrompt,
 			EmitRequestSent: c.web, EmitResponseRaw: c.web, ToolExecution: toolExecution, Tools: toolNames}, sm, demoRetryPolicy)
 		if err == nil {
 			s.SetCompactionSettings(demoCompaction)
@@ -82,7 +83,8 @@ func newSession(c options, store *config.Store, sm *session.Manager) (*coding.Ag
 		Skills:          loaded.Skills,
 		PromptTemplates: loaded.PromptTemplates,
 		LoadResources:   load,
-		// 自定义 / 追加的 system prompt（-system-prompt、-append-system-prompt，或 SYSTEM.md、APPEND_SYSTEM.md）。
+		// 自定义 / 追加的 system prompt（-system-prompt、-append-system-prompt，或 system-prompts/*.md、SYSTEM.md、APPEND_SYSTEM.md）。
+		Preamble:           loaded.Preamble,
 		SystemPrompt:       loaded.SystemPrompt,
 		AppendSystemPrompt: loaded.AppendSystemPrompt,
 		// Web 界面的 Inspector 要看每次请求的请求体和原始响应；打印模式不需要（-raw 直接打印请求体）。
@@ -115,11 +117,16 @@ func agentDir() string {
 
 // resources 加载项目说明文件（全局的加上从工作目录往上每一层的；-no-context-files 时不加载，pi 的
 // --no-context-files）、技能、提示词模板和自定义 / 追加的 system prompt。
-func resources(c options) coding.Resources {
+func resources(c options, store *config.Store) coding.Resources {
+	preset := ""
+	if store != nil {
+		preset = store.SystemPrompt()
+	}
 	return coding.LoadResources(c.cwd, agentDir(), coding.ResourceOptions{
 		ContextFiles:       !c.noContextFiles,
 		SystemPrompt:       c.systemPrompt,
 		AppendSystemPrompt: c.appendPrompts,
+		SystemPromptPreset: preset,
 	})
 }
 
@@ -154,7 +161,17 @@ func runnerFor(c options, store *config.Store, s *coding.AgentSession, sm *sessi
 	if c.demo {
 		return s
 	}
-	return newSettingsRunner(s, store, sessionChoice(store, sm))
+	r := newSettingsRunner(s, store, sessionChoice(store, sm))
+	r.loadPrompt = func(presetID string) (string, string, string) {
+		res := coding.LoadResources(c.cwd, agentDir(), coding.ResourceOptions{
+			ContextFiles:       false,
+			SystemPrompt:       c.systemPrompt,
+			AppendSystemPrompt: c.appendPrompts,
+			SystemPromptPreset: presetID,
+		})
+		return res.Preamble, res.SystemPrompt, res.AppendSystemPrompt
+	}
+	return r
 }
 
 // fileStore 实现 server.SessionStore：会话是 dir 里的 JSONL 文件。
@@ -196,9 +213,9 @@ func (f *fileStore) Open(id string) (server.StoredSession, error) {
 	if err != nil {
 		return server.StoredSession{}, err
 	}
-	info, _ := session.ReadInfo(path)
+	info := sm.Info()
 	return server.StoredSession{
-		ID: id, Runner: runnerFor(f.c, f.store, s, sm), Title: info.Title(),
+		ID: id, Runner: runnerFor(f.c, f.store, s, sm), Title: info.Title(), Archived: info.Archived,
 		CreatedAt: info.Created, UpdatedAt: info.Modified,
 		History: sm.Transcript(),
 	}, nil
@@ -206,13 +223,30 @@ func (f *fileStore) Open(id string) (server.StoredSession, error) {
 
 // List 列出 dir 里属于这个工作目录的会话。
 func (f *fileStore) List() ([]server.StoredInfo, error) {
-	infos, err := session.List(f.dir, f.cwd)
+	return f.ListNonresident(context.Background(), nil)
+}
+
+func (f *fileStore) ListNonresident(ctx context.Context, resident map[string]struct{}) ([]server.StoredInfo, error) {
+	infos, err := session.ListIndexed(ctx, f.dir, f.cwd, resident)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]server.StoredInfo, len(infos))
 	for i, in := range infos {
-		out[i] = server.StoredInfo{ID: in.ID, Title: in.Title(), CreatedAt: in.Created, UpdatedAt: in.Modified}
+		out[i] = server.StoredInfo{ID: in.ID, Title: in.Title(), Archived: in.Archived, CreatedAt: in.Created, UpdatedAt: in.Modified}
 	}
 	return out, nil
+}
+
+// Delete 删除磁盘上对应的会话文件（尚未落盘的空会话直接返回 nil）。
+func (f *fileStore) Delete(id string) error {
+	path := session.FindByID(f.dir, id)
+	if path == "" {
+		return nil
+	}
+	if err := session.Delete(path); err != nil {
+		return err
+	}
+	session.RemoveListIndex(path)
+	return nil
 }

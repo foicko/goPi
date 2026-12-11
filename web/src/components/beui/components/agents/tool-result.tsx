@@ -38,7 +38,7 @@ export type ToolResultKind = "terminal" | "request" | "custom";
 export interface ToolResultProps {
   tool: ReactNode;
   title: ReactNode;
-  children: ReactNode;
+  children: ReactNode | ((open: boolean) => ReactNode);
   status?: ToolResultStatus;
   kind?: ToolResultKind;
   meta?: ReactNode;
@@ -315,7 +315,7 @@ export function ToolResult({
             className="scrollbar-hide overflow-y-auto"
             style={{ maxHeight }}
           >
-            <div className={cn("p-3", contentClassName)}>{children}</div>
+            <div className={cn("p-3", contentClassName)}>{typeof children === "function" ? children(currentOpen) : children}</div>
           </div>
 
             {canCopy || onRetry ? (

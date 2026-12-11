@@ -9,6 +9,7 @@ package server
 // Web 版要同时开多个会话、重启服务后还能回到原来的会话，所以需要一个"会话目录"。
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -29,11 +30,22 @@ type SessionStore interface {
 	List() ([]StoredInfo, error)
 }
 
+// SessionDeleter 是 SessionStore 的可选接口：从持久化存储里删除一个会话文件。
+type SessionDeleter interface {
+	Delete(id string) error
+}
+
+// NonresidentSessionLister can skip files already summarized by the server.
+type NonresidentSessionLister interface {
+	ListNonresident(context.Context, map[string]struct{}) ([]StoredInfo, error)
+}
+
 // StoredSession 是 Create / Open 的结果：一个可以运行的 Runner，加上界面要显示的信息。
 type StoredSession struct {
 	ID        string
 	Runner    protocol.Runner
 	Title     string
+	Archived  bool
 	CreatedAt time.Time
 	UpdatedAt time.Time
 	// History 是从磁盘恢复出来的消息。Open 得到的会话，事件日志的第一个事件是带着它的 session_loaded。
@@ -44,6 +56,7 @@ type StoredSession struct {
 type StoredInfo struct {
 	ID        string
 	Title     string
+	Archived  bool
 	CreatedAt time.Time
 	UpdatedAt time.Time
 }

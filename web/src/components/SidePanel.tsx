@@ -1,63 +1,45 @@
-// 右栏：答案旁边的"工作与证据"（UI Hub 配方 agent-workspace 的 activity / artifact 槽位），加上 goPi 的 Inspector。
+// 右栏：当前工作目录的文件浏览器，以及每次运行的执行活动。
 //
-//   活动       beui:agent-activity  每次运行一段，只追加的执行轨迹：思考、回答、读 / 改 / 运行了什么；点一步，对话滚到那里
-//   改动       beui:file-diff       本会话改过的文件，一个文件一项（多次 write / edit 合在一起），上面一行总览
-//   Inspector （goPi 自己的）        事件、模型调用（请求 + 原始流 + 用量）、累计用量（学习用，见 Inspector.tsx）
+//   文件  当前工作目录的可展开文件树（点击文件夹按需加载，点击文件可快捷引用 @路径 到输入框）
+//   活动  beui:agent-activity 每次运行一段，只追加的执行轨迹；点一步，对话滚到那里
 //
-// 三页用 beui:tabs 切换；当前页由 App 控制（Alt+I 直接跳到 Inspector）。右栏和对话并排，不用弹窗。
-//
-// 性能（2026-11-16 检查）：beui 的 TabsContent 不卸载隐藏的页，只加 hidden，于是看"活动"时 Inspector
-// 的事件列表也每帧重算。这里只给当前页传内容，另外两页是空的。活动页每段运行单独 memo（见 RunBlock），
-// 改动页的合并结果在输入没变时复用（见 useChangesByFile）。
+// 两页用 beui:tabs 切换，右栏和对话并排。
 
-import { memo, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
-import { Activity, FileDiff as FileDiffIcon, Microscope, X } from "lucide-react";
+import { memo, useCallback, useEffect, useMemo, useState, type MouseEvent, type ReactNode } from "react";
+import { Activity, ChevronDown, ChevronRight, FileText, Folder, FolderOpen, RefreshCw, X } from "lucide-react";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "./beui/components/motion/tabs";
 import { AgentActivity, type AgentActivityItem } from "./beui/components/agents/agent-activity";
-import { FileDiff } from "./beui/components/agents/file-diff";
-import type { SessionView, ToolView } from "../state/reducer";
-import type { Envelope } from "../state/events";
-import { fileChange, runsOf, type FileChange, type Run } from "./adapters";
-import { FileLabel, splitPath } from "./FileLabel";
-import type { FileDiffLine } from "./beui/components/agents/file-diff";
-import { Inspector, type InspectorTab } from "./Inspector";
-import type { SessionStats } from "../api";
+import type { SessionView } from "../state/reducer";
+import { runsOf, type Run } from "./adapters";
+import { api, type WorkspaceFileEntry } from "../api";
+import { cn } from "./beui/lib/utils";
 
-export type PanelTab = "activity" | "changes" | "inspector";
+export type PanelTab = "files" | "activity";
 
 export function SidePanel({
   view,
-  log,
-  logVersion,
+  cwd,
   now,
   tab,
   onTab,
-  inspectorTab,
-  onInspectorTab,
-  stats,
-  statsKey,
   onClose,
   onJump,
+  onPickFile,
 }: {
   view: SessionView;
-  log: Envelope[];
-  logVersion: number;
+  cwd?: string;
   now: number;
   tab: PanelTab;
   onTab: (t: PanelTab) => void;
-  inspectorTab: InspectorTab;
-  onInspectorTab: (t: InspectorTab) => void;
-  /** Inspector 用量页的上下文窗口：取统计的函数，和变了就重取的键。 */
-  stats?: () => Promise<SessionStats | undefined>;
-  statsKey?: string;
   /** 关闭右栏。窄屏上右栏盖在对话上面，没有这个按钮就只能按 Alt+B。 */
   onClose: () => void;
   /** 活动页点了一步：对话滚到它（"item:<key>" 或 "tool:<id>"，对应 Thread 里的 data-anchor）。 */
   onJump: (anchor: string) => void;
+  /** 点击文件树里的文件：把相对路径插入输入框（@path）。 */
+  onPickFile?: (path: string) => void;
 }) {
   // 只依赖 view：运行中每秒一次的 now 只影响最后一段的秒数（在下面单独算）。
   const runs = useMemo(() => runsOf(view), [view]);
-  const changes = useChangesByFile(view.tools);
   const started = view.taskStartedAt ?? view.startedAt;
   const liveSeconds = view.running && started ? Math.max(0, (now - started) / 1000) : undefined;
   // 活动页的点击都走这里（事件委托）：条目里的按钮带 data-jump。
@@ -69,23 +51,22 @@ export function SidePanel({
     <Tabs value={tab} onValueChange={(v) => onTab(v as PanelTab)} variant="pill" className="flex h-full min-h-0 flex-col">
       <div className="flex min-h-[52px] flex-none items-center justify-between gap-2 border-b border-border px-3 py-2">
         <TabsList aria-label="工作区面板">
+          <TabsTrigger value="files" icon={<Folder className="size-3.5" aria-hidden />}>
+            文件
+          </TabsTrigger>
           <TabsTrigger value="activity" icon={<Activity className="size-3.5" aria-hidden />}>
             活动
             {view.running && <span className="ws-live-dot" aria-label="正在运行" />}
-          </TabsTrigger>
-          <TabsTrigger value="changes" icon={<FileDiffIcon className="size-3.5" aria-hidden />}>
-            改动{changes.length ? ` ${changes.length}` : ""}
-          </TabsTrigger>
-          <TabsTrigger value="inspector" icon={<Microscope className="size-3.5" aria-hidden />}>
-            Inspector
           </TabsTrigger>
         </TabsList>
         <button type="button" onClick={onClose} aria-label="关闭右栏（Alt+B）" title="关闭右栏（Alt+B）" className="ws-icon-btn flex-none">
           <X className="size-4" aria-hidden />
         </button>
       </div>
-      {/* Inspector 的事件列表自己滚动（虚拟列表），所以那一页外层不滚。 */}
-      <div className={tab === "inspector" ? "flex min-h-0 flex-1 flex-col p-3" : "min-h-0 flex-1 overflow-y-auto p-3"} data-panel-scroll>
+      <div className="min-h-0 flex-1 overflow-y-auto p-3" data-panel-scroll>
+        <TabsContent value="files">
+          {tab === "files" && <WorkspaceFiles cwd={cwd} onPickFile={onPickFile} />}
+        </TabsContent>
         <TabsContent value="activity">
           {tab === "activity" &&
             (runs.length === 0 ? (
@@ -98,14 +79,201 @@ export function SidePanel({
               </ol>
             ))}
         </TabsContent>
-        <TabsContent value="changes">{tab === "changes" && <ChangesPage changes={changes} />}</TabsContent>
-        <TabsContent value="inspector" className="flex min-h-0 flex-1 flex-col">
-          {tab === "inspector" && <Inspector log={log} version={logVersion} tab={inspectorTab} onTab={onInspectorTab} stats={stats} statsKey={statsKey} />}
-        </TabsContent>
       </div>
     </Tabs>
   );
 }
+
+// ---------- 当前目录文件树 ----------
+
+function WorkspaceFiles({ cwd, onPickFile }: { cwd?: string; onPickFile?: (path: string) => void }) {
+  const [childrenByDir, setChildrenByDir] = useState<Record<string, WorkspaceFileEntry[]>>({});
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [loadingDirs, setLoadingDirs] = useState<Record<string, boolean>>({});
+  const [error, setError] = useState<string>();
+
+  const loadDir = useCallback(async (dirPath: string) => {
+    setLoadingDirs((prev) => ({ ...prev, [dirPath]: true }));
+    try {
+      const res = await api.files(dirPath);
+      setChildrenByDir((prev) => ({ ...prev, [dirPath]: res.entries }));
+      if (dirPath === "") setError(undefined);
+    } catch (e) {
+      if (dirPath === "") setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoadingDirs((prev) => ({ ...prev, [dirPath]: false }));
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadDir("");
+  }, [loadDir, cwd]);
+
+  const refreshAll = useCallback(async () => {
+    const openDirs = ["", ...Object.keys(expanded).filter((k) => expanded[k])];
+    await Promise.all(openDirs.map((d) => loadDir(d)));
+  }, [expanded, loadDir]);
+
+  const toggleDir = useCallback(
+    (dirPath: string) => {
+      setExpanded((prev) => {
+        const next = !prev[dirPath];
+        if (next && !childrenByDir[dirPath]) {
+          void loadDir(dirPath);
+        }
+        return { ...prev, [dirPath]: next };
+      });
+    },
+    [childrenByDir, loadDir],
+  );
+
+  const rootEntries = childrenByDir[""];
+  const rootLoading = !!loadingDirs[""];
+  const rootName = cwd ? cwd.replace(/[/\\]+$/, "").split(/[/\\]/).pop() || cwd : "当前目录";
+
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex items-center justify-between gap-2 px-1">
+        <span className="truncate font-mono text-xs text-muted-foreground" title={cwd}>
+          {rootName}
+        </span>
+        <button
+          type="button"
+          onClick={() => void refreshAll()}
+          disabled={rootLoading}
+          aria-label="刷新文件列表"
+          title="刷新当前目录文件"
+          className="ws-icon-btn size-7 flex-none p-0"
+        >
+          <RefreshCw className={cn("size-3.5", rootLoading && "animate-spin")} aria-hidden />
+        </button>
+      </div>
+
+      {error ? (
+        <p className="rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">{error}</p>
+      ) : !rootEntries ? (
+        <p className="px-2 py-4 text-xs text-muted-foreground">正在读取目录…</p>
+      ) : rootEntries.length === 0 ? (
+        <Empty icon={<Folder className="size-4" aria-hidden />}>当前目录为空。</Empty>
+      ) : (
+        <ul className="flex flex-col gap-0.5" role="tree" aria-label="当前目录文件">
+          {rootEntries.map((entry) => (
+            <FileTreeNode
+              key={entry.path}
+              entry={entry}
+              depth={0}
+              expanded={expanded}
+              childrenByDir={childrenByDir}
+              loadingDirs={loadingDirs}
+              onToggle={toggleDir}
+              onPickFile={onPickFile}
+            />
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function FileTreeNode({
+  entry,
+  depth,
+  expanded,
+  childrenByDir,
+  loadingDirs,
+  onToggle,
+  onPickFile,
+}: {
+  entry: WorkspaceFileEntry;
+  depth: number;
+  expanded: Record<string, boolean>;
+  childrenByDir: Record<string, WorkspaceFileEntry[]>;
+  loadingDirs: Record<string, boolean>;
+  onToggle: (path: string) => void;
+  onPickFile?: (path: string) => void;
+}) {
+  const isOpen = !!expanded[entry.path];
+  const children = childrenByDir[entry.path];
+  const isLoading = !!loadingDirs[entry.path];
+
+  if (entry.isDir) {
+    return (
+      <li role="treeitem" aria-expanded={isOpen}>
+        <button
+          type="button"
+          onClick={() => onToggle(entry.path)}
+          style={{ paddingLeft: `${depth * 14 + 6}px` }}
+          className="flex w-full items-center gap-1.5 rounded-lg py-1.5 pr-2 text-left text-xs text-foreground/90 outline-none transition-colors hover:bg-muted/70 focus-visible:ring-2 focus-visible:ring-ring"
+          title={entry.path}
+        >
+          {isOpen ? (
+            <ChevronDown className="size-3.5 flex-none text-muted-foreground" aria-hidden />
+          ) : (
+            <ChevronRight className="size-3.5 flex-none text-muted-foreground" aria-hidden />
+          )}
+          {isOpen ? (
+            <FolderOpen className="size-3.5 flex-none text-primary/80" aria-hidden />
+          ) : (
+            <Folder className="size-3.5 flex-none text-muted-foreground" aria-hidden />
+          )}
+          <span className="min-w-0 flex-1 truncate font-medium">{entry.name}</span>
+        </button>
+        {isOpen && (
+          <ul role="group" className="flex flex-col gap-0.5">
+            {isLoading && !children ? (
+              <li style={{ paddingLeft: `${(depth + 1) * 14 + 24}px` }} className="py-1 text-xs text-muted-foreground">
+                加载中…
+              </li>
+            ) : children && children.length > 0 ? (
+              children.map((child) => (
+                <FileTreeNode
+                  key={child.path}
+                  entry={child}
+                  depth={depth + 1}
+                  expanded={expanded}
+                  childrenByDir={childrenByDir}
+                  loadingDirs={loadingDirs}
+                  onToggle={onToggle}
+                  onPickFile={onPickFile}
+                />
+              ))
+            ) : (
+              <li style={{ paddingLeft: `${(depth + 1) * 14 + 24}px` }} className="py-1 text-xs text-muted-foreground/70">
+                （空目录）
+              </li>
+            )}
+          </ul>
+        )}
+      </li>
+    );
+  }
+
+  return (
+    <li role="treeitem">
+      <button
+        type="button"
+        onClick={() => onPickFile?.(entry.path)}
+        style={{ paddingLeft: `${depth * 14 + 24}px` }}
+        className="group flex w-full items-center gap-1.5 rounded-lg py-1.5 pr-2 text-left text-xs text-foreground/85 outline-none transition-colors hover:bg-muted/70 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+        title={`点击引用到输入框：@${entry.path}`}
+      >
+        <FileText className="size-3.5 flex-none text-muted-foreground/80 group-hover:text-foreground/80" aria-hidden />
+        <span className="min-w-0 flex-1 truncate font-mono">{entry.name}</span>
+        {entry.size !== undefined && entry.size > 0 && (
+          <span className="flex-none font-mono text-[11px] tabular-nums text-muted-foreground/70">{formatBytes(entry.size)}</span>
+        )}
+      </button>
+    </li>
+  );
+}
+
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n}B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10 * 1024 ? 1 : 0)}KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)}MB`;
+}
+
+// ---------- 活动 ----------
 
 /**
  * 一段运行。memo 的比较用 run.deps（这段用到的 Item 和 ToolView 对象）：reducer 不可变，对象都没换就是没变，
@@ -156,111 +324,4 @@ function Empty({ icon, children }: { icon: ReactNode; children: string }) {
       <p className="max-w-[240px] text-sm leading-relaxed text-muted-foreground">{children}</p>
     </div>
   );
-}
-
-// ---------- 改动 ----------
-
-type FileChanges = { key: string; path: string; lines: FileDiffLine[]; edits: number; added: number; removed: number; streaming: boolean; last: number };
-
-/**
- * 改动页：上面一行总览（几个文件、合计增删，每个文件一个按钮），下面一个文件一张 diff。
- * 点总览里的文件：展开它的 diff 并滚过去。展开状态由这里管，默认只展开最近改的那个。
- */
-function ChangesPage({ changes }: { changes: FileChanges[] }) {
-  const [open, setOpen] = useState<Record<string, boolean>>({});
-  const root = useRef<HTMLDivElement>(null);
-  if (changes.length === 0) {
-    return <Empty icon={<FileDiffIcon className="size-4" aria-hidden />}>本会话还没有修改文件。write 和 edit 的改动会出现在这里。</Empty>;
-  }
-  const lastKey = changes[changes.length - 1].key;
-  const isOpen = (k: string) => open[k] ?? k === lastKey;
-  const added = changes.reduce((n, f) => n + f.added, 0);
-  const removed = changes.reduce((n, f) => n + f.removed, 0);
-  const reveal = (k: string) => {
-    setOpen((o) => ({ ...o, [k]: true }));
-    requestAnimationFrame(() => root.current?.querySelector(`[data-file="${CSS.escape(k)}"]`)?.scrollIntoView({ block: "start", behavior: "smooth" }));
-  };
-  return (
-    <div ref={root} className="flex flex-col gap-3">
-      <div className="flex flex-col gap-2 rounded-lg border border-border px-2.5 py-2">
-        <p className="flex items-baseline gap-2 text-xs text-muted-foreground">
-          <span>
-            {changes.length} 个文件
-          </span>
-          <span className="font-mono tabular-nums">
-            <span className="text-success">+{added}</span> <span className="text-destructive">−{removed}</span>
-          </span>
-          <span className="ml-auto flex gap-2">
-            <button type="button" className="ws-jump" onClick={() => setOpen(Object.fromEntries(changes.map((f) => [f.key, true])))}>
-              全部展开
-            </button>
-            <button type="button" className="ws-jump" onClick={() => setOpen(Object.fromEntries(changes.map((f) => [f.key, false])))}>
-              全部收起
-            </button>
-          </span>
-        </p>
-        <ul className="flex flex-wrap gap-1.5">
-          {changes.map((f) => (
-            <li key={f.key}>
-              <button type="button" onClick={() => reveal(f.key)} title={f.path} className="ws-file-chip">
-                <span className="truncate">{splitPath(f.path).name}</span>
-                <span className="font-mono tabular-nums text-success">+{f.added}</span>
-                {f.removed > 0 && <span className="font-mono tabular-nums text-destructive">−{f.removed}</span>}
-              </button>
-            </li>
-          ))}
-        </ul>
-      </div>
-      {changes.map((f) => (
-        <div key={f.key} data-file={f.key} className="scroll-mt-1">
-          <FileDiff
-            file={<FileLabel path={f.path} note={f.edits > 1 ? `${f.edits} 次` : undefined} />}
-            lines={f.lines}
-            status={f.streaming ? "streaming" : "complete"}
-            language="text"
-            open={isOpen(f.key)}
-            onOpenChange={(v) => setOpen((o) => ({ ...o, [f.key]: v }))}
-            maxHeight={360}
-          />
-        </div>
-      ))}
-    </div>
-  );
-}
-
-/**
- * 改动页的数据：按文件合并本会话的 write / edit（goPi 自己的）。以前一次改动一项，同一个文件改四次就是四个
- * 一模一样的标题（2026-11-15 用户反馈）。现在一个文件一项，各次改动的 diff 按顺序接在一起，中间插一行
- * "第 N 次 · edit" 作分隔；+N −M 是这些改动的合计。文件按最后一次改动的先后排，最近改的在最下面、默认展开。
- *
- * 复用：fileChange 按工具对象缓存；这里再记住上一次的输入（每个工具的 FileChange 对象），全都没换就直接
- * 返回上次合并好的结果。流式输出文字或别的工具时，改动页不用重新拼几千行 diff。
- */
-function useChangesByFile(tools: SessionView["tools"]): FileChanges[] {
-  const memo = useRef<{ inputs: [ToolView, FileChange][]; out: FileChanges[] }>({ inputs: [], out: [] });
-  const inputs: [ToolView, FileChange][] = [];
-  for (const t of Object.values(tools)) {
-    const c = t.status !== "error" ? fileChange(t) : undefined;
-    if (c) inputs.push([t, c]);
-  }
-  const prev = memo.current;
-  if (inputs.length === prev.inputs.length && inputs.every(([t, c], i) => c === prev.inputs[i][1] && t.name === prev.inputs[i][0].name)) return prev.out;
-
-  const files = new Map<string, FileChanges>();
-  let order = 0;
-  for (const [t, c] of inputs) {
-    const key = c.path.split("\\").join("/").toLowerCase();
-    let f = files.get(key);
-    if (!f) files.set(key, (f = { key, path: c.path, lines: [], edits: 0, added: 0, removed: 0, streaming: false, last: 0 }));
-    f.edits++;
-    if (f.edits > 1) f.lines.push({ id: `${t.id}-sep`, type: "context", content: `── 第 ${f.edits} 次 · ${t.name} ──` });
-    for (const l of c.lines) f.lines.push({ ...l, id: `${t.id}-${l.id}` });
-    f.added += c.added;
-    f.removed += c.removed;
-    f.streaming ||= c.streaming;
-    f.last = order++;
-  }
-  const out = [...files.values()].sort((a, b) => a.last - b.last);
-  memo.current = { inputs, out };
-  return out;
 }

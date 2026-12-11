@@ -292,6 +292,7 @@ type Preparation struct {
 	PreviousSummary     string // 上一次压缩的摘要；这次在它的基础上更新
 	FileOps             *FileOperations
 	Settings            Settings
+	prefix              []ai.Message // exact context projection through the last summarized entry
 }
 
 // PrepareCompaction 决定这次压缩总结哪些、保留哪些（pi 的 prepareCompaction）。没什么可压缩的时候返回 nil
@@ -344,6 +345,9 @@ func PrepareCompaction(path []*session.Entry, s Settings) *Preparation {
 	}
 	if len(p.MessagesToSummarize) == 0 && len(p.TurnPrefixMessages) == 0 {
 		return nil
+	}
+	for _, e := range entries[:cut.FirstKeptEntryIndex] {
+		p.prefix = append(p.prefix, session.EntryMessages(e)...)
 	}
 	// 文件操作：继承上一次压缩记下的，再加上这次要总结掉的消息里的（pi 的 extractFileOperations）。
 	if prevDetails != nil {
@@ -458,7 +462,8 @@ type Summarizer struct {
 	Provider      ai.Provider
 	ThinkingLevel ai.ThinkingLevel
 	// Retry 是总结请求遇到临时性错误时的重试策略（pi 让总结请求和 agent 回合共用同一份 retry 设置）。
-	Retry ai.RetryPolicy
+	Retry       ai.RetryPolicy
+	LastRequest *RequestSnapshot
 }
 
 // complete 发一次总结请求（pi 的 completeSummarization + buildSummarizationContext）：
@@ -472,6 +477,10 @@ func (s Summarizer) complete(ctx context.Context, prompt string) *ai.AssistantMe
 	if s.Model.Reasoning && s.ThinkingLevel != "" && s.ThinkingLevel != ai.ThinkingOff {
 		opts.Reasoning = s.ThinkingLevel
 	}
+	return s.completeContext(ctx, conv, opts)
+}
+
+func (s Summarizer) completeContext(ctx context.Context, conv ai.Context, opts ai.StreamOptions) *ai.AssistantMessage {
 	return ai.RetryAssistantCall(ctx, func() *ai.AssistantMessage {
 		return s.Provider.Stream(ctx, s.Model, conv, opts).Result()
 	}, s.Retry, ai.RetryCallbacks{})
@@ -552,7 +561,13 @@ func (s Summarizer) Compact(ctx context.Context, p *Preparation, customInstructi
 	}
 	var summary string
 	var usage ai.Usage
-	if p.IsSplitTurn && len(p.TurnPrefixMessages) > 0 {
+	if conv, opts, ok := s.prefixRequest(p, customInstructions); ok {
+		reply := s.completeContext(ctx, conv, opts)
+		if err := summarizationFailure(reply, "Summarization"); err != nil {
+			return Result{}, err
+		}
+		summary, usage = textOf(reply.Content, "\n"), reply.Usage
+	} else if p.IsSplitTurn && len(p.TurnPrefixMessages) > 0 {
 		history := p.PreviousSummary
 		if history == "" {
 			history = "No prior history."

@@ -175,6 +175,11 @@ func TestRunWithApprovalOverHTTP(t *testing.T) {
 	if resp := s.do("POST", "/api/sessions/"+id+"/prompt", map[string]string{"text": "again"}); resp.StatusCode != http.StatusConflict {
 		t.Errorf("prompt while running: %d, want 409", resp.StatusCode)
 	}
+	deletion := s.do("DELETE", "/api/sessions/"+id, nil)
+	deletion.Body.Close()
+	if deletion.StatusCode != http.StatusConflict {
+		t.Fatalf("delete while running: %d, want 409", deletion.StatusCode)
+	}
 	// 不存在的 toolCallId：404。
 	if resp := s.do("POST", "/api/sessions/"+id+"/approve", map[string]string{"toolCallId": "nope", "decision": "once"}); resp.StatusCode != http.StatusNotFound {
 		t.Errorf("approve unknown: %d", resp.StatusCode)
@@ -305,7 +310,7 @@ func TestSecurity(t *testing.T) {
 
 func TestSlowSubscriberIsDropped(t *testing.T) {
 	sess := newSession(StoredSession{ID: "s"}, nil, false)
-	_, events, unsubscribe := sess.Subscribe(0)
+	_, events, unsubscribe := sess.subscribe(0, false)
 	defer unsubscribe()
 	for i := 0; i < subscriberBuffer+10; i++ {
 		sess.emit(protocol.AgentSettledEvent{})
@@ -318,7 +323,7 @@ func TestSlowSubscriberIsDropped(t *testing.T) {
 		t.Errorf("received %d events before being dropped, want %d", n, subscriberBuffer)
 	}
 	// 被断开的订阅者重新订阅，能从日志里补齐全部事件。
-	backlog, _, unsub2 := sess.Subscribe(0)
+	backlog, _, unsub2 := sess.subscribe(0, false)
 	defer unsub2()
 	if len(backlog) != subscriberBuffer+10 {
 		t.Errorf("backlog has %d events", len(backlog))
@@ -649,5 +654,143 @@ func TestSteerAndFollowUpOverHTTP(t *testing.T) {
 	}
 	if resp := s.do("POST", "/api/sessions/"+id+"/steer", map[string]string{"text": " "}); resp.StatusCode != http.StatusBadRequest {
 		t.Errorf("empty steer: %d", resp.StatusCode)
+	}
+}
+
+type stubStore struct {
+	mu     sync.Mutex
+	opened map[string]int
+	saved  map[string]StoredInfo
+}
+
+func (s *stubStore) Create() (StoredSession, error) {
+	id := randomHex(6)
+	now := time.Now()
+	s.mu.Lock()
+	s.saved[id] = StoredInfo{ID: id, CreatedAt: now, UpdatedAt: now}
+	s.mu.Unlock()
+	return StoredSession{ID: id, Runner: noopRunner{}, CreatedAt: now, UpdatedAt: now}, nil
+}
+
+func (s *stubStore) Open(id string) (StoredSession, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	info, ok := s.saved[id]
+	if !ok {
+		return StoredSession{}, ErrSessionNotFound
+	}
+	s.opened[id]++
+	return StoredSession{ID: id, Runner: noopRunner{}, CreatedAt: info.CreatedAt, UpdatedAt: info.UpdatedAt}, nil
+}
+
+func (s *stubStore) List() ([]StoredInfo, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]StoredInfo, 0, len(s.saved))
+	for _, info := range s.saved {
+		out = append(out, info)
+	}
+	return out, nil
+}
+
+type noopRunner struct{}
+
+func (noopRunner) Run(context.Context, protocol.RunRequest, protocol.RunIO) error { return nil }
+
+func TestIdleSessionEviction(t *testing.T) {
+	now := time.Now()
+	st := &stubStore{
+		opened: map[string]int{},
+		saved: map[string]StoredInfo{
+			"s1": {ID: "s1", CreatedAt: now, UpdatedAt: now},
+			"s2": {ID: "s2", CreatedAt: now, UpdatedAt: now},
+			"s3": {ID: "s3", CreatedAt: now, UpdatedAt: now},
+		},
+	}
+	srv := New(Options{Store: st, Token: "secret", MaxCachedSessions: 2})
+	ts := httptest.NewServer(srv.Handler())
+	srv.opts.Addr = strings.TrimPrefix(ts.URL, "http://")
+	t.Cleanup(ts.Close)
+	s := &testServer{t: t, ts: ts, srv: srv}
+
+	get := func(id string) {
+		t.Helper()
+		resp := s.do("GET", "/api/sessions/"+id, nil)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s: %d", id, resp.StatusCode)
+		}
+	}
+
+	// 打开 s1、s2，再访问一次 s1 让 s2 成为最久未访问的；打开 s3 时应淘汰 s2。
+	get("s1")
+	get("s2")
+	get("s1")
+	get("s3")
+
+	srv.mu.Lock()
+	_, hasS1 := srv.sessions["s1"]
+	_, hasS2 := srv.sessions["s2"]
+	_, hasS3 := srv.sessions["s3"]
+	srv.mu.Unlock()
+	if !hasS1 || hasS2 || !hasS3 {
+		t.Fatalf("expected s2 evicted (s1=%v s2=%v s3=%v)", hasS1, hasS2, hasS3)
+	}
+
+	// 再次访问 s2 应按需重新 Open。
+	get("s2")
+	st.mu.Lock()
+	opens := st.opened["s2"]
+	st.mu.Unlock()
+	if opens != 2 {
+		t.Fatalf("expected s2 opened twice after eviction, got %d", opens)
+	}
+}
+
+func TestArchiveAndDeleteSession(t *testing.T) {
+	s := newTestServer(t)
+	id := s.createSession()
+	stream := s.events(id, 0)
+
+	resp := s.do("POST", "/api/sessions/"+id+"/archive", map[string]bool{"archived": true})
+	var info SessionInfo
+	json.NewDecoder(resp.Body).Decode(&info)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !info.Archived {
+		t.Fatalf("archive = %d %+v", resp.StatusCode, info)
+	}
+
+	resp = s.do("POST", "/api/sessions/"+id+"/archive", map[string]bool{"archived": false})
+	info = SessionInfo{}
+	json.NewDecoder(resp.Body).Decode(&info)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || info.Archived {
+		t.Fatalf("unarchive = %d %+v", resp.StatusCode, info)
+	}
+
+	resp = s.do("DELETE", "/api/sessions/"+id, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete = %d, want 204", resp.StatusCode)
+	}
+	disconnected := make(chan error, 1)
+	go func() {
+		for stream.sc.Scan() {
+		}
+		disconnected <- stream.sc.Err()
+	}()
+	select {
+	case err := <-disconnected:
+		if err != nil {
+			t.Fatalf("subscriber did not close cleanly: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("subscriber still connected after delete")
+	}
+
+	resp = s.do("GET", "/api/sessions/"+id, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("after delete GET = %d, want 404", resp.StatusCode)
 	}
 }

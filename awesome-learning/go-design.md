@@ -41,7 +41,7 @@ TypeScript 写法到 Go 惯用法的对应：做了哪些选择，踩了哪些�
 
 ## Runner 接口：`Run(ctx, req, io)` 加回调，而不是 `Prompt` / `Abort` / `Approve` 三个方法
 
-> 2026-11-13 · 来源：批次 1 定义 agent 和前端之间的接口时（harness-plan 里原来写的是三个方法）
+> 2026-11-13 · 来源：最初定义 agent 和前端之间的接口时（早期方案曾考虑 `Prompt` / `Abort` / `Approve` 三个方法）
 
 ```go
 type Runner interface { Run(ctx context.Context, req RunRequest, io RunIO) error }
@@ -155,3 +155,16 @@ pi 的 edit 工具用 npm 包 `diff`（jsdiff）生成展示用的 diff。goPi �
 - **为什么不把函数挪到 providers 的共用包**：也可以，但会多一个包，而且 `RetryAfterHeader` 的逻辑（先 `Retry-After-Ms` 再 `Retry-After`）属于"重试策略"，和 `RetryDelay` 放在一起更好读。用小接口切断依赖，改动最小。
 - **Go 的习惯**：接口由**使用方**定义，只包含它真正要用的方法（这里只有一个 `Get`）；实现方（`net/http`）完全不知道这个接口存在。这和 Java 那种"实现方声明 implements"正好相反。
 - **教训**：架构规则只写在文档里，坏了也没人发现；加了 [agent/deps_test.go](../agent/deps_test.go) 的 `TestNoHTTPDependency`，用 `go list -deps .` 检查。测试文件 import `net/http` 不影响，`_test.go` 不算进包的依赖。
+
+## 安全与权限边界的有意取舍
+
+> 2026-12-08 · 来源：代码审查时确认 goPi 当前的安全与权限边界属于有意设计，暂不收紧
+
+goPi 定位为本机个人使用与学习项目，以下两处权限边界是有意保留的设计（不做改动）：
+
+1. **直接加载工作目录的提示词与技能，不做项目信任校验**：`coding/system_prompt_files.go`（`.gopi/SYSTEM.md`、`APPEND_SYSTEM.md`）、`coding/resource_loader.go`（`AGENTS.md` / `CLAUDE.md`）和 `coding/skills.go`（`.gopi/skills/`）直接读取当前工作目录的文件，不引入 pi 的 `isProjectTrusted` 信任列表。
+2. **只读工具免审批且不设工作区路径沙箱**：`coding.NeedsApproval` 对 `read`、`grep`、`find`、`ls` 一律免审批，且 `tools/env/local.go` 的 `Local.Abs` 允许按绝对路径或相对路径访问工作目录之外的文件（与 pi 一致，方便跨目录查阅代码或配置）；只对会修改文件或执行命令的 `write`、`edit`、`bash`、`powershell` 要求审批。
+
+若未来将 goPi 用于多租户、远程托管或频繁打开不可信外部仓库的场景，可按上述两点再补上项目信任白名单和工作区外路径审批。
+
+相关：[coding/system_prompt_files.go](../coding/system_prompt_files.go)、[coding/skills.go](../coding/skills.go)、[coding/coding.go](../coding/coding.go)、[tools/env/local.go](../tools/env/local.go)

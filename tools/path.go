@@ -31,6 +31,9 @@ var unicodeSpaces = regexp.MustCompile("[\u00A0\u2000-\u200A\u202F\u205F\u3000]"
 // windowsShellPath 匹配 Git Bash / Cygwin / WSL 风格的盘符路径：/c、/c/Users、/mnt/c/…、/cygdrive/c/…
 var windowsShellPath = regexp.MustCompile(`(?i)^/(?:mnt/|cygdrive/)?([a-z])(?:/(.*))?$`)
 
+// amPmSpacePattern 匹配 macOS 截图文件名里 AM/PM 前的普通空格（实际磁盘上可能是 U+202F）。
+var amPmSpacePattern = regexp.MustCompile(`(?i) (AM|PM)\.`)
+
 // normalizePath 把模型写的路径整理成正常的路径（还可能是相对路径）。
 func normalizePath(p string) string {
 	p = unicodeSpaces.ReplaceAllString(p, " ")
@@ -75,7 +78,7 @@ func resolveReadPath(ctx context.Context, e env.Env, p string) string {
 	if exists(ctx, e, resolved) {
 		return resolved
 	}
-	amPm := regexp.MustCompile(`(?i) (AM|PM)\.`).ReplaceAllString(resolved, "\u202F$1.")
+	amPm := amPmSpacePattern.ReplaceAllString(resolved, "\u202F$1.")
 	nfd := norm.NFD.String(resolved)
 	curly := strings.ReplaceAll(resolved, "'", "\u2019")
 	nfdCurly := strings.ReplaceAll(nfd, "'", "\u2019")

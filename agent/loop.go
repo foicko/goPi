@@ -101,6 +101,15 @@ func runLoop(ctx context.Context, cur *Context, newMessages *[]ai.Message, cfg *
 
 		for hasMoreToolCalls || len(pending) > 0 {
 			if !firstTurn {
+				if cfg.PrepareNextTurn != nil && ctx.Err() == nil {
+					if messages := cfg.PrepareNextTurn(ctx); messages != nil {
+						cur.Messages = messages
+					}
+				}
+				if ctx.Err() != nil {
+					emit(AgentEnd{Messages: *newMessages})
+					return
+				}
 				emit(TurnStart{})
 			}
 			firstTurn = false
@@ -231,6 +240,9 @@ func streamAssistantResponse(ctx context.Context, cur *Context, cfg *LoopConfig,
 	provider := cfg.Provider
 	if provider == nil {
 		return emitFailedResponse(ctx, cur, cfg, emit, errors.New("no provider configured"))
+	}
+	if cfg.OnModelRequest != nil {
+		cfg.OnModelRequest(cfg.Model, conv, opts)
 	}
 	stream := provider.Stream(ctx, cfg.Model, conv, opts)
 

@@ -22,6 +22,7 @@ import (
 	"gopi/config"
 	"gopi/protocol"
 	"gopi/server"
+	"gopi/session"
 )
 
 // modelFor 把查好的模型变成 ai.Model。
@@ -92,8 +93,9 @@ func noKeyError(r config.Resolved) error {
 // 模型和 key 交给 agent（AgentSession 接着会把变化记进会话文件）。choice 指的模型被删掉时用默认模型。
 // server 保证同一个会话一次只跑一个 Run（正在运行时 prompt 返回 409），所以这里改 agent 的状态不会和运行中的循环冲突。
 type settingsRunner struct {
-	sess  *coding.AgentSession
-	store *config.Store
+	sess       *coding.AgentSession
+	store      *config.Store
+	loadPrompt func(presetID string) (preamble, custom, appendText string)
 
 	mu     sync.Mutex
 	choice config.Choice
@@ -127,6 +129,10 @@ func (r *settingsRunner) resolve() (config.Resolved, error) {
 	// 自动压缩和自动重试的开关也在每次运行前从设置里读（pi 的 settingsManager.getCompactionEnabled / getRetryEnabled）。
 	r.sess.SetAutoCompactionEnabled(r.store.AutoCompaction())
 	r.sess.SetAutoRetryEnabled(r.store.AutoRetry())
+	if r.loadPrompt != nil {
+		pre, custom, app := r.loadPrompt(r.store.SystemPrompt())
+		r.sess.ApplySystemPrompt(pre, custom, app)
+	}
 	return res, nil
 }
 
@@ -206,6 +212,12 @@ func (r *settingsRunner) SessionUsage() (ai.Usage, []ai.Usage) { return r.sess.S
 
 func (r *settingsRunner) Transcript() []ai.Message { return r.sess.Transcript() }
 
+func (r *settingsRunner) HistoryEntries() []session.HistoryEntry { return r.sess.HistoryEntries() }
+
+func (r *settingsRunner) HistoryImage(id string, part int) (ai.ImageContent, bool) {
+	return r.sess.HistoryImage(id, part)
+}
+
 func (r *settingsRunner) TaskDurations() map[int64]int64 { return r.sess.TaskDurations() }
 
 func (r *settingsRunner) ReloadContextFiles() ([]string, error) { return r.sess.ReloadContextFiles() }
@@ -223,6 +235,8 @@ func (r *settingsRunner) ClearQueue() (steering, followUp []string) { return r.s
 func (r *settingsRunner) AbortRetry() bool                          { return r.sess.AbortRetry() }
 func (r *settingsRunner) SessionName() string                       { return r.sess.SessionName() }
 func (r *settingsRunner) SetSessionName(name string) error          { return r.sess.SetSessionName(name) }
+func (r *settingsRunner) Archived() bool                            { return r.sess.Archived() }
+func (r *settingsRunner) SetArchived(archived bool) error           { return r.sess.SetArchived(archived) }
 func (r *settingsRunner) Commands() []protocol.Command              { return r.sess.Commands() }
 
 // SessionStats 实现 protocol.StatsReporter。开关显示设置里的值（下一次运行时生效的那个）。
@@ -247,7 +261,9 @@ func (r *settingsRunner) Fork(ts int64, clone bool) (protocol.ForkResult, error)
 	if err != nil {
 		return res, err
 	}
-	res.Runner = newSettingsRunner(res.Runner.(*coding.AgentSession), r.store, r.choiceNow())
+	next := newSettingsRunner(res.Runner.(*coding.AgentSession), r.store, r.choiceNow())
+	next.loadPrompt = r.loadPrompt
+	res.Runner = next
 	return res, nil
 }
 

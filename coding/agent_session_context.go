@@ -9,11 +9,10 @@ package coding
 //	runAutoCompaction     ← _runAutoCompaction
 //	Branch                ← /tree 里选中一条用户消息（navigateTree 不带摘要的情况）
 //
-// 什么时候压缩（pi 的三处，goPi 移植了其中两处）：
+// 什么时候压缩：
 //  1. 发新消息之前（checkBeforePrompt）；
 //  2. 一次运行结束之后（checkCompaction）：模型报上下文超长时压缩，然后重跑那一回合；超过阈值时只压缩；
-//  3. pi 还在一次运行的两个回合之间检查（prepareNextTurn 钩子），goPi 的 agent 循环没有这个钩子，没有移植。
-//     一次运行里工具结果太多、真的超长了，会走第 2 处的"超长 → 压缩 → 重试"。
+//  3. 工具结果写入会话之后、下一回合开始之前（compactBeforeNextTurn）。
 
 import (
 	"context"
@@ -64,10 +63,17 @@ func (s *AgentSession) settings() compaction.Settings {
 // summarizer 用当前的模型、思考强度和 provider 生成摘要。
 func (s *AgentSession) summarizer() compaction.Summarizer {
 	st := s.agent.State()
+	return s.summarizerFor(st.Model, st.ThinkingLevel)
+}
+
+func (s *AgentSession) summarizerFor(model ai.Model, reasoning ai.ThinkingLevel) compaction.Summarizer {
 	s.mu.Lock()
 	retry := s.retry
 	s.mu.Unlock()
-	return compaction.Summarizer{Model: st.Model, Provider: s.provider, ThinkingLevel: st.ThinkingLevel, Retry: retry}
+	return compaction.Summarizer{
+		Model: model, Provider: s.provider, ThinkingLevel: reasoning,
+		Retry: retry, LastRequest: s.lastModelRequest,
+	}
 }
 
 // Compact 手动压缩（pi 的 compact，即 /compact）。customInstructions 让摘要侧重某些内容，可以为空。
@@ -98,14 +104,38 @@ func (s *AgentSession) Compact(ctx context.Context, customInstructions string, i
 // checkBeforePrompt 发新消息前检查一次：上下文已经超过阈值就先压缩。
 func (s *AgentSession) checkBeforePrompt(ctx context.Context, io protocol.RunIO) {
 	st := s.agent.State()
+	if p := s.prepareThresholdCompaction(st.Model); p != nil {
+		emit(io, protocol.CompactionStartEvent{Reason: protocol.CompactionThreshold})
+		s.compactWith(ctx, io, p, protocol.CompactionThreshold, "", false)
+	}
+}
+
+func (s *AgentSession) prepareThresholdCompaction(model ai.Model) *compaction.Preparation {
 	c := s.settings()
-	if !c.Enabled || st.Model.ContextWindow <= 0 {
-		return
+	if !c.Enabled || model.ContextWindow <= 0 {
+		return nil
 	}
-	tokens := compaction.EstimateSessionContextTokens(s.session.GetBranch("")).Tokens
-	if compaction.ShouldCompact(tokens, st.Model.ContextWindow, c) {
-		s.runAutoCompaction(ctx, io, protocol.CompactionThreshold, false)
+	path := s.session.GetBranch("")
+	tokens := compaction.EstimateSessionContextTokens(path).Tokens
+	if compaction.ShouldCompact(tokens, model.ContextWindow, c) {
+		return compaction.PrepareCompaction(path, c)
 	}
+	return nil
+}
+
+func (s *AgentSession) compactBeforeNextTurn(ctx context.Context, io protocol.RunIO, model ai.Model, reasoning ai.ThinkingLevel) []ai.Message {
+	p := s.prepareThresholdCompaction(model)
+	if p == nil {
+		return nil
+	}
+	const reason = protocol.CompactionThreshold
+	emit(io, protocol.CompactionStartEvent{Reason: reason})
+	res, err := s.compactAndAppend(ctx, s.summarizerFor(model, reasoning), p, "")
+	emitCompactionEnd(ctx, io, reason, res, err, false)
+	if err != nil {
+		return nil
+	}
+	return s.session.BuildSessionContext().Messages
 }
 
 // checkCompaction 在一次运行结束后决定要不要压缩（pi 的 _checkCompaction）。返回 true 表示压缩之后要重跑这一回合。
@@ -191,14 +221,28 @@ func (s *AgentSession) runAutoCompaction(ctx context.Context, io protocol.RunIO,
 
 // compactWith 生成摘要、写进会话文件、换掉 agent 的历史，最后发 compaction_end。成功且 willRetry 时返回 true。
 func (s *AgentSession) compactWith(ctx context.Context, io protocol.RunIO, p *compaction.Preparation, reason, instructions string, willRetry bool) bool {
-	res, err := s.summarizer().Compact(ctx, p, instructions)
-	if err == nil {
-		_, err = s.session.AppendCompaction(res.Summary, res.FirstKeptEntryID, res.TokensBefore, res.Details, &res.Usage)
-	}
+	res, err := s.compactAndAppend(ctx, s.summarizer(), p, instructions)
 	if err == nil {
 		// 之后的请求只发"摘要 + 保留的消息"：agent 的历史换成会话按压缩条目还原出来的上下文。
 		err = s.agent.SetMessages(s.session.BuildSessionContext().Messages)
 	}
+	emitCompactionEnd(ctx, io, reason, res, err, willRetry)
+	return err == nil && willRetry
+}
+
+func (s *AgentSession) compactAndAppend(ctx context.Context, summarizer compaction.Summarizer, p *compaction.Preparation, instructions string) (compaction.Result, error) {
+	res, err := summarizer.Compact(ctx, p, instructions)
+	if err != nil {
+		return res, err
+	}
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
+	_, err = s.session.AppendCompaction(res.Summary, res.FirstKeptEntryID, res.TokensBefore, res.Details, &res.Usage)
+	return res, err
+}
+
+func emitCompactionEnd(ctx context.Context, io protocol.RunIO, reason string, res compaction.Result, err error, willRetry bool) {
 	if err != nil {
 		aborted := ctx.Err() != nil
 		ev := protocol.CompactionEndEvent{Reason: reason, Aborted: aborted}
@@ -206,10 +250,9 @@ func (s *AgentSession) compactWith(ctx context.Context, io protocol.RunIO, p *co
 			ev.ErrorMessage = err.Error()
 		}
 		emit(io, ev)
-		return false
+		return
 	}
 	emit(io, protocol.CompactionEndEvent{Reason: reason, Result: res, WillRetry: willRetry})
-	return willRetry
 }
 
 // Branch 从某条用户消息重新开始（pi 的 /tree 选中一条用户消息）：叶子挪到这条消息的父条目，

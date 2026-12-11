@@ -1,4 +1,4 @@
-// 中栏的对话：用户消息、assistant 的思考 / 回答 / 工具调用、提示行。设计来自 UI Hub 原型（web/prototype-hub）。
+// 中栏的对话：用户消息、assistant 的思考 / 回答 / 工具调用、提示行。
 //
 // 用到的 UI Hub 组件（源码在 components/beui，未改动）：
 //   beui:reasoning-text  正在思考时的微光文字；思考结束后收起成"思考过程"，不打断阅读
@@ -21,7 +21,7 @@ import { ToolResult, ToolResultOutput } from "./beui/components/agents/tool-resu
 import { FileDiff } from "./beui/components/agents/file-diff";
 import { cn } from "./beui/lib/utils";
 import { resultText, type AssistantItem, type Block, type DurationItem, type NoticeItem, type SessionView, type ToolView, type UserItem } from "../state/reducer";
-import type { Decision } from "../state/events";
+import type { Decision, ImageContent } from "../state/events";
 import { RISK, approvalStatus, fileChange, isShell, toolStatus, toolTarget } from "./adapters";
 import { ToolArgs } from "./ToolArgs";
 
@@ -48,7 +48,7 @@ export function Thread({
   onShowActivity?: () => void;
 }) {
   return (
-    <div className="mx-auto flex w-full max-w-[760px] flex-col gap-6">
+    <div data-thread className="mx-auto flex w-full max-w-[760px] flex-col gap-6">
       {view.items.map((item, i) =>
         item.kind === "user" ? (
           <UserMessage key={item.key} item={item} canBranch={!view.running} onBranch={() => onBranch(item.timestamp)} onFork={() => onFork(item.timestamp)} />
@@ -88,7 +88,7 @@ function UserMessage({ item, canBranch, onBranch, onFork }: { item: UserItem; ca
       {item.images && (
         <div className="flex max-w-[85%] flex-wrap justify-end gap-2">
           {item.images.map((img, i) => (
-            <img key={i} src={`data:${img.mimeType};base64,${img.data}`} alt="用户附带的图片" className="max-h-48 max-w-full rounded-xl border border-border object-contain" />
+            <img key={i} src={imageSource(img)} loading="lazy" alt="用户附带的图片" className="max-h-48 max-w-full rounded-xl border border-border object-contain" />
           ))}
         </div>
       )}
@@ -286,15 +286,15 @@ function ToolBlock({ tool, onDecide }: { tool: ToolView; onDecide: (tool: ToolVi
         maxHeight={320}
         copyText={output || undefined}
       >
-        {status === "cancelled" ? (
+        {(open) => status === "cancelled" ? (
           <p className="px-3 py-2 text-sm text-muted-foreground">{tool.approval === "deny" ? "已拒绝，没有执行。" : "已中断。"}</p>
         ) : (
           <>
             {(output || images.length === 0) && (
               <ToolResultOutput language={isShell(tool.name) ? "bash" : "text"}>{output || (status === "running" ? "…" : "(no output)")}</ToolResultOutput>
             )}
-            {images.map((part, i) =>
-              part.type === "image" ? <img key={i} src={`data:${part.mimeType};base64,${part.data}`} alt="工具返回的图片" className="max-w-full rounded-lg" /> : null,
+            {open && images.map((part, i) =>
+              part.type === "image" ? <img key={i} src={imageSource(part)} alt="工具返回的图片" className="max-w-full rounded-lg" /> : null,
             )}
           </>
         )}
@@ -330,6 +330,10 @@ function Notice({ item, onRestore }: { item: NoticeItem; onRestore: (text: strin
       )}
     </div>
   );
+}
+
+function imageSource(image: ImageContent) {
+  return "url" in image ? image.url : `data:${image.mimeType};base64,${image.data}`;
 }
 
 /** 用时的中文写法：不到 1 秒、12秒、2分钟 3秒、1小时 5分钟。 */

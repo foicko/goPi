@@ -11,7 +11,7 @@
 - 其余"孤儿"工具调用（有 toolCall 但后面没有对应 toolResult）补一条 `"No result provided"` 的错误结果。
 - `failToolCallsFromTruncatedMessage` 处理的是另一种情况：`stopReason = length`（输出被 max_tokens 截断）。这时参数可能是半截的，所以每个调用都不执行，直接返回错误结果。
 
-相关：`study/07-openai-provider/transform-messages.ts` 的第二遍处理；`study/03-agent-loop/agent-loop.ts` 的 `failToolCallsFromTruncatedMessage`；Web 原型 `web/prototype/mock-agent.js` 的 catch 分支
+相关：`study/07-openai-provider/transform-messages.ts` 的第二遍处理；`study/03-agent-loop/agent-loop.ts` 的 `failToolCallsFromTruncatedMessage`；[`protocol/testdata/abort.jsonl`](../protocol/testdata/abort.jsonl)
 
 ## thinking 块要原样发回；换模型时丢弃
 
@@ -28,7 +28,7 @@ Anthropic 要求 thinking 块和它的签名原样回传。如果中途换了模
 
 > 2026-11-12 · 来源：Go 版 Pi Agent 的总体建议
 
-给 system 和最近几条消息加上 `cache_control`，从第 2 轮开始，大部分输入都会变成 cacheRead，价格大约是普通 input 的十分之一。在 Web 原型 Inspector 的"用量"页可以直观看到这一点。
+给 system 和最近几条消息加上 `cache_control`，从第 2 轮开始，大部分输入都会变成 cacheRead，价格大约是普通 input 的十分之一。在 Web UI Inspector 的"用量"页可以直观看到这一点。
 
 ## 工具参数是流式到达的残缺 JSON
 

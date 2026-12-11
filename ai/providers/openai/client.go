@@ -7,10 +7,13 @@ package openai
 //	Client.run    ← createClient + client.responses.create（鉴权头、地址）
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -42,7 +45,9 @@ func (c *Client) Stream(ctx context.Context, model ai.Model, conv ai.Context, op
 			Timestamp: time.Now().UnixMilli(),
 		}
 		t := newTranslator(out, emit)
-		err := c.run(ctx, model, conv, opts, out, t)
+		start := time.Now()
+		log := requestStats{stage: "prepare"}
+		err := c.run(ctx, model, conv, opts, out, t, &log)
 		t.flushOpen()
 		if err == nil {
 			err = t.finish()
@@ -50,6 +55,12 @@ func (c *Client) Stream(ctx context.Context, model ai.Model, conv ai.Context, op
 		if err == nil && ctx.Err() != nil {
 			err = errors.New("Request was aborted")
 		}
+		if err == nil {
+			log.stage = "complete"
+		}
+		slog.Info("openai responses request", "provider", model.Provider, "model", model.ID,
+			"request_bytes", log.bytes, "http_status", log.status, "stage", log.stage,
+			"duration_ms", time.Since(start).Milliseconds())
 		if err != nil {
 			if ctx.Err() != nil {
 				out.StopReason = ai.StopReasonAborted
@@ -66,8 +77,14 @@ func (c *Client) Stream(ctx context.Context, model ai.Model, conv ai.Context, op
 	})
 }
 
+type requestStats struct {
+	stage  string
+	status int
+	bytes  int
+}
+
 // run 发请求并把整个响应流交给 translator。返回 nil 表示流正常读完。
-func (c *Client) run(ctx context.Context, model ai.Model, conv ai.Context, opts ai.StreamOptions, out *ai.AssistantMessage, t *translator) error {
+func (c *Client) run(ctx context.Context, model ai.Model, conv ai.Context, opts ai.StreamOptions, out *ai.AssistantMessage, t *translator, log *requestStats) error {
 	if c.APIKey == "" {
 		return errors.New("No API key for provider: " + or(model.Provider, "openai"))
 	}
@@ -75,10 +92,11 @@ func (c *Client) run(ctx context.Context, model ai.Model, conv ai.Context, opts 
 	if err != nil {
 		return err
 	}
+	log.bytes = len(body)
 	if opts.OnRequest != nil {
 		opts.OnRequest(body)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, Endpoint(model.BaseURL), strings.NewReader(string(body)))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, Endpoint(model.BaseURL), bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -90,21 +108,28 @@ func (c *Client) run(ctx context.Context, model ai.Model, conv ai.Context, opts 
 	if httpClient == nil {
 		httpClient = http.DefaultClient
 	}
+	log.stage = "response_headers"
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
+	log.status = resp.StatusCode
 
 	if resp.StatusCode != http.StatusOK {
+		log.stage = "http_error"
 		out.RetryAfter = ai.RetryAfterHeader(resp.Header)
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		if opts.OnRawEvent != nil {
 			opts.OnRawEvent("http_error", string(data))
 		}
+		if resp.StatusCode == http.StatusRequestEntityTooLarge {
+			return fmt.Errorf("OpenAI Responses HTTP 413: request too large (%d bytes); reduce attachments or compact the conversation", log.bytes)
+		}
 		return errors.New(parseErrorBody(resp.StatusCode, data))
 	}
 
+	log.stage = "response_stream"
 	header := *out
 	header.Content = nil
 	t.push(ai.Event{Type: ai.EventStart, Message: &header})

@@ -127,9 +127,8 @@ func CheckStream(r io.Reader) error {
 				return fail(env.ID, typ, "compactions do not nest")
 			case ev.Reason != CompactionManual && ev.Reason != CompactionThreshold && ev.Reason != CompactionOverflow:
 				return fail(env.ID, typ, "unknown reason %q", ev.Reason)
-			case run != nil && (!ended || waitingRetry || retrying):
-				// 运行结束后的压缩：在 agent_end 之后，而且不在一轮重试中间。
-				return fail(env.ID, typ, "compaction_start must come after agent_end or between runs")
+			case waitingRetry || retrying || (run != nil && !ended && (run.turn != nil || run.messageEnds == 0 || ev.Reason != CompactionThreshold)):
+				return fail(env.ID, typ, "compaction_start must come between turns (threshold only), after agent_end, or between runs")
 			case waitingCompactRetry:
 				return fail(env.ID, typ, "expected agent_start after compaction_end with willRetry")
 			}

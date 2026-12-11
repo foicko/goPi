@@ -64,7 +64,7 @@ type AgentSession struct {
 	persistErr error
 	// unsaved 是没能写进会话文件的消息（按顺序）。写失败时本次运行被取消，下次 Run 先补写它们，
 	// 补写成功前不允许压缩和分支。pi 的 appendMessage 失败直接抛异常；goPi 选择不丢消息。
-	unsaved []ai.Message
+	unsaved []sessionMessage
 	// overflowRecoveryAttempted：已经因为上下文超长压缩并重试过一次（pi 的 _overflowRecoveryAttempted）。
 	// 再超长就不再试了，免得"压缩 → 还是超长 → 再压缩"无限循环。拿到一条正常的回复后清零。
 	overflowRecoveryAttempted bool
@@ -84,6 +84,22 @@ type AgentSession struct {
 
 var _ protocol.Runner = (*AgentSession)(nil)
 
+// sessionMessage 是 goPi 扩展，补写消息时保留最初的运行边界。
+type sessionMessage struct {
+	message   ai.Message
+	runPrompt *ai.UserMessage
+}
+
+// appendTo 对应 pi 的 appendMessage，并保存 goPi 的运行边界。
+func (m sessionMessage) appendTo(sm *session.Manager) error {
+	if m.runPrompt != nil {
+		_, err := sm.AppendRunPrompt(m.runPrompt)
+		return err
+	}
+	_, err := sm.AppendMessage(m.message)
+	return err
+}
+
 // NewSession 创建编码 agent，并用 sm 里保存的历史恢复它（pi 的 createAgentSession：
 // "existingSession = sessionManager.buildSessionContext()"，再把消息交给 agent）。
 // o.Messages 会被会话里的消息替换。sm 为 nil 时用一个不写文件的内存会话。retry 为零值时不自动重试。
@@ -95,7 +111,7 @@ func NewSession(o Options, sm *session.Manager, retry ai.RetryPolicy) (*AgentSes
 	saved := o
 	saved.Messages = nil
 	o.Messages = ctx.Messages
-	a, prompt, err := newAgent(o)
+	a, prompt, err := newAgent(o, newSessionMessageTool(sm))
 	if err != nil {
 		return nil, err
 	}
@@ -181,7 +197,7 @@ func (s *AgentSession) Run(ctx context.Context, req protocol.RunRequest, io prot
 	s.lastAssistant, s.persistErr = nil, nil
 	s.mu.Unlock()
 	for len(s.unsaved) > 0 {
-		if _, err := s.session.AppendMessage(s.unsaved[0]); err != nil {
+		if err := s.unsaved[0].appendTo(s.session); err != nil {
 			return fmt.Errorf("上次的会话记录仍无法保存，请检查目录权限或重新打开会话：%w", err)
 		}
 		s.unsaved = s.unsaved[1:]
@@ -197,14 +213,20 @@ func (s *AgentSession) Run(ctx context.Context, req protocol.RunRequest, io prot
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	output := io.Emit
+	startsRun := true
 	io.Emit = func(ev any) {
 		if end, ok := ev.(agent.MessageEnd); ok {
+			record := sessionMessage{message: end.Message}
+			if startsRun {
+				record.runPrompt, _ = end.Message.(*ai.UserMessage)
+				startsRun = false
+			}
 			if s.persistErr != nil {
-				s.unsaved = append(s.unsaved, end.Message)
+				s.unsaved = append(s.unsaved, record)
 			} else {
-				if _, err := s.session.AppendMessage(end.Message); err != nil {
+				if err := record.appendTo(s.session); err != nil {
 					s.persistErr = err
-					s.unsaved = append(s.unsaved, end.Message)
+					s.unsaved = append(s.unsaved, record)
 					cancel()
 				}
 			}

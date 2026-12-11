@@ -54,6 +54,16 @@ func TestPowerShellRule(t *testing.T) {
 	}
 }
 
+func TestSessionHistoryInstructionsSurviveCustomPrompt(t *testing.T) {
+	s := newTestSession(t, faux.New(), nil, ai.RetryPolicy{})
+	s.ApplySystemPrompt("", "Custom preset.", "")
+	got := s.Agent().State().SystemPrompt
+	if !strings.HasPrefix(got, "Custom preset.") ||
+		!strings.Contains(got, "<session_history>\n"+sessionMessageLookupInstructions+"\n</session_history>") {
+		t.Fatalf("custom prompt lost the history lookup instructions: %s", got)
+	}
+}
+
 func TestNewWiresToolsAndPrompt(t *testing.T) {
 	p := faux.New(
 		faux.Reply(faux.Message(faux.ToolCall("write", map[string]any{"path": "hi.txt", "content": "hello"}))),

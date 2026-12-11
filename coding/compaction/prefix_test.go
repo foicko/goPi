@@ -65,6 +65,7 @@ func TestCompactionReusesWirePrefix(t *testing.T) {
 			prep := &Preparation{
 				FirstKeptEntryID: "kept", prefix: prefix, PreviousSummary: "previous checkpoint",
 				MessagesToSummarize: prefix[1:2], TurnPrefixMessages: prefix[2:], IsSplitTurn: true, FileOps: NewFileOps(),
+				sources: summarySources{byMessage: map[ai.Message]string{prefix[1]: "user-source", prefix[3]: "result-source"}},
 			}
 			result, err := s.Compact(ctx, prep, "keep the report filename")
 			if err != nil || result.Summary != "checkpoint" || result.Usage.CacheRead != 1_024 {
@@ -83,6 +84,9 @@ func TestCompactionReusesWirePrefix(t *testing.T) {
 			tail, _ := json.Marshal(newMessages[len(newMessages)-1])
 			if !strings.Contains(string(tail), "keep the report filename") || !strings.Contains(string(tail), "Return only the summary") {
 				t.Fatalf("missing appended summary instruction: %s", tail)
+			}
+			if !strings.Contains(string(tail), "user-source user") || !strings.Contains(string(tail), "result-source toolResult") {
+				t.Fatalf("missing source mapping: %s", tail)
 			}
 			if len(bodies) != 0 {
 				t.Fatal("split checkpoint should use one auxiliary request")

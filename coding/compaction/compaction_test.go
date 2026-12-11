@@ -38,7 +38,8 @@ func buildSession(t *testing.T) *session.Manager {
 	big := strings.Repeat("x", 400)
 	for i, msg := range []ai.Message{
 		user("first " + big), reply("ok", call("c1", "read", `{"path":"a.go"}`)), result("c1", big),
-		user("second " + big), reply("done", call("c2", "edit", `{"path":"b.go","edits":[]}`)), result("c2", "ok"),
+		user("second " + big), reply("done", call("c2", "edit", `{"path":"b.go","edits":[]}`)),
+		&ai.ToolResultMessage{ToolCallID: "c2", ToolName: "edit", Content: []ai.Content{ai.TextContent{Text: "ok"}}},
 		user("third " + big), reply("answer " + big),
 	} {
 		if _, err := m.AppendMessage(msg); err != nil {
@@ -84,7 +85,8 @@ func TestPrepareAndCompactThenContextStartsWithSummary(t *testing.T) {
 	}
 	req := prov.Calls()[0]
 	prompt := textOf(req.Messages[0].(*ai.UserMessage).Content, "")
-	if req.SystemPrompt != SummarizationSystemPrompt || !strings.HasPrefix(prompt, "<conversation>\n[User]: first") ||
+	if req.SystemPrompt != SummarizationSystemPrompt || !strings.HasPrefix(prompt, "<conversation>\nOriginal message ID: ") ||
+		!strings.Contains(prompt, "[User]: first") ||
 		!strings.Contains(prompt, `[Assistant tool calls]: read(path="a.go")`) || !strings.HasSuffix(prompt, "Preserve exact file paths, function names, and error messages.") {
 		t.Fatalf("summarization request:\n%s", prompt)
 	}
@@ -93,8 +95,8 @@ func TestPrepareAndCompactThenContextStartsWithSummary(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := m.BuildSessionContext()
-	if len(ctx.Messages) != 3 {
-		t.Fatalf("after compaction the context has %d messages, want summary + 2 kept", len(ctx.Messages))
+	if len(ctx.Messages) != 4 {
+		t.Fatalf("after compaction the context has %d messages, want summary + earlier user input + 2 kept", len(ctx.Messages))
 	}
 	if sum, ok := session.SummaryOf(ctx.Messages[0]); !ok || !strings.HasPrefix(sum, "## Goal") {
 		t.Fatalf("first message is not the summary: %+v", ctx.Messages[0])

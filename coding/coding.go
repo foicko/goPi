@@ -130,11 +130,11 @@ func LoadResources(cwd, agentDir string, o ResourceOptions) Resources {
 
 // New 创建一个编码 agent.Agent（默认四个编码工具，o.Tools 可以另选）。
 func New(o Options) (*agent.Agent, error) {
-	a, _, err := newAgent(o)
+	a, _, err := newAgent(o, nil)
 	return a, err
 }
 
-func newAgent(o Options) (*agent.Agent, SystemPromptOptions, error) {
+func newAgent(o Options, historyTool *agent.Tool) (*agent.Agent, SystemPromptOptions, error) {
 	e := o.Env
 	if e == nil {
 		local, err := env.NewLocal(o.Cwd)
@@ -178,17 +178,21 @@ func newAgent(o Options) (*agent.Agent, SystemPromptOptions, error) {
 		snippets[t.Name] = prompts[t.Name].Snippet
 		guidelines[t.Name] = prompts[t.Name].Guidelines
 	}
+	if historyTool != nil {
+		toolList = append(toolList, historyTool)
+	}
 
 	prompt := SystemPromptOptions{
-		Preamble:           o.Preamble,
-		CustomPrompt:       o.SystemPrompt,
-		SelectedTools:      names,
-		ToolSnippets:       snippets,
-		ToolGuidelines:     guidelines,
-		AppendSystemPrompt: o.AppendSystemPrompt,
-		ContextFiles:       o.ContextFiles,
-		Skills:             o.Skills,
-		Cwd:                e.Cwd(),
+		Preamble:             o.Preamble,
+		CustomPrompt:         o.SystemPrompt,
+		SelectedTools:        names,
+		ToolSnippets:         snippets,
+		ToolGuidelines:       guidelines,
+		SessionMessageLookup: historyTool != nil,
+		AppendSystemPrompt:   o.AppendSystemPrompt,
+		ContextFiles:         o.ContextFiles,
+		Skills:               o.Skills,
+		Cwd:                  e.Cwd(),
 	}
 
 	a = agent.New(agent.Options{
@@ -206,11 +210,11 @@ func newAgent(o Options) (*agent.Agent, SystemPromptOptions, error) {
 	return a, prompt, nil
 }
 
-// NeedsApproval 报告一个工具调用执行前要不要问用户：read、grep、find、ls 只读，不问；其余的（write、edit、
+// NeedsApproval 报告一个工具调用执行前要不要问用户：文件读取和会话原文读取不问；其余的（write、edit、
 // bash、powershell）会改文件或执行任意命令，要问。pi 本身没有审批（靠扩展实现），这是 goPi 的默认策略，CLI 和 Web 共用。
 func NeedsApproval(toolName string) bool {
 	switch toolName {
-	case "read", "grep", "find", "ls":
+	case "read", "grep", "find", "ls", sessionMessageTool:
 		return false
 	}
 	return true

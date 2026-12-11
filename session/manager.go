@@ -298,6 +298,11 @@ func (m *Manager) AppendMessage(msg ai.Message) (string, error) {
 	return m.appendEntry(&Entry{Type: TypeMessage, Message: msg})
 }
 
+// AppendRunPrompt 是 goPi 对 pi 的 appendMessage 的扩展，标记一次运行的初始用户消息。
+func (m *Manager) AppendRunPrompt(msg *ai.UserMessage) (string, error) {
+	return m.appendEntry(&Entry{Type: TypeMessage, Message: msg, StartsRun: true})
+}
+
 // OmitAttempt 对应 pi 的 _omitRecoveryAttempt（agent-session.ts）+ appendContextEdit：
 // 为失败的回复 msg 和它后面的工具结果各追加一条 context_edit 条目（replacement 为 null，即"从上下文里去掉"），
 // 之后 ContextEntries 不再把它们发给模型。消息本身还在文件里（只追加，不删），界面照样能显示。
@@ -414,6 +419,26 @@ func (m *Manager) LeafID() string { m.mu.Lock(); defer m.mu.Unlock(); return m.l
 
 // Entry 按 id 取条目；没有时返回 nil。
 func (m *Manager) Entry(id string) *Entry { m.mu.Lock(); defer m.mu.Unlock(); return m.byID[id] }
+
+// BranchMessage 是 goPi 对 pi 的 getBranch 的扩展，按 ID 取当前分支的原始消息。
+// 已压缩的消息仍可读取，其他分支和被 context_edit 排除的消息不在读取范围内。
+func (m *Manager) BranchMessage(id string) ai.Message {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	target := m.byID[id]
+	if target == nil || target.Type != TypeMessage {
+		return nil
+	}
+	for e, remaining := m.byID[m.leafID], len(m.byID); e != nil && remaining > 0; e, remaining = m.byID[e.ParentID], remaining-1 {
+		if e.OmitTargetID == id {
+			break
+		}
+		if e == target {
+			return e.Message
+		}
+	}
+	return nil
+}
 
 // Entries 返回全部条目（按写入顺序，不含文件头）。
 func (m *Manager) Entries() []*Entry {
@@ -601,8 +626,7 @@ func EntryMessages(e *Entry) []ai.Message {
 // ContextEntries 从一条路径里挑出进上下文的条目（pi 的 buildContextEntries）。
 //
 // 路径上没有压缩条目时就是整条路径。有的话用最新的那个：先放压缩条目本身（它变成摘要消息），
-// 再放它之前、从 firstKeptEntryId 开始的条目（压缩时决定原样保留的最近几轮），最后是压缩条目之后的所有条目。
-// firstKeptEntryId 之前的条目还在文件里，只是不再发给模型。
+// 再按顺序放切分点之前固定的用户消息、从 firstKeptEntryId 开始的条目，最后是压缩之后的条目。
 func ContextEntries(path []*Entry) []*Entry {
 	entries := retainedEntries(path)
 	omitted := map[string]bool{}
@@ -703,13 +727,20 @@ func retainedEntries(path []*Entry) []*Entry {
 	}
 	c := path[ci]
 	out := []*Entry{c}
+	pinned := map[string]bool{}
+	if c.Details != nil {
+		for _, id := range c.Details.RetainedUserIDs {
+			pinned[id] = true
+		}
+	}
 	kept := false
 	for _, e := range path[:ci] {
 		if e.ID == c.FirstKeptEntryID {
 			kept = true
 		}
 		// 更早的压缩条目可能落在保留的范围里，它的摘要已经被新摘要包含了，不再放进来。
-		if kept && e.Type != TypeCompaction {
+		_, isUser := e.Message.(*ai.UserMessage)
+		if e.Type != TypeCompaction && (kept || (isUser && pinned[e.ID])) {
 			out = append(out, e)
 		}
 	}

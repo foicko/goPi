@@ -7,7 +7,7 @@ package session
 //	Entry                          ← SessionEntry（联合类型，Go 里写成一个扁平的结构体，按 Type 用到不同字段）
 //	TypeMessage …                  ← 各个 *Entry 接口的 type 字面量
 //
-// 格式和 pi 的 v3 完全一样（study/06-session/session-format.md），所以 pi 的会话文件 goPi 也能打开，反过来也行。
+// 格式兼容 pi 的 v3（pi 的 packages/coding-agent/docs/session-format.md），goPi 的额外字段用于恢复本地上下文。
 // goPi 写 message、model_change、thinking_level_change、session_info、compaction 五种；
 // 不认识的条目（branch_summary、label、custom……）原样保留（写回时不丢），在树里照常占一个位置，
 // 但不进模型的上下文。
@@ -36,10 +36,11 @@ const (
 )
 
 // CompactionDetails 是 goPi（和 pi 的默认实现）生成的压缩条目的 details：被总结掉的那段对话读过、改过哪些文件。
-// 下一次压缩会继承这两个列表，所以文件记录在多次压缩之间是累积的（pi 的 CompactionDetails）。
+// RetainedUserIDs 是 goPi 扩展，引用切分点之前需要原样续用的用户消息。
 type CompactionDetails struct {
-	ReadFiles     []string `json:"readFiles"`
-	ModifiedFiles []string `json:"modifiedFiles"`
+	ReadFiles       []string `json:"readFiles"`
+	ModifiedFiles   []string `json:"modifiedFiles"`
+	RetainedUserIDs []string `json:"retainedUserIds,omitempty"`
 }
 
 // Header 是文件的第一行（pi 的 SessionHeader）。它只是元数据，不属于树（没有 id/parentId）。
@@ -65,6 +66,7 @@ type Entry struct {
 	Timestamp string // ISO 8601，条目写入的时间（消息自己的时间戳在 Message 里，是 Unix 毫秒）
 
 	Message       ai.Message // message
+	StartsRun     bool       // message：goPi 的顶层用户请求标记，运行中的插话和追加不标记
 	Provider      string     // model_change
 	ModelID       string     // model_change
 	ThinkingLevel string     // thinking_level_change
@@ -92,6 +94,7 @@ type entryJSON struct {
 	ParentID      *string         `json:"parentId"`
 	Timestamp     string          `json:"timestamp"`
 	Message       json.RawMessage `json:"message,omitempty"`
+	StartsRun     bool            `json:"startsRun,omitempty"`
 	Provider      string          `json:"provider,omitempty"`
 	ModelID       string          `json:"modelId,omitempty"`
 	ThinkingLevel string          `json:"thinkingLevel,omitempty"`
@@ -129,6 +132,7 @@ func (e Entry) MarshalJSON() ([]byte, error) {
 			return nil, err
 		}
 		j.Message = data
+		j.StartsRun = e.StartsRun
 	case TypeModelChange:
 		j.Provider, j.ModelID = e.Provider, e.ModelID
 	case TypeThinkingLevelChange:
@@ -164,6 +168,7 @@ func (e *Entry) UnmarshalJSON(b []byte) error {
 		// 这种条目保留 raw、Message 为 nil，不进上下文（和不认识的条目类型一样处理），而不是让整个文件打不开。
 		if m, err := ai.DecodeMessage(j.Message); err == nil {
 			e.Message = m
+			e.StartsRun = j.StartsRun
 		}
 	case TypeModelChange:
 		e.Provider, e.ModelID = j.Provider, j.ModelID

@@ -3,11 +3,11 @@ package compaction
 // 压缩和分支摘要共用的工具函数。对应 pi 的 packages/coding-agent/src/core/compaction/utils.ts：
 //
 //	FileOperations / NewFileOps        ← FileOperations / createFileOps
-//	ExtractFileOpsFromMessage          ← extractFileOpsFromMessage
+//	collectFileOps                     ← extractFileOpsFromMessage
 //	ComputeFileLists                   ← computeFileLists
 //	FormatFileOperations               ← formatFileOperations
 //	truncateForSummary                 ← truncateForSummary
-//	SerializeConversation              ← serializeConversation
+//	serializeConversation              ← serializeConversation
 //	SummarizationSystemPrompt          ← SUMMARIZATION_SYSTEM_PROMPT
 //
 // pi 按 JavaScript 字符串的长度（UTF-16 码元）截断，goPi 按 rune 计数：中文一个字算一个，不会切开字符。
@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"gopi/ai"
+	"gopi/session"
 )
 
 // FileOperations 记录一段对话里读过、写过、改过哪些文件（pi 的 FileOperations）。
@@ -32,29 +33,44 @@ func NewFileOps() *FileOperations {
 	return &FileOperations{Read: map[string]bool{}, Written: map[string]bool{}, Edited: map[string]bool{}}
 }
 
-// ExtractFileOpsFromMessage 从 assistant 消息的工具调用里取出文件操作（pi 的 extractFileOpsFromMessage）。
-// 看的是模型"想做"的调用（参数里的 path），不看结果：被拒绝的调用也记下，对"该回去看哪些文件"无害。
-func ExtractFileOpsFromMessage(m ai.Message, ops *FileOperations) {
-	a, ok := m.(*ai.AssistantMessage)
-	if !ok {
-		return
+// collectFileOps 对应 pi 的 extractFileOpsFromMessage；goPi 用同一批工具的成功结果确认文件操作。
+func collectFileOps(entries []*session.Entry) *FileOperations {
+	ops := NewFileOps()
+	pending := map[string]ai.ToolCall{}
+	for _, entry := range entries {
+		switch m := entry.Message.(type) {
+		case *ai.AssistantMessage:
+			clear(pending)
+			for _, call := range m.ToolCalls() {
+				if call.ID != "" && (call.Name == "read" || call.Name == "write" || call.Name == "edit") {
+					pending[call.ID] = call
+				}
+			}
+		case *ai.UserMessage:
+			clear(pending)
+		case *ai.ToolResultMessage:
+			call, ok := pending[m.ToolCallID]
+			delete(pending, m.ToolCallID)
+			if !ok || m.IsError || call.Name != m.ToolName {
+				continue
+			}
+			var args struct {
+				Path string `json:"path"`
+			}
+			if json.Unmarshal(call.Arguments, &args) != nil || args.Path == "" {
+				continue
+			}
+			switch call.Name {
+			case "read":
+				ops.Read[args.Path] = true
+			case "write":
+				ops.Written[args.Path] = true
+			case "edit":
+				ops.Edited[args.Path] = true
+			}
+		}
 	}
-	for _, tc := range a.ToolCalls() {
-		var args struct {
-			Path string `json:"path"`
-		}
-		if json.Unmarshal(tc.Arguments, &args) != nil || args.Path == "" {
-			continue
-		}
-		switch tc.Name {
-		case "read":
-			ops.Read[args.Path] = true
-		case "write":
-			ops.Written[args.Path] = true
-		case "edit":
-			ops.Edited[args.Path] = true
-		}
-	}
+	return ops
 }
 
 // ComputeFileLists 得出最后的两个列表（pi 的 computeFileLists）：只读过的文件，和改过（写或编辑）的文件，都排好序。
@@ -98,13 +114,15 @@ func FormatFileOperations(readFiles, modifiedFiles []string) string {
 // 工具结果（尤其是 read 和 bash）往往占上下文的大头，总结时不需要全文。
 const toolResultMaxChars = 2000
 
-// truncateForSummary 保留开头 maxChars 个字符，后面换成一行说明（pi 的 truncateForSummary）。
+// truncateForSummary 对应 pi 的 truncateForSummary。借鉴 dsh 的工具输出裁剪，保留首尾并标记省略的中段。
 func truncateForSummary(text string, maxChars int) string {
 	r := []rune(text)
 	if len(r) <= maxChars {
 		return text
 	}
-	return fmt.Sprintf("%s\n\n[... %d more characters truncated]", string(r[:maxChars]), len(r)-maxChars)
+	head := maxChars / 2
+	tail := maxChars - head
+	return fmt.Sprintf("%s\n\n[... %d middle characters truncated]\n\n%s", string(r[:head]), len(r)-maxChars, string(r[len(r)-tail:]))
 }
 
 // textOf 把文字块用 sep 连起来（pi 的 contentText）。
@@ -118,19 +136,27 @@ func textOf(content []ai.Content, sep string) string {
 	return strings.Join(parts, sep)
 }
 
-// SerializeConversation 把消息写成纯文本给总结模型看（pi 的 serializeConversation）：
+// SerializeConversation 对应 pi 的 serializeConversation，将历史消息转换成纯文本。
+func SerializeConversation(messages []ai.Message) string {
+	return serializeConversation(messages, nil)
+}
+
+// serializeConversation 是 goPi 的带来源 ID 的版本：
 //
 //	[User]: ……
 //	[Assistant]: ……
 //	[Assistant tool calls]: read(path="foo.go"); bash(command="go test")
-//	[Tool result]: ……
+//	[Tool result (id="...", name="...", isError=false)]: ……
 //
 // 为什么不直接把消息原样发过去：那样模型会以为这是一段要接着聊下去的对话，而不是一份要总结的材料。
 // 思考块不放进来：provider 返回的思考往往只是摘要，放进来可能让总结请求比它要总结的上下文还大。
-func SerializeConversation(messages []ai.Message) string {
+func serializeConversation(messages []ai.Message, sources map[ai.Message]string) string {
 	var parts []string
-	for _, m := range messages {
-		switch m := m.(type) {
+	for _, message := range messages {
+		if id := sources[message]; id != "" {
+			parts = append(parts, "Original message ID: "+id)
+		}
+		switch m := message.(type) {
 		case *ai.UserMessage:
 			if t := textOf(m.Content, ""); t != "" {
 				parts = append(parts, "[User]: "+t)
@@ -143,7 +169,7 @@ func SerializeConversation(messages []ai.Message) string {
 				case ai.TextContent:
 					hasText = true
 				case ai.ToolCall:
-					calls = append(calls, c.Name+"("+formatArgs(c.Arguments)+")")
+					calls = append(calls, fmt.Sprintf("%s(%s) [id=%q]", c.Name, formatArgs(c.Arguments), c.ID))
 				}
 			}
 			if hasText {
@@ -152,10 +178,12 @@ func SerializeConversation(messages []ai.Message) string {
 			if len(calls) > 0 {
 				parts = append(parts, "[Assistant tool calls]: "+strings.Join(calls, "; "))
 			}
-		case *ai.ToolResultMessage:
-			if t := textOf(m.Content, ""); t != "" {
-				parts = append(parts, "[Tool result]: "+truncateForSummary(t, toolResultMaxChars))
+			if m.ErrorMessage != "" {
+				parts = append(parts, "[Assistant error]: "+m.ErrorMessage)
 			}
+		case *ai.ToolResultMessage:
+			t := truncateForSummary(textOf(m.Content, ""), toolResultMaxChars)
+			parts = append(parts, fmt.Sprintf("[Tool result (id=%q, name=%q, isError=%t)]: %s", m.ToolCallID, m.ToolName, m.IsError, t))
 		}
 	}
 	return strings.Join(parts, "\n\n")

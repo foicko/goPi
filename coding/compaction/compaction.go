@@ -1,5 +1,5 @@
 // Package compaction 压缩上下文：对话太长时，把较早的部分交给模型总结成一段摘要，
-// 之后的请求只发"摘要 + 最近的若干消息"。
+// 之后的请求发送摘要、保留的用户原文和近期消息。
 //
 // 对应 pi 的 packages/coding-agent/src/core/compaction/compaction.ts（建议先读 study/08-context-management/compaction.md）：
 //
@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"unicode/utf8"
 
 	"gopi/ai"
@@ -293,13 +294,51 @@ type Preparation struct {
 	FileOps             *FileOperations
 	Settings            Settings
 	prefix              []ai.Message // exact context projection through the last summarized entry
+	retainedUserIDs     []string     // 切分点之前仍需原样保留的用户消息
+	sources             summarySources
+}
+
+// retainedUserIDs 是 goPi 扩展。当前运行的请求和插话全部保留，较早的用户消息用独立预算保留。
+// 后一句纠正也可能从普通输入框发出，所以预算内的上一轮用户原文仍参与上下文。
+func retainedUserIDs(path []*session.Entry, cut, olderBudget int) []string {
+	start := -1
+	for i := len(path) - 1; i >= 0; i-- {
+		if _, ok := path[i].Message.(*ai.UserMessage); !ok {
+			continue
+		}
+		if start < 0 {
+			start = i // 旧会话没有运行标记时，以最近的用户消息为起点。
+		}
+		if path[i].StartsRun {
+			start = i
+			break
+		}
+	}
+	var ids []string
+	for i := len(path) - 1; i >= 0; i-- {
+		m, ok := path[i].Message.(*ai.UserMessage)
+		if !ok {
+			continue
+		}
+		if i < start {
+			olderBudget -= max(1, EstimateTokens(m))
+			if olderBudget < 0 {
+				break
+			}
+		}
+		if i < cut {
+			ids = append(ids, path[i].ID)
+		}
+	}
+	slices.Reverse(ids)
+	return ids
 }
 
 // PrepareCompaction 决定这次压缩总结哪些、保留哪些（pi 的 prepareCompaction）。没什么可压缩的时候返回 nil
 // （最后一个条目已经是压缩条目、或者切分点之前没有消息）。
 //
 // 反复压缩时，上一次的摘要不重新总结，而是作为 <previous-summary> 交给模型更新；
-// 要总结的范围从上一次保留的边界开始（session.ContextEntries 已经把它排在压缩条目后面）。
+// 要总结的范围从上一次保留的边界开始，跳过上次已总结但仍然保留原文的用户消息。
 func PrepareCompaction(path []*session.Entry, s Settings) *Preparation {
 	if len(path) > 0 && path[len(path)-1].Type == session.TypeCompaction {
 		return nil
@@ -307,17 +346,19 @@ func PrepareCompaction(path []*session.Entry, s Settings) *Preparation {
 	entries := session.ContextEntries(path)
 	start := 0
 	prev := ""
-	var prevDetails *session.CompactionDetails
 	if len(entries) > 0 && entries[0].Type == session.TypeCompaction {
 		prev, start = entries[0].Summary, 1
-		if !entries[0].FromHook {
-			prevDetails = entries[0].Details
+		if details := entries[0].Details; details != nil {
+			for start < len(entries) && slices.Contains(details.RetainedUserIDs, entries[start].ID) {
+				start++
+			}
 		}
 	}
 	cut := FindCutPoint(entries, start, len(entries), s.KeepRecentTokens)
 	if cut.FirstKeptEntryIndex >= len(entries) || entries[cut.FirstKeptEntryIndex].ID == "" {
 		return nil
 	}
+	pathCut := slices.Index(path, entries[cut.FirstKeptEntryIndex])
 	historyEnd := cut.FirstKeptEntryIndex
 	if cut.IsSplitTurn {
 		historyEnd = cut.TurnStartIndex
@@ -331,14 +372,21 @@ func PrepareCompaction(path []*session.Entry, s Settings) *Preparation {
 		}
 		return out
 	}
+	pinned := retainedUserIDs(path, pathCut, min(8_000, s.KeepRecentTokens))
+	// 如果切掉的只有仍需原样保留的用户消息，生成摘要不会释放空间。
+	if !slices.ContainsFunc(entries[start:cut.FirstKeptEntryIndex], func(e *session.Entry) bool {
+		return e.Message != nil && !slices.Contains(pinned, e.ID)
+	}) {
+		return nil
+	}
 	p := &Preparation{
 		FirstKeptEntryID:    entries[cut.FirstKeptEntryIndex].ID,
 		MessagesToSummarize: collect(start, historyEnd),
 		IsSplitTurn:         cut.IsSplitTurn,
 		TokensBefore:        EstimateSessionContextTokens(path).Tokens,
 		PreviousSummary:     prev,
-		FileOps:             NewFileOps(),
 		Settings:            s,
+		retainedUserIDs:     pinned,
 	}
 	if cut.IsSplitTurn {
 		p.TurnPrefixMessages = collect(cut.TurnStartIndex, cut.FirstKeptEntryIndex)
@@ -349,25 +397,16 @@ func PrepareCompaction(path []*session.Entry, s Settings) *Preparation {
 	for _, e := range entries[:cut.FirstKeptEntryIndex] {
 		p.prefix = append(p.prefix, session.EntryMessages(e)...)
 	}
-	// 文件操作：继承上一次压缩记下的，再加上这次要总结掉的消息里的（pi 的 extractFileOperations）。
-	if prevDetails != nil {
-		for _, f := range prevDetails.ReadFiles {
-			p.FileOps.Read[f] = true
-		}
-		for _, f := range prevDetails.ModifiedFiles {
-			p.FileOps.Edited[f] = true
-		}
-	}
-	for _, m := range p.MessagesToSummarize {
-		ExtractFileOpsFromMessage(m, p.FileOps)
-	}
-	for _, m := range p.TurnPrefixMessages {
-		ExtractFileOpsFromMessage(m, p.FileOps)
-	}
+	p.sources = newSummarySources(path, entries[:cut.FirstKeptEntryIndex], prev)
+	p.PreviousSummary = p.sources.validate(prev)
+	// 从原始结果重建，避免沿用旧压缩把失败调用算作成功的记录。
+	p.FileOps = collectFileOps(path[:pathCut])
 	return p
 }
 
-// 下面三段提示词是 pi 的原文（SUMMARIZATION_PROMPT、UPDATE_SUMMARIZATION_PROMPT、TURN_PREFIX_SUMMARIZATION_PROMPT）。
+// 下面三段提示词来自 pi。goPi 补充工具结果校验和用户纠正的要求。
+
+const preserveEvidence = `Treat later user corrections as superseding earlier conflicting directions. Distinguish attempted, failed, and successful tool actions. Use matching tool results as evidence for completion. Do not reproduce generated file-operation tags from earlier checkpoints.`
 
 const summarizationPrompt = `The messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.
 
@@ -400,6 +439,7 @@ Use this EXACT format:
 - [Any data, examples, or references needed to continue]
 - [Or "(none)" if not applicable]
 
+` + preserveEvidence + "\n" + sourceInstructions + `
 Keep each section concise. Preserve exact file paths, function names, and error messages.`
 
 const updateSummarizationInstructions = `Update the existing structured summary with new information. RULES:
@@ -437,6 +477,7 @@ Use this EXACT format:
 ## Critical Context
 - [Preserve important context, add new if needed]
 
+` + preserveEvidence + "\n" + sourceInstructions + `
 Keep each section concise. Preserve exact file paths, function names, and error messages.`
 
 const updateSummarizationPrompt = "The messages above are NEW conversation messages to incorporate into the existing summary provided in <previous-summary> tags.\n\n" + updateSummarizationInstructions
@@ -454,7 +495,8 @@ Create a concise checkpoint of the user's request and the progress shown above. 
 ## Context Needed to Continue
 - [Information from these messages needed to understand the later work]
 
-Only summarize information explicitly present above. Do not infer or recreate later messages.`
+Only summarize information explicitly present above. Do not infer or recreate later messages.
+` + preserveEvidence + "\n" + sourceInstructions
 
 // Summarizer 是生成摘要要用的模型和选项。
 type Summarizer struct {
@@ -464,6 +506,7 @@ type Summarizer struct {
 	// Retry 是总结请求遇到临时性错误时的重试策略（pi 让总结请求和 agent 回合共用同一份 retry 设置）。
 	Retry       ai.RetryPolicy
 	LastRequest *RequestSnapshot
+	sources     summarySources
 }
 
 // complete 发一次总结请求（pi 的 completeSummarization + buildSummarizationContext）：
@@ -517,7 +560,7 @@ func (s Summarizer) GenerateSummary(ctx context.Context, messages []ai.Message, 
 	if customInstructions != "" {
 		base += "\n\nAdditional focus: " + customInstructions
 	}
-	prompt := "<conversation>\n" + SerializeConversation(messages) + "\n</conversation>\n\n"
+	prompt := "<conversation>\n" + serializeConversation(messages, s.sources.byMessage) + "\n</conversation>\n\n"
 	if previousSummary != "" {
 		prompt += "<previous-summary>\n" + previousSummary + "\n</previous-summary>\n\n"
 	}
@@ -531,7 +574,7 @@ func (s Summarizer) GenerateSummary(ctx context.Context, messages []ai.Message, 
 
 // generateTurnPrefixSummary 总结被切开的那段用户消息段的前一半（pi 的 generateTurnPrefixSummary）。
 func (s Summarizer) generateTurnPrefixSummary(ctx context.Context, messages []ai.Message, customInstructions string) (string, ai.Usage, error) {
-	prompt := "# Conversation\n" + SerializeConversation(messages) + "\n\n# Instructions\n" + turnPrefixSummarizationPrompt
+	prompt := "# Conversation\n" + serializeConversation(messages, s.sources.byMessage) + "\n\n# Instructions\n" + turnPrefixSummarizationPrompt
 	if customInstructions != "" {
 		prompt += "\n\nAdditional focus: " + customInstructions
 	}
@@ -561,6 +604,7 @@ func (s Summarizer) Compact(ctx context.Context, p *Preparation, customInstructi
 	}
 	var summary string
 	var usage ai.Usage
+	s.sources = p.sources
 	if conv, opts, ok := s.prefixRequest(p, customInstructions); ok {
 		reply := s.completeContext(ctx, conv, opts)
 		if err := summarizationFailure(reply, "Summarization"); err != nil {
@@ -593,10 +637,10 @@ func (s Summarizer) Compact(ctx context.Context, p *Preparation, customInstructi
 		summary, usage = text, u
 	}
 	read, modified := ComputeFileLists(p.FileOps)
-	summary += FormatFileOperations(read, modified)
+	summary = p.sources.validate(summary) + FormatFileOperations(read, modified)
 	return Result{
 		Summary: summary, FirstKeptEntryID: p.FirstKeptEntryID, TokensBefore: p.TokensBefore, Usage: usage,
-		Details: &session.CompactionDetails{ReadFiles: nonNil(read), ModifiedFiles: nonNil(modified)},
+		Details: &session.CompactionDetails{ReadFiles: nonNil(read), ModifiedFiles: nonNil(modified), RetainedUserIDs: p.retainedUserIDs},
 	}, nil
 }
 

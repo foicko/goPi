@@ -46,6 +46,8 @@ type SystemPromptOptions struct {
 	ToolGuidelines map[string][]string
 	// PromptGuidelines 是额外的规则，放在工具规则之后。
 	PromptGuidelines []string
+	// SessionMessageLookup 在会话原文读取工具可用时启用内置回查规则。
+	SessionMessageLookup bool
 	// AppendSystemPrompt 是用户配置里追加的文字，放在 <addendum> 里。
 	AppendSystemPrompt string
 	// ContextFiles 是加载到的 AGENTS.md 等文件。
@@ -58,6 +60,10 @@ type SystemPromptOptions struct {
 
 // preamble 是默认的开场白。pi 原文是 "running inside pi"，这里换成 goPi。
 const preamble = "You are a coding assistant running inside goPi, a coding agent harness. Help users inspect files, run commands, and modify code."
+
+const sessionMessageLookupInstructions = `In a compaction summary, [msg:ID] points to an original message still stored in this session, including tool logs.
+When the user asks to verify an exact value, quote, or error detail and the summary lacks sufficient evidence, call read_session_message with the relevant ID before answering. This read-only tool opens the saved record without rerunning commands or changing files.
+If an earlier answer said a detail was unavailable or a log was truncated, check the cited original before repeating that claim. The original may still contain material left out of the summary. If the lookup fails or the original lacks the detail, say what you could not verify.`
 
 // section 是 system prompt 的一段。用切片而不是 map 保存，因为段的顺序有意义（Go 的 map 没有顺序）。
 type section struct {
@@ -119,6 +125,9 @@ func buildSystemPromptSections(o SystemPromptOptions) []section {
 		if text := FormatSkillsForPrompt(o.Skills, reader); text != "" {
 			sections = append(sections, section{"skills", text})
 		}
+	}
+	if o.SessionMessageLookup {
+		sections = append(sections, section{"session_history", sessionMessageLookupInstructions})
 	}
 	sections = append(sections, section{"cwd", strings.ReplaceAll(o.Cwd, `\`, "/")})
 	return sections

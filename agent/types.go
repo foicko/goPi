@@ -136,12 +136,6 @@ type LoopConfig struct {
 	Provider ai.Provider // pi 的 streamFn
 	// StreamOptions 原样传给 provider（思考强度、最大 token、OnRequest……）。
 	StreamOptions ai.StreamOptions
-	// EmitRequestSent 为 true 时，每次请求模型前发出 RequestSent 事件（goPi 扩展，给 Inspector 用）。
-	// 默认关闭：请求体包含完整的对话历史，每回合都发一遍，事件日志会很大。
-	EmitRequestSent bool
-	// EmitResponseRaw 为 true 时，每条 assistant 消息结束后发出 ResponseRaw 事件：provider 收到的原始流
-	// （Anthropic 的 SSE 事件，goPi 扩展，给 Inspector 用）。默认关闭，理由同上：流式回复的每个片段都在里面。
-	EmitResponseRaw bool
 
 	// ConvertToLLM 把 agent 的消息转换成发给模型的消息。nil 时原样使用。
 	ConvertToLLM func(messages []ai.Message) []ai.Message

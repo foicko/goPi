@@ -24,7 +24,7 @@
 //
 // 设置从三个地方来：
 //
-//  1. 设置文件（Web 的设置页面保存到这里）。旧版本的单模型格式（model、baseUrl、apiKey……）读入时转换成一个服务商，
+//  1. 设置文件（桌面端设置页保存到这里）。旧版本的单模型格式（model、baseUrl、apiKey……）读入时转换成一个服务商，
 //     下次保存时写成新格式。
 //  2. 环境变量：设置文件里还没有服务商时，用 ANTHROPIC_BASE_URL、ANTHROPIC_API_KEY、GOPI_MODEL 组成第一个服务商；
 //     key 也可以写成 "$变量名"，用的时候才读环境变量（pi 的写法）。
@@ -385,7 +385,7 @@ func (s *Store) Resolve(c Choice) (Resolved, ai.ThinkingLevel, error) {
 	return Resolved{ProviderID: p.ID, ProviderName: p.DisplayName(), API: p.API, BaseURL: p.BaseURL, Key: key, Model: m}, level, nil
 }
 
-// ProviderKey 返回某个服务商展开后的 key（Web 设置页面"从接口获取模型列表"用）。
+// ProviderKey 返回某个服务商展开后的 key（桌面端设置页"从接口获取模型列表"用）。
 func (s *Store) ProviderKey(id string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -451,7 +451,7 @@ func (s *Store) Public() Public {
 	return out
 }
 
-// CheckWritable 检查 Web 设置所在目录能否创建用于替换的临时文件。
+// CheckWritable 检查 设置文件所在目录能否创建用于替换的临时文件。
 func (s *Store) CheckWritable() error {
 	dir := filepath.Dir(s.path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {

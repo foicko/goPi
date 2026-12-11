@@ -20,8 +20,8 @@ package coding
 // goPi 移植了其中这些事：消息写进会话文件、临时性错误的自动重试、上下文压缩、从某条消息开分支、插话和追加的队列、
 // 展开技能和提示词模板（agent_session_input.go）、会话的名字 / 统计 / fork / 自动压缩和重试的开关（agent_session_manage.go）。
 //
-// 分层：agent 包只管循环，不知道文件，也不知道重试；server 和 CLI 只知道 protocol.Runner。
-// AgentSession 夹在中间，它本身也是一个 protocol.Runner，所以 server 和 CLI 不用改就能用上这两件事。
+// 分层：agent 包只管循环，不知道文件，也不知道重试；RPC 运行时使用 protocol.Runner。
+// AgentSession 夹在中间，它本身也是一个 protocol.Runner，统一负责会话持久化和重试。
 
 import (
 	"context"
@@ -72,7 +72,7 @@ type AgentSession struct {
 	lastModelRequest *compaction.RequestSnapshot
 	// retryCancel 在等待重试时不为 nil，AbortRetry 关闭它（pi 的 _retryAbortController）。
 	retryCancel chan struct{}
-	// busy：Run 或 Compact 正在进行。server 已经保证同一时刻只有一个，这里再防一次（Branch 要检查它）。
+	// busy：Run 或 Compact 正在进行。RPC 已经保证同一时刻只有一个，这里再防一次（Branch 要检查它）。
 	busy bool
 
 	// 插话 / 追加（agent_session_queue.go）。runIO 是当前这次 Run 的 RunIO，nil 表示不在运行，
@@ -133,7 +133,7 @@ func (s *AgentSession) Agent() *agent.Agent { return s.agent }
 // Session 返回会话管理器。
 func (s *AgentSession) Session() *session.Manager { return s.session }
 
-// SessionUsage 实现 protocol.UsageReporter（pi 的 getSessionStats）：恢复会话时让 Inspector 显示之前的用量。
+// SessionUsage 实现 protocol.UsageReporter（pi 的 getSessionStats）：恢复会话时向 RPC 宿主提供用量。
 func (s *AgentSession) SessionUsage() (ai.Usage, []ai.Usage) { return s.session.Usage() }
 
 // TaskDurations 实现 protocol.TaskTimer（goPi 扩展）：当前路径上每个任务的用时（见 session.Manager.TaskDurations）。

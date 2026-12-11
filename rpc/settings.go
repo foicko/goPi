@@ -2,14 +2,6 @@ package rpc
 
 // 【桌面端】设置命令（goPi 增加，pi 的 RPC 没有）：桌面端的设置页通过它们读写 gopi 的 settings.json。
 //
-// 它们原是 Web 端设置接口的 RPC 版本（Web 端已归档，标签 archive/web-and-tutorials），对应关系：
-//
-//	get_settings        ← GET    /api/settings                    （config.Store.Public：永远不带 key 本身）
-//	set_defaults        ← PUT    /api/settings                    （默认模型、思考强度、自动压缩 / 重试、系统提示词预设、审批模式）
-//	put_provider        ← PUT    /api/settings/providers/{pid}
-//	delete_provider     ← DELETE /api/settings/providers/{pid}
-//	discover_models     ← POST   /api/settings/discover-models    （去服务商接口查模型列表，等网络回来再回复）
-//	list_system_prompts ← GET    /api/system-prompts
 //
 // 这些设置所有工作区共用：桌面端用哪个工作区的 gopi 进程执行都一样。其他进程每次运行前重新读设置
 // （cmd/gopi 的 settingsRunner），不用通知它们。
@@ -31,11 +23,11 @@ type SettingsHost interface {
 	DeleteProvider(id string) error
 	// DiscoverModels 去服务商的接口查模型列表；APIKey 为空时用 ProviderID 已经保存的 key。
 	DiscoverModels(ctx context.Context, req DiscoverRequest) ([]config.Model, error)
-	// SystemPrompts 是可选的系统提示词预设（和 Web 的 GET /api/system-prompts 同一个结构，rpc 只负责写出去）。
+	// SystemPrompts 是可选的系统提示词预设。
 	SystemPrompts() any
 }
 
-// DiscoverRequest 是 discover_models 的参数，字段和 Web 的 server.DiscoverRequest 一样。
+// DiscoverRequest 是 discover_models 的参数。
 type DiscoverRequest struct {
 	ProviderID string `json:"providerId"`
 	API        string `json:"api"`

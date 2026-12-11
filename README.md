@@ -1,6 +1,6 @@
 # goPi
 
-goPi 是用 Go 重写的 [Pi 编码 agent](https://github.com/badlogic/pi-mono)（`pi-mono`）。分层与行为对齐 pi；交互界面是 `desktop/` 里的原生桌面端（Rust + GPUI），它通过 `gopi -rpc` 驱动 agent。另有命令行打印模式。
+goPi 是用 Go 重写的 [Pi 编码 agent](https://github.com/badlogic/pi-mono)（`pi-mono`）。分层与行为对齐 pi；交互界面是 `desktop/` 里的原生桌面端（Rust + GPUI），它通过 `gopi -rpc` 驱动 agent。
 
 > Web UI、交互教程和学习资料已归档在标签 `archive/web-and-tutorials`。
 
@@ -23,7 +23,6 @@ goPi 是用 Go 重写的 [Pi 编码 agent](https://github.com/badlogic/pi-mono)�
 
 ```bash
 go install ./cmd/gopi                       # 安装 gopi
-gopi -p "列出这个目录里的 Go 文件"            # 打印模式
 gopi -c -p "继续刚才的修改"                   # 接着当前目录最近的会话
 gopi -rpc -demo                             # RPC 模式，假模型，不联网
 
@@ -44,7 +43,7 @@ cargo +stable-x86_64-pc-windows-msvc run --manifest-path desktop/Cargo.toml   # 
 | `config/` | 多服务商设置 |
 | `protocol/` | 事件契约、`Runner` 接口、审批门、`Check` 与 golden 事件流 |
 | `rpc/` | RPC 模式 |
-| `cmd/gopi` | 打印模式和 RPC 模式入口 |
+| `cmd/gopi` | 桌面启动器和 RPC 入口 |
 | `desktop/` | GPUI 桌面端 |
 | `system-prompts/` | 系统提示词预设 |
 | `docs/` | [现状](docs/roadmap.md)、[事件契约](docs/event-contract.md)、[RPC](docs/rpc.md)、[桌面端设计](docs/desktop-prototype.md) |

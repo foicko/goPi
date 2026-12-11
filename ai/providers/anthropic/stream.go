@@ -310,15 +310,12 @@ func mapStopReason(reason string) (ai.StopReason, string, error) {
 	}
 }
 
-// translate 读完整个 SSE 流。onRaw 不为 nil 时，每个原始事件都先交给它（给 Inspector 用）。
+// translate 读完整个 SSE 流。
 // 正常读完返回 nil；读取出错、事件出错、消费者不读了，都返回 error。
-func (t *translator) translate(ctx context.Context, r io.Reader, onRaw func(event, data string)) error {
+func (t *translator) translate(ctx context.Context, r io.Reader) error {
 	for ev, err := range sse.Parse(r) {
 		if err != nil {
 			return err
-		}
-		if onRaw != nil {
-			onRaw(ev.Event, ev.Data)
 		}
 		if err := t.handle(ev); err != nil {
 			return err

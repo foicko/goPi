@@ -30,7 +30,7 @@ pub enum Incoming {
         data: Value,
         error: Option<String>,
     },
-    /// 事件：和 Web 的 SSE 是同一套，只是没有 Envelope。
+    /// RPC 事件对象。
     Event(Value),
     /// 子进程的 stdout 关了（进程退出或崩溃）。之后不会再有记录。
     Closed,

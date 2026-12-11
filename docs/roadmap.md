@@ -1,6 +1,6 @@
 # goPi 现状
 
-goPi 是 pi 的 Go 移植，界面是 `desktop/` 的原生桌面端（GPUI），通过 `gopi -rpc` 驱动 agent；另有命令行打印模式 `gopi -p`。
+goPi 是 pi 的 Go 移植，界面是 `desktop/` 的原生桌面端（GPUI），通过 `gopi -rpc` 驱动 agent。
 
 > 2026-12-11：Web UI（`web/`、`server/`、`-web`）、交互教程（`tutorial/`）、源码带读（`lessons/`）、`study/`、`awesome-learning/`、`docs/notes/` 和 `cmd/eventcheck`、`-json` 已从主线移除，完整保留在标签 `archive/web-and-tutorials`（`git checkout archive/web-and-tutorials` 查看）。
 

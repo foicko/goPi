@@ -20,7 +20,7 @@ func runTranslator(t *testing.T, file string) (*ai.AssistantMessage, []ai.Event)
 	out := &ai.AssistantMessage{Content: []ai.Content{}}
 	var events []ai.Event
 	tr := newTranslator(out, func(ev ai.Event) bool { events = append(events, ev); return true })
-	if err := tr.translate(context.Background(), f, nil); err != nil {
+	if err := tr.translate(context.Background(), f); err != nil {
 		t.Fatalf("translate: %v", err)
 	}
 	if err := tr.finish(); err != nil {

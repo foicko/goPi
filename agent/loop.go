@@ -18,7 +18,6 @@ package agent
 import (
 	"context"
 	"errors"
-	"sync"
 	"time"
 
 	"gopi/ai"
@@ -91,7 +90,6 @@ func RunAgentLoopContinue(ctx context.Context, c Context, cfg LoopConfig, emit E
 //  3. 模型不再调工具，也没有插话和追加：正常结束。
 func runLoop(ctx context.Context, cur *Context, newMessages *[]ai.Message, cfg *LoopConfig, emit EmitFunc) {
 	firstTurn := true // 第一个回合的 turn_start 已经由调用方发过了
-	request := 0      // 本次运行第几次请求模型，写进 RequestSent.Turn
 
 	// 开始之前先看一眼插话队列：用户可能在等待期间已经打了字。
 	pending := poll(cfg.GetSteeringMessages)
@@ -123,8 +121,7 @@ func runLoop(ctx context.Context, cur *Context, newMessages *[]ai.Message, cfg *
 			}
 			pending = nil
 
-			request++
-			message := streamAssistantResponse(ctx, cur, cfg, emit, request)
+			message := streamAssistantResponse(ctx, cur, cfg, emit)
 			*newMessages = append(*newMessages, message)
 
 			// 退出条件 1：出错或中断。这条消息里即使有工具调用也不执行：
@@ -197,7 +194,7 @@ func poll(get func() []ai.Message) []ai.Message {
 //
 // pi 在收到 start 时就把 partial 消息放进上下文，之后每个事件都替换它；goPi 的 ai.Event 只带增量、
 // 没有 partial，所以这里只在最后追加一次最终消息。界面要的累积内容由前端自己从增量拼出来。
-func streamAssistantResponse(ctx context.Context, cur *Context, cfg *LoopConfig, emit EmitFunc, request int) *ai.AssistantMessage {
+func streamAssistantResponse(ctx context.Context, cur *Context, cfg *LoopConfig, emit EmitFunc) *ai.AssistantMessage {
 	messages := cur.Messages
 	if cfg.TransformContext != nil {
 		var err error
@@ -213,30 +210,6 @@ func streamAssistantResponse(ctx context.Context, cur *Context, cfg *LoopConfig,
 	conv := ai.Context{SystemPrompt: cur.SystemPrompt, Messages: messages, Tools: toolDefinitions(cur.Tools)}
 
 	opts := cfg.StreamOptions
-	if cfg.EmitRequestSent {
-		userOnRequest := opts.OnRequest
-		opts.OnRequest = func(body []byte) {
-			// provider 在发 HTTP 请求之前、在它自己的 goroutine 里调用 OnRequest，早于 start 事件，
-			// 所以 request_sent 一定在 message_start 之前（契约规则 5）。复制一份：body 之后可能被复用。
-			emit(RequestSent{Turn: request, Provider: cfg.Model.Provider, Body: append([]byte(nil), body...)})
-			if userOnRequest != nil {
-				userOnRequest(body)
-			}
-		}
-	}
-
-	var raw *rawCollector
-	if cfg.EmitResponseRaw {
-		raw = &rawCollector{}
-		userOnRaw := opts.OnRawEvent
-		opts.OnRawEvent = func(event, data string) {
-			raw.add(event, data)
-			if userOnRaw != nil {
-				userOnRaw(event, data)
-			}
-		}
-	}
-
 	provider := cfg.Provider
 	if provider == nil {
 		return emitFailedResponse(ctx, cur, cfg, emit, errors.New("no provider configured"))
@@ -273,47 +246,8 @@ func streamAssistantResponse(ctx context.Context, cur *Context, cfg *LoopConfig,
 		emit(MessageStart{Message: final})
 	}
 	emit(MessageEnd{Message: final})
-	// 原始流在 message_end 之后发：provider 在关闭流之前已经交出了全部原始事件（OnRawEvent 在它的 goroutine
-	// 里同步调用），所以这时拿到的是完整的。
-	if raw != nil {
-		if ev, ok := raw.event(request, cfg.Model.Provider); ok {
-			emit(ev)
-		}
-	}
 	cur.Messages = append(cur.Messages, final)
 	return final
-}
-
-// rawCollector 收集一次请求的原始流（ResponseRaw）。OnRawEvent 在 provider 的 goroutine 里调用，所以带锁。
-// 最多保留 maxRawBytes 字节：很长的回复有成千上万个片段，全部放进事件日志太占内存。
-type rawCollector struct {
-	mu        sync.Mutex
-	events    []RawEvent
-	size      int
-	truncated bool
-}
-
-const maxRawBytes = 2 << 20 // 2 MiB
-
-func (r *rawCollector) add(event, data string) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.size+len(event)+len(data) > maxRawBytes {
-		r.truncated = true
-		return
-	}
-	r.size += len(event) + len(data)
-	r.events = append(r.events, RawEvent{Event: event, Data: data})
-}
-
-// event 返回要发出的 ResponseRaw；provider 一个原始事件都没交出来（例如 faux 以外不支持的、或者没连上）时不发。
-func (r *rawCollector) event(turn int, provider string) (ResponseRaw, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if len(r.events) == 0 && !r.truncated {
-		return ResponseRaw{}, false
-	}
-	return ResponseRaw{Turn: turn, Provider: provider, Events: r.events, Truncated: r.truncated}, true
 }
 
 // emitFailedResponse 在请求模型之前就失败时（钩子返回 error、没配置 provider），

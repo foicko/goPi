@@ -84,31 +84,6 @@ type ToolExecutionEnd struct {
 	DurationMs int64
 }
 
-// ResponseRaw（goPi 扩展）：一次请求收到的原始流，在这条 assistant 消息的 message_end 之后发出，给 Inspector 用。
-// Turn 和同一次请求的 RequestSent.Turn 相同。Events 是 provider 通过 StreamOptions.OnRawEvent 交出来的
-// 每个事件（Anthropic 是 SSE 的 event 名和 data 行；HTTP 出错时是 http_error 和响应体）。
-// 太长时只保留前面的部分，Truncated 为 true。
-type ResponseRaw struct {
-	Turn      int
-	Provider  string
-	Events    []RawEvent
-	Truncated bool
-}
-
-// RawEvent 是原始流里的一个事件。
-type RawEvent struct {
-	Event string `json:"event"`
-	Data  string `json:"data"`
-}
-
-// RequestSent（goPi 扩展）：每次请求模型之前，实际发出的请求体，给 Inspector 用。
-// Turn 是本次运行里的第几次请求，从 1 开始。
-type RequestSent struct {
-	Turn     int
-	Provider string
-	Body     json.RawMessage
-}
-
 func (AgentStart) EventType() string          { return protocol.AgentStart }
 func (AgentEnd) EventType() string            { return protocol.AgentEnd }
 func (TurnStart) EventType() string           { return protocol.TurnStart }
@@ -119,8 +94,6 @@ func (MessageEnd) EventType() string          { return protocol.MessageEnd }
 func (ToolExecutionStart) EventType() string  { return protocol.ToolExecutionStart }
 func (ToolExecutionUpdate) EventType() string { return protocol.ToolExecutionUpdate }
 func (ToolExecutionEnd) EventType() string    { return protocol.ToolExecutionEnd }
-func (RequestSent) EventType() string         { return protocol.RequestSent }
-func (ResponseRaw) EventType() string         { return protocol.ResponseRaw }
 
 func (AgentStart) isEvent()          {}
 func (AgentEnd) isEvent()            {}
@@ -132,8 +105,6 @@ func (MessageEnd) isEvent()          {}
 func (ToolExecutionStart) isEvent()  {}
 func (ToolExecutionUpdate) isEvent() {}
 func (ToolExecutionEnd) isEvent()    {}
-func (RequestSent) isEvent()         {}
-func (ResponseRaw) isEvent()         {}
 
 // 下面是各事件的 JSON。每个都先写 "type"，字段名和 docs/event-contract.md 一致。
 // 切片字段在 nil 时输出 []：契约要求 toolResults / messages 是数组，不能是 null。
@@ -222,29 +193,6 @@ func (e ToolExecutionEnd) MarshalJSON() ([]byte, error) {
 		IsError    bool       `json:"isError"`
 		DurationMs int64      `json:"durationMs,omitempty"`
 	}{e.EventType(), e.ToolCallID, e.ToolName, e.Result, e.IsError, e.DurationMs})
-}
-
-func (e RequestSent) MarshalJSON() ([]byte, error) {
-	return json.Marshal(struct {
-		Type     string          `json:"type"`
-		Turn     int             `json:"turn"`
-		Provider string          `json:"provider"`
-		Body     json.RawMessage `json:"body"`
-	}{e.EventType(), e.Turn, e.Provider, rawOrEmpty(e.Body)})
-}
-
-func (e ResponseRaw) MarshalJSON() ([]byte, error) {
-	events := e.Events
-	if events == nil {
-		events = []RawEvent{}
-	}
-	return json.Marshal(struct {
-		Type      string     `json:"type"`
-		Turn      int        `json:"turn"`
-		Provider  string     `json:"provider"`
-		Events    []RawEvent `json:"events"`
-		Truncated bool       `json:"truncated,omitempty"`
-	}{e.EventType(), e.Turn, e.Provider, events, e.Truncated})
 }
 
 // rawOrEmpty 防止空的 RawMessage 让 json.Marshal 报错（空字节串不是合法 JSON）。

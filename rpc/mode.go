@@ -10,18 +10,15 @@
 //	(*mode).emit   ← session.subscribe 里的 output(toJsonEvent(event))
 //	(*mode).shutdown ← shutdown
 //
-// 它和 Web 模式（server 包）是同一个核心外面的两个"适配器"：Web 是 "HTTP POST 命令 + SSE 事件"，
-// 这里是 "stdin 命令 + stdout 事件"。所以运行生命周期的写法（一次只跑一个操作、Run 返回后发 agent_settled、
-// 审批挂起等回复、空闲时的插话当作 prompt）沿用了已归档的 Web 服务端（标签 archive/web-and-tutorials 的 server/session.go）的写法，只是少了事件日志和多订阅者：
-// RPC 只有一个客户端，进程跟着它走，不需要断线重连。
+// RPC 一次处理一个会话操作，Run 返回后发送 agent_settled；需要审批时等待宿主回复。
 //
 // 和 pi 的差别（有意的）：
-//   - 事件写出去时和 pi 一样是事件对象本身（没有 -json 模式的 Envelope 外层），一行一个。
+//   - 事件写出去时和 pi 一样是事件对象本身，一行一个。
 //   - goPi 有工具审批：需要审批时发 tool_approval_request 事件，客户端用 approve 命令回复。
 //   - 启动时、以及换了会话（new_session / switch_session / fork / clone / branch）之后，先发一个
-//     session_loaded 事件，带着当前会话的全部消息：客户端可以和 Web 前端一样用"界面 = reduce(事件)"，
+//     session_loaded 事件，带着当前会话的全部消息：客户端可以重建会话状态，
 //     不需要另外调用 get_messages（pi 没有这个事件）。
-//   - steer / follow_up 在空闲时直接开始一次运行（disposition 为 "started"），和 Web 的 POST steer 一样；
+//   - steer / follow_up 在空闲时直接开始一次运行（disposition 为 "started"）；
 //     pi 在空闲时也把它们排进队列，等下一次 prompt。
 //   - 进程级的事情（信号、stdout 背压、扩展请求的关机）按 Go 的方式处理，见 Run 和 writer。
 package rpc
@@ -521,7 +518,7 @@ func (m *mode) trySubmit(text string, images []ai.ImageContent, followUp bool) (
 }
 
 // compact 对应 pi 的 compact 命令：等压缩做完再回复，data 是压缩结果（pi 的 CompactionResult）。
-// 压缩和 Web 的 POST compact 一样是一个单独的操作：发 compaction_start / compaction_end，最后是 agent_settled。
+// 压缩是一个单独的操作：发 compaction_start / compaction_end，最后是 agent_settled。
 func (m *mode) compact(id, t, instructions string) (Response, bool) {
 	c, ok := m.current().(protocol.Compactor)
 	if !ok {
@@ -632,8 +629,7 @@ func (m *mode) replaceSession(id, t string, open func() (protocol.Runner, error)
 	return success(id, t, data), true
 }
 
-// fork 对应 pi 的 fork / clone 命令：分出一个新会话并切换过去（pi 也是切换过去；Web 模式里原会话还开着，
-// 这里只有一个"当前会话"，原会话留在磁盘上，可以用 switch_session 回去）。
+// fork 对应 pi 的 fork / clone 命令：分出一个新会话并切换过去。已保存的原会话可通过 switch_session 打开。
 // fork 的 entryId 是一条用户消息的条目 ID（get_fork_messages 给出），回应里的 text 是那条消息的文字。
 func (m *mode) fork(id, t, entryID string, clone bool) Response {
 	m.mu.Lock()
@@ -664,7 +660,7 @@ func (m *mode) fork(id, t, entryID string, clone bool) Response {
 	return success(id, t, map[string]any{"text": res.Text, "cancelled": false})
 }
 
-// branch（goPi，对应 Web 的"重新编辑"）：在同一个会话文件里从某条用户消息重新开始，之后的内容不再是当前路线。
+// branch（goPi 的重新编辑命令）：在同一个会话文件里从某条用户消息重新开始，之后的内容不再是当前路线。
 // 回应里的 text 是那条消息的文字，客户端放回输入框；之后发出 session_loaded。
 func (m *mode) branch(id, t, entryID string) Response {
 	m.mu.Lock()
@@ -793,7 +789,7 @@ func forkMessages(r protocol.Runner) []forkMessage {
 }
 
 // userMessageTimestamp 把条目 ID 换成那条用户消息的 timestamp：goPi 的 Forker / Brancher 按 timestamp 找消息
-// （Web 前端只拿得到消息本身），RPC 沿用 pi 的条目 ID，在这里转换。
+// RPC 沿用 pi 的条目 ID，在这里转换。
 func userMessageTimestamp(r protocol.Runner, entryID string) (int64, error) {
 	if entryID == "" {
 		return 0, errors.New("entryId is required")

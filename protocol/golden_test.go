@@ -17,7 +17,7 @@ var update = flag.Bool("update", false, "rewrite testdata/*.jsonl")
 // 这些 golden 文件是"一个正确的 agent + 运行时应该发出什么"的样例，供三方使用：
 //   - 这里的测试：CheckStream 必须接受它们；
 //   - 用户写 agent 时：对照着看事件顺序和字段；
-//   - Web 前端（A7）：reducer 的测试直接回放这些文件。
+//   - 桌面端的状态测试直接回放这些文件。
 // 改动契约时用 go test ./protocol -run Golden -update 重新生成，再人工检查 diff。
 
 // 时间戳从一个固定值开始、按固定步长增加，而不是用 time.Now()：这样每次生成的文件都一模一样，
@@ -58,24 +58,6 @@ func (g *gen) userPrompt(text string) *ai.UserMessage {
 	g.emit(map[string]any{"type": MessageStart, "message": m})
 	g.emit(map[string]any{"type": MessageEnd, "message": m})
 	return m
-}
-
-func (g *gen) requestSent(turn int) {
-	g.emit(map[string]any{"type": RequestSent, "turn": turn, "provider": "anthropic", "body": map[string]any{
-		"model": "deepseek-v4-flash", "max_tokens": 32000, "stream": true, "messages": "…（省略，真实事件里是完整请求体）",
-	}})
-}
-
-// responseRaw 发出这次请求收到的原始 SSE（缩短过的 Anthropic 事件）。
-func (g *gen) responseRaw(turn int) {
-	g.emit(map[string]any{"type": ResponseRaw, "turn": turn, "provider": "anthropic", "events": []map[string]string{
-		{"event": "message_start", "data": `{"type":"message_start","message":{"id":"msg_1","model":"deepseek-v4-flash","usage":{"input_tokens":1200,"output_tokens":1}}}`},
-		{"event": "content_block_start", "data": `{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`},
-		{"event": "content_block_delta", "data": `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"用户想要一句话的介绍。"}}`},
-		{"event": "content_block_stop", "data": `{"type":"content_block_stop","index":0}`},
-		{"event": "message_delta", "data": `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":42}}`},
-		{"event": "message_stop", "data": `{"type":"message_stop"}`},
-	}})
 }
 
 // assistant 按块流式发出 msg：message_start（只有消息头）→ 每块 start / 两个 delta / end → message_end。
@@ -192,12 +174,10 @@ var scenarios = map[string]func(g *gen){
 		g.emit(map[string]any{"type": AgentStart})
 		g.emit(map[string]any{"type": TurnStart})
 		u := g.userPrompt("用一句话介绍 goPi")
-		g.requestSent(1)
 		a := g.assistantMsg(ai.StopReasonStop,
 			ai.ThinkingContent{Thinking: "用户想要一句话的介绍。", ThinkingSignature: "sig-1"},
 			ai.TextContent{Text: "goPi 是用 Go 重写的 pi 编码 agent。"})
 		g.assistant(a, false)
-		g.responseRaw(1)
 		g.turnEnd(a)
 		g.agentEnd(u, a)
 		g.settled(false, "")
@@ -208,7 +188,6 @@ var scenarios = map[string]func(g *gen){
 		g.emit(map[string]any{"type": AgentStart})
 		g.emit(map[string]any{"type": TurnStart})
 		u := g.userPrompt("go.mod 里的模块名是什么？测试能过吗？")
-		g.requestSent(1)
 		read := call("toolu_01", "read", `{"path":"go.mod"}`)
 		bash := call("toolu_02", "bash", `{"command":"go test ./..."}`)
 		a1 := g.assistantMsg(ai.StopReasonToolUse, ai.TextContent{Text: "我先看看文件，再跑测试。"}, read, bash)
@@ -218,7 +197,6 @@ var scenarios = map[string]func(g *gen){
 			output: "ok  \tgopi/ai\t0.4s\nok  \tgopi/tools/diff\t0.7s\n", details: map[string]any{"exitCode": 0}})
 		g.turnEnd(a1, r1, r2)
 		g.emit(map[string]any{"type": TurnStart})
-		g.requestSent(2)
 		a2 := g.assistantMsg(ai.StopReasonStop, ai.TextContent{Text: "模块名是 gopi，测试全部通过。"})
 		g.assistant(a2, false)
 		g.turnEnd(a2)
@@ -478,7 +456,7 @@ var scenarios = map[string]func(g *gen){
 		g.settled(true, "")
 	},
 
-	// 从磁盘恢复的会话（server 打开会话文件时）：第一个事件是 session_loaded，带着恢复出来的消息，
+	// 从磁盘恢复的会话（RPC 打开会话文件时）：第一个事件是 session_loaded，带着恢复出来的消息，
 	// 之后和普通会话一样。
 	"session": func(g *gen) {
 		read := call("toolu_41", "read", `{"path":"go.mod"}`)

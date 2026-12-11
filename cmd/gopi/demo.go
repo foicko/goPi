@@ -153,3 +153,12 @@ func demoStep(conv ai.Context) *ai.AssistantMessage {
 		return faux.Message(faux.Text("…"))
 	}
 }
+
+// clip 把太长的一行截断，按 rune 截，不会切开中文。
+func clip(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
+}

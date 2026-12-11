@@ -4,7 +4,7 @@
 > 代码：[`rpc/`](../rpc/)（协议和运行时，不依赖 HTTP）、[`cmd/gopi/rpc.go`](../cmd/gopi/rpc.go)（接线）。
 > pi 的原文档：`reference/pi-mono/packages/coding-agent/docs/rpc.md`。本文只写 goPi 的用法和与 pi 的差别。
 
-RPC 模式把 gopi 当成一个长期运行的子进程：宿主程序（桌面端界面、IDE 插件……）往它的 **stdin 写命令**，从 **stdout 读回应和事件**。和 Web 模式是同一个核心外面的两个适配器：Web 是"HTTP POST + SSE"，RPC 是"stdin + stdout"，没有端口、token 和 Origin 校验，进程跟着宿主走。
+RPC 模式把 gopi 当成一个长期运行的子进程：宿主程序（桌面端界面、IDE 插件……）往它的 **stdin 写命令**，从 **stdout 读回应和事件**。子进程的生命周期由宿主管理。
 
 ```bash
 gopi -rpc                      # 新建会话（保存到默认会话目录）
@@ -14,7 +14,7 @@ gopi -rpc -demo                # 假模型，不联网
 gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
 ```
 
-其余参数（`-model`、`-settings`、`-session-dir`、`-system-prompt`、`-yes`……）和打印模式相同。缺 API key 时照常启动，运行会以 `agent_settled.errorMessage` 报错。
+其他参数包括 `-model`、`-settings`、`-session-dir`、`-system-prompt`、`-yes` 等。缺 API key 时照常启动，运行会以 `agent_settled.errorMessage` 报错。
 
 ## 记录格式
 
@@ -32,7 +32,7 @@ gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
 
 ## 生命周期
 
-1. 启动后第一条输出是 `session_loaded`（goPi 增加，pi 没有）：带着当前会话的全部消息。换了会话（`new_session`、`switch_session`、`fork`、`clone`、`branch`）之后也会发。客户端可以和 Web 前端一样"界面 = reduce(事件)"。
+1. 启动后第一条输出是 `session_loaded`（goPi 增加，pi 没有）：带着当前会话的全部消息。换了会话（`new_session`、`switch_session`、`fork`、`clone`、`branch`）之后也会发。客户端用该事件重建会话界面。
 2. `prompt` 的回应只表示"已接受"（`disposition: "started"`），之后事件流式到来；**等到 `agent_settled` 才算做完**（中间可能有自动重试、压缩、插话、追加）。
 3. 一次只能有一个操作（运行或手动压缩）。运行中再发 `prompt` 要写 `streamingBehavior: "steer" | "followUp"`，否则报错。
 4. 工具审批（goPi 增加）：需要审批时发 `tool_approval_request` 事件，客户端回 `approve` 命令；`-yes` 或设置里的 Turbo 模式不问。审批的"总是允许"只在当前会话里有效，换会话后重新问。
@@ -43,7 +43,7 @@ gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
 | 命令 | 参数 | `data` | 说明 |
 |---|---|---|---|
 | `prompt` | `message`, `images?`, `streamingBehavior?` | `{disposition}` | 空闲时 `started`；运行中带 `streamingBehavior` 时 `queued` |
-| `steer` / `follow_up` | `message`, `images?` | `{disposition}` | 运行中 `queued`；**空闲时直接开始一次运行，`started`**（goPi 和 Web 的做法，pi 是排队） |
+| `steer` / `follow_up` | `message`, `images?` | `{disposition}` | 运行中 `queued`；**空闲时直接开始一次运行，`started`**（pi 会排队） |
 | `abort` | | | 中断，等会话空闲后才回复 |
 | `clear_queue` | | `{steering, followUp}` | 清空插话 / 追加队列，返回文字 |
 | `new_session` | | `{cancelled:false}` | 空闲时才行；pi 的 `parentSession` 被忽略 |
@@ -66,11 +66,11 @@ gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
 | `get_messages` | | `{messages}` | 界面要显示的全部消息 |
 | `get_commands` | | `{commands}` | 提示词模板和技能（`/name`、`/skill:name`） |
 | **`approve`**（goPi） | `toolCallId`, `decision` | | `once` / `always` / `deny` |
-| **`branch`**（goPi） | `entryId` | `{text}` | Web 的"重新编辑"：同一个会话文件里从那条消息重新开始，之后发 `session_loaded` |
+| **`branch`**（goPi） | `entryId` | `{text}` | 同一个会话文件里从那条消息重新开始，之后发 `session_loaded` |
 | **`reload_context`**（goPi） | | `{files}` | 空闲时重读 AGENTS.md / CLAUDE.md、技能、模板 |
 | **`list_sessions`**（goPi） | | `{sessions}` | 这个工作目录保存过的会话（`path`、`id`、`title`、`archived`、时间、消息数），最近的在前 |
 | **`delete_session`**（goPi） | `sessionId` | | 删除这个工作目录里保存的会话。删除当前会话时须等运行结束，成功后切到新会话并发出 `session_loaded` |
-| **`set_approval_mode`**（goPi） | `mode` | | `default` / `turbo`；写进 `settings.json` 的 `approvalMode`（和 Web 设置页同一个开关，演示模式只改内存），下一个工具调用就生效；`get_state` 的 `approvalMode` 是现在生效的值（`-yes` 时是 `turbo`） |
+| **`set_approval_mode`**（goPi） | `mode` | | `default` / `turbo`；写进 `settings.json` 的 `approvalMode`（演示模式只改内存），下一个工具调用就生效；`get_state` 的 `approvalMode` 是现在生效的值（`-yes` 时是 `turbo`） |
 | **`get_settings`**（goPi） | | 整份设置 | `config.Public`（服务商、默认模型、开关、`path`）。**永远不带 key 本身**，只有 `hasApiKey` / `apiKeyHint` / `apiKeyEnv` / `keyError`。下面的设置命令都在 `rpc/settings.go`，宿主不实现 `rpc.SettingsHost` 时回 `success:false` |
 | **`set_defaults`**（goPi） | `defaults`（`config.DefaultsUpdate`：`defaultProvider`、`defaultModel`、`defaultThinkingLevel`、`autoCompaction`、`autoRetry`、`systemPrompt`、`approvalMode`，只改给了的字段） | 新的整份设置 | 所有工作区共用，其他 gopi 进程下次运行前重新读 |
 | **`put_provider`**（goPi） | `providerId`、`providerUpdate`（`name`、`api`、`baseUrl`、`apiKey`（空 = 保留原来的）、`clearApiKey`、`models[]`） | 新的整份设置 | 新建或整个替换，先校验整份结果再原子写入 |

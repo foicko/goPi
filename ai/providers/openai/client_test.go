@@ -122,10 +122,8 @@ func TestStreamRecordedText(t *testing.T) {
 // usage 的 input 减掉了缓存命中（298 - 128）。
 func TestStreamRecordedToolCalls(t *testing.T) {
 	srv, gotReq := serve(t, 200, readFile(t, "testdata/responses-tool.sse"))
-	var raw int
-	var mu sync.Mutex
 	conv := ai.Context{Tools: []ai.Tool{readFileTool}, Messages: []ai.Message{&ai.UserMessage{Content: []ai.Content{ai.TextContent{Text: "读一下 go.mod 和 README.md 这两个文件"}}}}}
-	m, events := stream(t, srv, conv, ai.StreamOptions{Reasoning: ai.ThinkingLow, OnRawEvent: func(string, string) { mu.Lock(); raw++; mu.Unlock() }})
+	m, events := stream(t, srv, conv, ai.StreamOptions{Reasoning: ai.ThinkingLow})
 	checkEvents(t, events)
 	calls := m.ToolCalls()
 	if m.StopReason != ai.StopReasonToolUse || len(calls) != 2 {
@@ -138,12 +136,6 @@ func TestStreamRecordedToolCalls(t *testing.T) {
 	if m.Usage != want {
 		t.Fatalf("usage = %+v, want %+v", m.Usage, want)
 	}
-	mu.Lock()
-	if raw != 65 { // responses-tool.sse 里的事件数（sequence_number 0…64）
-		t.Errorf("OnRawEvent called %d times", raw)
-	}
-	mu.Unlock()
-
 	// 请求体：和录制时发的一样（录制时的工具定义带 strict: false，pi 现在对兼容端点不发 strict）。
 	var req, rec map[string]any
 	json.Unmarshal(gotReq(), &req)

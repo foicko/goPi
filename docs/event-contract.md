@@ -3,7 +3,7 @@
 > 代码：[`protocol/`](../protocol/)；样例：[`protocol/testdata/*.jsonl`](../protocol/testdata/)。
 > 规则改动时，三处一起改：本文、`protocol/check.go`、golden 文件（`go test ./protocol -run Golden -update`）。
 
-agent 和所有前端（RPC 模式 / 桌面端、CLI 打印模式）之间只通过两样东西交流：
+agent 和 RPC 宿主（例如桌面端）之间只通过两样东西交流：
 
 1. **事件**：agent 通过 `RunIO.Emit` 交出的 JSON 对象，前端只认这里定义的格式；
 2. **`protocol.Runner` 接口**：前端怎样驱动 agent。
@@ -29,8 +29,6 @@ err := myAgent.Run(ctx, protocol.RunRequest{Prompt: prompt}, protocol.RunIO{Emit
 | `message_update` | 进程内带 `message`（partial 快照）；JSON 模式去掉它，加上 `usage` | 只有 `assistantMessageEvent`（goPi 的 `ai.Event` 本来就只带增量） |
 | `toolcall_start` | JSON 模式在增量事件上补 `id`、`toolName` | `assistantMessageEvent.toolCall` 带 `{id, name}`（`ai.Event` 原样） |
 | 审批 | 没有内置审批，靠扩展在 `beforeToolCall` 里实现 | `tool_approval_request` / `tool_approval_resolved`，由运行时发出 |
-| 请求体 | 没有 | `request_sent`（调试用，可选，默认不发） |
-| 原始响应 | 没有（`onProviderStreamEvent` 回调只在进程内） | `response_raw`（调试用，可选，默认不发）：一次请求收到的原始流，assistant 消息结束后一次发出 |
 | 运行结束 | `agent_end` 后 `agent_settled` | 相同；goPi 的 `agent_settled` 多一个可选的 `errorMessage` |
 | 自动重试 | `auto_retry_start` / `auto_retry_end`；被中断的回复（aborted）也算"重试成功" | 同名同字段，由 `coding.AgentSession` 发出；被中断的不算成功，发 `auto_retry_end {success: false, finalError: "Retry cancelled"}` |
 | 压缩 | `compaction_start` / `compaction_end`；在运行前后和回合之间检查阈值；摘要是单独的 `compactionSummary` 消息角色 | 同名同字段，同样在运行前后及回合之间检查；超长重试用尽时成对发 `compaction_start` / `compaction_end`；摘要是一条带固定前缀的 user 消息，会话文件里仍然是 `compaction` 条目 |
@@ -88,8 +86,6 @@ type RunIO struct {
 | `tool_execution_start` | `toolCallId`, `toolName`, `args` | 开始处理一个工具调用（审批也在这之后） |
 | `tool_execution_update` | `toolCallId`, `toolName`, `args`, `partialResult` | 工具的流式进度，`partialResult` 是到目前为止的累积结果 `{content, details?}` |
 | `tool_execution_end` | `toolCallId`, `toolName`, `result`, `isError`, `durationMs?` | `result` 是 `{content, details?}`；工具没真正执行（被拒绝、被中断、参数无效）时没有 `durationMs` |
-| `request_sent` | `turn`, `provider`, `body` | 可选。每次请求模型之前，实际发出的请求体（经过 `convertToLlm` 和 provider 转换后） |
-| `response_raw` | `turn`, `provider`, `events`, `truncated?` | 可选。这次请求收到的原始流：`events` 是 `[{event, data}]`（Anthropic 的 SSE 事件；HTTP 出错时是 `http_error` 和响应体；faux 是它发出的 `ai.Event` 的 JSON），超过 2 MiB 的部分丢掉并标 `truncated`。在 assistant 消息的 `message_end` 之后、工具执行之前发出，`turn` 和同一次请求的 `request_sent` 相同。provider 没交出任何原始事件时不发 |
 
 `assistantMessageEvent` 的形状就是 `ai.Event`：
 
@@ -108,7 +104,7 @@ type RunIO struct {
 | `tool_approval_request` | `toolCallId`, `toolName`, `args` | 运行时的 `Approve` 开始等用户。已经"总是允许"的工具不发 |
 | `tool_approval_resolved` | `toolCallId`, `toolName`, `decision` | `once`、`always`、`deny`，或 `aborted`（等待时被中断） |
 | `agent_settled` | `aborted`, `errorMessage?` | `Run` 返回之后发。`aborted` 表示 ctx 被取消过。没有对应运行、只带 `errorMessage` 的 `agent_settled` 表示 `Run` 一开始就失败了 |
-| `session_loaded` | `sessionId`, `messages` | server 从磁盘打开一个会话时发，是这个会话事件日志的第一个事件。`messages` 是恢复出来的上下文（会话树上从叶子到根的那条路径；压缩过的话是摘要消息加上保留下来的消息），前端用它重建界面；收到它时前端丢掉已有的状态（服务重启过）。分支（`POST …/branch`）之后也会发一次，带着分支点之前的消息。可选字段：`usage` / `compactionUsage`（整个会话的用量，Inspector 用），`taskDurations`（对象，键是开始一个任务的用户消息的 `timestamp`，值是这个任务的用时毫秒，按会话文件里条目的写入时间算；对话里"用时"用它） |
+| `session_loaded` | `sessionId`, `messages` | RPC 启动或切换会话时发。`messages` 是恢复出来的上下文（会话树上从叶子到根的那条路径；压缩过的话是摘要消息加上保留下来的消息），前端用它重建界面；收到它时前端替换已有的会话状态。分支（`branch`）之后也会发一次，带着分支点之前的消息。可选字段：`usage` / `compactionUsage`（整个会话及各次压缩的用量），`taskDurations`（对象，键是开始一个任务的用户消息的 `timestamp`，值是这个任务的用时毫秒，按会话文件里条目的写入时间算；对话里"用时"用它） |
 
 ### 由 `coding.AgentSession` 发出的（自动重试，pi 的同名事件）
 
@@ -121,7 +117,7 @@ type RunIO struct {
 
 | 事件 | 字段 | 说明 |
 |---|---|---|
-| `compaction_start` | `reason` | 开始压缩上下文。`reason` 是 `manual`（`POST …/compact`）、`threshold`（上下文超过 `contextWindow - reserveTokens`）或 `overflow`（模型报上下文超长） |
+| `compaction_start` | `reason` | 开始压缩上下文。`reason` 是 `manual`（`compact`）、`threshold`（上下文超过 `contextWindow - reserveTokens`）或 `overflow`（模型报上下文超长） |
 | `compaction_end` | `reason`, `result`, `aborted`, `willRetry`, `errorMessage?` | `reason` 和 `compaction_start` 的相同。成功时 `result` 是 `{summary, firstKeptEntryId, tokensBefore, details}`，失败或被中断时为 `null`，`errorMessage` 说明原因（例如 `Nothing to compact (session too small)`）。`willRetry: true` 只在 `overflow` 压缩成功后出现：接下来重跑刚才失败的那一回合，没有新的用户消息 |
 
 摘要在上下文里是一条 user 消息，文字以 `The conversation history before this point was compacted into the following summary:` 开头、摘要包在 `<summary>` 里（pi 的 `compactionSummary` 角色，goPi 没有新增消息角色，见 `session.SummaryOf`）。前端用同样的前缀认出它，显示成一条提示而不是用户消息。
@@ -132,7 +128,7 @@ type RunIO struct {
 |---|---|---|
 | `queue_update` | `steering`, `followUp`, `discarded?` | 插话 / 追加队列变了：消息进队列、被送进对话（它的用户消息 `message_start` 之后）、或者被丢掉时各发一次，带着两个队列现在的全部文字。`discarded` 是 goPi 加的：运行被中断或出错结束时，还没送出的消息从队列里清掉，它们的文字放在这里，前端提供"放回输入框" |
 
-插话（`POST …/steer`）在当前回合的工具执行完之后、下一次请求模型之前作为用户消息进入对话；追加（`POST …/follow_up`）在 agent 本来要停下时进入。两者在同一次运行里，所以通常不会多出 `agent_start`；只有消息到得太晚（循环已经过了最后一个检查点），`AgentSession` 才在 `agent_end` 之后直接开始下一次运行把它送进去（规则 30）。
+插话（`steer`）在当前回合的工具执行完之后、下一次请求模型之前作为用户消息进入对话；追加（`follow_up`）在 agent 本来要停下时进入。两者在同一次运行里，所以通常不会多出 `agent_start`；只有消息到得太晚（循环已经过了最后一个检查点），`AgentSession` 才在 `agent_end` 之后直接开始下一次运行把它送进去（规则 30）。
 
 ### 保留了名字、没有实现的
 
@@ -151,7 +147,7 @@ type RunIO struct {
 **回合内的顺序**
 
 4. 用户消息（第一回合的 prompt、以后的插话）在 assistant 消息之前。pi 也是先 `turn_start` 再发 prompt 的 `message_start/end`。
-5. 每个回合恰好一条 assistant 消息。`request_sent` 只能在它开始之前；`response_raw` 只能在它的 `message_end` 之后，每回合最多一个。
+5. 每个回合恰好一条 assistant 消息。
 6. 消息不嵌套：`message_start` 和 `message_end` 成对，角色相同。
 7. 工具相关的事件都在 assistant 消息的 `message_end` 之后。
 

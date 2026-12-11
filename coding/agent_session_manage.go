@@ -98,8 +98,7 @@ func (s *AgentSession) SessionStats() protocol.SessionStats {
 //     （pi 的 position "before"），那条消息的文字交回前端；
 //   - clone 为 true：复制当前的整条路径（pi 的 clone，即 fork(leafId, {position: "at"})）。
 //
-// 新会话用和这个会话相同的参数（模型、工具、技能……）创建，原会话不变。pi 是把当前会话换成新会话，
-// 原来的那个就关掉了；Web 界面可以同时开着多个会话，所以 goPi 让两个都留着。
+// 新会话用和这个会话相同的参数（模型、工具、技能……）创建。RPC 随后切换到新会话，原会话可重新打开。
 func (s *AgentSession) Fork(userMessageTimestamp int64, clone bool) (protocol.ForkResult, error) {
 	if !s.begin() {
 		return protocol.ForkResult{}, agent.ErrAlreadyRunning

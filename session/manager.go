@@ -242,7 +242,7 @@ func (m *Manager) flushLocked() error {
 
 // lockSession 拿 <会话文件>.lock 上的排他锁（Windows 用 LockFileEx，Unix 用 flock，见 lock_*.go），
 // 返回释放函数；锁被别的进程拿着时立刻失败，不等待。关闭文件句柄就释放了锁。
-// pi 没有跨进程锁（goPi 新增）：CLAUDE.md 要求一个会话同一时刻只能被一个 agent 追加，进程内由 server 保证，
+// pi 没有跨进程锁（goPi 新增）：CLAUDE.md 要求一个会话同一时刻只能被一个 agent 追加，进程内由 RPC 会话运行时保证，
 // 跨进程（两个 gopi 打开同一个会话）靠这把锁和 persist 里的长度检查。
 func lockSession(path string) (func(), error) {
 	f, err := os.OpenFile(path+".lock", os.O_RDWR|os.O_CREATE, 0o600)
@@ -484,8 +484,7 @@ func (m *Manager) ResetLeaf() {
 // （fork / clone 用）。新会话的文件头记着原会话的文件（parentSession）。
 //
 // 和 pi 的两处不同：
-//   - pi 把自己这个 SessionManager 换成新会话；goPi 返回一个新的 Manager，原会话不动
-//     （Web 里原会话和新会话同时开着，各有各的 agent）。
+//   - pi 把自己这个 SessionManager 换成新会话；goPi 返回一个新的 Manager，原会话不动。
 //   - leafID 为空表示"从第一条消息之前分叉"，得到一个只有文件头的空会话（pi 在这种情况下调用 newSession）。
 //
 // goPi 没有 label 条目，所以不用像 pi 那样把 label 拿掉再重新挂父条目：路径上的条目原样复制，id 和 parentId 都不变。
@@ -689,7 +688,7 @@ func (m *Manager) TaskDurations() map[int64]int64 {
 }
 
 // Usage 对应 pi 的 getSessionStats（agent-session.ts）：整个文件（所有分支）里 assistant 消息和压缩条目的用量合计，
-// 以及每次压缩各自的用量。Inspector 的用量面板在恢复会话时用它显示之前的消耗。
+// 以及每次压缩各自的用量。恢复会话时随 session_loaded 返回。
 func (m *Manager) Usage() (ai.Usage, []ai.Usage) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -921,7 +920,7 @@ var validID = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$`)
 // ErrInvalidID：会话 id 含有不允许的字符。
 var ErrInvalidID = errors.New("Session id must be non-empty, contain only alphanumeric characters, '-', '_', and '.', and start and end with an alphanumeric character")
 
-// ValidID 检查会话 id 的格式（pi 的 assertValidSessionId）。id 会拼进文件名，从网址里来的 id 必须先检查，
+// ValidID 检查会话 id 的格式（pi 的 assertValidSessionId）。id 会拼进文件名，使用前必须先检查，
 // 否则 "../../" 之类的 id 就能读到会话目录外面的文件。
 func ValidID(id string) error {
 	if !validID.MatchString(id) {

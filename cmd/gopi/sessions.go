@@ -1,10 +1,9 @@
 package main
 
-// 会话存在哪里、怎么打开：把 gopi/session（文件格式）、gopi/coding（AgentSession）接起来，给打印模式和 RPC 模式用。
+// 会话存在哪里、怎么打开：把 gopi/session（文件格式）、gopi/coding（AgentSession）接起来，给 RPC 模式用。
 //
 // 对应 pi 的 main.ts 里选会话的部分（--continue、--no-session、--session-dir 这几个参数和
-// SessionManager.create / continueRecent / inMemory 的选择）。Web 模式要同时管理很多会话，
-// 所以多了一个 fileStore，它让 server 能列出、打开保存过的会话。
+// SessionManager.create / continueRecent / inMemory 的选择）。
 
 import (
 	"flag"
@@ -19,6 +18,21 @@ import (
 	"gopi/protocol"
 	"gopi/session"
 )
+
+// initialSession 选择 RPC 启动时的会话（pi 的 main.ts）：-no-session 只在内存里，-c 继续最近的一个，否则新建。
+func initialSession(c options) (*session.Manager, error) {
+	if !persistSessions(c) {
+		return session.InMemory(c.cwd), nil
+	}
+	dir, err := sessionDir(c)
+	if err != nil {
+		return nil, err
+	}
+	if c.continueLast {
+		return session.ContinueRecent(c.cwd, dir)
+	}
+	return session.Create(c.cwd, dir)
+}
 
 // sessionDir 返回会话文件放在哪里：-session-dir 指定的目录，或者 <用户配置目录>/gopi/sessions/--<工作目录>--。
 func sessionDir(c options) (string, error) {
@@ -149,7 +163,7 @@ func sessionChoice(store *config.Store, sm *session.Manager) config.Choice {
 	return c
 }
 
-// runnerFor 把 AgentSession 包成交给 server / 打印模式的 Runner：真实模型每次运行前按这个会话选的模型读一次设置
+// runnerFor 把 AgentSession 包成交给 RPC 运行时的 Runner：真实模型每次运行前按这个会话选的模型读一次设置
 // （settingsRunner），演示模式用固定的假模型，不看设置。
 func runnerFor(c options, store *config.Store, s *coding.AgentSession, sm *session.Manager) protocol.Runner {
 	if c.demo {

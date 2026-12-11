@@ -1,10 +1,9 @@
 package protocol
 
-// 运行时（CLI、Web 服务）这一侧共用的东西：agent 之外发出的事件，以及审批的通用逻辑。
+// RPC 运行时发出的事件和工具审批逻辑。
 //
 // agent 只知道 RunIO.Approve 这一个函数；"这个工具要不要问""用户已经选过总是允许""弹窗前后发事件"
-// 这些都是运行时的事，CLI 和 Web 只是"怎么问用户"不一样（终端里读一行 / 浏览器里弹窗等 POST），
-// 所以把相同的部分写成 ApprovalGate，两边只提供 Ask。
+// 由 ApprovalGate 管理，RPC 提供 Ask 等待宿主回复。
 
 import (
 	"context"

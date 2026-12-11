@@ -1,6 +1,6 @@
-//! 界面 = reduce(事件)：web/src/state/reducer.ts 的 Rust 移植。
+//! 根据 RPC 事件更新会话界面。
 //!
-//! 和 Web 端一样，界面上显示的一切都由 gopi 发来的事件算出来，桌面端从不去问 agent "你现在是什么状态"。
+//! 桌面端通过事件还原会话状态。
 //! `session_loaded` 带的是消息（结果），`from_messages` 把它们直接变成条目；之后的事件增量更新。
 //!
 //! 和 reducer.ts 的差别：
@@ -14,7 +14,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-/// 压缩摘要消息的固定前后缀（session.SummaryOf 和 web 的 COMPACTION_SUMMARY_* 用的同一段文字）。
+/// 压缩摘要消息的固定前后缀（session.SummaryOf 中的同一段文字）。
 pub const COMPACTION_SUMMARY_PREFIX: &str = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
 pub const COMPACTION_SUMMARY_SUFFIX: &str = "\n</summary>";
 
@@ -605,7 +605,7 @@ impl SessionView {
                     });
                 }
             }
-            _ => {} // turn_end、request_sent、response_raw 和不认识的事件：忽略
+            _ => {} // turn_end 和不认识的事件：忽略
         }
     }
 }

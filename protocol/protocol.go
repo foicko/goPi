@@ -1,4 +1,4 @@
-// Package protocol 定义 agent 和所有前端（Web 服务、CLI、评测）之间的两样东西：
+// Package protocol 定义 agent 和 RPC 宿主之间的两样东西：
 //
 //  1. 线上事件格式：agent 发出的每个事件序列化成什么 JSON、按什么顺序出现。
 //     完整说明见 docs/event-contract.md；Check / CheckStream 把这些规则写成了可执行的检查，
@@ -34,10 +34,8 @@ const (
 	ToolExecutionEnd    = "tool_execution_end"
 
 	// goPi 扩展，由 agent 发出。
-	RequestSent = "request_sent" // 每次请求模型前：实际发出的请求体（Inspector 用），可选
-	ResponseRaw = "response_raw" // assistant 消息结束后：这次请求收到的原始流（Inspector 用），可选
 
-	// goPi 扩展，由运行时（server / CLI）在 RunIO.Approve 里发出，agent 不发。
+	// goPi 扩展，由RPC 运行时在 RunIO.Approve 里发出，agent 不发。
 	ToolApprovalRequest  = "tool_approval_request"
 	ToolApprovalResolved = "tool_approval_resolved"
 
@@ -49,7 +47,7 @@ const (
 	AutoRetryStart = "auto_retry_start"
 	AutoRetryEnd   = "auto_retry_end"
 
-	// 由 server 在打开一个保存在磁盘上的会话时发出（事件日志的第一个事件），或者在分支之后发出：
+	// 由 RPC 在启动、切换会话或分支后发出：
 	// 带着当前的全部消息，前端用它重建界面（pi 没有这个事件，见 docs/event-contract.md）。
 	SessionLoaded = "session_loaded"
 
@@ -175,7 +173,7 @@ type SessionStats struct {
 	ContextTokens int `json:"contextTokens"`
 	ContextWindow int `json:"contextWindow"`
 	// ReserveTokens 是压缩设置的 reserveTokens：上下文超过 ContextWindow-ReserveTokens 时自动压缩。
-	// goPi 增加的字段（pi 的 SessionStats 没有），让 Inspector 能画出自动压缩的阈值。
+	// goPi 增加的字段（pi 的 SessionStats 没有），用于显示自动压缩阈值。
 	ReserveTokens  int  `json:"reserveTokens"`
 	AutoCompaction bool `json:"autoCompaction"`
 	AutoRetry      bool `json:"autoRetry"`
@@ -289,8 +287,8 @@ type Runner interface {
 	Run(ctx context.Context, req RunRequest, io RunIO) error
 }
 
-// Envelope 是 SSE 上传输的外层：运行时给每个事件编号、打时间戳。
-// ID 从 1 开始逐个加 1，就是 SSE 的 id:，断线重连时浏览器用 Last-Event-ID 告诉服务器从哪里继续。
+// Envelope 为测试样例中的事件保留编号和时间戳。
+// ID 从 1 开始逐个加 1。
 type Envelope struct {
 	ID    int64           `json:"id"`
 	At    int64           `json:"at"` // Unix 毫秒

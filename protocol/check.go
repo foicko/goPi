@@ -29,7 +29,7 @@ func Check(events []json.RawMessage) error {
 	return nil
 }
 
-// CheckStream 检查运行时写到 SSE 的完整事件流：一行一个 Envelope（JSONL）。
+// CheckStream 检查用 Envelope 包装的完整 JSONL 事件流。
 // 除了每次运行内部的规则，还检查 id 连续、时间戳不倒退、每次运行后紧跟一个 agent_settled（规则 22–23），
 // session_loaded 的位置（规则 24）、自动重试事件的位置（规则 25–27）、压缩事件的位置（规则 28–29）和队列（规则 30）。
 func CheckStream(r io.Reader) error {
@@ -300,8 +300,6 @@ type wireEvent struct {
 	PartialResult         json.RawMessage   `json:"partialResult"`
 	IsError               *bool             `json:"isError"`
 	Decision              Decision          `json:"decision"`
-	Body                  json.RawMessage   `json:"body"`
-	Events                []json.RawMessage `json:"events"`
 }
 
 // checker 的状态。messageEnds 用来核对 agent_end.messages 的条数。
@@ -320,7 +318,6 @@ type turnState struct {
 	tools            map[string]*toolState
 	results          []string // 按顺序出现的 toolResult 消息的 toolCallId
 	pendingApproval  string
-	responseRaw      bool // 本回合已经发过 response_raw
 }
 
 // toolState 跟踪一个工具调用的生命周期：start → （审批）→ update… → end → toolResult 消息。
@@ -397,33 +394,6 @@ func (c *checker) step(raw json.RawMessage) error {
 
 	case TurnEnd:
 		return c.turnEnd(ev)
-
-	case ResponseRaw:
-		t, err := c.inTurn()
-		if err != nil {
-			return err
-		}
-		switch {
-		case t.assistant == nil:
-			return fmt.Errorf("response_raw before the assistant message_end")
-		case t.responseRaw:
-			return fmt.Errorf("response_raw twice in one turn")
-		case ev.Events == nil:
-			return fmt.Errorf("response_raw needs events")
-		}
-		t.responseRaw = true
-
-	case RequestSent:
-		t, err := c.inTurn()
-		if err != nil {
-			return err
-		}
-		if t.assistantStarted {
-			return fmt.Errorf("request_sent after the assistant message started")
-		}
-		if len(ev.Body) == 0 {
-			return fmt.Errorf("request_sent needs body")
-		}
 
 	case MessageStart:
 		return c.messageStart(ev)

@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-goPi is a Go port of the Pi coding agent (badlogic/pi-mono). The UI is a native desktop app (`desktop/`, Rust + GPUI) that drives `gopi -rpc` child processes, one per workspace folder; `gopi -p` is a CLI print mode. Status and what is not ported: `docs/roadmap.md`. Desktop design, status and gaps: `docs/desktop-prototype.md`.
+goPi is a Go port of the Pi coding agent (badlogic/pi-mono). The UI is a native desktop app (`desktop/`, Rust + GPUI) that drives `gopi -rpc` child processes, one per workspace folder. Status and what is not ported: `docs/roadmap.md`. Desktop design, status and gaps: `docs/desktop-prototype.md`.
 
 The Web UI (`web/`, `server/`, `-web`), the tutorial, lessons, `study/`, `awesome-learning/`, `docs/notes/`, `cmd/eventcheck` and `-json` were removed on 2026-12-11 and live on in the tag `archive/web-and-tutorials`. Do not restore them unless asked.
 
@@ -41,7 +41,6 @@ Go 1.27 (if `go` is missing in PowerShell, dot-source `C:\Users\48174\Developmen
 ```bash
 go build ./... && go vet ./... && go test ./...
 go test ./agent -run TestName -v
-go run ./cmd/gopi -p "hi"                # print mode; -model id|provider/id, -yes, -c, -no-session, -tools read,bash,edit,write,grep,find,ls, -settings <file>
 go run ./cmd/gopi -rpc -demo             # RPC mode with the scripted faux model (docs/rpc.md)
 go test ./protocol -run Golden -update   # regenerate golden event streams
 go test ./ai/providers/anthropic -run Golden -update
@@ -63,7 +62,7 @@ When testing, use `-settings` / `GOPI_DESKTOP_CONFIG` on scratch files, never th
 - `config/`: `settings.json` in pi's shape (providers with `api`, `baseUrl`, `apiKey` literal or `$ENV`, `models[]`; defaults; `compaction.enabled`, `retry.enabled`, `systemPrompt`, `approvalMode`). `Store.Public` never contains a key.
 - `protocol/`: event names, `Runner` and optional interfaces, `Envelope`, `Check`/`CheckStream`, `ApprovalGate`, golden streams in `testdata/`. Rules in `docs/event-contract.md`; change doc, `check.go` and goldens together.
 - `rpc/`: pi's `--mode rpc` (jsonl.go, types.go, mode.go) plus goPi's approve, branch, reload_context, list_sessions, set_approval_mode and settings commands (`SettingsHost`, settings.go). One operation at a time, `agent_settled` under the lock that clears `running`, approvals parked until `approve`. Must not import `net/http`. Keep `docs/rpc.md` in sync.
-- `cmd/gopi`: main.go (flags), print.go + approve.go (print mode), rpc.go (`rpcHost`; swaps `os.Stdout` for stderr so only protocol records reach stdout), settings.go (`settingsRunner` resolves the session's model before every run, `discoverModels`), sessions.go, sysprompts.go, demo.go.
+- `cmd/gopi`: main.go (desktop launcher and RPC flags), rpc.go (`rpcHost`; swaps `os.Stdout` for stderr so only protocol records reach stdout), settings.go (`settingsRunner` resolves the session's model before every run, `discoverModels`), sessions.go, sysprompts.go, demo.go.
 - `desktop/`: `rpc.rs` (child process per workspace, reader thread → channel), `state.rs` (UI = reduce(events), tested on `protocol/testdata/*.jsonl`), `workspaces.rs` (`desktop.json`), `app.rs` (workspaces, lazy start, idle stop, response matching), `ui.rs`.
 
 ## Invariants

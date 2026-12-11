@@ -120,9 +120,6 @@ func (c *Client) run(ctx context.Context, model ai.Model, conv ai.Context, opts 
 		log.stage = "http_error"
 		out.RetryAfter = ai.RetryAfterHeader(resp.Header)
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		if opts.OnRawEvent != nil {
-			opts.OnRawEvent("http_error", string(data))
-		}
 		if resp.StatusCode == http.StatusRequestEntityTooLarge {
 			return fmt.Errorf("OpenAI Responses HTTP 413: request too large (%d bytes); reduce attachments or compact the conversation", log.bytes)
 		}
@@ -136,7 +133,7 @@ func (c *Client) run(ctx context.Context, model ai.Model, conv ai.Context, opts 
 	if t.cancelled {
 		return context.Cause(ctx)
 	}
-	return t.translate(ctx, resp.Body, opts.OnRawEvent)
+	return t.translate(ctx, resp.Body)
 }
 
 // Endpoint 返回请求地址：<BaseURL>/responses，BaseURL 为空时用官方地址。

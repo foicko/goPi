@@ -12,7 +12,7 @@
 //
 // 事件严格按真实 provider 的顺序发出：start →（每个块 *_start → *_delta… → *_end）→ done / error，
 // 文本和工具参数都切成小块，每一块之前检查 ctx，取消时以 aborted 结束并保留已经发出的部分。
-// OnRequest 收到 {model, system, messages, tools} 的 JSON，OnRawEvent 收到每个 ai.Event 的 JSON（假 provider 的"线上格式"）。
+// OnRequest 收到 {model, system, messages, tools} 的 JSON。
 package faux
 
 import (
@@ -212,17 +212,6 @@ func (p *Provider) Stream(ctx context.Context, model ai.Model, conv ai.Context, 
 	// step 在 Stream 的调用方 goroutine 里同步执行（不在后台），这样 Step 函数里调用 t.Fatal 之类也是安全的。
 	script := step(conv)
 	return ai.NewEventStream(ctx, func(ctx context.Context, send func(ai.Event) bool) *ai.AssistantMessage {
-		// 假 provider 没有线上格式，它的"原始流"就是它发出的 ai.Event 本身：每个事件以 JSON 交给 OnRawEvent，
-		// Inspector 的"响应"页在演示模式下也有东西可看。
-		emit := send
-		if opts.OnRawEvent != nil {
-			emit = func(ev ai.Event) bool {
-				if data, err := json.Marshal(ev); err == nil {
-					opts.OnRawEvent(string(ev.Type), string(data))
-				}
-				return send(ev)
-			}
-		}
 		out := &ai.AssistantMessage{
 			Content:   []ai.Content{},
 			API:       api,
@@ -233,13 +222,13 @@ func (p *Provider) Stream(ctx context.Context, model ai.Model, conv ai.Context, 
 		if script == nil {
 			out.StopReason = ai.StopReasonError
 			out.ErrorMessage = "faux: step returned nil"
-			emit(ai.Event{Type: ai.EventError, Reason: out.StopReason, Message: out})
+			send(ai.Event{Type: ai.EventError, Reason: out.StopReason, Message: out})
 			return out
 		}
 		out.ResponseID = fmt.Sprintf("faux_resp_%d", time.Now().UnixNano())
 		out.Usage = estimateUsage(conv, script)
 
-		s := &streamer{ctx: ctx, emit: emit, out: out, chunk: chunk, delay: delay}
+		s := &streamer{ctx: ctx, emit: send, out: out, chunk: chunk, delay: delay}
 		// start 事件里放一份不含内容的消息头副本：out 之后还会被修改，不能把同一个指针交出去（会有数据竞争）。
 		header := *out
 		header.Content = nil
@@ -258,10 +247,10 @@ func (p *Provider) Stream(ctx context.Context, model ai.Model, conv ai.Context, 
 		}
 		if out.StopReason == ai.StopReasonError || out.StopReason == ai.StopReasonAborted {
 			out.ErrorMessage = script.ErrorMessage
-			emit(ai.Event{Type: ai.EventError, Reason: out.StopReason, Message: out})
+			send(ai.Event{Type: ai.EventError, Reason: out.StopReason, Message: out})
 			return out
 		}
-		emit(ai.Event{Type: ai.EventDone, Reason: out.StopReason, Message: out})
+		send(ai.Event{Type: ai.EventDone, Reason: out.StopReason, Message: out})
 		return out
 	})
 }

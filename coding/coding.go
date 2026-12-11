@@ -6,7 +6,7 @@
 //	coding.go        ← sdk.ts            New：选工具、拼 system prompt、创建 agent.Agent
 //	agent_session.go ← agent-session.ts  AgentSession：消息写进会话文件、临时性错误自动重试
 //
-// CLI（cmd/gopi）和 Web 服务（server）都通过 NewSession 创建 agent，所以两边的行为完全一样。
+// cmd/gopi 为 RPC 宿主调用 NewSession 创建 agent。
 //
 //	resource_loader.go ← resource-loader.ts LoadProjectContextFiles：AGENTS.md 等说明文件
 //	skills.go / prompt_templates.go / frontmatter.go ← skills.ts / prompt-templates.ts / utils/frontmatter.ts
@@ -37,12 +37,10 @@ type Options struct {
 	// Shell 是 bash 工具用的 shell；nil 时用 shell.Default()（Git Bash 优先，找不到用 PowerShell）。
 	Shell *shell.Shell
 
-	ThinkingLevel   ai.ThinkingLevel
-	MaxTokens       int
-	EmitRequestSent bool
-	EmitResponseRaw bool
-	ToolExecution   agent.ToolExecutionMode
-	Messages        []ai.Message // 已有的历史
+	ThinkingLevel ai.ThinkingLevel
+	MaxTokens     int
+	ToolExecution agent.ToolExecutionMode
+	Messages      []ai.Message // 已有的历史
 	// Tools 是启用的工具名（pi 的 --tools），空表示默认的 read、bash、edit、write。见 tools.Select。
 	Tools []string
 
@@ -196,22 +194,20 @@ func newAgent(o Options, historyTool *agent.Tool) (*agent.Agent, SystemPromptOpt
 	}
 
 	a = agent.New(agent.Options{
-		SystemPrompt:    BuildSystemPrompt(prompt),
-		Model:           o.Model,
-		ThinkingLevel:   o.ThinkingLevel,
-		Tools:           toolList,
-		Messages:        o.Messages,
-		Provider:        o.Provider,
-		StreamOptions:   ai.StreamOptions{MaxTokens: o.MaxTokens},
-		EmitRequestSent: o.EmitRequestSent,
-		EmitResponseRaw: o.EmitResponseRaw,
-		ToolExecution:   o.ToolExecution,
+		SystemPrompt:  BuildSystemPrompt(prompt),
+		Model:         o.Model,
+		ThinkingLevel: o.ThinkingLevel,
+		Tools:         toolList,
+		Messages:      o.Messages,
+		Provider:      o.Provider,
+		StreamOptions: ai.StreamOptions{MaxTokens: o.MaxTokens},
+		ToolExecution: o.ToolExecution,
 	})
 	return a, prompt, nil
 }
 
 // NeedsApproval 报告一个工具调用执行前要不要问用户：文件读取和会话原文读取不问；其余的（write、edit、
-// bash、powershell）会改文件或执行任意命令，要问。pi 本身没有审批（靠扩展实现），这是 goPi 的默认策略，CLI 和 Web 共用。
+// bash、powershell）会改文件或执行任意命令，要问。pi 本身没有审批（靠扩展实现），这是 goPi 的默认策略，RPC 工具审批沿用这套规则。
 func NeedsApproval(toolName string) bool {
 	switch toolName {
 	case "read", "grep", "find", "ls", sessionMessageTool:

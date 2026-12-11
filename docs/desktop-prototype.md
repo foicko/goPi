@@ -2,7 +2,7 @@
 
 > 2026-12-10 起草；2026-12-11 写出第一版（见第 0 节）。
 > 目标：秒启动、低内存的原生桌面端。界面用 Rust 的 GPUI 写，agent 仍是 Go 的 `gopi`，以子进程方式通过 [RPC 模式](rpc.md) 驱动。
-> 界面结构参考 UI Hub 的 `agent-workspace` 配方（Web UI 用的 beUI 也出自那里），只取原型需要的部分。
+> 界面结构参考 UI Hub 的 `agent-workspace` 配方，只取原型需要的部分。
 > 可交互的界面原型（Artifact，私有）：<https://claude.ai/artifact/Agc9Du8XDLCTB3MJEDvp1q>。它用脚本模拟事件流，演示第 3 节的布局和交互，不连真的 gopi。
 
 ## 0. 现状（2026-12-11）
@@ -19,7 +19,7 @@ cargo +stable-x86_64-pc-windows-msvc run --manifest-path desktop/Cargo.toml -- -
 - Cargo 会从当前源码构建配套的 `gopi`。分发时把配套的 `gopi.exe` 放在桌面 exe 旁边。可用 `GOPI_BIN` 显式指定后端，或用 `GOPI_DESKTOP_CONFIG` 指定测试用的工作区列表。
 - 冒烟测试：`GOPI_DESKTOP_PROMPT=…` 启动后发一条消息；`GOPI_DESKTOP_SETTINGS=providers|chat|workspaces|general` 启动后直接打开设置页的那一页。给子进程加 `-settings <临时文件>`，就不会碰真的 `settings.json`。
 - `cargo test` 跑下面这些：
-  - reducer 测试：读 `protocol/testdata/*.jsonl` 的黄金流，和 Web 的 `reducer.test.ts` 断言一致；
+  - reducer 测试：读 `protocol/testdata/*.jsonl` 的黄金流；
   - `desktop.json` 的读写测试；
   - 端到端测试：真的启动 `gopi -rpc -demo`，审批工具，一直跑到 `agent_settled`。找不到 gopi 时跳过。
 
@@ -28,7 +28,7 @@ cargo +stable-x86_64-pc-windows-msvc run --manifest-path desktop/Cargo.toml -- -
 | 文件 | 内容 |
 |---|---|
 | `rpc.rs` | `RpcClient`：`CREATE_NO_WINDOW` 启动 `gopi -rpc -cwd`。读线程按 `\n` 切行，送进通道。stderr 转到桌面端的 stderr。Drop 时关 stdin，1 秒还不退出就强杀 |
-| `state.rs` | `SessionView::apply(event)`，是 `reducer.ts` 的移植。RPC 事件没有 Envelope，所以不按 id 去重；时间用收到事件的时刻；不做分页历史 |
+| `state.rs` | `SessionView::apply(event)`。RPC 事件没有 Envelope，所以不按 id 去重；时间用收到事件的时刻；不做分页历史 |
 | `workspaces.rs` | `desktop.json` 读写（先写临时文件再改名）。文件读坏了就在侧栏报错，不覆盖。还存 `idle_minutes`（空闲关闭，默认 10，0 = 从不）和 `restore_last`（启动时回到上次的会话，默认是） |
 | `app.rs` | 工作区和子进程：只启动当前工作区，空闲超过 `idle_minutes` 关掉其他的。合批：一次取完通道里的记录，只 `notify` 一次。回应按 id 对应：记下"回来后做什么"。启动后回到上次的会话 |
 | `settings.rs` | 设置页：模型服务商（卡片、就地编辑、从接口发现模型、两次点击确认删除，默认服务商不能删）、对话（系统提示词预设、Turbo / 自动压缩 / 自动重试）、工作区（列表、移除、空闲关闭时长）、通用（回到上次会话、关于）。前两页通过当前（或任一就绪的）工作区的 gopi 发设置命令，回应走 `Pending::Settings`，错误显示在设置页上；保存服务商后所有运行中的工作区重新取模型列表 |
@@ -53,10 +53,10 @@ cargo +stable-x86_64-pc-windows-msvc run --manifest-path desktop/Cargo.toml -- -
 
 ## 1. 原则
 
-- **后端一行不改**：桌面端只是 `gopi -rpc` 的又一个客户端，和 Web UI 平级。缺什么能力先补到 RPC 协议里，不在 Rust 里重做 agent 逻辑。
+- **交互通过 RPC**。桌面端通过 `gopi -rpc` 调用 Go agent。
 - **多个文件夹作为工作区**：像 Codex、Claude 的桌面端那样，侧栏可以添加多个项目文件夹，每个文件夹下面列出自己的会话。
-- **界面 = reduce(事件)**：照搬 Web 前端的思路（`web/src/state/reducer.ts`）。`session_loaded` 重置视图，之后每个事件只追加或更新条目。
-- **原型只做"能用来写代码"的最小闭环**：管理工作区、看会话、发消息、看流式输出和工具调用、审批、中断、换会话，加一个设置页（服务商和模型、对话选项、工作区、通用）。文件树、导出、图片等继续用 Web UI（`gopi -web`）。
+- **界面 = reduce(事件)**。`session_loaded` 重置视图，之后每个事件只追加或更新条目。
+- **原型只做"能用来写代码"的最小闭环**：管理工作区、看会话、发消息、看流式输出和工具调用、审批、中断、换会话，加一个设置页（服务商和模型、对话选项、工作区、通用）。文件树、会话导出和图片交互仍待实现。
 
 ## 2. 工作区和进程结构
 
@@ -156,7 +156,7 @@ desktop/
 关键做法：
 
 - **事件合批**：读线程只把解析好的事件推进通道；UI 侧一次取完通道里的全部事件再 `reduce`，最后 `cx.notify()` 一次。流式文字一秒几十个 delta 也只触发每帧一次重绘。
-- **状态测试不依赖界面**：`state.rs` 用 `protocol/testdata/*.jsonl` 的黄金事件流做单测，和 `web/` 的 reducer 测试读同一批文件，两个前端对同一个流应得出同样的条目序列。
+- **状态测试不依赖界面**：`state.rs` 用 `protocol/testdata/*.jsonl` 的黄金事件流做单测，验证回放后的会话状态。
 - **长会话**：对话用虚拟列表，只排版可见条目；工具结果默认折叠，展开时才排版全文。
 
 ## 5. 性能目标（原型就要测）
@@ -176,7 +176,7 @@ desktop/
 |---|---|---|
 | M0 探路 | 定工具链和 GPUI 版本；空窗口 + 启动 `gopi -rpc -demo`，把事件打印到日志 | Windows 上编译运行通过，测出空窗口的启动时间和内存 |
 | M1 只读 | `state.rs` + 对话视图：启动后显示 `session_loaded` 的历史，demo 模式下流式显示 | 黄金流单测通过；demo 回复流畅 |
-| M2 交互 | 输入框、中断、内嵌审批 | 用真实模型改一个文件，全程不碰 Web UI |
+| M2 交互 | 输入框、中断、内嵌审批 | 用桌面端驱动真实模型改一个文件 |
 | M3 工作区 | `desktop.json`、添加 / 移除文件夹、按需启动和空闲关闭、侧栏分组、会话新建和切换 | 两个工作区同时运行互不影响；重启桌面端后回到上次的会话 |
 | M4 收尾 | 测性能表；子进程崩溃恢复；打包（exe + gopi.exe 放一起） | 第 5 节的指标达标或写明差距 |
 
@@ -193,4 +193,4 @@ desktop/
   - 上下文拆分：`SessionStats` 现在只有总的 `contextTokens`、`contextWindow`、`reserveTokens`。加一个 goPi 字段 `systemPromptTokens`（system prompt + 工具定义，按 chars/4 估算，和 compaction 的估算口径一致），"对话" = `contextTokens - systemPromptTokens`。圆环在每次 `agent_settled`、`compaction_end`、切换会话后重新取一次，不在流式输出时轮询。
 - **RPC 缺口：设置页**（M3 之后补）：`get_settings`（`Store.Public` 的内容）、`set_defaults`、`put_provider` / `delete_provider`、`discover_models`、`list_system_prompts`。它们改的是所有工作区共用的 `settings.json`，任意一个工作区的 gopi 进程执行都行，桌面端固定用当前工作区的进程；其他进程每次运行前会重新读设置（`settingsRunner`），不用通知。
 
-参考：deepseek-harness（dsh）的 `docs/architecture.md`、`docs/subsystems/working-directory.md` 和桌面宿主的做法（借鉴了"会话固定一个目录、只有宿主能改""宿主拥有子进程、等就绪记录"两点，没有借鉴它的插件框架）；UI Hub MCP 的 `ui-hub://recipes`（`agent-workspace`、`agent-chat`）和 `ui-hub://anti-patterns`；Web 端的对应实现见 `web/src/App.tsx`、`web/src/state/reducer.ts`。
+参考：deepseek-harness（dsh）的 `docs/architecture.md`、`docs/subsystems/working-directory.md` 和桌面宿主的做法（借鉴了"会话固定一个目录、只有宿主能改""宿主拥有子进程、等就绪记录"两点，没有借鉴它的插件框架）；UI Hub MCP 的 `ui-hub://recipes`（`agent-workspace`、`agent-chat`）和 `ui-hub://anti-patterns`。

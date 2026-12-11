@@ -60,15 +60,13 @@ func TestClientStreamsRecordedResponse(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// OnRequest / OnRawEvent 在 provider 的后台 goroutine 里被调用，测试 goroutine 读这些变量时要加锁，
+	// OnRequest 在 provider 的后台 goroutine 里被调用，测试 goroutine 读这些变量时要加锁，
 	// 否则 go test -race 会报数据竞争。
 	var mu sync.Mutex
 	var requestBody []byte
-	var rawEvents int
 	c := &Client{APIKey: "test-key"}
 	s := c.Stream(context.Background(), modelFor(srv), simpleContext(), ai.StreamOptions{
-		OnRequest:  func(b []byte) { mu.Lock(); requestBody = b; mu.Unlock() },
-		OnRawEvent: func(event, data string) { mu.Lock(); rawEvents++; mu.Unlock() },
+		OnRequest: func(b []byte) { mu.Lock(); requestBody = b; mu.Unlock() },
 	})
 	var types []ai.Event
 	for ev := range s.All() {
@@ -96,9 +94,6 @@ func TestClientStreamsRecordedResponse(t *testing.T) {
 	defer mu.Unlock()
 	if !strings.Contains(string(requestBody), `"read_file"`) {
 		t.Fatalf("OnRequest got %s", requestBody)
-	}
-	if rawEvents != 73 { // tool.sse 里的事件数
-		t.Fatalf("OnRawEvent called %d times", rawEvents)
 	}
 }
 

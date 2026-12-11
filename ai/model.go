@@ -66,8 +66,7 @@ type StreamOptions struct {
 	// Reasoning 为空或 ThinkingOff 时不开启思考；模型不支持思考（Model.Reasoning 为 false）时忽略。
 	Reasoning ThinkingLevel
 
-	// 下面两个钩子给 Inspector（阶段 7）和调试用：拿到实际发出的请求体和收到的原始 SSE。
-	// 它们在 provider 的后台 goroutine 里被调用，实现时要注意并发安全，并且不要阻塞太久。
-	OnRequest  func(body []byte)
-	OnRawEvent func(event, data string)
+	// OnRequest 提供实际发出的请求体，供调试使用。
+	// provider 可能在后台 goroutine 中调用它，实现需要保证并发安全。
+	OnRequest func(body []byte)
 }

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"strings"
 	"testing"
 )
@@ -127,12 +126,6 @@ func TestCheckRejectsCommonMistakes(t *testing.T) {
 			out := append([]json.RawMessage{}, evs[:len(evs)-1]...)
 			return append(out, json.RawMessage(`{"type":"agent_end","messages":[]}`))
 		}, "agent_end has 0 messages"},
-		{"response_raw before message_end", "text", 0, func(evs []json.RawMessage) []json.RawMessage {
-			i := slices.IndexFunc(evs, func(e json.RawMessage) bool { return TypeOf(e) == ResponseRaw })
-			raw := evs[i]
-			out := slices.Delete(slices.Clone(evs), i, i+1)
-			return slices.Insert(out, i-1, raw)
-		}, "still open"},
 		{"unknown event", "text", 0, func(evs []json.RawMessage) []json.RawMessage {
 			out := append([]json.RawMessage{}, evs[:2]...)
 			out = append(out, json.RawMessage(`{"type":"turn_begin"}`))

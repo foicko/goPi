@@ -84,14 +84,14 @@ func settingsProvider(showRaw bool) ai.Provider {
 	})
 }
 
-// noKeyError 是选中的服务商没有 key 时 Run 返回的错误；server 把它放进 agent_settled 的 errorMessage，界面上显示"没能开始"。
+// noKeyError 是选中的服务商没有 key 时 Run 返回的错误；RPC 把它放进 agent_settled 的 errorMessage，界面上显示"没能开始"。
 func noKeyError(r config.Resolved) error {
 	return fmt.Errorf("服务商 %s 还没有 API key：点左下角的「设置」填写", r.ProviderName)
 }
 
 // settingsRunner 包住一个 AgentSession，记住这个会话选的模型（choice）。每次 Run 之前按 choice 从设置里查出
 // 模型和 key 交给 agent（AgentSession 接着会把变化记进会话文件）。choice 指的模型被删掉时用默认模型。
-// server 保证同一个会话一次只跑一个 Run（正在运行时 prompt 返回 409），所以这里改 agent 的状态不会和运行中的循环冲突。
+// RPC 在有操作运行时会拒绝新的 prompt，所以这里改 agent 的状态不会和运行中的循环冲突。
 type settingsRunner struct {
 	sess       *coding.AgentSession
 	store      *config.Store

@@ -3,7 +3,7 @@ package main
 // 【RPC 模式】本文件属于 2026-12-10 移植的 RPC 模式（分支 rpc-mode，回退点是标签 pre-rpc-mode）。
 //
 // -rpc：把 gopi 当成子进程，用 stdin / stdout 上的 JSONL 驱动（pi 的 --mode rpc，协议见 gopi/rpc 包）。
-// 这里只做接线：选一开始的会话（和打印模式一样：新建、-c 继续、-no-session 只在内存里），
+// 这里只做接线：选一开始的会话（新建、-c 继续、-no-session 只在内存里），
 // 实现 rpc.Host（新建 / 打开会话、列出模型和会话、自动压缩 / 重试的开关），然后交给 rpc.Run。
 
 import (
@@ -38,7 +38,7 @@ func rpcMode(ctx context.Context, c options, store *config.Store) int {
 		}
 		host.dir = dir
 	}
-	sm, err := printSession(c) // 和打印模式一样：-no-session 只在内存里，-c 继续最近的一个，否则新建
+	sm, err := initialSession(c)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gopi:", err)
 		return 1
@@ -49,7 +49,7 @@ func rpcMode(ctx context.Context, c options, store *config.Store) int {
 		return 1
 	}
 
-	// 审批：-yes 全部放行；否则和 Web 一样看设置里的审批模式（Turbo 全部放行），每次工具调用时现读。
+	// 审批：-yes 全部放行；否则读取设置里的审批模式（Turbo 全部放行），每次工具调用时现读。
 	needs := func(toolName string) bool {
 		if host.ApprovalMode() == config.ApprovalModeTurbo {
 			return false
@@ -75,7 +75,7 @@ type rpcHost struct {
 
 var _ rpc.Host = (*rpcHost)(nil)
 
-// runner 用会话管理器 sm 组装一个会话（和 Web 模式的 fileStore 一样：newSession + runnerFor）。
+// runner 用会话管理器 sm 组装一个会话。
 func (h *rpcHost) runner(sm *session.Manager) (protocol.Runner, error) {
 	s, err := newSession(h.c, h.store, sm)
 	if err != nil {
@@ -193,7 +193,7 @@ func (h *rpcHost) SetAutoRetry(r protocol.Runner, on bool) error {
 	return h.store.SetDefaults(config.DefaultsUpdate{AutoRetry: &on})
 }
 
-// ApprovalMode 是现在生效的审批模式：-yes 等于 turbo；演示模式看内存里的值；否则读设置文件（和 Web 共用）。
+// ApprovalMode 是现在生效的审批模式：-yes 等于 turbo；演示模式看内存里的值；否则读设置文件。
 func (h *rpcHost) ApprovalMode() string {
 	if h.c.yes {
 		return config.ApprovalModeTurbo
@@ -208,7 +208,7 @@ func (h *rpcHost) ApprovalMode() string {
 	return h.store.ApprovalMode()
 }
 
-// SetApprovalMode 写进 settings.json 的 approvalMode（Web 设置页的同一个开关）；演示模式只改内存。
+// SetApprovalMode 写进 settings.json 的 approvalMode；演示模式只改内存。
 func (h *rpcHost) SetApprovalMode(mode string) error {
 	if h.c.demo {
 		h.mu.Lock()

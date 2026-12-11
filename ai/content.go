@@ -48,7 +48,6 @@ type ImageContent struct {
 // Arguments 保存模型给出的 JSON 对象原文（json.RawMessage），而不是 map[string]any：
 //   - 阶段 2 的工具可以直接 json.Unmarshal 进自己的参数结构体；
 //   - 回放给 Anthropic 时作为 input 对象原样嵌入，不会被改写；
-//   - Inspector 显示的就是模型实际给出的内容。
 //
 // 参数不是合法 JSON 时（例如输出被 max_tokens 截断），Arguments 为 {}，
 // ArgumentsError 写明原因和收到的原文，由工具校验阶段报告给模型（对应 pi 的 argumentsError）。

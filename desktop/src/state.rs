@@ -1,0 +1,869 @@
+//! 界面 = reduce(事件)：web/src/state/reducer.ts 的 Rust 移植。
+//!
+//! 和 Web 端一样，界面上显示的一切都由 gopi 发来的事件算出来，桌面端从不去问 agent "你现在是什么状态"。
+//! `session_loaded` 带的是消息（结果），`from_messages` 把它们直接变成条目；之后的事件增量更新。
+//!
+//! 和 reducer.ts 的差别：
+//! - RPC 的事件没有 Envelope（没有 id 和 at），所以没有"忽略重复 id"这一步，时间由调用方传入（收到事件的时刻）。
+//! - Rust 里就地修改（`&mut self`），不做不可变更新：GPUI 不靠引用比较判断重绘，改完调用 `cx.notify()` 即可。
+//! - 分页历史（`before`、`prependHistory`）先不做：桌面端拿到的 `session_loaded` 是完整的。
+//! - 事件用 `serde_json::Value` 读，不为每种事件定义结构体：协议以 docs/event-contract.md 为准，
+//!   这里只取界面要的字段，不认识的事件和字段一律忽略。
+
+use std::collections::HashMap;
+
+use serde_json::Value;
+
+/// 压缩摘要消息的固定前后缀（session.SummaryOf 和 web 的 COMPACTION_SUMMARY_* 用的同一段文字）。
+pub const COMPACTION_SUMMARY_PREFIX: &str = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
+pub const COMPACTION_SUMMARY_SUFFIX: &str = "\n</summary>";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolStatus {
+    Pending,
+    Waiting,
+    Running,
+    Success,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolView {
+    pub id: String,
+    pub name: String,
+    /// 流式拼起来的参数原文；结束后换成格式化的 JSON。
+    pub args_text: String,
+    pub args: Value,
+    pub status: ToolStatus,
+    /// pending / once / always / deny / aborted
+    pub approval: Option<String>,
+    pub result_text: String,
+    pub partial_text: String,
+    pub duration_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Block {
+    Text { text: String, done: bool },
+    Thinking { text: String, done: bool },
+    Tool { tool_call_id: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Warn,
+    Ok,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+pub enum Item {
+    User {
+        text: String,
+    },
+    Assistant {
+        blocks: Vec<Block>,
+        stop_reason: Option<String>,
+        error_message: Option<String>,
+    },
+    /// 对话里的一行提示。detail：可以展开的全文（压缩摘要）；restore：可以放回输入框的文字。
+    Notice {
+        tone: Tone,
+        text: String,
+        detail: Option<String>,
+        restore: Option<String>,
+        retry: bool,
+    },
+    /// 一个任务用了多久，显示在任务最后面。outcome：aborted / error。
+    Duration {
+        ms: u64,
+        outcome: Option<&'static str>,
+        wait_ms: Option<u64>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RetryView {
+    pub attempt: u64,
+    pub max_attempts: u64,
+    pub until: u64,
+    pub error_message: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settled {
+    pub aborted: bool,
+    pub error_message: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SessionView {
+    pub items: Vec<Item>,
+    pub tools: HashMap<String, ToolView>,
+    /// agent_start（或 compaction_start）到 agent_settled 之间。
+    pub running: bool,
+    pub turn: u32,
+    pub task_started_at: Option<u64>,
+    approval_wait_ms: u64,
+    approval_since: Option<u64>,
+    /// 正在流式输出的块类型：thinking / text / tool。
+    pub streaming: Option<&'static str>,
+    pub last_settled: Option<Settled>,
+    pub retry: Option<RetryView>,
+    pub compacting: Option<String>,
+    pub queue_steering: Vec<String>,
+    pub queue_follow_up: Vec<String>,
+}
+
+fn s(v: &Value, k: &str) -> String {
+    v.get(k)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn opt_s(v: &Value, k: &str) -> Option<String> {
+    v.get(k)
+        .and_then(Value::as_str)
+        .filter(|x| !x.is_empty())
+        .map(str::to_string)
+}
+
+fn u(v: &Value, k: &str) -> u64 {
+    v.get(k).and_then(Value::as_u64).unwrap_or(0)
+}
+
+/// 内容块数组里的文字部分。
+pub fn text_of(content: &Value) -> String {
+    content
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|c| c["type"] == "text")
+                .map(|c| c["text"].as_str().unwrap_or(""))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn pretty(v: &Value) -> String {
+    serde_json::to_string_pretty(v).unwrap_or_default()
+}
+
+/// 压缩摘要消息里的摘要；不是摘要消息时返回 None。
+pub fn summary_of(text: &str) -> Option<&str> {
+    text.strip_prefix(COMPACTION_SUMMARY_PREFIX)?
+        .strip_suffix(COMPACTION_SUMMARY_SUFFIX)
+}
+
+fn seconds(ms: u64) -> String {
+    if ms % 1000 == 0 {
+        format!("{}", ms / 1000)
+    } else {
+        format!("{:.1}", ms as f64 / 1000.0)
+    }
+}
+
+impl SessionView {
+    /// 把一条 assistant 消息的内容变成块；toolCall 块同时登记到 tools 里。
+    fn blocks_of(&mut self, m: &Value) -> Vec<Block> {
+        let mut blocks = Vec::new();
+        for c in m["content"].as_array().into_iter().flatten() {
+            match c["type"].as_str() {
+                Some("text") => blocks.push(Block::Text {
+                    text: s(c, "text"),
+                    done: true,
+                }),
+                Some("thinking") => blocks.push(Block::Thinking {
+                    text: s(c, "thinking"),
+                    done: true,
+                }),
+                Some("toolCall") => {
+                    let id = s(c, "id");
+                    let t = self
+                        .tools
+                        .entry(id.clone())
+                        .or_insert_with(|| ToolView::new(&id, &s(c, "name")));
+                    t.args = c["arguments"].clone();
+                    t.args_text = pretty(&t.args);
+                    blocks.push(Block::Tool { tool_call_id: id });
+                }
+                _ => {}
+            }
+        }
+        blocks
+    }
+
+    /// fromMessages：从一组消息直接得到界面状态（session_loaded 用）。
+    /// 恢复出来的工具都已经结束了：有结果的按 isError 显示，没有结果的（工具没执行）显示为失败。
+    fn load_messages(&mut self, messages: &Value, durations: &Value) {
+        let mut pending: Option<u64> = None;
+        let flush = |items: &mut Vec<Item>, p: &mut Option<u64>| {
+            if let Some(ms) = p.take().filter(|ms| *ms > 0) {
+                items.push(Item::Duration {
+                    ms,
+                    outcome: None,
+                    wait_ms: None,
+                });
+            }
+        };
+        for m in messages.as_array().into_iter().flatten() {
+            match m["role"].as_str() {
+                Some("user") => {
+                    let text = text_of(&m["content"]);
+                    let ts = m["timestamp"].as_i64().unwrap_or(0);
+                    if let Some(summary) = summary_of(&text) {
+                        self.items.push(Item::Notice {
+                            tone: Tone::Ok,
+                            text: "之前的对话已压缩成摘要".into(),
+                            detail: Some(summary.to_string()),
+                            restore: None,
+                            retry: false,
+                        });
+                        continue;
+                    }
+                    if let Some(ms) = durations.get(ts.to_string()).and_then(Value::as_u64) {
+                        flush(&mut self.items, &mut pending);
+                        pending = Some(ms);
+                    }
+                    self.items.push(Item::User { text });
+                }
+                Some("assistant") => {
+                    let blocks = self.blocks_of(m);
+                    self.items.push(Item::Assistant {
+                        blocks,
+                        stop_reason: opt_s(m, "stopReason"),
+                        error_message: opt_s(m, "errorMessage"),
+                    });
+                }
+                Some("toolResult") => {
+                    if let Some(t) = self.tools.get_mut(m["toolCallId"].as_str().unwrap_or("")) {
+                        t.status = if m["isError"].as_bool().unwrap_or(false) {
+                            ToolStatus::Error
+                        } else {
+                            ToolStatus::Success
+                        };
+                        t.result_text = text_of(&m["content"]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        flush(&mut self.items, &mut pending);
+        for t in self.tools.values_mut() {
+            if t.status == ToolStatus::Pending {
+                t.status = ToolStatus::Error;
+            }
+        }
+    }
+
+    fn last_assistant(&mut self) -> Option<&mut Vec<Block>> {
+        match self.items.last_mut() {
+            Some(Item::Assistant { blocks, .. }) => Some(blocks),
+            _ => None,
+        }
+    }
+
+    fn set_block(&mut self, i: usize, b: Block) {
+        if let Some(blocks) = self.last_assistant() {
+            if blocks.len() <= i {
+                blocks.resize(
+                    i + 1,
+                    Block::Text {
+                        text: String::new(),
+                        done: true,
+                    },
+                );
+            }
+            blocks[i] = b;
+        }
+    }
+
+    /// message_update 里的块事件。块按 contentIndex 0、1、2… 依次出现，所以 blocks[contentIndex] 就是它。
+    fn apply_block_event(&mut self, ev: &Value) {
+        let i = u(ev, "contentIndex") as usize;
+        let ty = ev["type"].as_str().unwrap_or("");
+        match ty {
+            "text_start" => {
+                self.set_block(
+                    i,
+                    Block::Text {
+                        text: String::new(),
+                        done: false,
+                    },
+                );
+                self.streaming = Some("text");
+            }
+            "thinking_start" => {
+                self.set_block(
+                    i,
+                    Block::Thinking {
+                        text: String::new(),
+                        done: false,
+                    },
+                );
+                self.streaming = Some("thinking");
+            }
+            "text_delta" | "thinking_delta" => {
+                let delta = s(ev, "delta");
+                if let Some(Block::Text { text, .. } | Block::Thinking { text, .. }) =
+                    self.last_assistant().and_then(|b| b.get_mut(i))
+                {
+                    text.push_str(&delta);
+                }
+            }
+            "text_end" | "thinking_end" => {
+                let content = opt_s(ev, "content");
+                if let Some(Block::Text { text, done } | Block::Thinking { text, done }) =
+                    self.last_assistant().and_then(|b| b.get_mut(i))
+                {
+                    if let Some(c) = content {
+                        *text = c;
+                    }
+                    *done = true;
+                }
+            }
+            "toolcall_start" => {
+                let tc = &ev["toolCall"];
+                let id = opt_s(tc, "id").unwrap_or_else(|| format!("call-{i}"));
+                let name = opt_s(tc, "name").unwrap_or_else(|| "?".into());
+                self.set_block(
+                    i,
+                    Block::Tool {
+                        tool_call_id: id.clone(),
+                    },
+                );
+                self.streaming = Some("tool");
+                self.tools.insert(id.clone(), ToolView::new(&id, &name));
+            }
+            "toolcall_delta" => {
+                let id = match self.last_assistant().and_then(|b| b.get(i)) {
+                    Some(Block::Tool { tool_call_id }) => tool_call_id.clone(),
+                    _ => return,
+                };
+                if let Some(t) = self.tools.get_mut(&id) {
+                    t.args_text.push_str(&s(ev, "delta"));
+                }
+            }
+            "toolcall_end" => {
+                let tc = &ev["toolCall"];
+                if let Some(t) = self.tools.get_mut(tc["id"].as_str().unwrap_or("")) {
+                    t.args = tc["arguments"].clone();
+                    t.args_text = pretty(&t.args);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn end_approval_wait(&mut self, at: u64) {
+        if let Some(since) = self.approval_since.take() {
+            self.approval_wait_ms += at.saturating_sub(since);
+        }
+    }
+
+    fn push_notice(&mut self, tone: Tone, text: String) {
+        self.items.push(Item::Notice {
+            tone,
+            text,
+            detail: None,
+            restore: None,
+            retry: false,
+        });
+    }
+
+    /// 处理一个事件。`at` 是收到它的时刻（毫秒）。
+    pub fn apply(&mut self, ev: &Value, at: u64) {
+        match ev["type"].as_str().unwrap_or("") {
+            "session_loaded" => {
+                *self = SessionView::default();
+                self.load_messages(&ev["messages"], &ev["taskDurations"]);
+            }
+            "agent_start" => {
+                // 自动重试会再发一次 agent_start（同一个任务里），所以任务的开始时间只在第一次记。
+                self.running = true;
+                self.turn = 0;
+                self.task_started_at.get_or_insert(at);
+                self.last_settled = None;
+                self.retry = None;
+            }
+            "turn_start" => self.turn += 1,
+            "message_start" => {
+                let m = &ev["message"];
+                match m["role"].as_str() {
+                    Some("user") => self.items.push(Item::User {
+                        text: text_of(&m["content"]),
+                    }),
+                    Some("assistant") => self.items.push(Item::Assistant {
+                        blocks: Vec::new(),
+                        stop_reason: None,
+                        error_message: None,
+                    }),
+                    _ => {} // toolResult：工具卡片已经由 tool_execution_* 事件画好了
+                }
+            }
+            "message_update" => self.apply_block_event(&ev["assistantMessageEvent"]),
+            "message_end" => {
+                // message_end 带的是消息的最终权威版本：整个替换流式拼出来的内容。
+                let m = &ev["message"];
+                if m["role"] == "assistant" {
+                    let final_blocks = self.blocks_of(m);
+                    if let Some(Item::Assistant {
+                        blocks,
+                        stop_reason,
+                        error_message,
+                        ..
+                    }) = self.items.last_mut()
+                    {
+                        *blocks = final_blocks;
+                        *stop_reason = opt_s(m, "stopReason");
+                        *error_message = opt_s(m, "errorMessage");
+                    }
+                    self.streaming = None;
+                }
+            }
+            "tool_execution_start" => {
+                if let Some(t) = self.tools.get_mut(ev["toolCallId"].as_str().unwrap_or("")) {
+                    t.status = ToolStatus::Running;
+                    t.args = ev["args"].clone();
+                    t.args_text = pretty(&t.args);
+                }
+            }
+            "tool_approval_request" => {
+                self.approval_since.get_or_insert(at);
+                if let Some(t) = self.tools.get_mut(ev["toolCallId"].as_str().unwrap_or("")) {
+                    t.status = ToolStatus::Waiting;
+                    t.approval = Some("pending".into());
+                }
+            }
+            "tool_approval_resolved" => {
+                self.end_approval_wait(at);
+                let decision = s(ev, "decision");
+                if let Some(t) = self.tools.get_mut(ev["toolCallId"].as_str().unwrap_or("")) {
+                    if decision == "once" || decision == "always" {
+                        t.status = ToolStatus::Running;
+                    }
+                    t.approval = Some(decision);
+                }
+            }
+            "tool_execution_update" => {
+                if let Some(t) = self.tools.get_mut(ev["toolCallId"].as_str().unwrap_or("")) {
+                    t.partial_text = text_of(&ev["partialResult"]["content"]);
+                }
+            }
+            "tool_execution_end" => {
+                if let Some(t) = self.tools.get_mut(ev["toolCallId"].as_str().unwrap_or("")) {
+                    t.status = if ev["isError"].as_bool().unwrap_or(false) {
+                        ToolStatus::Error
+                    } else {
+                        ToolStatus::Success
+                    };
+                    t.result_text = text_of(&ev["result"]["content"]);
+                    t.duration_ms = ev["durationMs"].as_u64();
+                    t.partial_text.clear();
+                }
+            }
+            "agent_end" => self.streaming = None,
+            "agent_settled" => {
+                self.end_approval_wait(at); // 中断时可能还停在审批上
+                let wait = std::mem::take(&mut self.approval_wait_ms);
+                let aborted = ev["aborted"].as_bool().unwrap_or(false);
+                let error_message = opt_s(ev, "errorMessage");
+                self.running = false;
+                self.streaming = None;
+                self.retry = None;
+                self.compacting = None;
+                self.last_settled = Some(Settled {
+                    aborted,
+                    error_message: error_message.clone(),
+                });
+                // 只有真的跑过 agent 的操作才算任务（单独的手动压缩没有 agent_start，不显示用时）。
+                if let Some(start) = self.task_started_at.take() {
+                    let outcome = if aborted {
+                        Some("aborted")
+                    } else if error_message.is_some() {
+                        Some("error")
+                    } else {
+                        None
+                    };
+                    self.items.push(Item::Duration {
+                        ms: at.saturating_sub(start),
+                        outcome,
+                        wait_ms: (wait >= 1000).then_some(wait),
+                    });
+                }
+            }
+            "compaction_start" => {
+                // 手动压缩是一次单独的操作（没有 agent_start），所以这里也要标成"运行中"。
+                self.running = true;
+                self.compacting = Some(s(ev, "reason"));
+                self.last_settled = None;
+            }
+            "compaction_end" => {
+                let reason = s(ev, "reason");
+                let why = match reason.as_str() {
+                    "overflow" => "上下文超长",
+                    "threshold" => "上下文快满了",
+                    _ => "手动",
+                };
+                self.compacting = None;
+                let result = &ev["result"];
+                if result.is_object() {
+                    let tail = if ev["willRetry"].as_bool().unwrap_or(false) {
+                        "，接着重试刚才那一轮"
+                    } else {
+                        ""
+                    };
+                    self.items.push(Item::Notice {
+                        tone: Tone::Ok,
+                        text: format!(
+                            "已压缩上下文（{why}，压缩前约 {} token）：较早的对话换成了摘要{tail}",
+                            u(result, "tokensBefore")
+                        ),
+                        detail: opt_s(result, "summary"),
+                        restore: None,
+                        retry: false,
+                    });
+                } else if ev["aborted"].as_bool().unwrap_or(false) {
+                    self.push_notice(Tone::Error, "压缩被中断".into());
+                } else {
+                    self.push_notice(Tone::Error, format!("压缩失败：{}", s(ev, "errorMessage")));
+                }
+            }
+            "auto_retry_start" => {
+                let (attempt, max, delay) =
+                    (u(ev, "attempt"), u(ev, "maxAttempts"), u(ev, "delayMs"));
+                self.items.push(Item::Notice {
+                    tone: Tone::Warn,
+                    text: format!(
+                        "请求失败，{} 秒后自动重试（第 {attempt}/{max} 次）",
+                        seconds(delay)
+                    ),
+                    detail: None,
+                    restore: None,
+                    retry: true,
+                });
+                self.retry = Some(RetryView {
+                    attempt,
+                    max_attempts: max,
+                    until: at + delay,
+                    error_message: s(ev, "errorMessage"),
+                });
+            }
+            "auto_retry_end" => {
+                // 成功时改写最近那条"请求失败，…自动重试"，让结局写在失败的地方；失败和取消照常追加。
+                let attempt = u(ev, "attempt");
+                self.retry = None;
+                if ev["success"].as_bool().unwrap_or(false) {
+                    let last_retry = self.items.iter_mut().rev().find_map(|i| match i {
+                        Item::Notice {
+                            retry: true,
+                            tone,
+                            text,
+                            ..
+                        } => Some((tone, text)),
+                        _ => None,
+                    });
+                    if let Some((tone, text)) = last_retry {
+                        *tone = Tone::Ok;
+                        *text = format!("请求失败，已自动重试，第 {attempt} 次成功");
+                    } else {
+                        self.push_notice(Tone::Ok, format!("第 {attempt} 次重试成功"));
+                    }
+                } else {
+                    let fin = s(ev, "finalError");
+                    let text = if fin == "Retry cancelled" {
+                        "已取消重试".to_string()
+                    } else {
+                        format!("重试 {attempt} 次后仍然失败：{fin}")
+                    };
+                    self.push_notice(Tone::Error, text);
+                }
+            }
+            "queue_update" => {
+                let list = |k: &str| -> Vec<String> {
+                    ev[k]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                };
+                self.queue_steering = list("steering");
+                self.queue_follow_up = list("followUp");
+                let discarded = list("discarded");
+                if !discarded.is_empty() {
+                    self.items.push(Item::Notice {
+                        tone: Tone::Warn,
+                        text: format!(
+                            "{} 条排队的消息没有送出（运行被中断或出错）",
+                            discarded.len()
+                        ),
+                        detail: None,
+                        restore: Some(discarded.join("\n\n")),
+                        retry: false,
+                    });
+                }
+            }
+            _ => {} // turn_end、request_sent、response_raw 和不认识的事件：忽略
+        }
+    }
+}
+
+impl ToolView {
+    fn new(id: &str, name: &str) -> Self {
+        ToolView {
+            id: id.to_string(),
+            name: name.to_string(),
+            args_text: String::new(),
+            args: Value::Null,
+            status: ToolStatus::Pending,
+            approval: None,
+            result_text: String::new(),
+            partial_text: String::new(),
+            duration_ms: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 回放 protocol/testdata 里的一份黄金事件流（Envelope 的 JSONL），返回最终状态。
+    fn replay(name: &str) -> SessionView {
+        replay_until(name, |_| false)
+    }
+
+    fn replay_until(name: &str, stop: impl Fn(&Value) -> bool) -> SessionView {
+        let path = format!(
+            "{}/../protocol/testdata/{name}.jsonl",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let mut v = SessionView::default();
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            let env: Value = serde_json::from_str(line).unwrap();
+            if stop(&env["event"]) {
+                break;
+            }
+            v.apply(&env["event"], env["at"].as_u64().unwrap());
+        }
+        v
+    }
+
+    fn kinds(v: &SessionView) -> Vec<&'static str> {
+        v.items
+            .iter()
+            .map(|i| match i {
+                Item::User { .. } => "user",
+                Item::Assistant { .. } => "assistant",
+                Item::Notice { .. } => "notice",
+                Item::Duration { .. } => "duration",
+            })
+            .collect()
+    }
+
+    fn assistants(v: &SessionView) -> Vec<(&Vec<Block>, &Option<String>, &Option<String>)> {
+        v.items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Assistant {
+                    blocks,
+                    stop_reason,
+                    error_message,
+                    ..
+                } => Some((blocks, stop_reason, error_message)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn tool_by_name<'a>(v: &'a SessionView, name: &str) -> &'a ToolView {
+        v.tools.values().find(|t| t.name == name).unwrap()
+    }
+
+    #[test]
+    fn text_thinking_then_answer() {
+        let v = replay("text");
+        assert_eq!(kinds(&v), ["user", "assistant", "duration"]);
+        let (blocks, _, _) = assistants(&v)[0];
+        assert!(matches!(
+            blocks[..],
+            [
+                Block::Thinking { done: true, .. },
+                Block::Text { done: true, .. }
+            ]
+        ));
+        assert!(!v.running);
+    }
+
+    #[test]
+    fn tools_two_calls_then_answer() {
+        let v = replay("tools");
+        let (blocks, _, _) = assistants(&v)[0];
+        assert_eq!(
+            blocks
+                .iter()
+                .filter(|b| matches!(b, Block::Tool { .. }))
+                .count(),
+            2
+        );
+        for t in v.tools.values() {
+            assert_eq!(t.status, ToolStatus::Success);
+            assert!(t.partial_text.is_empty());
+        }
+        assert_eq!(v.turn, 2);
+    }
+
+    #[test]
+    fn approval_once_then_denied() {
+        let v = replay("approval");
+        let bash = tool_by_name(&v, "bash");
+        assert_eq!(bash.approval.as_deref(), Some("once"));
+        assert_eq!(bash.status, ToolStatus::Success);
+        let write = tool_by_name(&v, "write");
+        assert_eq!(write.approval.as_deref(), Some("deny"));
+        assert_eq!(write.status, ToolStatus::Error);
+        assert!(write.result_text.contains("denied"));
+    }
+
+    #[test]
+    fn abort_waiting_for_approval_and_mid_stream() {
+        let v = replay("abort");
+        assert!(v.last_settled.as_ref().unwrap().aborted);
+        assert_eq!(
+            v.tools.values().next().unwrap().approval.as_deref(),
+            Some("aborted")
+        );
+        assert_eq!(assistants(&v).last().unwrap().1.as_deref(), Some("aborted"));
+        assert!(!v.running);
+    }
+
+    #[test]
+    fn errors_are_kept_on_the_reply_and_the_run() {
+        let v = replay("errors");
+        let stops: Vec<_> = assistants(&v)
+            .iter()
+            .map(|a| a.1.clone().unwrap_or_default())
+            .collect();
+        assert_eq!(stops, ["length", "error"]);
+        assert!(assistants(&v)[1].2.as_deref().unwrap().contains("429"));
+        assert!(
+            v.last_settled
+                .as_ref()
+                .unwrap()
+                .error_message
+                .as_deref()
+                .unwrap()
+                .contains("API key")
+        );
+    }
+
+    #[test]
+    fn restored_session_then_continues() {
+        let v = replay("session");
+        assert_eq!(
+            kinds(&v),
+            [
+                "user",
+                "assistant",
+                "assistant",
+                "user",
+                "assistant",
+                "duration"
+            ]
+        );
+        let read = tool_by_name(&v, "read");
+        assert_eq!(read.status, ToolStatus::Success);
+        assert!(read.result_text.contains("module gopi"));
+        assert!(!v.running);
+    }
+
+    #[test]
+    fn retry_notices_and_outcome() {
+        let v = replay("retry");
+        let notices: Vec<String> = v
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Notice { tone, text, .. } => Some(format!("{tone:?}:{text}")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            notices,
+            [
+                "Warn:请求失败，2 秒后自动重试（第 1/3 次）",
+                "Ok:请求失败，已自动重试，第 2 次成功",
+                "Warn:请求失败，2 秒后自动重试（第 1/3 次）",
+                "Error:已取消重试",
+            ]
+        );
+        assert!(v.retry.is_none());
+        assert!(v.last_settled.as_ref().unwrap().aborted);
+    }
+
+    #[test]
+    fn compaction_notices_then_branch_resets() {
+        let before = replay_until("compaction", |e| e["type"] == "session_loaded");
+        let tones: Vec<Tone> = before
+            .items
+            .iter()
+            .filter_map(|i| {
+                if let Item::Notice { tone, .. } = i {
+                    Some(*tone)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(tones, [Tone::Ok, Tone::Ok, Tone::Error]);
+        assert!(before.compacting.is_none());
+        let v = replay("compaction");
+        assert_eq!(
+            kinds(&v),
+            ["user", "assistant", "user", "assistant", "duration"]
+        );
+    }
+
+    #[test]
+    fn queue_messages_and_discarded_restore() {
+        let v = replay("queue");
+        let users: Vec<&str> = v
+            .items
+            .iter()
+            .filter_map(|i| {
+                if let Item::User { text, .. } = i {
+                    Some(text.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(
+            users,
+            [
+                "看看 agent 目录有什么",
+                "顺便看看测试",
+                "最后总结一下",
+                "go.mod 里是什么模块？",
+                "还有 Go 版本",
+                "解释一下 runLoop"
+            ]
+        );
+        assert!(v.queue_steering.is_empty() && v.queue_follow_up.is_empty());
+        match &v.items[v.items.len() - 2..] {
+            [
+                Item::Notice {
+                    restore: Some(r), ..
+                },
+                Item::Duration {
+                    outcome: Some("aborted"),
+                    ..
+                },
+            ] => assert_eq!(r, "再画个图"),
+            other => panic!("unexpected tail: {other:?}"),
+        }
+    }
+}

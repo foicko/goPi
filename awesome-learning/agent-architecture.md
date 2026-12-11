@@ -251,3 +251,12 @@ pi 的 RPC 模式（`pi --mode rpc`，代码在 `modes/rpc/rpc-mode.ts`，中文
 - **`fork` / `branch` 用条目 ID**（沿用 pi 的接口），在 RPC 层换成用户消息的 timestamp 再调 `protocol.Forker` / `Brancher`（它们为 Web 设计，Web 前端只拿得到消息）。
 - **背压不用专门写**：Go 往管道写满时 `Write` 会阻塞，agent 的 `Emit` 跟着阻塞，等价于 pi 的 `waitForRawStdoutBackpressure`。
 - **保护 stdout**：`cmd/gopi/rpc.go` 把 `os.Stdout` 换成 stderr，真正的 stdout 只交给 `rpc.Run`（pi 的 `takeOverStdout`）。
+
+## 多个文件夹作为工作区：一个文件夹一个 agent 进程（2026-12-10）
+
+**问题**：桌面端要像 Codex、Claude 那样添加多个文件夹作为工作区，后端怎么组织？（同时用户把 deepseek-harness 定为 pi 之外的第二个指导项目，规则写在 CLAUDE.md。）
+
+- **决定：一个工作区 = 一个文件夹 = 一个 `gopi -rpc -cwd <文件夹>` 子进程**，工作区列表由桌面端自己存（`desktop.json`），模型和服务商仍用 gopi 的 `settings.json`。理由：gopi 的工具环境、AGENTS.md、技能、会话目录全都按 cwd 决定，固定一个 cwd 的进程不用改 RPC；不同工作区天然隔离、可以同时运行，一个崩溃不影响其他。代价是每个打开的工作区约 13 MB，所以按需启动、空闲 10 分钟关闭。
+- **另一种做法**（没选）：一个进程服务多个工作区，命令带 `cwd`。要把 `rpc.Run` 改成多会话、多 cwd，基本等于在 RPC 里再写一个 `server.SessionStore`，对原型来说太重。
+- **借鉴 deepseek-harness（dsh）的两点**：会话固定一个目录、只有宿主（用户）能改、模型没有换目录的工具（dsh `docs/subsystems/working-directory.md`，goPi 的会话本来就按 cwd 分目录存）；桌面宿主拥有 agent 子进程，等它的第一条就绪记录（goPi 里就是 `session_loaded`）再标记工作区可用。dsh 的 Cordis 插件框架不借鉴：对 goPi 太重。
+- dsh 自己的文档没写一个服务进程是否服务多个工作区（见 [docs/desktop-prototype.md](../docs/desktop-prototype.md) 第 2 节和 [open-questions.md](open-questions.md)）。

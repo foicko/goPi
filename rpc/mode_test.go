@@ -322,6 +322,10 @@ func TestBadInput(t *testing.T) {
 	if r := c.until(isResponse("n")); r["error"] != "Session name cannot be empty" {
 		t.Fatalf("empty name = %v", r)
 	}
+	c.send(`{"id":"a","type":"set_approval_mode","mode":"yolo"}`)
+	if r := c.until(isResponse("a")); r["error"] != `mode must be "default" or "turbo"` {
+		t.Fatalf("bad approval mode = %v", r)
+	}
 	c.send(`{"id":"h","type":"get_available_models"}`)
 	if r := c.until(isResponse("h")); r["success"] != false {
 		t.Fatalf("no host should fail: %v", r)

@@ -5,6 +5,9 @@ reference/
 /gopi.exe
 /bin/
 
+# desktop (Rust) build output
+/desktop/target/
+
 # local caches
 .cache/
 

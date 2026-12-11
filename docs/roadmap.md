@@ -76,7 +76,9 @@ goPi 围绕"先能用、再安全、再好用、最后补学习调试与多协�
 
 ## 下一步：桌面端
 
-目标：把现有的 Web UI 做成桌面应用。**还没有开始写代码**，下面是根据现有代码整理的起点和待决定的问题。
+目标：把现有的 Web UI 做成桌面应用。
+
+> 2026-12-11：第一版已经写出来（分支 `desktop-gpui`，代码在 [`desktop/`](../desktop/)）：GPUI 界面 + 每个工作区一个 `gopi -rpc` 子进程，完成了原型的 M0–M3（设置页除外）。现状、实测数据和缺口见 [desktop-prototype.md 第 0 节](desktop-prototype.md#0-现状2026-12-11)。下面是动手前整理的起点和问题，留作记录。
 
 ### 现在已经具备的
 
@@ -86,7 +88,7 @@ goPi 围绕"先能用、再安全、再好用、最后补学习调试与多协�
 - **Windows 子进程不弹黑窗**：`tools/shell/proc_windows.go` 已经用 `CREATE_NO_WINDOW` + Job Object，GUI 进程里跑 bash 工具不会闪控制台。
 - **数据都在用户目录**：设置在 `<UserConfigDir>/gopi/settings.json`，会话在 `<UserConfigDir>/gopi/sessions/`，跨进程追加有文件锁，CLI 和桌面端可以共用。
 
-> 2026-12-10 更新：用户把"秒启动、低内存"列为第一要求，倾向原生界面（例如 Rust 的 GPUI）+ Go 后端子进程。为此先做了 [RPC 模式](rpc.md)：桌面界面通过 stdin / stdout 驱动 `gopi -rpc`，不需要端口和 token。下面的 WebView 路线仍然是备选。
+> 2026-12-10 更新：用户把"秒启动、低内存"列为第一要求，倾向原生界面（例如 Rust 的 GPUI）+ Go 后端子进程。为此先做了 [RPC 模式](rpc.md)：桌面界面通过 stdin / stdout 驱动 `gopi -rpc`，不需要端口和 token。下面的 WebView 路线仍然是备选。原型设计见 [desktop-prototype.md](desktop-prototype.md)（GPUI + `gopi -rpc`，M0–M4 里程碑）。
 
 ### 最小可行路线（WebView 备选）
 

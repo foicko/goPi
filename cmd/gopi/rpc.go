@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"sync"
 
 	"gopi/ai"
 	"gopi/coding"
@@ -50,7 +51,7 @@ func rpcMode(ctx context.Context, c options, store *config.Store) int {
 
 	// 审批：-yes 全部放行；否则和 Web 一样看设置里的审批模式（Turbo 全部放行），每次工具调用时现读。
 	needs := func(toolName string) bool {
-		if c.yes || store.ApprovalMode() == config.ApprovalModeTurbo {
+		if host.ApprovalMode() == config.ApprovalModeTurbo {
 			return false
 		}
 		return coding.NeedsApproval(toolName)
@@ -67,6 +68,9 @@ type rpcHost struct {
 	c     options
 	store *config.Store
 	dir   string
+
+	mu           sync.Mutex
+	demoApproval string // 演示模式的审批模式只在内存里改，不写设置文件
 }
 
 var _ rpc.Host = (*rpcHost)(nil)
@@ -170,6 +174,32 @@ func (h *rpcHost) SetAutoRetry(r protocol.Runner, on bool) error {
 		return demoToggle(r, func(s *coding.AgentSession) { s.SetAutoRetryEnabled(on) })
 	}
 	return h.store.SetDefaults(config.DefaultsUpdate{AutoRetry: &on})
+}
+
+// ApprovalMode 是现在生效的审批模式：-yes 等于 turbo；演示模式看内存里的值；否则读设置文件（和 Web 共用）。
+func (h *rpcHost) ApprovalMode() string {
+	if h.c.yes {
+		return config.ApprovalModeTurbo
+	}
+	if h.c.demo {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if h.demoApproval != "" {
+			return h.demoApproval
+		}
+	}
+	return h.store.ApprovalMode()
+}
+
+// SetApprovalMode 写进 settings.json 的 approvalMode（Web 设置页的同一个开关）；演示模式只改内存。
+func (h *rpcHost) SetApprovalMode(mode string) error {
+	if h.c.demo {
+		h.mu.Lock()
+		h.demoApproval = mode
+		h.mu.Unlock()
+		return nil
+	}
+	return h.store.SetDefaults(config.DefaultsUpdate{ApprovalMode: &mode})
 }
 
 func demoToggle(r protocol.Runner, set func(*coding.AgentSession)) error {

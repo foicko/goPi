@@ -49,6 +49,8 @@ type Command struct {
 	CustomInstructions string `json:"customInstructions,omitempty"`
 	// set_auto_compaction / set_auto_retry
 	Enabled *bool `json:"enabled,omitempty"`
+	// set_approval_mode（goPi）："default" 或 "turbo"
+	Mode string `json:"mode,omitempty"`
 
 	// switch_session
 	SessionPath string `json:"sessionPath,omitempty"`
@@ -92,6 +94,7 @@ type SessionState struct {
 	SessionID             string                `json:"sessionId"`
 	SessionName           string                `json:"sessionName,omitempty"`
 	AutoCompactionEnabled bool                  `json:"autoCompactionEnabled"`
+	ApprovalMode          string                `json:"approvalMode,omitempty"` // goPi：default / turbo（没有 Host 时不写）
 	MessageCount          int                   `json:"messageCount"`
 	PendingMessageCount   int                   `json:"pendingMessageCount"`
 }
@@ -143,4 +146,8 @@ type Host interface {
 	// setAutoRetryEnabled，pi 也会写进设置文件）。r 是当前会话的 Runner。
 	SetAutoCompaction(r protocol.Runner, on bool) error
 	SetAutoRetry(r protocol.Runner, on bool) error
+	// ApprovalMode / SetApprovalMode 读写工具审批模式（goPi 增加，pi 没有审批）："default" 或 "turbo"。
+	// 审批判断在每次工具调用时现读，所以改了以后下一个工具调用就生效。
+	ApprovalMode() string
+	SetApprovalMode(mode string) error
 }

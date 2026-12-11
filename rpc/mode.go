@@ -273,6 +273,18 @@ func (m *mode) handle(ctx context.Context, cmd Command) (resp Response, ok bool)
 		}
 		return success(id, t, nil), true
 
+	case "set_approval_mode": // goPi：桌面端输入栏的审批模式菜单
+		if cmd.Mode != "default" && cmd.Mode != "turbo" {
+			return fail(id, t, errors.New(`mode must be "default" or "turbo"`)), true
+		}
+		if m.host == nil {
+			return fail(id, t, errNoHost), true
+		}
+		if err := m.host.SetApprovalMode(cmd.Mode); err != nil {
+			return fail(id, t, err), true
+		}
+		return success(id, t, nil), true
+
 	// ---------------- Retry ----------------
 	case "abort_retry":
 		a, ok := m.current().(protocol.RetryAborter)
@@ -700,6 +712,9 @@ func (m *mode) state() SessionState {
 	}
 	if n, ok := r.(protocol.SessionNamer); ok {
 		st.SessionName = n.SessionName()
+	}
+	if m.host != nil {
+		st.ApprovalMode = m.host.ApprovalMode()
 	}
 	return st
 }

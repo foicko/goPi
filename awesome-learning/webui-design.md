@@ -396,3 +396,38 @@ pi 本身**没有给 agent 用的 Web 服务**（`chord` 里的 HTTP/WebSocket �
 - 事件可以搜索（类型、工具名、toolCallId、#序号），选中一行在下面看 JSON，并且可以复制。
 - 改动页上面加了一行总览（几个文件、合计 +/−、每个文件一个按钮，点了展开并滚过去），还有全部展开 / 收起。
 - 右栏宽度可以拖（320–760px，不超过窗口的 60%），双击恢复默认，方向键也能调，宽度存在 `gopi.panelWidth`。运行中，活动页签上有一个小圆点。
+
+## 桌面端沿用 UI Hub 的 agent-workspace 配方（2026-12-10）
+
+**问题**：用 GPUI 做桌面端原型时，界面怎么设计才不复杂？（用户提示可以参考 UI Hub MCP 里的 Agent 设计。）
+
+- UI Hub MCP（`ui-hub-mcp`，Web UI 用的 beUI 组件也来自这里）的 `ui-hub://recipes` 里有两个 agent 配方：`agent-chat`（侧栏历史 / 对话 / 输入框）和 `agent-workspace`（侧栏 / 计划 + 活动 + 证据 + 产物 / 审批浮层）。桌面原型只取侧栏、活动（对话流里的工具卡片）、产物（diff）和审批，计划、引用这些槽位不做。
+- 两条约束直接拿来用：**活动只追加**（工具卡片状态只往前走，失败原地标出，不改写历史）和**每个视图只有一个主操作**（"总是允许""拒绝"用次要样式）。
+- 审批不用浮层，内嵌在工具卡片里（Web 端已是这样，`beui:tool-approval`），避免反模式 `modal-in-tab` 那类焦点和层级问题。
+- 设计稿：[docs/desktop-prototype.md](../docs/desktop-prototype.md)。
+
+## 桌面端输入栏底部：模型 / 审批模式 / 上下文（2026-12-10）
+
+**问题**：用户给了一张截图（某个 agent 产品的输入栏：模型菜单、Turbo 审批开关、上下文圆环，点开是"Instructions and tools / Conversation / Free"），希望桌面端输入栏底部也有这三样，用量（Usage）不要。
+
+- 原型已加（Artifact 链接见 [docs/desktop-prototype.md](../docs/desktop-prototype.md)）：模型菜单按服务商分组、没 key 的灰掉，思考强度放在同一个菜单里（原来标题栏的模型和思考按钮去掉了）；审批模式是"默认审批 / Turbo"两项；上下文圆环超过自动压缩阈值时变黄，弹层里画出阈值线并给"立即压缩"。
+- 两个 RPC 缺口：运行时切换审批模式没有命令（Web 端是写 `settings.json` 的 `approvalMode`），以及 `SessionStats` 只有总数、没有"指令和工具"的部分。打算加 goPi 自己的 `set_approval_mode` 命令和 `systemPromptTokens` 字段，细节在设计文档第 7 节。
+
+## 桌面端设置页：按"保存在哪里"分类（2026-12-10）
+
+**问题**：桌面端的设置页怎么设计？（同时去掉了标题栏上的模型和思考强度，它们只留在输入栏。）
+
+- 四个分类：模型服务商、对话、工作区、通用。前两类改的是 gopi 的 `settings.json`（和 Web UI、所有工作区共用），后两类是桌面端自己的 `desktop.json`。每个分类开头写明保存位置，避免用户以为"在这个工作区改的只影响这个工作区"。
+- 服务商编辑沿用 Web 设置页的思路：卡片内展开表单，key 用密码框、留空保持不变，只显示末四位或 `$环境变量`；默认模型所在的服务商不能删。每个表单只有"保存"一个主按钮。
+- 设置命令是 Web 端已有 HTTP 接口的 RPC 版本（`get_settings`、`put_provider` 等，见 [docs/desktop-prototype.md](../docs/desktop-prototype.md) 第 3、7 节）。改共享设置时用哪个工作区的进程都行，其他进程每次运行前重新读设置。
+
+## 桌面端第一版：GPUI 落地时踩到的坑（2026-12-11）
+
+**问题**：用户说"按照原型，用 GPUI 开始构建桌面端程序"。代码在 [desktop/](../desktop/)，现状见 [docs/desktop-prototype.md 第 0 节](../docs/desktop-prototype.md#0-现状2026-12-11)。
+
+- **版本**：GPUI 组件库已经改名 `gpui-kit`（0.13）。它固定一份 Zed GPUI 快照 `gpui-pre` 0.3.16，应用只依赖它一个就行。这份快照用了 Rust 1.100 才稳定的 `str::trim_prefix`，1.99 编不过（E0658），所以要先 `rustup update`。
+- **界面 = reduce(事件) 在 Rust 里照样成立**：`state.rs` 是 `reducer.ts` 的移植，读同一批 `protocol/testdata/*.jsonl`，两个前端对同一个事件流得出同样的条目。不同的是 Rust 版就地修改状态：GPUI 不靠引用比较判断重绘，改完调用 `cx.notify()` 就行。
+- **合批**：读线程把记录推进通道。界面任务 `await` 到第一条后，用 `try_recv` 把已经到的记录全取出来，一起处理，最后只 `notify` 一次。流式输出时一秒几十个 delta，也不会每个都重绘。
+- **借用规则改变了写法**：Rust 2024 里 `-> impl IntoElement` 会捕获 `&mut self` 和 `cx` 的借用，连续调用两个这样的渲染函数就报 E0499。渲染辅助函数改成返回 `AnyElement`。
+- **回车发送**：`TextareaState::submit_on_enter(true)` 让 Enter 发出 `PressEnter`，Shift+Enter 换行；`secondary`（Ctrl）用来区分"追加"。
+- **验证界面**：computer use 只能授权已安装的应用，刚编出来的 exe 不能授权。这次改用 PowerShell 的 `PrintWindow` 截窗口（要先 `SetProcessDPIAware`，否则在高 DPI 屏上只截到左上角）。不能点按钮，所以加了 `GOPI_DESKTOP_PROMPT`（启动后自动发一条消息）做冒烟测试，交互逻辑交给 `cargo test` 的端到端测试。

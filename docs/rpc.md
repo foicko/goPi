@@ -47,7 +47,7 @@ gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
 | `abort` | | | 中断，等会话空闲后才回复 |
 | `clear_queue` | | `{steering, followUp}` | 清空插话 / 追加队列，返回文字 |
 | `new_session` | | `{cancelled:false}` | 空闲时才行；pi 的 `parentSession` 被忽略 |
-| `get_state` | | `SessionState` | `model` 是 `{provider, model, thinkingLevel, label}`（演示模式没有）；`steeringMode` / `followUpMode` 固定 `one-at-a-time` |
+| `get_state` | | `SessionState` | `model` 是 `{provider, model, thinkingLevel, label}`（演示模式没有）；`steeringMode` / `followUpMode` 固定 `one-at-a-time`；goPi 加了 `approvalMode` |
 | `set_model` | `provider`, `modelId` | 新的 `model` | 同时成为新会话的默认模型（pi 的 persist） |
 | `get_available_models` | | `{models}` | 设置里的全部模型，带 `hasApiKey` |
 | `set_thinking_level` | `level` | | `off` / `low` / `medium` / `high` / `xhigh` |
@@ -69,6 +69,7 @@ gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
 | **`branch`**（goPi） | `entryId` | `{text}` | Web 的"重新编辑"：同一个会话文件里从那条消息重新开始，之后发 `session_loaded` |
 | **`reload_context`**（goPi） | | `{files}` | 空闲时重读 AGENTS.md / CLAUDE.md、技能、模板 |
 | **`list_sessions`**（goPi） | | `{sessions}` | 这个工作目录保存过的会话（`path`、`id`、`title`、`archived`、时间、消息数），最近的在前 |
+| **`set_approval_mode`**（goPi） | `mode` | | `default` / `turbo`；写进 `settings.json` 的 `approvalMode`（和 Web 设置页同一个开关，演示模式只改内存），下一个工具调用就生效；`get_state` 的 `approvalMode` 是现在生效的值（`-yes` 时是 `turbo`） |
 
 **pi 有、goPi 没有实现的**：`cycle_model`、`set_steering_mode`、`set_follow_up_mode`、`bash`、`abort_bash`、`export_html`、`get_entries`、`get_tree`，以及扩展 UI 记录（`extension_ui_*`，goPi 没有扩展系统）。收到时回 `success:false`，`error` 是 `Command not supported by goPi: <type>`；完全不认识的命令是 `Unknown command: <type>`。
 

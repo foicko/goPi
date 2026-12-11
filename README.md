@@ -12,7 +12,7 @@ goPi 是用 Go 重写的 [Pi 编码 agent](https://github.com/badlogic/pi-mono)�
 - **Web UI**：基于 React + TypeScript + Vite 8 + Tailwind 4 构建并由 `go:embed` 打进单二进制；通过 SSE 断线重连补发事件，长会话按页加载历史；右栏可浏览工作目录文件树和每次运行的执行步骤；会话可重命名、存档、克隆、导出 HTML、删除。
 - **goPi 扩展**：`system-prompts/*.md` 系统提示词预设（设置页切换，下一条消息生效）、Turbo 审批模式（Web 下全部工具自动放行）。
 - **RPC 模式（`gopi -rpc`）**：移植 pi 的 `--mode rpc`，宿主程序通过 stdin / stdout 上的 JSONL 命令和事件驱动 agent，不需要端口，见 [docs/rpc.md](docs/rpc.md)。
-- **规划中：桌面端**：原生界面 + `gopi -rpc` 子进程（或 WebView 套现有 Web UI），详见 [路线图](docs/roadmap.md#下一步桌面端)。
+- **桌面端（第一版）**：`desktop/` 里的 Rust + GPUI 原生界面，每个工作区（文件夹）驱动一个 `gopi -rpc` 子进程；有工作区侧栏、流式对话、内嵌审批、模型 / 审批模式 / 上下文菜单。运行方法和现状见 [docs/desktop-prototype.md](docs/desktop-prototype.md#0-现状2026-12-11)。
 
 ## 快速开始
 

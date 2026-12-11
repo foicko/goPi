@@ -1,0 +1,392 @@
+// 【RPC 模式】本文件属于 2026-12-10 移植的 RPC 模式（分支 rpc-mode，回退点是标签 pre-rpc-mode）。
+package rpc
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"strings"
+	"testing"
+	"time"
+
+	"gopi/ai"
+	"gopi/ai/providers/faux"
+	"gopi/coding"
+	"gopi/protocol"
+	"gopi/session"
+	"gopi/tools/env"
+	"gopi/tools/shell"
+)
+
+// ---------------------------------------------------------------------------
+// jsonl.go
+// ---------------------------------------------------------------------------
+
+func TestReadJSONLinesFraming(t *testing.T) {
+	// big 超过 bufio.Scanner 默认的 64 KiB 上限；input 里有 CRLF、空行、行内 U+2028，最后一行没有 \n。
+	big := strings.Repeat("x", 200_000)
+	input := "{\"a\":1}\r\n\n{\"b\":\" \"}\n{\"c\":\"" + big + "\"}"
+	var got []string
+	if err := readJSONLines(strings.NewReader(input), func(line []byte) { got = append(got, string(line)) }); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{`{"a":1}`, ``, "{\"b\":\" \"}", `{"c":"` + big + `"}`}
+	if len(got) != len(want) {
+		t.Fatalf("got %d lines, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("line %d = %.40q, want %.40q", i, got[i], want[i])
+		}
+	}
+}
+
+func TestSerializeJSONLineEscapesLineSeparators(t *testing.T) {
+	line, err := serializeJSONLine(map[string]string{"s": "a b\nc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Count(line, []byte("\n")) != 1 || !bytes.HasSuffix(line, []byte("\n")) {
+		t.Fatalf("line must contain exactly one trailing LF: %q", line)
+	}
+	if bytes.Contains(line, []byte(" ")) {
+		t.Fatalf("U+2028 should be escaped: %q", line)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 测试用的客户端：像宿主程序那样写命令、读一行行输出
+// ---------------------------------------------------------------------------
+
+type client struct {
+	t     *testing.T
+	in    *io.PipeWriter
+	lines chan json.RawMessage
+	done  chan error
+	all   []json.RawMessage // 读到的全部记录（回应 + 事件）
+}
+
+func startRPC(t *testing.T, runner protocol.Runner, needs func(string) bool) *client {
+	t.Helper()
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	c := &client{t: t, in: inW, lines: make(chan json.RawMessage, 4096), done: make(chan error, 1)}
+	go func() {
+		sc := bufio.NewScanner(outR)
+		sc.Buffer(nil, 16<<20)
+		for sc.Scan() {
+			c.lines <- append(json.RawMessage(nil), sc.Bytes()...)
+		}
+		close(c.lines)
+	}()
+	go func() {
+		err := Run(context.Background(), Options{In: inR, Out: outW, Runner: runner, NeedsApproval: needs})
+		outW.Close()
+		c.done <- err
+	}()
+	t.Cleanup(func() { inW.Close() })
+	return c
+}
+
+func (c *client) send(cmd string) {
+	c.t.Helper()
+	if _, err := io.WriteString(c.in, cmd+"\n"); err != nil {
+		c.t.Fatal(err)
+	}
+}
+
+// next 读下一条记录，最多等 5 秒。
+func (c *client) next() map[string]any {
+	c.t.Helper()
+	select {
+	case line, ok := <-c.lines:
+		if !ok {
+			c.t.Fatal("output closed")
+		}
+		c.all = append(c.all, line)
+		var v map[string]any
+		if err := json.Unmarshal(line, &v); err != nil {
+			c.t.Fatalf("bad JSON line %s: %v", line, err)
+		}
+		return v
+	case <-time.After(5 * time.Second):
+		c.t.Fatal("timed out waiting for output")
+		return nil
+	}
+}
+
+// until 一直读，直到读到 pred 为真的记录，返回它。
+func (c *client) until(pred func(map[string]any) bool) map[string]any {
+	c.t.Helper()
+	for {
+		if v := c.next(); pred(v) {
+			return v
+		}
+	}
+}
+
+func isType(t string) func(map[string]any) bool {
+	return func(v map[string]any) bool { return v["type"] == t }
+}
+
+func isResponse(id string) func(map[string]any) bool {
+	return func(v map[string]any) bool { return v["type"] == "response" && v["id"] == id }
+}
+
+// events 返回读到的事件（去掉回应），用来跑 protocol.CheckStream。
+func (c *client) checkEvents() {
+	c.t.Helper()
+	var buf bytes.Buffer
+	n := 0
+	for _, line := range c.all {
+		if protocol.TypeOf(line) == "response" {
+			continue
+		}
+		n++
+		env, _ := json.Marshal(protocol.Envelope{ID: int64(n), At: int64(n), Event: line})
+		buf.Write(env)
+		buf.WriteByte('\n')
+	}
+	if err := protocol.CheckStream(&buf); err != nil {
+		c.t.Fatalf("event stream breaks the contract: %v", err)
+	}
+}
+
+// close 关掉 stdin，等 Run 返回。
+func (c *client) close() {
+	c.t.Helper()
+	c.in.Close()
+	for line := range c.lines { // 读完剩下的输出，Run 才能写完
+		c.all = append(c.all, line)
+	}
+	select {
+	case err := <-c.done:
+		if err != nil {
+			c.t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		c.t.Fatal("Run did not return after stdin closed")
+	}
+}
+
+func newSession(t *testing.T, p *faux.Provider) *coding.AgentSession {
+	t.Helper()
+	sh := shell.Shell{Kind: shell.Bash, Path: "bash"}
+	s, err := coding.NewSession(coding.Options{
+		Model:         ai.Model{ID: "m", API: faux.API, Provider: "faux"},
+		Provider:      p,
+		Env:           env.NewMemory("/proj", nil),
+		Shell:         &sh,
+		ThinkingLevel: ai.ThinkingLow,
+	}, session.InMemory("/proj"), ai.RetryPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// ---------------------------------------------------------------------------
+// mode.go
+// ---------------------------------------------------------------------------
+
+func TestPromptStreamsEventsAndSettles(t *testing.T) {
+	c := startRPC(t, newSession(t, faux.New(faux.Reply(faux.Message(faux.Text("hello there"))))), nil)
+	if first := c.next(); first["type"] != "session_loaded" {
+		t.Fatalf("first record = %v, want session_loaded", first["type"])
+	}
+	c.send(`{"id":"1","type":"prompt","message":"hi"}`)
+	resp := c.until(isResponse("1"))
+	if resp["success"] != true || resp["command"] != "prompt" || resp["data"].(map[string]any)["disposition"] != "started" {
+		t.Fatalf("prompt response = %v", resp)
+	}
+	c.until(isType("agent_settled"))
+
+	c.send(`{"id":"2","type":"get_last_assistant_text"}`)
+	if text := c.until(isResponse("2"))["data"].(map[string]any)["text"]; text != "hello there" {
+		t.Fatalf("last assistant text = %v", text)
+	}
+	c.send(`{"id":"3","type":"get_messages"}`)
+	if msgs := c.until(isResponse("3"))["data"].(map[string]any)["messages"].([]any); len(msgs) != 2 {
+		t.Fatalf("got %d messages, want 2", len(msgs))
+	}
+	c.close()
+	c.checkEvents()
+}
+
+func TestPromptWhileRunningNeedsStreamingBehavior(t *testing.T) {
+	p := faux.New(faux.Reply(faux.Message(faux.Text(strings.Repeat("slow ", 200)))), faux.Reply(faux.Message(faux.Text("second"))))
+	p.Delay = 2 * time.Millisecond
+	c := startRPC(t, newSession(t, p), nil)
+	c.send(`{"id":"1","type":"prompt","message":"first"}`)
+	c.until(isResponse("1"))
+	c.send(`{"id":"2","type":"prompt","message":"again"}`)
+	resp := c.until(isResponse("2"))
+	if resp["success"] != false || !strings.Contains(resp["error"].(string), "streamingBehavior") {
+		t.Fatalf("prompt while running = %v", resp)
+	}
+	c.send(`{"id":"3","type":"get_state"}`)
+	if st := c.until(isResponse("3"))["data"].(map[string]any); st["isStreaming"] != true {
+		t.Fatalf("state = %v, want isStreaming", st)
+	}
+	c.send(`{"id":"4","type":"prompt","message":"later","streamingBehavior":"followUp"}`)
+	if d := c.until(isResponse("4"))["data"].(map[string]any)["disposition"]; d != "queued" {
+		t.Fatalf("followUp disposition = %v", d)
+	}
+	c.until(isType("agent_settled"))
+	c.close()
+	c.checkEvents()
+}
+
+func TestApprovalRoundTrip(t *testing.T) {
+	p := faux.New(
+		faux.Reply(faux.Message(faux.ToolCallWithID("call_1", "write", map[string]any{"path": "a.txt", "content": "x"}))),
+		faux.Reply(faux.Message(faux.Text("written"))),
+	)
+	c := startRPC(t, newSession(t, p), coding.NeedsApproval)
+	c.send(`{"id":"1","type":"prompt","message":"write a file"}`)
+	req := c.until(isType("tool_approval_request"))
+	if req["toolCallId"] != "call_1" || req["toolName"] != "write" {
+		t.Fatalf("approval request = %v", req)
+	}
+	c.send(`{"id":"2","type":"approve","toolCallId":"nope","decision":"once"}`)
+	if r := c.until(isResponse("2")); r["success"] != false {
+		t.Fatalf("approving an unknown call should fail: %v", r)
+	}
+	c.send(`{"id":"3","type":"approve","toolCallId":"call_1","decision":"once"}`)
+	if r := c.until(isResponse("3")); r["success"] != true {
+		t.Fatalf("approve = %v", r)
+	}
+	end := c.until(isType("tool_execution_end"))
+	if end["isError"] != false {
+		t.Fatalf("tool should succeed after approval: %v", end)
+	}
+	settled := c.until(isType("agent_settled"))
+	if settled["aborted"] != false {
+		t.Fatalf("settled = %v", settled)
+	}
+	c.close()
+	c.checkEvents()
+}
+
+func TestAbortWhileWaitingForApproval(t *testing.T) {
+	p := faux.New(faux.Reply(faux.Message(faux.ToolCallWithID("call_1", "bash", map[string]any{"command": "echo hi"}))))
+	c := startRPC(t, newSession(t, p), coding.NeedsApproval)
+	c.send(`{"id":"1","type":"prompt","message":"run it"}`)
+	c.until(isType("tool_approval_request"))
+	c.send(`{"id":"2","type":"abort"}`)
+	// abort 的回应要等会话空闲：agent_settled 一定在它前面。
+	var sawSettled bool
+	c.until(func(v map[string]any) bool {
+		if v["type"] == "agent_settled" {
+			sawSettled = true
+			if v["aborted"] != true {
+				t.Fatalf("settled = %v, want aborted", v)
+			}
+		}
+		return v["type"] == "response" && v["id"] == "2"
+	})
+	if !sawSettled {
+		t.Fatal("abort responded before agent_settled")
+	}
+	c.close()
+	c.checkEvents()
+}
+
+func TestSteerWhileIdleStartsARun(t *testing.T) {
+	c := startRPC(t, newSession(t, faux.New(faux.Reply(faux.Message(faux.Text("ok"))))), nil)
+	c.send(`{"id":"1","type":"steer","message":"go"}`)
+	if d := c.until(isResponse("1"))["data"].(map[string]any)["disposition"]; d != "started" {
+		t.Fatalf("idle steer disposition = %v, want started", d)
+	}
+	c.until(isType("agent_settled"))
+	c.close()
+}
+
+func TestBadInput(t *testing.T) {
+	c := startRPC(t, newSession(t, faux.New()), nil)
+	c.send(`not json`)
+	if r := c.until(isType("response")); r["command"] != "parse" || r["success"] != false {
+		t.Fatalf("parse error = %v", r)
+	}
+	c.send(`{"id":"u","type":"frobnicate"}`)
+	if r := c.until(isResponse("u")); r["error"] != "Unknown command: frobnicate" {
+		t.Fatalf("unknown = %v", r)
+	}
+	c.send(`{"id":"b","type":"bash","command":"ls"}`)
+	if r := c.until(isResponse("b")); !strings.Contains(r["error"].(string), "not supported by goPi") {
+		t.Fatalf("unsupported = %v", r)
+	}
+	c.send(`{"id":"n","type":"set_session_name","name":"  "}`)
+	if r := c.until(isResponse("n")); r["error"] != "Session name cannot be empty" {
+		t.Fatalf("empty name = %v", r)
+	}
+	c.send(`{"id":"h","type":"get_available_models"}`)
+	if r := c.until(isResponse("h")); r["success"] != false {
+		t.Fatalf("no host should fail: %v", r)
+	}
+	c.close()
+}
+
+func TestCompactNothingToCompactSettles(t *testing.T) {
+	c := startRPC(t, newSession(t, faux.New()), nil)
+	c.send(`{"id":"1","type":"compact"}`)
+	var sawSettled bool
+	resp := c.until(func(v map[string]any) bool {
+		sawSettled = sawSettled || v["type"] == "agent_settled"
+		return v["type"] == "response" && v["id"] == "1"
+	})
+	if resp["success"] != false || !sawSettled {
+		t.Fatalf("compact on an empty session = %v (settled before response: %v)", resp, sawSettled)
+	}
+	c.close()
+	c.checkEvents()
+}
+
+func TestForkSwitchesSessionAndReloads(t *testing.T) {
+	p := faux.New(faux.Reply(faux.Message(faux.Text("one"))), faux.Reply(faux.Message(faux.Text("two"))))
+	c := startRPC(t, newSession(t, p), nil)
+	c.send(`{"id":"1","type":"prompt","message":"first question"}`)
+	c.until(isType("agent_settled"))
+	c.send(`{"id":"2","type":"prompt","message":"second question"}`)
+	c.until(isType("agent_settled"))
+
+	c.send(`{"id":"3","type":"get_fork_messages"}`)
+	msgs := c.until(isResponse("3"))["data"].(map[string]any)["messages"].([]any)
+	if len(msgs) != 2 {
+		t.Fatalf("fork messages = %v", msgs)
+	}
+	second := msgs[1].(map[string]any)
+	if second["text"] != "second question" {
+		t.Fatalf("second fork message = %v", second)
+	}
+	c.send(`{"id":"4","type":"fork","entryId":"` + second["entryId"].(string) + `"}`)
+	loaded := c.until(isType("session_loaded"))
+	if n := len(loaded["messages"].([]any)); n != 2 {
+		t.Fatalf("forked session has %d messages, want 2 (first question + answer)", n)
+	}
+	resp := c.until(isResponse("4"))
+	if resp["data"].(map[string]any)["text"] != "second question" {
+		t.Fatalf("fork response = %v", resp)
+	}
+	c.send(`{"id":"5","type":"fork","entryId":"missing"}`)
+	if r := c.until(isResponse("5")); r["success"] != false {
+		t.Fatalf("fork with an unknown entry should fail: %v", r)
+	}
+	c.close()
+}
+
+func TestStdinCloseAbortsTheRun(t *testing.T) {
+	p := faux.New(faux.Reply(faux.Message(faux.Text(strings.Repeat("long ", 2000)))))
+	p.Delay = 2 * time.Millisecond
+	c := startRPC(t, newSession(t, p), nil)
+	c.send(`{"id":"1","type":"prompt","message":"go"}`)
+	c.until(isType("message_update"))
+	c.close()
+	last := c.all[len(c.all)-1]
+	if protocol.TypeOf(last) != "agent_settled" || !strings.Contains(string(last), `"aborted":true`) {
+		t.Fatalf("last record = %s, want agent_settled aborted", last)
+	}
+	c.checkEvents()
+}

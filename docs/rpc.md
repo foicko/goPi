@@ -1,0 +1,92 @@
+# RPC 模式（`gopi -rpc`）
+
+> 【RPC 模式】2026-12-10 移植，开发分支 `rpc-mode`；需要回退时回到标签 `pre-rpc-mode`。
+> 代码：[`rpc/`](../rpc/)（协议和运行时，不依赖 HTTP）、[`cmd/gopi/rpc.go`](../cmd/gopi/rpc.go)（接线）。
+> pi 的原文档（中文译本）：[study/05-event-protocol/rpc.md](../study/05-event-protocol/rpc.md)。本文只写 goPi 的用法和与 pi 的差别。
+
+RPC 模式把 gopi 当成一个长期运行的子进程：宿主程序（桌面端界面、IDE 插件……）往它的 **stdin 写命令**，从 **stdout 读回应和事件**。和 Web 模式是同一个核心外面的两个适配器：Web 是"HTTP POST + SSE"，RPC 是"stdin + stdout"，没有端口、token 和 Origin 校验，进程跟着宿主走。
+
+```bash
+gopi -rpc                      # 新建会话（保存到默认会话目录）
+gopi -rpc -c                   # 接着这个工作目录最近的会话
+gopi -rpc -no-session          # 不保存
+gopi -rpc -demo                # 假模型，不联网
+gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
+```
+
+其余参数（`-model`、`-settings`、`-session-dir`、`-system-prompt`、`-yes`……）和打印模式相同。缺 API key 时照常启动，运行会以 `agent_settled.errorMessage` 报错。
+
+## 记录格式
+
+- 每条记录是一行 JSON，以 `\n` 结尾；只按 `\n` 切分，行尾的 `\r` 会被去掉。一行没有长度上限（可以带 base64 图片）。
+- stdout 只放协议记录；日志、诊断（`-raw` 的请求体等）都写到 stderr。
+- 三类记录：
+
+| 方向 | 记录 | 说明 |
+|---|---|---|
+| stdin | 命令 `{"id"?: string, "type": "...", ...}` | `id` 可选，回应里原样带回 |
+| stdout | 回应 `{"id"?, "type":"response", "command", "success", "data"?, "error"?}` | 命令是异步处理的，按 `id` 对应，不要按顺序对 |
+| stdout | 事件 `{"type":"agent_start", ...}` | 和 Web 的 SSE、`-json` 是同一套事件（[event-contract.md](event-contract.md)），**但没有 Envelope 外层**（和 pi 一样直接是事件对象） |
+
+解析失败的行回 `{"type":"response","command":"parse","success":false,"error":"Failed to parse command: …"}`。
+
+## 生命周期
+
+1. 启动后第一条输出是 `session_loaded`（goPi 增加，pi 没有）：带着当前会话的全部消息。换了会话（`new_session`、`switch_session`、`fork`、`clone`、`branch`）之后也会发。客户端可以和 Web 前端一样"界面 = reduce(事件)"。
+2. `prompt` 的回应只表示"已接受"（`disposition: "started"`），之后事件流式到来；**等到 `agent_settled` 才算做完**（中间可能有自动重试、压缩、插话、追加）。
+3. 一次只能有一个操作（运行或手动压缩）。运行中再发 `prompt` 要写 `streamingBehavior: "steer" | "followUp"`，否则报错。
+4. 工具审批（goPi 增加）：需要审批时发 `tool_approval_request` 事件，客户端回 `approve` 命令；`-yes` 或设置里的 Turbo 模式不问。审批的"总是允许"只在当前会话里有效，换会话后重新问。
+5. 关闭 stdin（或 Ctrl+C / SIGTERM）时：中断正在进行的操作，等它发出 `agent_settled {aborted:true}`、会话文件写完，回完所有未回复的命令，然后进程以 0 退出。
+
+## 命令
+
+| 命令 | 参数 | `data` | 说明 |
+|---|---|---|---|
+| `prompt` | `message`, `images?`, `streamingBehavior?` | `{disposition}` | 空闲时 `started`；运行中带 `streamingBehavior` 时 `queued` |
+| `steer` / `follow_up` | `message`, `images?` | `{disposition}` | 运行中 `queued`；**空闲时直接开始一次运行，`started`**（goPi 和 Web 的做法，pi 是排队） |
+| `abort` | | | 中断，等会话空闲后才回复 |
+| `clear_queue` | | `{steering, followUp}` | 清空插话 / 追加队列，返回文字 |
+| `new_session` | | `{cancelled:false}` | 空闲时才行；pi 的 `parentSession` 被忽略 |
+| `get_state` | | `SessionState` | `model` 是 `{provider, model, thinkingLevel, label}`（演示模式没有）；`steeringMode` / `followUpMode` 固定 `one-at-a-time` |
+| `set_model` | `provider`, `modelId` | 新的 `model` | 同时成为新会话的默认模型（pi 的 persist） |
+| `get_available_models` | | `{models}` | 设置里的全部模型，带 `hasApiKey` |
+| `set_thinking_level` | `level` | | `off` / `low` / `medium` / `high` / `xhigh` |
+| `cycle_thinking_level` | | `{level}` 或 `null` | 只有一个可选时 `null` |
+| `get_available_thinking_levels` | | `{levels}` | 不支持思考的模型只有 `off` |
+| `compact` | `customInstructions?` | 压缩结果 | 等压缩做完才回复；它是一个单独的操作，事件里也有 `compaction_*` 和 `agent_settled` |
+| `set_auto_compaction` / `set_auto_retry` | `enabled` | | 写进设置文件（演示模式只改当前会话） |
+| `abort_retry` | | | 取消正在等待的自动重试 |
+| `get_session_stats` | | `SessionStats` | |
+| `switch_session` | `sessionPath` | `{cancelled:false}` | 打开一个会话文件；`-no-session` / `-demo` 时不可用 |
+| `fork` | `entryId` | `{text, cancelled:false}` | 从某条用户消息之前分出新会话并切过去，`text` 是那条消息 |
+| `clone` | | `{cancelled:false}` | 复制整条当前路线成新会话并切过去 |
+| `get_fork_messages` | | `{messages:[{entryId, text}]}` | 可以作为 `fork` / `branch` 起点的用户消息（不含压缩摘要） |
+| `get_last_assistant_text` | | `{text}` | 没有时 `text` 为 `null` |
+| `set_session_name` | `name` | | 空名字报错 |
+| `get_messages` | | `{messages}` | 界面要显示的全部消息 |
+| `get_commands` | | `{commands}` | 提示词模板和技能（`/name`、`/skill:name`） |
+| **`approve`**（goPi） | `toolCallId`, `decision` | | `once` / `always` / `deny` |
+| **`branch`**（goPi） | `entryId` | `{text}` | Web 的"重新编辑"：同一个会话文件里从那条消息重新开始，之后发 `session_loaded` |
+| **`reload_context`**（goPi） | | `{files}` | 空闲时重读 AGENTS.md / CLAUDE.md、技能、模板 |
+| **`list_sessions`**（goPi） | | `{sessions}` | 这个工作目录保存过的会话（`path`、`id`、`title`、`archived`、时间、消息数），最近的在前 |
+
+**pi 有、goPi 没有实现的**：`cycle_model`、`set_steering_mode`、`set_follow_up_mode`、`bash`、`abort_bash`、`export_html`、`get_entries`、`get_tree`，以及扩展 UI 记录（`extension_ui_*`，goPi 没有扩展系统）。收到时回 `success:false`，`error` 是 `Command not supported by goPi: <type>`；完全不认识的命令是 `Unknown command: <type>`。
+
+## 例子
+
+```json
+→ {"id":"1","type":"prompt","message":"把 README 里的错别字改掉"}
+← {"type":"session_loaded","sessionId":"…","messages":[]}          （启动时就发了）
+← {"id":"1","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}
+← {"type":"agent_start"}
+← …
+← {"type":"tool_approval_request","toolCallId":"call_1","toolName":"edit","args":{…}}
+→ {"id":"2","type":"approve","toolCallId":"call_1","decision":"once"}
+← {"id":"2","type":"response","command":"approve","success":true}
+← …
+← {"type":"agent_settled","aborted":false}
+```
+
+## 检查事件流
+
+事件没有 Envelope，`cmd/eventcheck` 不能直接读。去掉回应、给每个事件包上 `{"id":n,"at":n,"event":…}` 后再交给它（`rpc/mode_test.go` 的 `checkEvents` 就是这样做的）。

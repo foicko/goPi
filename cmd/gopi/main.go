@@ -4,6 +4,7 @@
 //	print.go    打印模式：跑一次 agent，把事件打印成人能读的样子，或者按 JSONL 输出（-json）
 //	approve.go  终端里的工具审批
 //	web.go      Web 模式：启动 server，打印带 token 的网址
+//	rpc.go      【RPC 模式】-rpc：stdin / stdout 上的 JSONL 命令和事件（pi 的 --mode rpc，协议在 gopi/rpc）
 //	settings.go 从设置（gopi/config）创建模型和 provider；每次运行前重新读取设置
 //	sessions.go 会话存在哪里（gopi/session）：打印模式新建或继续一个会话，Web 模式列出、打开保存过的会话
 //	demo.go     -demo：用 faux 假模型演示，不联网
@@ -64,6 +65,7 @@ type options struct {
 	tools           string
 
 	web       bool
+	rpc       bool // 【RPC 模式】-rpc（2026-12-10，回退点是标签 pre-rpc-mode）
 	addr      string
 	devOrigin string
 	demo      bool
@@ -110,11 +112,18 @@ func run() int {
 	flag.StringVar(&c.addr, "addr", "127.0.0.1:8787", "Web 服务的监听地址（只允许回环地址）")
 	flag.StringVar(&c.devOrigin, "dev-origin", "", "开发时额外允许的 Origin，例如 Vite 的 http://localhost:5173")
 	flag.BoolVar(&c.demo, "demo", false, "用内置的假模型演示（不联网，不需要 API key）")
+	// 【RPC 模式】
+	flag.BoolVar(&c.rpc, "rpc", false, "RPC 模式（pi 的 --mode rpc）：从 stdin 读 JSONL 命令，往 stdout 写回应和事件，供桌面端、IDE 插件等宿主程序驱动")
 	flag.Parse()
 
-	if c.prompt == "" && !c.web {
-		fmt.Fprintln(os.Stderr, "gopi: 用法：gopi -p \"你的要求\"，或者 gopi -web 启动 Web 界面")
+	if c.prompt == "" && !c.web && !c.rpc {
+		fmt.Fprintln(os.Stderr, "gopi: 用法：gopi -p \"你的要求\"，或者 gopi -web 启动 Web 界面，或者 gopi -rpc 作为子进程用 JSONL 驱动")
 		flag.PrintDefaults()
+		return 2
+	}
+	// 【RPC 模式】三种模式只能选一种。
+	if c.rpc && (c.web || c.prompt != "") {
+		fmt.Fprintln(os.Stderr, "gopi: -rpc 不能和 -web、-p 一起用")
 		return 2
 	}
 	for _, n := range toolList(c) {
@@ -130,8 +139,9 @@ func run() int {
 		fmt.Fprintln(os.Stderr, "gopi:", err)
 		return 2
 	}
-	// 打印模式没有别的办法补上 key，所以缺模型或缺 key 直接退出；Web 模式照常启动，在设置页面里填。
-	if !c.demo && !c.web {
+	// 打印模式没有别的办法补上 key，所以缺模型或缺 key 直接退出；Web 和 RPC 模式照常启动
+	// （Web 在设置页面里填；RPC 的运行会以 agent_settled.errorMessage 报告缺 key）。
+	if !c.demo && !c.web && !c.rpc {
 		res, _, err := store.Resolve(store.Default())
 		if err == nil && res.Key == "" {
 			err = fmt.Errorf("服务商 %s 还没有 API key：在 Web 的设置页面里填写，或者设置环境变量 ANTHROPIC_API_KEY", res.ProviderName)
@@ -149,6 +159,9 @@ func run() int {
 
 	if c.web {
 		return webMode(ctx, c, store)
+	}
+	if c.rpc { // 【RPC 模式】
+		return rpcMode(ctx, c, store)
 	}
 	sm, err := printSession(c)
 	if err != nil {

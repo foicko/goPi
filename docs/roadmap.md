@@ -60,6 +60,14 @@ goPi 围绕"先能用、再安全、再好用、最后补学习调试与多协�
 - **OpenAI Responses 图片预算**：单次请求图片总量超过 16 MiB 时，按 4 MiB 一批丢掉最早的图片（只影响请求，不影响会话文件）；HTTP 413 给出可读的错误。
 - **右栏文件树**：右栏改为"文件 / 活动"两页，文件页浏览工作目录（`GET /api/files`），点击文件把 `@路径` 插入输入框。Inspector 组件（`web/src/components/Inspector.tsx`）目前**没有挂载**到界面上，代码保留。
 
+## 【RPC 模式】`gopi -rpc`（2026-12-10）
+
+> 开发分支 `rpc-mode`，回退点是标签 `pre-rpc-mode`。
+
+- 移植 pi 的 `modes/rpc/`（`jsonl.ts`、`rpc-types.ts`、`rpc-mode.ts`）到新包 [`rpc/`](../rpc/)，CLI 接线在 `cmd/gopi/rpc.go`。协议、命令表和与 pi 的差别见 [rpc.md](rpc.md)。
+- 实现了 pi 的 25 个命令（prompt / steer / follow_up / abort / clear_queue / new_session / get_state / 模型和思考强度 / compact / 自动压缩与重试开关 / 会话统计 / switch_session / fork / clone / get_fork_messages / get_last_assistant_text / set_session_name / get_messages / get_commands），加上 goPi 的 `approve`、`branch`、`reload_context`、`list_sessions`；没有实现 `cycle_model`、`set_*_mode`、`bash`、`export_html`、`get_entries`、`get_tree` 和扩展 UI。
+- 验收：`rpc/mode_test.go`（分帧、流式运行、运行中 prompt、审批往返、等审批时中断、空闲插话、压缩失败、fork、关闭 stdin 时中断，事件流都过 `protocol.CheckStream`，`-race` 通过）；用真实二进制 `gopi -rpc -demo` 跑过提示、审批挂起、关闭 stdin、`list_sessions`、`switch_session` 恢复已保存的会话，事件流过 `cmd/eventcheck`。
+
 ## 故意未移植的范围
 
 - pi 的 TUI、扩展系统、`chord` / `durable` / `telemetry` / `evals` / 远程 `env`。
@@ -78,7 +86,9 @@ goPi 围绕"先能用、再安全、再好用、最后补学习调试与多协�
 - **Windows 子进程不弹黑窗**：`tools/shell/proc_windows.go` 已经用 `CREATE_NO_WINDOW` + Job Object，GUI 进程里跑 bash 工具不会闪控制台。
 - **数据都在用户目录**：设置在 `<UserConfigDir>/gopi/settings.json`，会话在 `<UserConfigDir>/gopi/sessions/`，跨进程追加有文件锁，CLI 和桌面端可以共用。
 
-### 最小可行路线
+> 2026-12-10 更新：用户把"秒启动、低内存"列为第一要求，倾向原生界面（例如 Rust 的 GPUI）+ Go 后端子进程。为此先做了 [RPC 模式](rpc.md)：桌面界面通过 stdin / stdout 驱动 `gopi -rpc`，不需要端口和 token。下面的 WebView 路线仍然是备选。
+
+### 最小可行路线（WebView 备选）
 
 Go 写的壳进程：在 `127.0.0.1:0`（随机端口）启动现有的 `server`，再开一个原生 WebView 窗口，直接导航到 `/api/auth?token=…`，token 不打印到终端。候选：
 

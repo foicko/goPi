@@ -242,3 +242,12 @@ pi 的 RPC 模式（`pi --mode rpc`，代码在 `modes/rpc/rpc-mode.ts`，中文
 - stdout 只放协议记录，日志一律写 stderr。
 
 它和 goPi 现有入口的关系：本质上就是 **把 Web 模式的 "POST 命令 + SSE 事件" 换成 "stdin 命令 + stdout 事件"**，核心（`protocol.Runner`）完全不变，又一个"适配器"。比 HTTP 少了端口、token、Origin 校验，生命周期跟着父进程走，适合 IDE 插件和桌面壳（例如 Rust/GPUI 界面 + Go 后端）。goPi 现在只有单向的 `-json`（只出事件、不收命令）；移植时还要加 goPi 特有的 `approve` 命令（pi 没有工具审批，`tool_approval_request` 是 goPi 的事件）。
+
+**2026-12-10 更新：已移植**（`gopi -rpc`，代码在 [rpc/](../rpc/)，说明在 [docs/rpc.md](../docs/rpc.md)，分支 `rpc-mode`、回退标签 `pre-rpc-mode`）。移植时做的几个决定：
+
+- **命令按到达顺序同步处理，只有要等的命令放进 goroutine**（`rpc/mode.go` 的 `Run` / `later`）。pi 是 Node，每行 `void handleInputLine(line)` 并发跑；Go 里如果每条命令一个 goroutine，`prompt` 后面紧跟的 `steer` 可能先执行、变成另一次 prompt。所以 `prompt` 的"开始运行"是同步的，`abort`（要等空闲）、`compact`（要等结果）这类才异步回复。否则 `compact` 阻塞主循环时 `abort` 就进不来。
+- **事件不带 Envelope**，和 pi 一样直接写事件对象：没有断线重连，就不需要 `id`；而且回应的 `id` 是命令的字符串 id，两个 `id` 放在同一层会混淆。代价是 `cmd/eventcheck` 要先包一层再检查。
+- **启动和换会话后发 `session_loaded`**（pi 没有）：客户端可以直接复用 Web 前端"界面 = reduce(事件)"的写法，不用再调 `get_messages`。
+- **`fork` / `branch` 用条目 ID**（沿用 pi 的接口），在 RPC 层换成用户消息的 timestamp 再调 `protocol.Forker` / `Brancher`（它们为 Web 设计，Web 前端只拿得到消息）。
+- **背压不用专门写**：Go 往管道写满时 `Write` 会阻塞，agent 的 `Emit` 跟着阻塞，等价于 pi 的 `waitForRawStdoutBackpressure`。
+- **保护 stdout**：`cmd/gopi/rpc.go` 把 `os.Stdout` 换成 stderr，真正的 stdout 只交给 `rpc.Run`（pi 的 `takeOverStdout`）。

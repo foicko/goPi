@@ -11,7 +11,8 @@ goPi 是用 Go 重写的 [Pi 编码 agent](https://github.com/badlogic/pi-mono)�
 - **会话与上下文管理补充**：回合之间也会按阈值自动压缩（pi 的 `prepareNextTurn`），压缩摘要请求尽量复用上一次请求的前缀以命中 prompt cache。
 - **Web UI**：基于 React + TypeScript + Vite 8 + Tailwind 4 构建并由 `go:embed` 打进单二进制；通过 SSE 断线重连补发事件，长会话按页加载历史；右栏可浏览工作目录文件树和每次运行的执行步骤；会话可重命名、存档、克隆、导出 HTML、删除。
 - **goPi 扩展**：`system-prompts/*.md` 系统提示词预设（设置页切换，下一条消息生效）、Turbo 审批模式（Web 下全部工具自动放行）。
-- **规划中：桌面端**：复用现有服务端和内嵌前端，外面套一个原生窗口，详见 [路线图](docs/roadmap.md#下一步桌面端)。
+- **RPC 模式（`gopi -rpc`）**：移植 pi 的 `--mode rpc`，宿主程序通过 stdin / stdout 上的 JSONL 命令和事件驱动 agent，不需要端口，见 [docs/rpc.md](docs/rpc.md)。
+- **规划中：桌面端**：原生界面 + `gopi -rpc` 子进程（或 WebView 套现有 Web UI），详见 [路线图](docs/roadmap.md#下一步桌面端)。
 
 ## 快速开始
 
@@ -43,6 +44,9 @@ go run ./cmd/gopi -web
 # 命令行打印模式
 go run ./cmd/gopi -p "列出这个目录里的 Go 文件"
 
+# RPC 模式：作为子进程，从 stdin 读 JSONL 命令，往 stdout 写回应和事件（见 docs/rpc.md）
+go run ./cmd/gopi -rpc -demo
+
 # 接着当前目录最近一次会话继续，或输出 JSONL 线上事件流
 go run ./cmd/gopi -c -p "继续刚才的修改"
 go run ./cmd/gopi -json -yes -p "检查 go.mod" | go run ./cmd/eventcheck
@@ -67,7 +71,8 @@ go run ./cmd/gopi -json -yes -p "检查 go.mod" | go run ./cmd/eventcheck
 | `protocol/` | 线上事件契约、`Runner` 与扩展能力接口、审批门控、`Check` / `CheckStream` 校验器与 golden 事件流 |
 | `server/` | 基于标准库 `net/http` 的会话运行时、SSE 扇出与重放、HTTP API、HTML 导出、本地安全校验与静态资源服务 |
 | `system-prompts/` | 随仓库提供的系统提示词预设（`default` / `architect` / `code-review` / `concise-cn`） |
-| `cmd/` | `cmd/gopi`（CLI 打印模式与 Web 服务入口）与 `cmd/eventcheck`（事件流契约检查工具） |
+| `rpc/` | RPC 模式：stdin / stdout 上的 JSONL 命令、回应和事件（pi 的 `--mode rpc`），不依赖 HTTP |
+| `cmd/` | `cmd/gopi`（CLI 打印模式、RPC 模式与 Web 服务入口）与 `cmd/eventcheck`（事件流契约检查工具） |
 | `web/` | React + TypeScript 前端源码及 `go:embed` 嵌入声明 |
 | `tutorial/` | **Agent Harness 交互式入门教程**（React + Vite，6 章原理详解 + 3 个交互模拟器） |
 | `lessons/` | **goPi Go 源码带读 Lesson**（[gopi-tour.md](lessons/gopi-tour.md)，逐课精读真实 Go 源码） |
@@ -81,6 +86,7 @@ go run ./cmd/gopi -json -yes -p "检查 go.mod" | go run ./cmd/eventcheck
 - [goPi 源码带读（Go 版 Lesson）](lessons/gopi-tour.md)：逐课精读 goPi 核心 Go 源码（聚焦 Harness 核心，规划 15 课，持续更新中）
 - [项目路线图](docs/roadmap.md)：8 个开发阶段、功能齐备度、goPi 自己加的功能与桌面端计划
 - [线上事件契约](docs/event-contract.md)：agent 与前端/CLI 通信的事件格式与 30 条顺序规则
+- [RPC 模式](docs/rpc.md)：`gopi -rpc` 的命令、生命周期以及和 pi 的差别
 - [知识沉淀索引](awesome-learning/README.md)：架构决策、Provider 踩坑、Windows Go 细节与 Web UI 设计
 - [pi 源码导读指南](study/README.md)：`pi-mono` 对照阅读材料
 

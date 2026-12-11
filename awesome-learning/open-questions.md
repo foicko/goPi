@@ -15,6 +15,7 @@
 - [ ] **壳用什么**：Wails、只用 WebView2 绑定自己写，还是 Tauri / Electron 带 gopi sidecar？倾向全 Go（和"手写、少依赖"的学习目标一致），但要先验证 SSE 能不能走框架自带的资源服务器，否则仍然监听本地回环随机端口。
   - 2026-12-10 补充（用户问"要秒启动、内存低，用什么方案"）：内存的大头是 WebView2 自己的几个进程（浏览器、渲染、GPU），只要界面是 WebView，Wails、go-webview2、Tauri 的内存下限都差不多；Tauri 还得把 gopi 作为单独的进程跑，没有优势；Electron 自带一份 Chromium，内存最高、启动最慢，排除。比 WebView 更省内存只能用原生 GUI（如 Go 的 Gio）重写界面，代价是 React 界面（Markdown、代码高亮、diff）全部重做。当前推荐：Go 直接驱动 WebView2（go-webview2 或手写薄绑定），配合常驻托盘（隐藏时让 WebView 挂起、降低内存目标级别，再次打开几乎瞬时）、按需加载的前端代码、预压缩的内嵌资源、`GOMEMLIMIT`。具体数字要做原型实测后再定。
   - 2026-12-10 补充（用户问"GPUI 怎么样，后端用什么语言"）：GPUI 是 Zed 编辑器的 Rust GPU 渲染界面框架（Windows 上走 DirectX），启动快、内存远低于 WebView，但 API 还没到 1.0、文档少，界面只能用 Rust 写；Markdown、代码高亮、diff、文件树、设置表单都要重做（可借助社区的 gpui-component），而且 Web 界面和桌面界面会变成两套。后端建议**继续用 goPi 的 Go**，不要用 Rust 重写：`protocol` 的事件契约与语言无关，Rust 界面只需实现一个和 `web/src/state/reducer.ts` 等价的 reducer，并用 `protocol/testdata/*.jsonl` 金样流测试；桌面端里 Go 以子进程方式运行，用 stdio 收发 JSONL（`-json` 模式已有雏形，还要补命令输入的通道），不需要端口和 token，生命周期跟着窗口走。
+  - 2026-12-10 进展：RPC 模式已移植（`gopi -rpc`，见 [docs/rpc.md](../docs/rpc.md) 和 [agent-architecture.md](agent-architecture.md#rpc-模式把-agent-当成一个用-stdinstdout-控制的子进程)），桌面端的传输层有了；壳和界面还没定。
 - [ ] **工作区模型**：一个进程一个 cwd（现状，最简单，换文件夹 = 重启服务），还是服务端按会话持有 cwd、侧栏按工作区分组？后者要改 `fileStore`、`ListFiles`、`LoadResources` 和系统提示词预设的作用域。
 - [ ] **Inspector 要不要回来**：右栏改成"文件 / 活动"后 `Inspector.tsx` 没有挂载。桌面端可以把它做成单独的调试窗口或菜单项。
 - [ ] **和 CLI 共存**：桌面端和命令行 `gopi` 共用设置与会话目录（跨进程文件锁已经有），是否需要单实例、是否要提供"在桌面端打开当前目录"的命令。

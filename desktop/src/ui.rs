@@ -127,7 +127,7 @@ impl Render for DesktopApp {
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .text_sm()
-            .child(self.render_title_bar())
+            .child(self.render_title_bar(window))
             .child(
                 div()
                     .flex_1()
@@ -146,10 +146,17 @@ impl DesktopApp {
 
     /// 自己画的标题栏：左边一段和侧栏同宽同色（品牌），右边是"工作区 › 会话"和运行状态，最右是系统的窗口按钮。
     /// 整条都是拖动区（Windows 的标题栏命中测试会吃掉点击），所以这里不放任何按钮。
-    fn render_title_bar(&self) -> AnyElement {
+    ///
+    /// gpui-component 的 `TitleBar` 把我们的内容放进一个 `flex_shrink_0` 的容器，它会按内容撑宽，
+    /// `min_w_0` / `truncate` 在这一层不起作用：会话标题一长，最小化、最大化、关闭按钮就被挤出窗口。
+    /// 所以右段按窗口宽度给定宽度（减去侧栏和三个窗口按钮），标题在里面截断。
+    fn render_title_bar(&self, window: &Window) -> AnyElement {
+        let controls = 3. * f32::from(gpui_kit::component::TITLE_BAR_HEIGHT);
+        let right_w = (f32::from(window.viewport_size().width) - SIDEBAR_WIDTH - controls).max(0.);
         let mut right = div()
-            .flex_1()
-            .min_w_0()
+            .w(px(right_w))
+            .flex_none()
+            .overflow_hidden()
             .h_full()
             .px_4()
             .flex()
@@ -178,8 +185,15 @@ impl DesktopApp {
                 String::new()
             };
             right = right
-                .child(div().text_color(rgb(MUTED)).child(w.entry.name.clone()))
-                .child(div().text_color(rgb(FAINT)).child("›"))
+                .child(
+                    div()
+                        .flex_none()
+                        .max_w(px(160.))
+                        .truncate()
+                        .text_color(rgb(MUTED))
+                        .child(w.entry.name.clone()),
+                )
+                .child(div().flex_none().text_color(rgb(FAINT)).child("›"))
                 .child(
                     div()
                         .min_w_0()
@@ -191,9 +205,11 @@ impl DesktopApp {
                 .when(!state.is_empty(), |d| {
                     d.child(
                         div()
+                            .flex_none()
                             .flex()
                             .items_center()
                             .gap_1p5()
+                            .whitespace_nowrap()
                             .text_xs()
                             .text_color(rgb(MUTED))
                             .child(status_dot(if w.view.retry.is_some() { WARN } else { OK }))

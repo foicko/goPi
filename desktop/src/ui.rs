@@ -1278,10 +1278,11 @@ impl DesktopApp {
         let Some(w) = self.ws(id) else {
             return div().into_any_element();
         };
-        let Some(range) = w.timeline.rows.get(row).cloned() else {
+        let Some(row) = w.timeline.rows.get(row) else {
             return div().into_any_element();
         };
-        let count = crate::timeline::Timeline::group_count(&w.view, range.clone());
+        let summary = row.summary(&w.view);
+        let grouped = summary.is_some();
         // GPUI List 直接定位行根元素。由全宽行内部的 flex 布局居中内容，让两侧留白也能滚动。
         let row_root = div().w_full().flex().justify_center();
         let mut line = layout
@@ -1290,11 +1291,13 @@ impl DesktopApp {
             .flex()
             .flex_col()
             .gap_2();
-        if count > 1 {
+        if let Some(summary) = summary {
+            let (first, range) = &row.parts[0];
             let key = format!(
-                "reads-{id}-{}-{}",
+                "activity-{id}-{}-{}-{}",
                 w.view.history_id,
-                w.timeline.stable(range.start)
+                w.timeline.stable(*first),
+                range.start
             );
             let open = self.expanded.contains(&key);
             line = line.child(
@@ -1309,7 +1312,7 @@ impl DesktopApp {
                     .text_color(rgb(MUTED))
                     .hover(|s| s.text_color(rgb(TEXT)))
                     .child(disclosure(open))
-                    .child(format!("已完成 {count} 次读取与搜索"))
+                    .child(summary)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle(&key);
                         cx.notify();
@@ -1319,8 +1322,8 @@ impl DesktopApp {
                 return row_root.child(line).into_any_element();
             }
         }
-        for i in range {
-            line = line.child(self.render_item(w, i, &w.view.items[i], cx));
+        for (i, range) in &row.parts {
+            line = line.child(self.render_item(w, *i, range.clone(), grouped, cx));
         }
         row_root.child(line).into_any_element()
     }
@@ -1329,10 +1332,11 @@ impl DesktopApp {
         &self,
         w: &Workspace,
         i: usize,
-        item: &Item,
+        range: std::ops::Range<usize>,
+        grouped: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        match item {
+        match &w.view.items[i] {
             Item::User {
                 text,
                 detail,
@@ -1393,8 +1397,10 @@ impl DesktopApp {
                 ..
             } => {
                 let mut col = div().flex().flex_col().gap_2();
-                for (j, b) in blocks.iter().enumerate() {
-                    col = col.child(match b {
+                for j in range.clone() {
+                    let b = &blocks[j];
+                    let child = match b {
+                        Block::Text { text, done: true } if text.trim().is_empty() => continue,
                         Block::Text { text, done } => w.timeline.markdown(i, j, text, *done, cx),
                         Block::Thinking { text, done } => self.render_thinking(
                             format!(
@@ -1405,18 +1411,22 @@ impl DesktopApp {
                             ),
                             text,
                             *done,
+                            grouped,
                             cx,
                         ),
                         Block::Tool { tool_call_id } => match w.view.tools.get(tool_call_id) {
-                            Some(t) => self.render_tool(t, cx),
+                            Some(t) => self.render_tool(t, grouped, cx),
                             None => div().into_any_element(),
                         },
-                    });
+                    };
+                    col = col.child(child);
                 }
-                let body = blocks
+                let body = blocks[range.clone()]
                     .iter()
                     .filter_map(|b| match b {
-                        Block::Text { text, done: true } => Some(text.as_str()),
+                        Block::Text { text, done: true } if !text.trim().is_empty() => {
+                            Some(text.as_str())
+                        }
                         _ => None,
                     })
                     .collect::<String>();
@@ -1429,7 +1439,9 @@ impl DesktopApp {
                             .text_meta()
                             .text_color(rgb(FAINT))
                             .child(crate::display::clock(*timestamp))
-                            .when(!body.is_empty(), |d| d.child(copy_button(i, body, cx))),
+                            .when(!body.is_empty(), |d| {
+                                d.child(copy_button(format!("{i}-{}", range.start), body, cx))
+                            }),
                     );
                 }
                 if let Some(e) = error_message {
@@ -1559,9 +1571,11 @@ impl DesktopApp {
         key: String,
         text: &str,
         done: bool,
+        grouped: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let open = !done || self.expanded.contains(&key);
+        let key = if grouped { format!("group-{key}") } else { key };
+        let open = !done || (grouped != self.expanded.contains(&key));
         let k = key.clone();
         div()
             .flex()
@@ -1639,14 +1653,14 @@ impl DesktopApp {
         col.into_any_element()
     }
 
-    fn render_tool(&self, t: &ToolView, cx: &mut Context<Self>) -> AnyElement {
+    fn render_tool(&self, t: &ToolView, grouped: bool, cx: &mut Context<Self>) -> AnyElement {
         let key = format!(
-            "tool-{}-{}-{}",
+            "tool-{grouped}-{}-{}-{}",
             self.current.unwrap_or_default(),
             self.current_ws().map_or(0, |w| w.view.history_id),
             t.id
         );
-        let open = self.expanded.contains(&key);
+        let open = grouped != self.expanded.contains(&key);
         let (label, color) = match t.status {
             ToolStatus::Pending => ("准备中", FAINT),
             ToolStatus::Waiting => ("等待审批", WARN),
@@ -2250,7 +2264,11 @@ fn copy_error(key: &str, text: &str, cx: &mut Context<DesktopApp>) -> impl IntoE
         }))
 }
 
-fn copy_button(i: usize, text: String, cx: &mut Context<DesktopApp>) -> impl IntoElement {
+fn copy_button(
+    i: impl std::fmt::Display,
+    text: String,
+    cx: &mut Context<DesktopApp>,
+) -> impl IntoElement {
     icon_button(
         SharedString::from(format!("copy-{i}")),
         IconName::Copy,

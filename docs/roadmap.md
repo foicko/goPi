@@ -13,7 +13,7 @@ goPi 是 pi 的 Go 移植，界面是 `desktop/` 的原生桌面端（GPUI），
 | `tools/` | read / write / edit / bash（PowerShell 兜底），可选 grep / find / ls，截断，图片缩放 |
 | `coding/` | system prompt、`AGENTS.md` / `CLAUDE.md`、skills、提示词模板、系统提示词预设、压缩（含前缀复用）、`AgentSession` |
 | `session/` | pi v3 JSONL 会话树、分支、fork / clone、存档、列表索引、跨进程文件锁 |
-| `rpc/` | pi 的 `--mode rpc`（25 个命令）+ goPi 的 approve / branch / reload_context / list_sessions / set_approval_mode / 设置命令，见 [rpc.md](rpc.md) |
+| `rpc/` | pi 的 `--mode rpc`+ goPi 的 approve / branch / reload_context / list_sessions / set_approval_mode / 设置命令，见 [rpc.md](rpc.md) |
 | `desktop/` | 多工作区、流式对话、内嵌审批、模型 / 审批模式 / 上下文菜单；现状和缺口见 [desktop-prototype.md 第 0 节](desktop-prototype.md#0-现状2026-12-11) |
 
 ## goPi 自己加的（pi 没有）

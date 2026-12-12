@@ -13,7 +13,6 @@ import (
 	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
-// bash 找到本机的 bash；找不到时跳过测试（t.Skip），而不是让测试失败：CI 或别人的机器上未必装了 Git Bash。
 func bash(t *testing.T) *Shell {
 	t.Helper()
 	s, err := DetectBash()
@@ -23,7 +22,6 @@ func bash(t *testing.T) *Shell {
 	return &s
 }
 
-// 最基本的情况：stdout 和 stderr 都被收集，退出码非 0 不算错误，只体现在 ExitCode 上。
 func TestRunEchoAndExitCode(t *testing.T) {
 	sh := bash(t)
 	res, err := Run(context.Background(), Request{Command: "echo hello; echo oops >&2; exit 3", Shell: sh})
@@ -38,7 +36,6 @@ func TestRunEchoAndExitCode(t *testing.T) {
 	}
 }
 
-// 中文输出：Git Bash 输出 UTF-8，原样保留。
 func TestRunChineseOutput(t *testing.T) {
 	res, err := Run(context.Background(), Request{Command: "echo 你好，世界", Shell: bash(t)})
 	if err != nil {
@@ -61,14 +58,10 @@ func TestRunDirAndEnv(t *testing.T) {
 	}
 }
 
-// 超时必须杀掉整棵进程树，而不只是 shell：
-// 命令在后台启动一个孙进程，它 1.5 秒后写一个文件；shell 自己 sleep 30 秒。
-// 300 毫秒超时后，再等 2 秒，如果文件出现了，说明孙进程逃过了一劫。
 func TestRunTimeoutKillsTree(t *testing.T) {
 	dir := t.TempDir()
 	marker := filepath.ToSlash(filepath.Join(dir, "late.txt"))
 	start := time.Now()
-	// 孙进程 1.5 秒后写文件；超时应该连它一起杀掉。
 	res, err := Run(context.Background(), Request{
 		Command: `(sleep 1.5; echo late > "` + marker + `") & sleep 30`,
 		Timeout: 300 * time.Millisecond,
@@ -89,7 +82,6 @@ func TestRunTimeoutKillsTree(t *testing.T) {
 	}
 }
 
-// ctx 取消（用户按了中断）：标记为 Cancelled 而不是 TimedOut。
 func TestRunCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() { time.Sleep(200 * time.Millisecond); cancel() }()
@@ -102,8 +94,6 @@ func TestRunCancel(t *testing.T) {
 	}
 }
 
-// 反过来：命令正常结束时，不能杀掉用户故意放到后台的进程（例如 `npm run dev &`）。
-// 后台进程的输出重定向到了 /dev/null，所以它不占着管道，Run 能立即返回。
 func TestRunLeavesBackgroundProcessOnNormalExit(t *testing.T) {
 	dir := t.TempDir()
 	marker := filepath.ToSlash(filepath.Join(dir, "bg.txt"))
@@ -124,7 +114,6 @@ func TestRunLeavesBackgroundProcessOnNormalExit(t *testing.T) {
 	t.Fatal("background process was killed after a normal exit")
 }
 
-// OnOutput 按完整的行实时回调，最后一段没有换行的输出在结束时补上；回调内容拼起来等于 Output。
 func TestRunStreamsLines(t *testing.T) {
 	var mu sync.Mutex
 	var got []string
@@ -147,7 +136,6 @@ func TestRunStreamsLines(t *testing.T) {
 	}
 }
 
-// 输出超过上限时只保留尾部，并标记 OutputCapped。
 func TestRunOutputCap(t *testing.T) {
 	t.Setenv("TMPDIR", t.TempDir())
 	t.Setenv("TMP", os.Getenv("TMPDIR"))
@@ -180,14 +168,12 @@ func TestRunStripsANSI(t *testing.T) {
 	}
 }
 
-// 命令根本没能启动（工作目录不存在）时才返回 error。
 func TestRunBadDirIsError(t *testing.T) {
 	if _, err := Run(context.Background(), Request{Command: "echo x", Dir: filepath.Join(t.TempDir(), "missing"), Shell: bash(t)}); err == nil {
 		t.Fatal("expected start error for missing dir")
 	}
 }
 
-// PowerShell 加了 UTF-8 输出编码的前缀之后，中文不会变成 GBK 乱码。
 func TestPowerShellUTF8(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("windows only")
@@ -205,8 +191,6 @@ func TestPowerShellUTF8(t *testing.T) {
 	}
 }
 
-// 同一段输出里一行 UTF-8、一行 GBK（模拟 cmd 的中文错误信息），按行分别解码。
-// 把 legacyCodepage 换成返回 936 的函数，这个测试在任何系统上都能跑。
 func TestDecodeMixedGBKAndUTF8(t *testing.T) {
 	old := legacyCodepage
 	legacyCodepage = func() int { return 936 }
@@ -230,7 +214,6 @@ func TestSanitize(t *testing.T) {
 	}
 }
 
-// Default 不能选中 WSL 的 bash 启动器。
 func TestDefaultShell(t *testing.T) {
 	s, err := Default()
 	if err != nil {

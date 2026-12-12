@@ -1,20 +1,3 @@
-//! 桌面端的应用状态：工作区列表、每个工作区的 gopi 子进程、当前视图。渲染在 ui.rs。
-//!
-//! 数据流（docs/desktop-prototype.md 第 2、4 节）：
-//!
-//! ```text
-//! 用户操作 ──send(命令)──▶ RpcClient.stdin ──▶ gopi -rpc -cwd <文件夹>
-//!                                                    │ stdout（回应 + 事件）
-//! 界面 ◀── cx.notify() ◀── handle(记录) ◀── 通道 ◀── 读线程
-//! ```
-//!
-//! - 每个工作区一个 `Workspace`，有自己的子进程、会话列表和 `SessionView`；不同工作区互不影响，可以同时运行。
-//! - 事件合批：通道里攒了多少记录就一次处理多少，最后只 `cx.notify()` 一次，流式输出时每帧最多重绘一次。
-//! - 回应按 id 对应：发命令时记下"回来后做什么"（`Pending`），回应到了按它更新状态。
-//! - 按需启动、空闲关闭：只启动用到的工作区；不是当前工作区、没在运行、空闲超过 desktop.json 的
-//!   `idle_minutes`（默认 10 分钟，再用时重启约 80 ms）的进程关掉。
-//! - 设置页（settings.rs）的命令也走某个工作区的 gopi 进程：设置是所有工作区共用的 settings.json。
-
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -33,18 +16,13 @@ use crate::workspaces::{DesktopConfig, Last, WorkspaceEntry, find_workspace};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
-    /// 没有子进程（还没用过，或空闲关掉了）。
     Stopped,
-    /// 已启动，还没收到第一条记录 `session_loaded`。
     Starting,
     Ready,
-    /// 文件夹不见了：标灰，可以移除。
     Missing,
-    /// 子进程意外退出或启动失败。
     Failed(String),
 }
 
-/// 回应到了以后要做的事。
 #[derive(Clone, Debug)]
 pub(crate) enum Pending {
     Renamed,
@@ -62,9 +40,7 @@ pub(crate) enum Pending {
     Approval,
     Page,
     Detail(u64, u64),
-    /// 只看成功与否，失败就显示错误。
     Plain,
-    /// 设置页的命令：回应交给 settings.rs（不显示在工作区的错误条上）。
     Settings(crate::settings::SettingsReply),
 }
 
@@ -101,28 +77,22 @@ pub struct Workspace {
     pub stopping: bool,
     pub detail: Option<(u64, String, Vec<Arc<Image>>)>,
 
-    /// 进程内唯一的编号：工作区在列表里的位置会变，读通道的任务靠它找回自己的工作区。
     pub id: u64,
     pub entry: WorkspaceEntry,
     pub status: Status,
     pub expanded: bool,
     client: Option<Arc<RpcClient>>,
-    /// 每次启动加一：旧进程的通道里迟到的记录不会写进新进程的状态。
     generation: u64,
-    /// 主动关闭后不再接受此进程的记录。
     closing: bool,
     pending: HashMap<String, Pending>,
     pub view: SessionView,
     pub sessions: Vec<SessionInfo>,
-    /// 当前会话的文件（get_state 的 sessionFile；新会话发第一条消息前没有）。
     pub session_file: Option<String>,
     pub session_name: Option<String>,
-    /// 启动后要切到的会话（上次打开的）。
     want_session: Option<String>,
     pub model_label: Option<String>,
     pub model_key: Option<(String, String)>,
     pub thinking: String,
-    /// 审批模式：default / turbo（get_state 的 approvalMode）。
     pub approval_mode: String,
     pub models: Vec<ModelInfo>,
     pub stats: Option<Stats>,
@@ -130,14 +100,12 @@ pub struct Workspace {
     last_active: Instant,
 }
 
-/// 主区域显示什么。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum View {
     Chat,
     Settings,
 }
 
-/// 输入栏底部打开的菜单。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Menu {
     Model,
@@ -157,16 +125,12 @@ pub struct DesktopApp {
     config_path: PathBuf,
     pub config: DesktopConfig,
     pub workspaces: Vec<Workspace>,
-    /// 当前工作区的 id。
     pub current: Option<u64>,
     next_id: u64,
-    /// 传给每个 gopi 的额外参数（桌面端自己的命令行参数原样转过去，例如 `-demo`）。
     gopi_args: Vec<String>,
 
     pub menu: Option<Menu>,
-    /// 展开了的工具卡片和思考块（按 id），界面状态，不属于事件。
     pub expanded: HashSet<String>,
-    /// 读 desktop.json 出错时的说明（显示在侧栏，不覆盖用户的文件）。
     pub config_error: Option<String>,
     pub view: View,
     pub settings: crate::settings::SettingsState,
@@ -233,12 +197,10 @@ impl Workspace {
         self.detail = None;
     }
 
-    /// 子进程在不在。
     pub fn has_process(&self) -> bool {
         self.client.is_some()
     }
 
-    // RPC 可能返回绝对路径，而列表保留相对路径。优先用会话 ID 对齐。
     pub fn is_open(&self, s: &SessionInfo) -> bool {
         if !self.composer.session.is_empty() && !s.id.is_empty() {
             self.composer.session == s.id
@@ -296,8 +258,6 @@ impl DesktopApp {
             }
         })
         .detach();
-        // 按键只发给有焦点的元素，刚启动或点过侧栏后没有焦点。快捷键要随时可用，所以在分发之前拦截。
-        // 打开确认对话框时只留缩放，其余快捷键不越过对话框操作后面的界面。
         let app = cx.weak_entity();
         cx.intercept_keystrokes(move |ev, window, cx| {
             let dialog = window.has_active_dialog(cx);
@@ -354,7 +314,6 @@ impl DesktopApp {
             .font_delta
             .clamp(crate::display::ZOOM_MIN, crate::display::ZOOM_MAX);
         app.apply_scale(cx);
-        // 启动时只拉起上次用的工作区（没有记录就用第一个），并回到上次的会话。
         let last = app.config.last.clone();
         let previous = last.and_then(|last| {
             let index = find_workspace(app.workspaces.iter().map(|w| &w.entry), &last.workspace)?;
@@ -369,7 +328,6 @@ impl DesktopApp {
         } else if let Some(id) = previous.or_else(|| app.workspaces.first().map(|w| w.id)) {
             app.select(id, cx);
         }
-        // 冒烟测试：GOPI_DESKTOP_SETTINGS=providers|chat|workspaces|general 启动后直接打开设置页的那一页。
         if let Ok(tab) = std::env::var("GOPI_DESKTOP_SETTINGS") {
             app.settings.tab = crate::settings::Tab::from_name(&tab);
             app.open_settings(cx);
@@ -498,16 +456,13 @@ impl DesktopApp {
             session: w.session_file.clone().or_else(|| w.want_session.clone()),
         });
         if self.config_error.is_some() {
-            return; // 读坏了的文件不要用空配置覆盖掉
+            return;
         }
         if let Err(e) = self.config.save(&self.config_path) {
             eprintln!("保存 {} 失败：{e}", self.config_path.display());
         }
     }
 
-    // ---- 子进程 ----
-
-    /// 启动工作区的 gopi 子进程，并开一个任务把它的记录合批送进 `handle`。
     pub(crate) fn start(&mut self, id: u64, cx: &mut Context<Self>) {
         let args: Vec<String> = self.gopi_args.clone();
         let Some(w) = self.ws_mut(id) else { return };
@@ -536,7 +491,6 @@ impl DesktopApp {
         let generation = w.generation;
         cx.spawn(async move |this, cx| {
             while let Some(first) = rx.next().await {
-                // 限制每批的工作量，避免生产者持续写入时无限积攒。
                 let mut batch = vec![first];
                 while batch.len() < 64 {
                     let Ok(rec) = rx.try_recv() else { break };
@@ -549,7 +503,7 @@ impl DesktopApp {
                     cx.notify();
                 });
                 if alive.is_err() {
-                    break; // 窗口关了
+                    break;
                 }
             }
         })
@@ -565,7 +519,6 @@ impl DesktopApp {
         }
     }
 
-    /// 主动关掉子进程（关 stdin，gopi 收尾后自己退出）。
     fn stop(&mut self, id: u64) {
         if let Some(w) = self.ws_mut(id) {
             if let Some(c) = w.client.take() {
@@ -583,7 +536,6 @@ impl DesktopApp {
         }
     }
 
-    /// 每分钟检查一次，关掉空闲的子进程。
     fn start_idle_timer(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
@@ -619,7 +571,6 @@ impl DesktopApp {
         .detach();
     }
 
-    /// 给工作区的子进程发命令；没有进程或写失败时把错误显示在界面上。
     pub(crate) fn send(&mut self, id: u64, ty: &str, fields: Value, kind: Pending) {
         let Some(w) = self.ws_mut(id) else { return };
         w.last_active = Instant::now();
@@ -643,13 +594,12 @@ impl DesktopApp {
         }
     }
 
-    /// 处理子进程的一条记录。
     fn handle(&mut self, id: u64, generation: u64, rec: Incoming, cx: &mut Context<Self>) {
         let is_current = self.current == Some(id);
         let background = !self.window_active || !is_current || self.view != View::Chat;
         let Some(w) = self.ws_mut(id) else { return };
         if w.generation != generation || w.closing {
-            return; // 旧进程的迟到记录
+            return;
         }
         w.last_active = Instant::now();
         match rec {
@@ -711,7 +661,6 @@ impl DesktopApp {
                         }
                         self.refresh(id, true);
                         self.send(id, "get_commands", Value::Null, Pending::Commands);
-                        // 设置页开着却还没读到设置（打开时没有就绪的进程）：现在读。
                         if starting && self.view == View::Settings && self.settings.data.is_none() {
                             self.load_settings();
                         }
@@ -971,7 +920,6 @@ impl DesktopApp {
         let _ = cx;
     }
 
-    /// 重新取侧栏和输入栏底部要的信息：会话列表、模型、上下文用量；`models` 为真时也取模型列表。
     pub(crate) fn refresh(&mut self, id: u64, models: bool) {
         self.send(id, "list_sessions", Value::Null, Pending::ListSessions);
         self.send(id, "get_state", Value::Null, Pending::State);
@@ -981,9 +929,6 @@ impl DesktopApp {
         }
     }
 
-    // ---- 用户操作 ----
-
-    /// 选中一个工作区（必要时启动它的子进程）。
     pub fn select(&mut self, id: u64, cx: &mut Context<Self>) {
         self.rename = None;
         self.current = Some(id);
@@ -1003,7 +948,6 @@ impl DesktopApp {
         }
     }
 
-    /// 在工作区里打开一个会话。运行中不能换（RPC 的 switch_session 也会拒绝）。
     pub fn open_session(&mut self, id: u64, path: String, cx: &mut Context<Self>) {
         if self.ws(id).is_some_and(|w| w.status != Status::Ready) {
             if let Some(w) = self.ws_mut(id) {
@@ -1063,7 +1007,6 @@ impl DesktopApp {
         }
     }
 
-    /// 系统的文件夹选择框；选中的加进工作区列表并切过去。
     pub fn add_folder(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -1097,7 +1040,6 @@ impl DesktopApp {
         cx.notify();
     }
 
-    /// 从列表移除工作区（不删文件）。运行中的先中断：关 stdin 时 gopi 会中断并写完会话文件。
     pub fn remove_workspace(&mut self, id: u64, cx: &mut Context<Self>) {
         self.stop(id);
         self.workspaces.retain(|w| w.id != id);
@@ -1111,7 +1053,6 @@ impl DesktopApp {
         self.save_config();
     }
 
-    /// 重启失败的子进程。
     pub fn restart(&mut self, id: u64, cx: &mut Context<Self>) {
         if let Some(w) = self.ws_mut(id) {
             w.client = None;
@@ -1125,7 +1066,6 @@ impl DesktopApp {
         self.start(id, cx);
     }
 
-    /// Enter：空闲时发送；运行中插话（Ctrl+Enter 追加）。
     pub fn submit(&mut self, follow_up: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(w) = self
             .current_ws()
@@ -1209,7 +1149,6 @@ impl DesktopApp {
         }
     }
 
-    /// 在"默认审批"和 Turbo 之间切换（写进 settings.json，所有工作区共用；下一个工具调用就生效）。
     pub fn toggle_approval_mode(&mut self) {
         let Some(id) = self.current else { return };
         let next = if self.ws(id).is_some_and(|w| w.approval_mode == "turbo") {
@@ -1259,7 +1198,6 @@ impl DesktopApp {
         }
     }
 
-    /// 放回输入框：没送出去的排队消息。
     pub fn restore_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(w) = self.current_ws() else { return };
         let input = w.input().clone();
@@ -1344,8 +1282,6 @@ impl DesktopApp {
 }
 
 impl DesktopApp {
-    /// Ctrl+加号、减号和 0。返回是否处理了这个按键。
-    /// Shift+= 已由 gpui 换成 "+"，小键盘的键名和主键盘相同。
     fn zoom_key(&mut self, key: &Keystroke, cx: &mut Context<Self>) -> bool {
         let m = &key.modifiers;
         if !m.control || m.alt || m.shift || m.platform {
@@ -1361,7 +1297,6 @@ impl DesktopApp {
         true
     }
 
-    /// Ctrl+滚轮的一个事件，累计满一格才调一档。
     pub fn zoom_wheel(&mut self, lines: f32, cx: &mut Context<Self>) {
         let step = self.zoom_wheel.step(lines, std::time::Instant::now());
         if step != 0 {
@@ -1369,7 +1304,6 @@ impl DesktopApp {
         }
     }
 
-    /// 把缩放设为 `delta`（0 是默认大小）。到了上下限也显示比例，让人知道不能再调。
     pub fn zoom_to(&mut self, delta: i8, cx: &mut Context<Self>) {
         let next = delta.clamp(crate::display::ZOOM_MIN, crate::display::ZOOM_MAX);
         if self.config.font_delta != next {

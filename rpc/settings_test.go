@@ -12,7 +12,6 @@ import (
 	"gopi/config"
 )
 
-// fakeSettingsHost 只实现设置命令；Host 的其余方法来自嵌入的 nil 接口，测试里不会调到。
 type fakeSettingsHost struct {
 	Host
 	pub      config.Public

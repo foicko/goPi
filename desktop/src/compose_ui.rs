@@ -1,4 +1,3 @@
-//! 输入区交互。文件遍历和图片转换在后台执行，异步结果只回到发起的会话。
 use crate::{
     app::{DesktopApp, Menu, Pending, View, Workspace},
     composer::{self, Attachment, Suggestion},
@@ -225,7 +224,6 @@ impl DesktopApp {
         }
         self.submit(secondary, window, cx);
     }
-    /// 全局快捷键，由 app.rs 在按键分发之前调用，不依赖焦点。返回是否处理了这个按键。
     pub(crate) fn shortcut(
         &mut self,
         keystroke: &Keystroke,
@@ -392,7 +390,6 @@ impl DesktopApp {
             .flex()
             .items_center()
             .gap_1()
-            // 图标在 24px 按钮里左右各空 5px，再补 3px，和输入文字、模型名左对齐。
             .pl(rems(0.1875))
             .text_color(rgb(MUTED))
             .child(

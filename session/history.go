@@ -1,4 +1,3 @@
-// 对应 pi 的 session-manager.ts；桌面端扩展了历史工具输出按需读取。
 package session
 
 import (
@@ -17,6 +16,22 @@ type HistoryEntry struct {
 	source  *Entry
 }
 
+// CompactionSummary uses the stored entry type. User text can match the model's wrapper.
+func (e HistoryEntry) CompactionSummary() (string, bool) {
+	if e.source == nil || e.source.Type != TypeCompaction {
+		return "", false
+	}
+	return e.source.Summary, true
+}
+
+func (e HistoryEntry) UserMessage() (*ai.UserMessage, bool) {
+	if _, summary := e.CompactionSummary(); summary {
+		return nil, false
+	}
+	u, ok := e.Message.(*ai.UserMessage)
+	return u, ok
+}
+
 func (m *Manager) HistoryEntries() []HistoryEntry {
 	var history []HistoryEntry
 	for _, entry := range m.GetBranch("") {
@@ -27,8 +42,7 @@ func (m *Manager) HistoryEntries() []HistoryEntry {
 	return history
 }
 
-// archivedResult 是桌面端的内存索引，只在压缩后不再进入模型上下文的工具输出上使用。
-// 文件可继续追加。按偏移读取前验证原行摘要，禁止误读被替换的会话。
+// Verify the original line before serving lazy details from a file that may have changed.
 type archivedResult struct {
 	path   string
 	offset int64
@@ -36,7 +50,6 @@ type archivedResult struct {
 	digest [32]byte
 }
 
-// fullEntry 只在访问原文时取回工具输出，保留快照的不可变性。
 func (e *Entry) fullEntry() (*Entry, error) {
 	ref := e.archive
 	if ref == nil {
@@ -61,7 +74,6 @@ func (e *Entry) fullEntry() (*Entry, error) {
 	return &full, nil
 }
 
-// FullMessage 对应 pi 的原始历史消息，文件变化会显式返回错误。
 func (e HistoryEntry) FullMessage() (ai.Message, error) {
 	if e.source == nil || e.source.archive == nil {
 		return e.Message, nil
@@ -73,7 +85,6 @@ func (e HistoryEntry) FullMessage() (ai.Message, error) {
 	return full.Message, nil
 }
 
-// 只对已压缩的历史内容卸载正文，保留工具名、调用 ID、状态等统计和展示需要的信息。
 func (m *Manager) archiveResults() {
 	path := pathTo(m.byID, m.leafID)
 	live := map[*Entry]bool{}
@@ -94,7 +105,6 @@ func (m *Manager) archiveResults() {
 	}
 }
 
-// indexResult 为超过 32 KiB 的工具结果建立内存索引，不写额外的磁盘缓存。
 func indexResult(path string, offset int64, data []byte, e *Entry) {
 	if _, ok := e.Message.(*ai.ToolResultMessage); ok && len(data) >= 32<<10 {
 		e.archive = &archivedResult{path, offset, len(data), sha256.Sum256(data)}

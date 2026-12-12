@@ -1,4 +1,3 @@
-// 对应 pi 的 packages/coding-agent/src/core/tools/read.ts；goPi 扩展为按 ID 读取会话消息。
 package coding
 
 import (
@@ -15,7 +14,6 @@ import (
 const sessionMessageTool = "read_session_message"
 const sessionMessagePageChars = 8000
 
-// newSessionMessageTool 对应 pi 的 createReadTool；这里的读取范围是当前会话分支。
 func newSessionMessageTool(sm *session.Manager) *agent.Tool {
 	return &agent.Tool{
 		Tool: ai.Tool{
@@ -63,7 +61,6 @@ func newSessionMessageTool(sm *session.Manager) *agent.Tool {
 	}
 }
 
-// pageSessionMessage 对应 pi 的 selectLines；goPi 按 Unicode 字符分页，保留文本原始空白。
 func pageSessionMessage(id string, m ai.Message, offset int) (agent.ToolResult, error) {
 	var content []ai.Content
 	var metadata string

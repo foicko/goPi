@@ -1,4 +1,3 @@
-// 对应 pi 的 read 工具测试；goPi 测试会话原文的读取范围和分页。
 package coding
 
 import (
@@ -11,7 +10,6 @@ import (
 	"gopi/session"
 )
 
-// TestReadSessionMessageScopeAndPagination 验证能分页取原文，且不能读取其他分支或已排除的消息。
 func TestReadSessionMessageScopeAndPagination(t *testing.T) {
 	sm := session.InMemory("/proj")
 	text := strings.Repeat("甲", sessionMessagePageChars-1) + "🙂\n  末尾"

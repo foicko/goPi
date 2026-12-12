@@ -1,13 +1,5 @@
 package rpc
 
-// 【桌面端】设置命令（goPi 增加，pi 的 RPC 没有）：桌面端的设置页通过它们读写 gopi 的 settings.json。
-//
-//
-// 这些设置所有工作区共用：桌面端用哪个工作区的 gopi 进程执行都一样。其他进程每次运行前重新读设置
-// （cmd/gopi 的 settingsRunner），不用通知它们。
-//
-// 宿主可以不实现 SettingsHost（测试、以后别的宿主），这时这些命令回 success:false。
-
 import (
 	"context"
 	"errors"
@@ -15,19 +7,15 @@ import (
 	"gopi/config"
 )
 
-// SettingsHost 是 Host 可选的扩展：读写共用的设置文件。由 cmd/gopi 的 rpcHost 实现（转给 *config.Store）。
 type SettingsHost interface {
 	Settings() config.Public
 	SetDefaults(u config.DefaultsUpdate) error
 	PutProvider(id string, u config.ProviderUpdate) error
 	DeleteProvider(id string) error
-	// DiscoverModels 去服务商的接口查模型列表；APIKey 为空时用 ProviderID 已经保存的 key。
 	DiscoverModels(ctx context.Context, req DiscoverRequest) ([]config.Model, error)
-	// SystemPrompts 是可选的系统提示词预设。
 	SystemPrompts() any
 }
 
-// DiscoverRequest 是 discover_models 的参数。
 type DiscoverRequest struct {
 	ProviderID string `json:"providerId"`
 	API        string `json:"api"`
@@ -37,16 +25,6 @@ type DiscoverRequest struct {
 
 var errNoSettings = errors.New("settings are not available in this host")
 
-// isSettingsCommand 报告 t 是不是这个文件处理的命令。
-func isSettingsCommand(t string) bool {
-	switch t {
-	case "get_settings", "set_defaults", "put_provider", "delete_provider", "discover_models", "list_system_prompts":
-		return true
-	}
-	return false
-}
-
-// settings 处理设置命令。除了 discover_models（要等网络，在 goroutine 里回复）都立刻回复。
 func (m *mode) settings(ctx context.Context, cmd Command) (Response, bool) {
 	id, t := cmd.ID, cmd.Type
 	h, ok := m.host.(SettingsHost)
@@ -87,10 +65,7 @@ func (m *mode) settings(ctx context.Context, cmd Command) (Response, bool) {
 			if err != nil {
 				return fail(id, t, err)
 			}
-			if models == nil {
-				models = []config.Model{}
-			}
-			return success(id, t, map[string]any{"models": models})
+			return success(id, t, map[string]any{"models": nonNil(models)})
 		})
 		return Response{}, false
 	case "list_system_prompts":

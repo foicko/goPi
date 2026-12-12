@@ -10,8 +10,8 @@ The Web UI (`web/`, `server/`, `-web`), the tutorial, lessons, `study/`, `awesom
 
 Conventions:
 - Claude writes all of goPi. Prefer clear hand-written code over convenience libraries (providers are hand-written over `net/http` + SSE, no vendor SDKs).
-- **Guiding projects: pi and deepseek-harness.** Port what pi has faithfully: same structure, Go-cased function names, behavior, and pi's English texts verbatim (tool descriptions, errors, truncation notices, system prompt; pi is MIT). deepseek-harness (dsh, `deepseek-ai/deepseek-harness`, read online) guides where pi has no counterpart (desktop app, multiple workspaces, host owning the agent process); borrow ideas, not code, and mark them "借鉴 dsh 的 …" in the comment and the relevant doc.
-- Every Go file starts with a comment naming the pi file it ports; each function's comment names its pi counterpart, then explains in Chinese. Deliberate differences from pi are said in the comment.
+- Use pi as the reference for agent behavior and model-facing text. Prefer idiomatic Go and Rust. Keep source comments in English and reserve them for contracts, invariants and non-obvious decisions.
+- For desktop and workspace lifecycle ideas, consult deepseek-harness (dsh, deepseek-ai/deepseek-harness). Credit borrowed ideas in the relevant documentation. Do not copy code.
 - **After every commit, run `go install ./cmd/gopi`** so `C:\Users\48174\go\bin\gopi.exe` (on PATH) matches the commit, and report whether it worked. Don't kill the user's gopi processes. Still commit only when asked.
 - Never write API keys into the repository.
 
@@ -61,9 +61,9 @@ When testing, use `-settings` / `GOPI_DESKTOP_CONFIG` on scratch files, never th
 - `session/`: pi's v3 JSONL session tree under `<UserConfigDir>/gopi/sessions/--<cwd>--/`; compaction entries, branching, `TaskDurations`, archived flag, `ListIndexed` cache, `<file>.lock` across processes.
 - `config/`: `settings.json` in pi's shape (providers with `api`, `baseUrl`, `apiKey` literal or `$ENV`, `models[]`; defaults; `compaction.enabled`, `retry.enabled`, `systemPrompt`, `approvalMode`). `Store.Public` never contains a key.
 - `protocol/`: event names, `Runner` and optional interfaces, `Envelope`, `Check`/`CheckStream`, `ApprovalGate`, golden streams in `testdata/`. Rules in `docs/event-contract.md`; change doc, `check.go` and goldens together.
-- `rpc/`: pi's `--mode rpc` (jsonl.go, types.go, mode.go) plus goPi's approve, branch, reload_context, list_sessions, set_approval_mode and settings commands (`SettingsHost`, settings.go). One operation at a time, `agent_settled` under the lock that clears `running`, approvals parked until `approve`. Must not import `net/http`. Keep `docs/rpc.md` in sync.
-- `cmd/gopi`: main.go (desktop launcher and RPC flags), rpc.go (`rpcHost`; swaps `os.Stdout` for stderr so only protocol records reach stdout), settings.go (`settingsRunner` resolves the session's model before every run, `discoverModels`), sessions.go, sysprompts.go, demo.go.
-- `desktop/`: `rpc.rs` (child process per workspace, reader thread → channel), `state.rs` (UI = reduce(events), tested on `protocol/testdata/*.jsonl`), `workspaces.rs` (`desktop.json`), `app.rs` (workspaces, lazy start, idle stop, response matching), `ui.rs`.
+- `rpc/`: pi's `--mode rpc` (jsonl.go, types.go, mode.go, sessions.go, history.go) plus goPi's approve, branch, reload_context, list_sessions, set_approval_mode and settings commands (`SettingsHost`, settings.go). One operation at a time, `agent_settled` under the lock that clears `running`, approvals parked until `approve`. Must not import `net/http`. Keep `docs/rpc.md` in sync.
+- `cmd/gopi`: main.go (desktop launcher and RPC flags), rpc.go (`rpcHost`; swaps `os.Stdout` for stderr so only protocol records reach stdout), settings.go (`settingsRunner` resolves the session's model before every run, `rpcHost.DiscoverModels`), sessions.go, sysprompts.go, demo.go.
+- `desktop/`: `rpc.rs` (child process per workspace, reader thread → channel), `state.rs` (UI = reduce(events), tested on `protocol/testdata/*.jsonl`), `workspaces.rs` (`desktop.json`), `app.rs` (workspaces, lazy start, idle stop, response matching), `ui.rs` (layout), `ui/` (sidebar, thread, composer).
 
 ## Invariants
 

@@ -18,7 +18,6 @@ func assistant(text string, ts int64) *ai.AssistantMessage {
 	return &ai.AssistantMessage{Content: []ai.Content{ai.TextContent{Text: text}}, API: "anthropic-messages", Provider: "deepseek", Model: "deepseek-flash", StopReason: ai.StopReasonStop, Timestamp: ts}
 }
 
-// must 让测试里可以直接写 must(Create(...))：出错就 panic，测试失败并打印调用栈。
 func must[T any](v T, err error) T {
 	if err != nil {
 		panic(err)
@@ -35,7 +34,6 @@ func lines(t *testing.T, path string) []string {
 	return strings.Split(strings.TrimRight(string(data), "\n"), "\n")
 }
 
-// 文件要等第一条对话消息才创建；之后每个条目追加一行，parentId 串成一条链。
 func TestFileCreatedLazilyThenAppended(t *testing.T) {
 	dir := t.TempDir()
 	m := must(Create("/work/proj", dir))
@@ -70,7 +68,6 @@ func TestFileCreatedLazilyThenAppended(t *testing.T) {
 	}
 }
 
-// 重新打开文件后，上下文、设置、条目都和写之前一样，并且接着追加到同一个文件。
 func TestOpenRestoresContext(t *testing.T) {
 	dir := t.TempDir()
 	m := must(Create("/work/proj", dir))
@@ -98,7 +95,6 @@ func TestOpenRestoresContext(t *testing.T) {
 	}
 }
 
-// 分支：把叶子挪回去再追加，当前路径就换成新的那条，旧路线还在。
 func TestBranch(t *testing.T) {
 	m := InMemory("/w")
 	u1 := must(m.AppendMessage(user("one", 1)))
@@ -120,7 +116,6 @@ func TestBranch(t *testing.T) {
 	}
 }
 
-// 写到一半被杀掉的最后一行：截去半截记录，之前的条目都还在。
 func TestTruncatedLastLineIsSkipped(t *testing.T) {
 	dir := t.TempDir()
 	m := must(Create("/w", dir))
@@ -157,7 +152,6 @@ func TestStaleSessionCannotAppend(t *testing.T) {
 	}
 }
 
-// 不认识的条目（pi 的 label、custom 等）原样保留，不进上下文。
 func TestUnknownEntriesKept(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "x_s1.jsonl")
@@ -192,7 +186,7 @@ func TestListFindAndName(t *testing.T) {
 	b := must(Create("/work/proj", dir))
 	must(b.AppendMessage(user("second\nsession", 2000)))
 	must(b.AppendSessionInfo("Named\nsession"))
-	empty := must(Create("/work/proj", dir)) // 没有对话：不出现在列表里
+	empty := must(Create("/work/proj", dir))
 	_ = empty
 
 	list := must(List(dir, ""))
@@ -216,8 +210,6 @@ func TestListFindAndName(t *testing.T) {
 	}
 }
 
-// fork：新会话只有到指定条目为止的路径，文件立刻写好，文件头记着原会话；原会话不变。
-// 空的 leafID 得到一个空会话（还没有文件）。Stats 统计整个文件。
 func TestCreateBranchedSessionAndStats(t *testing.T) {
 	dir := t.TempDir()
 	m := must(Create("/work/proj", dir))

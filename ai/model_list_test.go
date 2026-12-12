@@ -7,7 +7,6 @@ import (
 )
 
 func TestParseModelList(t *testing.T) {
-	// Anthropic 的 display_name / max_input_tokens，OpenAI 兼容端点只有 id，有的还带 context_length。
 	body := `{"data":[
 		{"id":"claude-opus-5-5","display_name":"Claude Opus 5.5","max_input_tokens":1000000,"max_tokens":128000},
 		{"id":"deepseek-flash","object":"model","owned_by":"deepseek","input_modalities":["text","audio"]},

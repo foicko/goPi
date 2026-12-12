@@ -14,7 +14,6 @@ import (
 	"gopi/protocol"
 )
 
-// queueUpdates 取出 rec 里所有 queue_update 的内容。
 func queueUpdates(t *testing.T, rec *protocol.Recorder) []map[string][]string {
 	t.Helper()
 	var out []map[string][]string
@@ -38,7 +37,6 @@ func queueUpdates(t *testing.T, rec *protocol.Recorder) []map[string][]string {
 	return out
 }
 
-// lastUserText 是一次请求的上下文里最后一条消息的文字（它必须是 user 消息）。
 func lastUserText(t *testing.T, conv ai.Context) string {
 	t.Helper()
 	u, ok := conv.Messages[len(conv.Messages)-1].(*ai.UserMessage)
@@ -48,7 +46,6 @@ func lastUserText(t *testing.T, conv ai.Context) string {
 	return u.Content[0].(ai.TextContent).Text
 }
 
-// 运行中插话：模型回答第一个问题时用户插了一句，这一回合结束后它被送进对话，模型接着回答它。
 func TestAgentSessionSteer(t *testing.T) {
 	p := faux.New()
 	var s *AgentSession
@@ -78,7 +75,6 @@ func TestAgentSessionSteer(t *testing.T) {
 	}
 }
 
-// 追加：模型本来要停下了，追加的消息让它再跑一轮。
 func TestAgentSessionFollowUp(t *testing.T) {
 	p := faux.New()
 	var s *AgentSession
@@ -103,8 +99,6 @@ func TestAgentSessionFollowUp(t *testing.T) {
 	}
 }
 
-// 插话在循环最后一个检查点之后才到（这里在 agent_end 时插）：Run 返回前用 Continue 再跑一次把它送进去，
-// 而不是留在队列里没人管。
 func TestAgentSessionLateSteerStartsAnotherRun(t *testing.T) {
 	p := faux.New()
 	p.Push(func(ai.Context) *ai.AssistantMessage { return faux.Message(faux.Text("one")) },
@@ -138,7 +132,6 @@ func TestAgentSessionLateSteerStartsAnotherRun(t *testing.T) {
 	}
 }
 
-// 中断时还排着的消息被丢掉，queue_update 的 discarded 带着它们（前端放回输入框）；下一次运行不会收到它。
 func TestAgentSessionAbortDiscardsQueue(t *testing.T) {
 	p := faux.New()
 	var s *AgentSession
@@ -168,7 +161,6 @@ func TestAgentSessionAbortDiscardsQueue(t *testing.T) {
 	}
 }
 
-// 不在运行时，插话和追加返回 ErrNotRunning（运行时把它当作普通的 prompt）。
 func TestAgentSessionQueueWhenIdle(t *testing.T) {
 	s := newTestSession(t, faux.New(), nil, ai.RetryPolicy{})
 	if err := s.Steer("x", nil); !errors.Is(err, protocol.ErrNotRunning) {

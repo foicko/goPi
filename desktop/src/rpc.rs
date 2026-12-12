@@ -1,15 +1,3 @@
-//! gopi -rpc 子进程的客户端（docs/rpc.md）。
-//!
-//! 一个 `RpcClient` 对应一个工作区的一个 `gopi -rpc -cwd <folder>` 子进程：
-//! - 往它的 stdin 写命令（一行一个 JSON，`id` 自增）；
-//! - 一个读线程按 `\n` 切 stdout，每行解析成 `Incoming`（回应或事件），送进通道；
-//! - stderr 只是日志，另一个线程读掉并打印到我们自己的 stderr，防止管道写满卡住子进程。
-//!
-//! 借鉴 dsh 的桌面宿主（apps/desktop）：子进程归宿主所有，宿主等它的第一条记录（`session_loaded`）才算就绪；
-//! 宿主关闭时关掉 stdin，gopi 会中断正在跑的操作、写完会话文件后自己退出（docs/rpc.md "生命周期" 第 5 条）。
-//!
-//! 这个文件不依赖 GPUI：界面那边从通道里取 `Incoming`，自己决定怎么更新状态。
-
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -23,10 +11,8 @@ use futures::{
 use serde_json::{Map, Value, json};
 use std::sync::mpsc::{SyncSender, sync_channel};
 
-/// 从子进程读到的一条记录。
 #[derive(Debug, Clone)]
 pub enum Incoming {
-    /// 命令的回应：`{"id","type":"response","command","success","data"?,"error"?}`。
     Response {
         id: Option<String>,
         command: String,
@@ -34,14 +20,11 @@ pub enum Incoming {
         data: Value,
         error: Option<String>,
     },
-    /// RPC 事件对象。
     Event(Value),
-    /// 子进程的 stdout 关了（进程退出或崩溃）。之后不会再有记录。
     Closed,
 }
 
 impl Incoming {
-    /// 把 stdout 的一行解析成记录；不是 JSON 对象的行返回 None（忽略）。
     pub fn parse(line: &str) -> Option<Incoming> {
         let mut v: Value = serde_json::from_str(line.trim_end_matches('\r')).ok()?;
         if !v.is_object() {
@@ -68,7 +51,6 @@ pub struct RpcClient {
     next_id: AtomicU64,
 }
 
-/// 显式指定的后端优先，其次是发布目录里的后端和 Cargo 构建的配套后端。
 pub fn gopi_bin() -> PathBuf {
     if let Some(bin) = std::env::var_os("GOPI_BIN") {
         return PathBuf::from(bin);
@@ -84,7 +66,6 @@ pub fn gopi_bin() -> PathBuf {
 }
 
 impl RpcClient {
-    /// 启动 `gopi -rpc -cwd <cwd> <extra...>`，返回客户端和读取记录的通道。
     pub fn spawn(
         bin: &Path,
         cwd: &Path,
@@ -103,7 +84,7 @@ impl RpcClient {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000; // 不要为子进程弹出控制台窗口
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
         let mut child = cmd.spawn()?;
@@ -119,7 +100,6 @@ impl RpcClient {
             child: Some(child),
             next_id: AtomicU64::new(1),
         };
-        // 管道两端都有限流，慢读者不会阻塞界面线程。
         std::thread::Builder::new()
             .name("gopi-rpc-stdin".into())
             .spawn(move || {
@@ -143,7 +123,6 @@ impl RpcClient {
         Ok((client, rx))
     }
 
-    /// 发一条命令。`fields` 是命令的其余字段（一个 JSON 对象，或 `Value::Null`）。返回这条命令的 id。
     pub fn send(&self, ty: &str, fields: Value) -> io::Result<String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed).to_string();
         let mut obj = match fields {
@@ -169,18 +148,15 @@ impl RpcClient {
         Ok(id)
     }
 
-    /// 关掉 stdin：gopi 会中断正在进行的操作、写完会话文件后自己退出。不等它退出。
     pub fn close(&self) {
         self.stdin.lock().unwrap().take();
     }
 }
 
-// 正常退出保留用户启动的后台服务，仅在后端超时时终止整棵进程树。
 #[cfg(windows)]
 fn attach_job(child: &Child) -> Option<std::os::windows::io::OwnedHandle> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
-    // SAFETY: Job 句柄由 OwnedHandle 唯一持有，child 在调用期间有效。
     unsafe {
         let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
         if job.is_null() {
@@ -191,7 +167,6 @@ fn attach_job(child: &Child) -> Option<std::os::windows::io::OwnedHandle> {
     }
 }
 
-// 退出最后一个窗口时等所有工作区并行收尾（包括刚从侧栏移除的工作区）。
 static REAPERS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
 
 pub fn finish_shutdown() {
@@ -220,7 +195,6 @@ impl Drop for RpcClient {
             #[cfg(windows)]
             if let Some(job) = job {
                 use std::os::windows::io::AsRawHandle;
-                // SAFETY: job 在调用期间持有该后端的 Job 句柄。
                 unsafe {
                     windows_sys::Win32::System::JobObjects::TerminateJobObject(
                         job.as_raw_handle(),
@@ -237,7 +211,6 @@ impl Drop for RpcClient {
     }
 }
 
-/// 按 `\n` 切 stdout（不设行长上限：一行可能带 base64 图片），解析后送进通道。
 fn read_stdout(stdout: impl io::Read, mut tx: Sender<Incoming>) {
     let mut reader = BufReader::new(stdout);
     let mut buf = Vec::new();
@@ -249,7 +222,7 @@ fn read_stdout(stdout: impl io::Read, mut tx: Sender<Incoming>) {
                 let line = String::from_utf8_lossy(&buf);
                 if let Some(rec) = Incoming::parse(line.trim_end_matches('\n')) {
                     if futures::executor::block_on(tx.send(rec)).is_err() {
-                        return; // 界面那边不要了
+                        return;
                     }
                 }
                 if buf.capacity() > 1024 * 1024 {
@@ -294,17 +267,22 @@ mod tests {
         assert!(Incoming::parse("[1,2]").is_none());
     }
 
-    /// 端到端：启动真的 `gopi -rpc -demo`，等 session_loaded，发一条消息，审批工具，直到 agent_settled。
-    /// 需要能找到 gopi（GOPI_BIN 或 PATH）；找不到时跳过。
     #[test]
     fn drives_gopi_demo() {
         let bin = gopi_bin();
-        if Command::new(&bin).arg("-h").output().is_err() {
-            eprintln!("skip: gopi not found");
-            return;
-        }
-        let dir = std::env::temp_dir();
-        let (client, mut rx) = RpcClient::spawn(&bin, &dir, &["-demo"]).unwrap();
+        let dir = std::env::temp_dir().join(format!("gopi-rpc-test-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let (client, mut rx) = RpcClient::spawn(
+            &bin,
+            &dir,
+            &[
+                "-demo",
+                "-settings",
+                "test-settings.json",
+                "-no-context-files",
+            ],
+        )
+        .unwrap();
         let mut view = crate::state::SessionView::default();
         let mut got_response = false;
         futures::executor::block_on(async {
@@ -360,5 +338,6 @@ mod tests {
         ));
         drop(client);
         finish_shutdown();
+        std::fs::remove_dir(dir).unwrap();
     }
 }

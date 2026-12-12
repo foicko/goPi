@@ -1,12 +1,5 @@
 package openai_test
 
-// 阶段 8 的验收：同一个会话中途在两种协议之间来回切换，还能继续对话。
-//
-// 离线版本：两个本地服务分别扮演 Anthropic Messages 端点和 Responses 端点，回放录好的响应，
-// 同时像真的服务端那样检查收到的请求——工具调用和结果能配上对、id 是对方接受的格式、
-// 没有把别的协议才认得的签名（Anthropic 的 thinking 签名、Responses 的 reasoning item）发过去。
-// 真实端点的版本见 live_test.go（默认跳过）。
-
 import (
 	"context"
 	"encoding/json"
@@ -30,7 +23,6 @@ var readFile = ai.Tool{
 	Parameters:  json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}`),
 }
 
-// fakeEndpoint 按顺序回放 replies，每个请求先交给 check。
 func fakeEndpoint(t *testing.T, path string, check func(t *testing.T, body []byte), replies ...string) *httptest.Server {
 	t.Helper()
 	var mu sync.Mutex
@@ -62,8 +54,6 @@ func fixture(t *testing.T, path string) string {
 
 var anthropicToolID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 
-// checkAnthropicRequest 像 Anthropic 那样检查请求：tool_use 的 id 合法；每个 tool_result 都对应上一条 assistant
-// 消息里的某个 tool_use；thinking 块必须带签名，而且不能是 Responses 的 reasoning item（JSON）。
 func checkAnthropicRequest(t *testing.T, body []byte) {
 	var req struct {
 		Messages []struct {
@@ -104,8 +94,6 @@ func checkAnthropicRequest(t *testing.T, body []byte) {
 	}
 }
 
-// checkResponsesRequest 像 Responses 端点那样检查：每个 function_call_output 都有之前的 function_call；
-// call_id 里没有 "|"；带 id 的 function_call 必须以 fc_ 开头；reasoning item 必须来自 Responses（带 encrypted_content）。
 func checkResponsesRequest(t *testing.T, body []byte) {
 	var req struct {
 		Input []map[string]any `json:"input"`
@@ -154,13 +142,11 @@ func run(t *testing.T, p ai.Provider, m ai.Model, conv *ai.Context) *ai.Assistan
 	return msg
 }
 
-// Anthropic（调工具）→ 换成 Responses（调工具）→ 换回 Anthropic（作答）。
 func TestSwitchProtocolsMidConversation(t *testing.T) {
 	anthSrv := fakeEndpoint(t, "/v1/messages", checkAnthropicRequest,
 		fixture(t, "../anthropic/testdata/tool.sse"), fixture(t, "../anthropic/testdata/text.sse"))
 	respSrv := fakeEndpoint(t, "/responses", checkResponsesRequest, fixture(t, "testdata/responses-tool.sse"))
 
-	// 同一家（provider 相同、模型 ID 相同），只是协议不同：TransformMessages 按"不是同一个模型"处理。
 	anthModel := ai.Model{ID: "deepseek-flash", API: ai.APIAnthropicMessages, Provider: "deepseek", BaseURL: anthSrv.URL, Reasoning: true, MaxTokens: 2048}
 	respModel := ai.Model{ID: "deepseek-flash", API: ai.APIOpenAIResponses, Provider: "deepseek", BaseURL: respSrv.URL, Reasoning: true, MaxTokens: 2048}
 	providers := ai.Registry{

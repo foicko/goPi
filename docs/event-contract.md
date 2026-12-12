@@ -104,7 +104,7 @@ type RunIO struct {
 | `tool_approval_request` | `toolCallId`, `toolName`, `args` | 运行时的 `Approve` 开始等用户。已经"总是允许"的工具不发 |
 | `tool_approval_resolved` | `toolCallId`, `toolName`, `decision` | `once`、`always`、`deny`，或 `aborted`（等待时被中断） |
 | `agent_settled` | `aborted`, `errorMessage?` | `Run` 返回之后发。`aborted` 表示 ctx 被取消过。没有对应运行、只带 `errorMessage` 的 `agent_settled` 表示 `Run` 一开始就失败了 |
-| `session_loaded` | `sessionId`, `messages` | RPC 启动或切换会话时发。`messages` 是恢复出来的上下文（会话树上从叶子到根的那条路径；压缩过的话是摘要消息加上保留下来的消息），前端用它重建界面；收到它时前端替换已有的会话状态。分支（`branch`）之后也会发一次，带着分支点之前的消息。可选字段：`usage` / `compactionUsage`（整个会话及各次压缩的用量），`taskDurations`（对象，键是开始一个任务的用户消息的 `timestamp`，值是这个任务的用时毫秒，按会话文件里条目的写入时间算；对话里"用时"用它） |
+| `session_loaded` | `sessionId`, `messages` | RPC 启动或切换会话时发。`messages` 是当前分支的完整历史（桌面分页模式只返回最新一页），前端用它重建界面；收到它时前端替换已有的会话状态。分支（`branch`）之后也会发一次，带着分支点之前的消息。可选字段：`usage` / `compactionUsage`（整个会话及各次压缩的用量），`taskDurations`（对象，键是开始一个任务的用户消息的 `timestamp`，值是这个任务的用时毫秒，按会话文件里条目的写入时间算；对话里"用时"用它） |
 
 ### 由 `coding.AgentSession` 发出的（自动重试，pi 的同名事件）
 
@@ -120,7 +120,7 @@ type RunIO struct {
 | `compaction_start` | `reason` | 开始压缩上下文。`reason` 是 `manual`（`compact`）、`threshold`（上下文超过 `contextWindow - reserveTokens`）或 `overflow`（模型报上下文超长） |
 | `compaction_end` | `reason`, `result`, `aborted`, `willRetry`, `errorMessage?` | `reason` 和 `compaction_start` 的相同。成功时 `result` 是 `{summary, firstKeptEntryId, tokensBefore, details}`，失败或被中断时为 `null`，`errorMessage` 说明原因（例如 `Nothing to compact (session too small)`）。`willRetry: true` 只在 `overflow` 压缩成功后出现：接下来重跑刚才失败的那一回合，没有新的用户消息 |
 
-摘要在上下文里是一条 user 消息，文字以 `The conversation history before this point was compacted into the following summary:` 开头、摘要包在 `<summary>` 里（pi 的 `compactionSummary` 角色，goPi 没有新增消息角色，见 `session.SummaryOf`）。前端用同样的前缀认出它，显示成一条提示而不是用户消息。
+模型上下文和默认 RPC 消息沿用 pi 的用户消息格式封装摘要。桌面分页使用独立的 `compaction` 类型，由 Go 根据会话中的压缩条目生成，详见[历史分页](rpc.md#桌面端历史分页)。
 
 ### 由 `coding.AgentSession` 发出的（插话和追加，pi 的同名事件）
 

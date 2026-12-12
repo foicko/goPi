@@ -7,7 +7,6 @@ import (
 	"testing"
 )
 
-// sampleMessages 按 pi 的消息结构（packages/ai/src/types.ts）手写的几条消息。
 func sampleMessages() []Message {
 	return []Message{
 		&UserMessage{
@@ -61,8 +60,6 @@ func sampleMessages() []Message {
 	}
 }
 
-// 往返测试：序列化再反序列化，必须得到一模一样的结构（reflect.DeepEqual 逐字段比较）。
-// 会话文件（阶段 4）就是这样存消息、读消息的，任何字段在往返中丢失都会让恢复的会话和原来不同。
 func TestMessageJSONRoundTrip(t *testing.T) {
 	for _, want := range sampleMessages() {
 		data, err := json.Marshal(want)
@@ -79,7 +76,6 @@ func TestMessageJSONRoundTrip(t *testing.T) {
 	}
 }
 
-// 检查 JSON 的具体形状：type / role 字段被加上，工具参数是 JSON 对象而不是被转义的字符串。
 func TestMarshalAddsTypeAndRole(t *testing.T) {
 	data, err := json.Marshal(sampleMessages()[1])
 	if err != nil {
@@ -92,7 +88,7 @@ func TestMarshalAddsTypeAndRole(t *testing.T) {
 		`"thinkingSignature":"sig-123"`,
 		`"type":"text"`,
 		`"type":"toolCall"`,
-		`"arguments":{"path":"go.mod"}`, // 参数是对象，不是字符串
+		`"arguments":{"path":"go.mod"}`,
 		`"stopReason":"toolUse"`,
 	} {
 		if !strings.Contains(s, want) {
@@ -101,7 +97,6 @@ func TestMarshalAddsTypeAndRole(t *testing.T) {
 	}
 }
 
-// pi 允许 user 消息的 content 直接是字符串，解码后要统一成 []Content。
 func TestUserContentStringShorthand(t *testing.T) {
 	m, err := DecodeMessage([]byte(`{"role":"user","content":"你好","timestamp":1}`))
 	if err != nil {
@@ -113,7 +108,6 @@ func TestUserContentStringShorthand(t *testing.T) {
 	}
 }
 
-// 缺少 arguments 字段时规范成 {}，否则回放给 Anthropic 时 input 会是 null 而被拒绝。
 func TestToolCallMissingArgumentsBecomesEmptyObject(t *testing.T) {
 	m, err := DecodeMessage([]byte(`{"role":"assistant","content":[{"type":"toolCall","id":"a","name":"x"}],"stopReason":"toolUse"}`))
 	if err != nil {
@@ -125,7 +119,6 @@ func TestToolCallMissingArgumentsBecomesEmptyObject(t *testing.T) {
 	}
 }
 
-// 不合法的输入必须报错，而不是悄悄丢掉内容：未知的块类型、未知角色、放错位置的块。
 func TestDecodeErrors(t *testing.T) {
 	cases := map[string]string{
 		"unknown block type": `{"role":"assistant","content":[{"type":"video"}]}`,

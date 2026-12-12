@@ -1,4 +1,3 @@
-//! GPUI Kit 默认仅打包组件用到的图标，额外的工具栏图标需要显式嵌入。
 use gpui_kit::{
     AssetSource, Result, SharedString,
     assets::{Assets, icon_assets},

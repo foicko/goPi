@@ -1,7 +1,6 @@
 # RPC 模式（`gopi -rpc`）
 
-> 【RPC 模式】2026-12-10 移植，开发分支 `rpc-mode`；需要回退时回到标签 `pre-rpc-mode`。
-> 代码：[`rpc/`](../rpc/)（协议和运行时，不依赖 HTTP）、[`cmd/gopi/rpc.go`](../cmd/gopi/rpc.go)（接线）。
+> 入口在 [cmd/gopi](../cmd/gopi/)。[mode.go](../rpc/mode.go) 负责命令分发与并发控制，[sessions.go](../rpc/sessions.go) 负责会话切换和分支，[history.go](../rpc/history.go) 负责历史读取与分页，[settings.go](../rpc/settings.go) 负责设置命令。
 > pi 的原文档：`reference/pi-mono/packages/coding-agent/docs/rpc.md`。本文只写 goPi 的用法和与 pi 的差别。
 
 RPC 模式把 gopi 当成一个长期运行的子进程：宿主程序（桌面端界面、IDE 插件……）往它的 **stdin 写命令**，从 **stdout 读回应和事件**。子进程的生命周期由宿主管理。
@@ -102,6 +101,8 @@ gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
 ## 桌面端历史分页
 
 桌面端启动时传入 `-paged-history`。此时 `session_loaded` 只发送最新一页，通常 48 条。页首遇到工具结果时会向前扩展，确保包含对应的工具调用。消息中的图片和工具输出用 `detailIndex` 指向原始内容。默认 RPC 和 `get_messages` 仍返回完整消息。
+
+分页返回的 `messages` 中，压缩条目使用 `{"role":"compaction","summary":"摘要正文"}`。该格式适用于 `session_loaded` 和 `history_page`。普通用户消息即使包含相同的摘要文本也保留 `user` 类型。使用分页的客户端应与后端一起更新。
 
 - `history_page` 接收 `historyId` 和上一页返回的 `before`，按时间顺序返回更早的一页。返回的 `before` 为零时已经到达开头。
 - `history_detail` 接收 `historyId` 和 `index`（消息的 `detailIndex`），返回 `content` 数组。

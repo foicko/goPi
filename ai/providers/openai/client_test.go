@@ -15,7 +15,6 @@ import (
 	"gopi/ai"
 )
 
-// 测试数据是 DeepSeek 的 Responses 兼容端点录的（见 testdata/README.md），Provider 用 "deepseek"。
 var testModel = ai.Model{ID: "deepseek-flash", API: ai.APIOpenAIResponses, Provider: "deepseek", Reasoning: true, MaxTokens: 2048}
 
 var readFileTool = ai.Tool{
@@ -33,7 +32,6 @@ func readFile(t *testing.T, name string) string {
 	return string(b)
 }
 
-// serve 起一个本地 HTTP 服务，把录好的 SSE 原样写回去；记下收到的请求体。
 func serve(t *testing.T, status int, body string) (*httptest.Server, func() []byte) {
 	t.Helper()
 	var mu sync.Mutex
@@ -66,7 +64,6 @@ func stream(t *testing.T, srv *httptest.Server, conv ai.Context, opts ai.StreamO
 	return s.Result(), events
 }
 
-// checkEvents 检查块事件的配对：每个块 start → delta… → end，ContentIndex 依次递增。
 func checkEvents(t *testing.T, events []ai.Event) {
 	t.Helper()
 	if events[0].Type != ai.EventStart {
@@ -118,8 +115,6 @@ func TestStreamRecordedText(t *testing.T) {
 	}
 }
 
-// 两个并行的工具调用：id 是 "call_id|item_id"，参数以 output_item.done 里的完整参数为准；
-// usage 的 input 减掉了缓存命中（298 - 128）。
 func TestStreamRecordedToolCalls(t *testing.T) {
 	srv, gotReq := serve(t, 200, readFile(t, "testdata/responses-tool.sse"))
 	conv := ai.Context{Tools: []ai.Tool{readFileTool}, Messages: []ai.Message{&ai.UserMessage{Content: []ai.Content{ai.TextContent{Text: "读一下 go.mod 和 README.md 这两个文件"}}}}}
@@ -136,7 +131,6 @@ func TestStreamRecordedToolCalls(t *testing.T) {
 	if m.Usage != want {
 		t.Fatalf("usage = %+v, want %+v", m.Usage, want)
 	}
-	// 请求体：和录制时发的一样（录制时的工具定义带 strict: false，pi 现在对兼容端点不发 strict）。
 	var req, rec map[string]any
 	json.Unmarshal(gotReq(), &req)
 	json.Unmarshal([]byte(readFile(t, "testdata/responses-tool.request.json")), &rec)
@@ -148,8 +142,6 @@ func TestStreamRecordedToolCalls(t *testing.T) {
 	}
 }
 
-// 第二轮：把上一轮的回复和两个工具结果回放给模型。reasoning item 原样发回；DeepSeek 的 item id 是 UUID
-// （不以 fc_ 开头），所以 function_call 只带 call_id。请求的 input 要和录制时的完全一样。
 func TestSecondTurnReplaysItems(t *testing.T) {
 	srv1, _ := serve(t, 200, readFile(t, "testdata/responses-tool.sse"))
 	user := &ai.UserMessage{Content: []ai.Content{ai.TextContent{Text: "读一下 go.mod 和 README.md 这两个文件"}}}
@@ -177,7 +169,6 @@ func TestSecondTurnReplaysItems(t *testing.T) {
 	}
 }
 
-// HTTP 错误变成 StopReason=error 的消息，信息以 "HTTP 401" 开头（重试和超长判断靠它）。
 func TestHTTPErrorBecomesErrorMessage(t *testing.T) {
 	srv, _ := serve(t, 401, readFile(t, "testdata/responses-error-401.json"))
 	m, events := stream(t, srv, ai.Context{Messages: []ai.Message{&ai.UserMessage{Content: []ai.Content{ai.TextContent{Text: "hi"}}}}}, ai.StreamOptions{})
@@ -192,7 +183,6 @@ func TestHTTPErrorBecomesErrorMessage(t *testing.T) {
 	}
 }
 
-// 输出到了上限：response.incomplete + max_output_tokens → length。没有终止事件的流是错误。
 func TestIncompleteAndTruncatedStreams(t *testing.T) {
 	sse := func(events ...string) string {
 		var b strings.Builder
@@ -225,7 +215,6 @@ func TestIncompleteAndTruncatedStreams(t *testing.T) {
 }
 
 func TestShortHashMatchesPi(t *testing.T) {
-	// 期望值用 pi 的 utils/hash.ts 的 shortHash 在 Node 里算出来。
 	for in, want := range map[string]string{
 		"":                                     "k4n83c7h0j2b",
 		"toolu_01ABC":                          "12wqxqx1exkt8z",

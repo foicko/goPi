@@ -1,11 +1,5 @@
 package openai
 
-// 客户端：发 POST /responses，把响应流交给 translator。对应 pi 的 openai-responses.ts 的 stream()
-// （pi 用官方 openai SDK 发请求；goPi 和 Anthropic provider 一样手写 net/http + SSE）。
-//
-//	Client.Stream ← stream()：建好输出消息，请求、翻译，所有错误都变成 error / aborted 消息
-//	Client.run    ← createClient + client.responses.create（鉴权头、地址）
-
 import (
 	"bytes"
 	"context"
@@ -21,20 +15,15 @@ import (
 	"gopi/ai"
 )
 
-// DefaultBaseURL 是官方 API 的地址（和 pi 的模型配置一样带 /v1）。兼容端点放在 Model.BaseURL 里，
-// 例如 https://api.deepseek.com（请求发到 <BaseURL>/responses）。
 const DefaultBaseURL = "https://api.openai.com/v1"
 
-// Client 是 OpenAI Responses API 的客户端。
 type Client struct {
 	APIKey     string
-	HTTPClient *http.Client // 为空时用 http.DefaultClient
+	HTTPClient *http.Client
 }
 
 var _ ai.Provider = (*Client)(nil)
 
-// Stream 发起一次流式请求，立即返回事件流。约定和 Anthropic provider 相同：所有错误都变成一条
-// StopReason 为 error / aborted 的最终消息，已经收到的部分内容和 usage 会保留。
 func (c *Client) Stream(ctx context.Context, model ai.Model, conv ai.Context, opts ai.StreamOptions) *ai.EventStream {
 	return ai.NewEventStream(ctx, func(ctx context.Context, emit func(ai.Event) bool) *ai.AssistantMessage {
 		out := &ai.AssistantMessage{
@@ -83,7 +72,6 @@ type requestStats struct {
 	bytes  int
 }
 
-// run 发请求并把整个响应流交给 translator。返回 nil 表示流正常读完。
 func (c *Client) run(ctx context.Context, model ai.Model, conv ai.Context, opts ai.StreamOptions, out *ai.AssistantMessage, t *translator, log *requestStats) error {
 	if c.APIKey == "" {
 		return errors.New("No API key for provider: " + or(model.Provider, "openai"))
@@ -136,7 +124,6 @@ func (c *Client) run(ctx context.Context, model ai.Model, conv ai.Context, opts 
 	return t.translate(ctx, resp.Body)
 }
 
-// Endpoint 返回请求地址：<BaseURL>/responses，BaseURL 为空时用官方地址。
 func Endpoint(baseURL string) string {
 	if baseURL == "" {
 		baseURL = DefaultBaseURL

@@ -99,7 +99,6 @@ func TestNewWiresToolsAndPrompt(t *testing.T) {
 	}
 }
 
-// 说明文件：全局的在前，然后从根往下，离工作目录越近越靠后；每个目录只取第一个找到的文件名。
 func TestLoadProjectContextFiles(t *testing.T) {
 	root := t.TempDir()
 	agentDir := filepath.Join(root, "agent")
@@ -114,7 +113,6 @@ func TestLoadProjectContextFiles(t *testing.T) {
 	files := LoadProjectContextFiles(proj, agentDir)
 	var got []string
 	for _, f := range files {
-		// 临时目录的上级目录（例如用户主目录）里也可能有 AGENTS.md，只看这个测试自己建的。
 		if strings.HasPrefix(f.Path, root) {
 			got = append(got, f.Content)
 		}

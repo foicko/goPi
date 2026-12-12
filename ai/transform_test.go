@@ -30,7 +30,6 @@ func roles(msgs []Message) string {
 	return strings.Join(parts, ",")
 }
 
-// 出错 / 中断的 assistant 消息整条丢掉，连同它半截的工具调用（所以也不用补结果）。
 func TestTransformDropsErroredAndAbortedAssistant(t *testing.T) {
 	in := []Message{
 		user("hi"),
@@ -44,14 +43,12 @@ func TestTransformDropsErroredAndAbortedAssistant(t *testing.T) {
 	}
 }
 
-// "有调用没结果"时补一条错误结果，位置在下一条 user 消息之前；历史末尾的孤儿调用也要补。
-// 这是避免下一次请求 400 的关键。
 func TestTransformSynthesizesMissingToolResults(t *testing.T) {
 	in := []Message{
 		user("hi"),
 		assistant("m1", StopReasonToolUse, call("a"), call("b")),
 		result("a"),
-		user("next"), // b 没有结果
+		user("next"),
 	}
 	out := TransformMessages(in, targetModel, nil)
 	if got := roles(out); got != "user,assistant,toolResult,toolResult,user" {
@@ -61,14 +58,12 @@ func TestTransformSynthesizesMissingToolResults(t *testing.T) {
 	if synth.ToolCallID != "b" || !synth.IsError || synth.Content[0].(TextContent).Text != "No result provided" {
 		t.Fatalf("synthesized = %+v", synth)
 	}
-	// 历史末尾的孤儿调用也要补
 	out = TransformMessages([]Message{user("hi"), assistant("m1", StopReasonToolUse, call("z"))}, targetModel, nil)
 	if got := roles(out); got != "user,assistant,toolResult" {
 		t.Fatalf("roles at end = %s", got)
 	}
 }
 
-// thinking 的去留规则（见 TransformMessages 的注释），并确认输入的消息没有被原地修改。
 func TestTransformThinkingRules(t *testing.T) {
 	in := []Message{
 		assistant("m1", StopReasonStop,
@@ -85,7 +80,7 @@ func TestTransformThinkingRules(t *testing.T) {
 	}
 	out := TransformMessages(in, targetModel, nil)
 	same := out[0].(*AssistantMessage).Content
-	if len(same) != 4 { // 空白的 thinking 被丢掉
+	if len(same) != 4 {
 		t.Fatalf("same-model content = %#v", same)
 	}
 	if same[3].(TextContent).TextSignature != "ts" {
@@ -95,14 +90,11 @@ func TestTransformThinkingRules(t *testing.T) {
 	if len(foreign) != 1 || foreign[0].(TextContent).TextSignature != "" {
 		t.Fatalf("foreign content = %#v", foreign)
 	}
-	// 原消息没有被修改
 	if len(in[0].(*AssistantMessage).Content) != 5 {
 		t.Fatalf("input was mutated")
 	}
 }
 
-// 别的模型产生的工具调用 id 可能不符合当前 API 的格式要求（例如含有 |），
-// 改写 id 时，后面对应的 toolResult 也要跟着改，否则配对就断了。
 func TestTransformNormalizesForeignToolCallIDs(t *testing.T) {
 	in := []Message{
 		assistant("other-model", StopReasonToolUse, call("call|with|pipes")),
@@ -121,7 +113,6 @@ func TestTransformNormalizesForeignToolCallIDs(t *testing.T) {
 	}
 }
 
-// 不能看图的模型：用户消息和工具结果里的图片换成占位文字，连续的只留一个；原消息不变。
 func TestTransformDowngradesImagesForTextOnlyModels(t *testing.T) {
 	img := ImageContent{Data: "AAAA", MimeType: "image/png"}
 	u := &UserMessage{Content: []Content{TextContent{Text: "look"}, img, img}}

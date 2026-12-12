@@ -1,4 +1,3 @@
-//! 会话草稿、附件和补全。只保存用户主动放入输入区的内容。
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -190,7 +189,6 @@ impl Composer {
         }
     }
     fn file(&self, key: &str) -> PathBuf {
-        // 稳定文件名。读取时再次验证工作区和会话，以免错误匹配。
         let id = self
             .record
             .workspace
@@ -212,7 +210,6 @@ impl Composer {
         if self.session == session && self.record.key == key {
             return Ok(());
         }
-        // 即使磁盘出错也不能把旧草稿显示到另一个会话里。
         let previous_error = self.flush().err();
         if previous_error.is_some() && self.dirty {
             self.unsaved
@@ -278,7 +275,6 @@ impl Composer {
         }
         Ok(())
     }
-    // 同一时间只写一份快照。输入期间的进一步更改留给下一次保存。
     pub fn autosave(&mut self) -> io::Result<()> {
         if self.writer.as_ref().is_some_and(|h| !h.is_finished()) {
             return Ok(());

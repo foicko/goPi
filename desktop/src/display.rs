@@ -1,4 +1,3 @@
-//! 时间和文件名仅用于展示，不改变会话身份。
 use std::time::{Duration, Instant};
 
 use time::{OffsetDateTime, UtcOffset};
@@ -92,8 +91,6 @@ mod tests {
     }
 }
 
-// GPUI 已把系统缩放换算成逻辑像素。仅在横向和纵向空间都够时增加尺寸，
-// 避免高 DPI 小窗口或横向分屏出现二次放大。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Metrics {
     pub extra: f32,
@@ -125,11 +122,9 @@ impl Metrics {
     }
 }
 
-/// 界面缩放相对默认字号的范围（像素），存成 `DesktopConfig::font_delta`。
 pub(crate) const ZOOM_MIN: i8 = -3;
 pub(crate) const ZOOM_MAX: i8 = 5;
 
-/// 缩放后在标题栏短暂显示的文字，`root` 是缩放前的根字号。
 pub(crate) fn zoom_label(root: f32, delta: i8) -> String {
     let percent = ((root + delta as f32) / root * 100.).round();
     match delta {
@@ -140,8 +135,6 @@ pub(crate) fn zoom_label(root: f32, delta: i8) -> String {
     }
 }
 
-/// 把 Ctrl+滚轮的滚动量换算成缩放档数。触控板一次滑动会发出许多不足一格的事件，
-/// 逐个事件调档会一下滑到底，所以累计满一格才调一档，一个事件最多调一档。
 #[derive(Default)]
 pub(crate) struct ZoomWheel {
     lines: f32,
@@ -149,9 +142,7 @@ pub(crate) struct ZoomWheel {
 }
 
 impl ZoomWheel {
-    /// 鼠标滚轮一格的行数（Windows 默认值）。
     const NOTCH: f32 = 3.;
-    /// 停顿超过这个时间算新的手势，之前不足一格的余量作废。
     const PAUSE: Duration = Duration::from_millis(400);
 
     pub fn step(&mut self, lines: f32, now: Instant) -> i8 {
@@ -163,7 +154,6 @@ impl ZoomWheel {
         }
         self.last = Some(now);
         self.lines += lines;
-        // 触控板的小数行累加有舍入误差，留一点余地。
         if self.lines.abs() < Self::NOTCH - 0.01 {
             return 0;
         }
@@ -184,7 +174,6 @@ mod zoom_tests {
         assert_eq!(wheel.step(3., now), 1);
         assert_eq!(wheel.step(3., now), 1);
         assert_eq!(wheel.step(-3., now), -1);
-        // 系统设成一次滚很多行时，一格仍然只调一档。
         assert_eq!(wheel.step(30., now), 1);
         assert_eq!(wheel.step(0.1, now), 0);
     }

@@ -8,7 +8,6 @@ import (
 	"testing"
 )
 
-// runEvents 取出某个 golden 场景第 n 次运行（从 0 起）的事件，不含 agent_settled。
 func runEvents(t *testing.T, scenario string, n int) []json.RawMessage {
 	t.Helper()
 	var runs [][]json.RawMessage
@@ -30,7 +29,6 @@ func runEvents(t *testing.T, scenario string, n int) []json.RawMessage {
 	return runs[n]
 }
 
-// 正向测试：所有 golden 场景里的每一次运行都必须通过 Check。
 func TestCheckAcceptsGoldenRuns(t *testing.T) {
 	for _, c := range []struct {
 		name string
@@ -42,9 +40,6 @@ func TestCheckAcceptsGoldenRuns(t *testing.T) {
 	}
 }
 
-// 每个变异都模拟一个实现 agent 时容易犯的错误，Check 必须报出来。
-// 变异测试（mutation testing）：拿一个合法的事件序列，故意改坏一处（删掉、调换、改字段），
-// 确认 Check 能发现。只有正向测试的话，一个"什么都接受"的 Check 也能通过。
 func TestCheckRejectsCommonMistakes(t *testing.T) {
 	drop := func(pred func(i int, typ string, raw string) bool) func([]json.RawMessage) []json.RawMessage {
 		return func(evs []json.RawMessage) []json.RawMessage {
@@ -81,12 +76,10 @@ func TestCheckRejectsCommonMistakes(t *testing.T) {
 		{"block never ended", "text", 0, drop(func(_ int, _, raw string) bool { return strings.Contains(raw, `"text_end"`) }), "never ended"},
 		{"wrong content index", "text", 0, replace(`"type":"text_start","contentIndex":1`, `"type":"text_start","contentIndex":2`), "want 1"},
 		{"start/done leaked into message_update", "text", 0, replace(`"type":"text_start"`, `"type":"start"`), "not a block event"},
-		// 中断后最容易漏掉的：工具调用没有对应的 toolResult。
 		{"tool call without result", "abort", 0, drop(func(_ int, typ, raw string) bool {
 			return (typ == MessageStart || typ == MessageEnd) && strings.Contains(raw, `"role":"toolResult"`)
 		}), "has no toolResult"},
 		{"result before tool end", "tools", 0, func(evs []json.RawMessage) []json.RawMessage {
-			// 把第一个 tool_execution_end 挪到它的 toolResult 消息后面。
 			for i, e := range evs {
 				if TypeOf(e) == ToolExecutionEnd {
 					out := append([]json.RawMessage{}, evs[:i]...)
@@ -132,7 +125,6 @@ func TestCheckRejectsCommonMistakes(t *testing.T) {
 			return append(out, evs[2:]...)
 		}, "unknown event type"},
 		{"tools after aborted message", "abort", 1, func(evs []json.RawMessage) []json.RawMessage {
-			// 在被中断的 assistant 消息之后插入一个工具执行。
 			for i, e := range evs {
 				if TypeOf(e) == TurnEnd {
 					out := append([]json.RawMessage{}, evs[:i]...)
@@ -156,7 +148,6 @@ func TestCheckRejectsCommonMistakes(t *testing.T) {
 	}
 }
 
-// 整条流的外层规则：id 连续、每次运行后有 agent_settled、两次运行之间不能有别的事件。
 func TestCheckStreamEnvelopeRules(t *testing.T) {
 	good := string(render(scenarios["text"]))
 	lines := strings.Split(strings.TrimSpace(good), "\n")
@@ -176,7 +167,6 @@ func TestCheckStreamEnvelopeRules(t *testing.T) {
 	}
 }
 
-// restream 把事件重新编号成一条合法的 Envelope 流，变异测试改完事件后用它，id 和时间戳不会先出错。
 func restream(events []json.RawMessage) string {
 	var b strings.Builder
 	for i, e := range events {
@@ -187,7 +177,6 @@ func restream(events []json.RawMessage) string {
 	return b.String()
 }
 
-// streamEvents 取出某个 golden 场景的全部事件（不含 Envelope 外层）。
 func streamEvents(t *testing.T, scenario string) []json.RawMessage {
 	t.Helper()
 	var out []json.RawMessage
@@ -201,7 +190,6 @@ func streamEvents(t *testing.T, scenario string) []json.RawMessage {
 	return out
 }
 
-// session_loaded、自动重试、压缩和队列的位置规则（24–30）。
 func TestCheckStreamRetryAndSessionRules(t *testing.T) {
 	index := func(evs []json.RawMessage, typ string, nth int) int {
 		for i, e := range evs {
@@ -284,14 +272,13 @@ func TestCheckStreamRetryAndSessionRules(t *testing.T) {
 	}
 }
 
-// Recorder 接受任何能序列化成 JSON 的值（map、结构体都行），序列化失败的记下来由 Err 报告。
 func TestRecorder(t *testing.T) {
 	var rec Recorder
 	rec.Emit(map[string]any{"type": AgentStart})
 	rec.Emit(struct {
 		Type string `json:"type"`
 	}{AgentEnd})
-	rec.Emit(func() {}) // 不能序列化
+	rec.Emit(func() {})
 	if got := strings.Join(rec.Types(), ","); got != "agent_start,agent_end" {
 		t.Fatalf("types = %s", got)
 	}

@@ -1,4 +1,3 @@
-//! 每个工作区维护独立的滚动锚点。只在可见行请求 Markdown 状态。
 use crate::state::{Block, Item, SessionView, ToolStatus};
 use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::{Sizable, Size};
@@ -29,7 +28,6 @@ impl Default for Timeline {
     }
 }
 
-// 同一条消息的正文和操作可以分属不同行。保留原始块下标供 Markdown 缓存使用。
 #[derive(Debug, PartialEq)]
 pub struct Row {
     pub parts: Vec<(usize, Range<usize>)>,
@@ -195,7 +193,6 @@ impl Timeline {
             .rows
             .last()
             .map_or(0, |r| r.parts.last().unwrap().0 + 1);
-        // 只重新分组正在变化的最后一条消息，保留前面已合并的操作和滚动位置。
         if start > 0
             && start == view.items.len()
             && matches!(

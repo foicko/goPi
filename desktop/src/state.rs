@@ -1,22 +1,6 @@
-//! 根据 RPC 事件更新会话界面。
-//!
-//! 桌面端通过事件还原会话状态。
-//! `session_loaded` 带的是消息（结果），`from_messages` 把它们直接变成条目；之后的事件增量更新。
-//!
-//! 和 reducer.ts 的差别：
-//! - RPC 的事件没有 Envelope（没有 id 和 at），所以没有"忽略重复 id"这一步，时间由调用方传入（收到事件的时刻）。
-//! - Rust 里就地修改（`&mut self`），不做不可变更新：GPUI 不靠引用比较判断重绘，改完调用 `cx.notify()` 即可。
-//! - 历史分页只向前插入，保留正在运行的任务和审批状态。
-//! - 事件用 `serde_json::Value` 读，不为每种事件定义结构体：协议以 docs/event-contract.md 为准，
-//!   这里只取界面要的字段，不认识的事件和字段一律忽略。
-
 use std::collections::HashMap;
 
 use serde_json::Value;
-
-/// 压缩摘要消息的固定前后缀（session.SummaryOf 中的同一段文字）。
-pub const COMPACTION_SUMMARY_PREFIX: &str = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
-pub const COMPACTION_SUMMARY_SUFFIX: &str = "\n</summary>";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolStatus {
@@ -31,11 +15,9 @@ pub enum ToolStatus {
 pub struct ToolView {
     pub id: String,
     pub name: String,
-    /// 流式拼起来的参数原文；结束后换成格式化的 JSON。
     pub args_text: String,
     pub args: Value,
     pub status: ToolStatus,
-    /// pending / once / always / deny / aborted
     pub approval: Option<String>,
     pub result_text: String,
     pub detail: Option<u64>,
@@ -70,7 +52,6 @@ pub enum Item {
         stop_reason: Option<String>,
         error_message: Option<String>,
     },
-    /// 对话里的一行提示。detail：可以展开的全文（压缩摘要）；restore：可以放回输入框的文字。
     Notice {
         tone: Tone,
         text: String,
@@ -78,7 +59,6 @@ pub enum Item {
         restore: Option<String>,
         retry: bool,
     },
-    /// 一个任务用了多久，显示在任务最后面。outcome：aborted / error。
     Duration {
         ms: u64,
         outcome: Option<&'static str>,
@@ -108,7 +88,6 @@ pub struct SessionView {
     pub before: u64,
     pub items: Vec<Item>,
     pub tools: HashMap<String, ToolView>,
-    /// agent_start（或 compaction_start）到 agent_settled 之间。
     pub running: bool,
     pub request_phase: Option<&'static str>,
     pub active_tools: usize,
@@ -120,7 +99,6 @@ pub struct SessionView {
     approval_wait_ms: u64,
     approval_since: Option<u64>,
     pending_approvals: Vec<String>,
-    /// 正在流式输出的块类型：thinking / text / tool。
     pub streaming: Option<&'static str>,
     pub last_settled: Option<Settled>,
     pub retry: Option<RetryView>,
@@ -147,7 +125,6 @@ fn u(v: &Value, k: &str) -> u64 {
     v.get(k).and_then(Value::as_u64).unwrap_or(0)
 }
 
-/// 内容块数组里的文字部分。
 pub fn text_of(content: &Value) -> String {
     content
         .as_array()
@@ -164,12 +141,6 @@ fn pretty(v: &Value) -> String {
     serde_json::to_string_pretty(v).unwrap_or_default()
 }
 
-/// 压缩摘要消息里的摘要；不是摘要消息时返回 None。
-pub fn summary_of(text: &str) -> Option<&str> {
-    text.strip_prefix(COMPACTION_SUMMARY_PREFIX)?
-        .strip_suffix(COMPACTION_SUMMARY_SUFFIX)
-}
-
 fn seconds(ms: u64) -> String {
     if ms % 1000 == 0 {
         format!("{}", ms / 1000)
@@ -179,7 +150,6 @@ fn seconds(ms: u64) -> String {
 }
 
 impl SessionView {
-    /// 把一条 assistant 消息的内容变成块；toolCall 块同时登记到 tools 里。
     fn blocks_of(&mut self, m: &Value) -> Vec<Block> {
         let mut blocks = Vec::new();
         for c in m["content"].as_array().into_iter().flatten() {
@@ -208,8 +178,6 @@ impl SessionView {
         blocks
     }
 
-    /// fromMessages：从一组消息直接得到界面状态（session_loaded 用）。
-    /// 恢复出来的工具都已经结束了：有结果的按 isError 显示，没有结果的（工具没执行）显示为失败。
     fn load_messages(&mut self, messages: &Value, durations: &Value) {
         let mut pending: Option<(u64, u64, TokenDetails)> = None;
         let flush = |items: &mut Vec<Item>, p: &mut Option<(u64, u64, TokenDetails)>| {
@@ -225,19 +193,18 @@ impl SessionView {
         };
         for m in messages.as_array().into_iter().flatten() {
             match m["role"].as_str() {
+                Some("compaction") => {
+                    self.items.push(Item::Notice {
+                        tone: Tone::Ok,
+                        text: "之前的对话已压缩成摘要".into(),
+                        detail: opt_s(m, "summary"),
+                        restore: None,
+                        retry: false,
+                    });
+                }
                 Some("user") => {
                     let text = text_of(&m["content"]);
                     let ts = m["timestamp"].as_i64().unwrap_or(0);
-                    if let Some(summary) = summary_of(&text) {
-                        self.items.push(Item::Notice {
-                            tone: Tone::Ok,
-                            text: "之前的对话已压缩成摘要".into(),
-                            detail: Some(summary.to_string()),
-                            restore: None,
-                            retry: false,
-                        });
-                        continue;
-                    }
                     if let Some(ms) = durations.get(ts.to_string()).and_then(Value::as_u64) {
                         flush(&mut self.items, &mut pending);
                         pending = Some((
@@ -247,7 +214,7 @@ impl SessionView {
                         ));
                     }
                     self.items.push(Item::User {
-                        timestamp: m["timestamp"].as_i64().unwrap_or_default(),
+                        timestamp: ts,
                         text,
                         detail: m["detailIndex"].as_u64(),
                     });
@@ -319,7 +286,6 @@ impl SessionView {
         }
     }
 
-    /// message_update 里的块事件。块按 contentIndex 0、1、2… 依次出现，所以 blocks[contentIndex] 就是它。
     fn apply_block_event(&mut self, ev: &Value) {
         let i = u(ev, "contentIndex") as usize;
         let ty = ev["type"].as_str().unwrap_or("");
@@ -421,7 +387,6 @@ impl SessionView {
         });
     }
 
-    /// 处理一个事件。`at` 是收到它的时刻（毫秒）。
     pub fn apply(&mut self, ev: &Value, at: u64) {
         match ev["type"].as_str().unwrap_or("") {
             "session_loaded" => {
@@ -431,7 +396,6 @@ impl SessionView {
                 self.load_messages(&ev["messages"], &ev["taskDurations"]);
             }
             "agent_start" => {
-                // 自动重试会再发一次 agent_start（同一个任务里），所以任务的开始时间只在第一次记。
                 self.running = true;
                 self.turn = 0;
                 if self.task_started_at.is_none() {
@@ -470,13 +434,12 @@ impl SessionView {
                         stop_reason: None,
                         error_message: None,
                     }),
-                    _ => {} // toolResult：工具卡片已经由 tool_execution_* 事件画好了
+                    _ => {}
                 }
             }
             "message_update" => self.apply_block_event(&ev["assistantMessageEvent"]),
             "message_end" => {
                 self.request_phase = None;
-                // message_end 带的是消息的最终权威版本：整个替换流式拼出来的内容。
                 let m = &ev["message"];
                 if m["role"] == "assistant" {
                     let usage = &m["usage"];
@@ -568,7 +531,7 @@ impl SessionView {
             "agent_end" => self.streaming = None,
             "agent_settled" => {
                 self.pending_approvals.clear();
-                self.end_approval_wait(at); // 中断时可能还停在审批上
+                self.end_approval_wait(at);
                 let wait = std::mem::take(&mut self.approval_wait_ms);
                 let aborted = ev["aborted"].as_bool().unwrap_or(false);
                 let error_message = opt_s(ev, "errorMessage");
@@ -582,7 +545,6 @@ impl SessionView {
                     aborted,
                     error_message: error_message.clone(),
                 });
-                // 只有真的跑过 agent 的操作才算任务（单独的手动压缩没有 agent_start，不显示用时）。
                 if let Some(start) = self.task_started_at.take() {
                     let outcome = if aborted {
                         Some("aborted")
@@ -601,7 +563,6 @@ impl SessionView {
                 }
             }
             "compaction_start" => {
-                // 手动压缩是一次单独的操作（没有 agent_start），所以这里也要标成"运行中"。
                 self.running = true;
                 self.compacting = Some(s(ev, "reason"));
                 self.last_settled = None;
@@ -659,7 +620,6 @@ impl SessionView {
                 });
             }
             "auto_retry_end" => {
-                // 成功时改写最近那条"请求失败，…自动重试"，让结局写在失败的地方；失败和取消照常追加。
                 let attempt = u(ev, "attempt");
                 self.retry = None;
                 if ev["success"].as_bool().unwrap_or(false) {
@@ -710,7 +670,7 @@ impl SessionView {
                     });
                 }
             }
-            _ => {} // turn_end 和不认识的事件：忽略
+            _ => {}
         }
     }
 }
@@ -736,7 +696,6 @@ impl ToolView {
 mod tests {
     use super::*;
 
-    /// 回放 protocol/testdata 里的一份黄金事件流（Envelope 的 JSONL），返回最终状态。
     fn replay(name: &str) -> SessionView {
         replay_until(name, |_| false)
     }
@@ -908,6 +867,25 @@ mod tests {
         );
         assert!(v.retry.is_none());
         assert!(v.last_settled.as_ref().unwrap().aborted);
+    }
+
+    #[test]
+    fn history_renders_typed_compactions_without_interpreting_user_text() {
+        let mut view = SessionView::default();
+        let event = serde_json::json!({
+            "type": "session_loaded",
+            "messages": [
+                {"role":"user","content":[{"type":"text","text":"<summary>typed by user</summary>"}]},
+                {"role":"compaction","summary":"checkpoint"}
+            ]
+        });
+        view.apply(&event, 0);
+        assert!(
+            matches!(&view.items[0], Item::User { text, .. } if text == "<summary>typed by user</summary>")
+        );
+        assert!(
+            matches!(&view.items[1], Item::Notice { detail: Some(text), .. } if text == "checkpoint")
+        );
     }
 
     #[test]

@@ -1,27 +1,5 @@
 package openai
 
-// 请求体：把统一的 ai.Context 转成 OpenAI Responses 的 POST /responses 请求。
-// 对应 pi 的 packages/ai/src/api/openai-responses.ts 的 buildParams，以及
-// openai-responses-shared.ts 的 convertResponsesMessages / convertResponsesTools：
-//
-//	buildRequest            ← buildParams
-//	convertMessages         ← convertResponsesMessages（消息 → input item）
-//	convertTools            ← convertResponsesTools
-//	convertToolResultOutput ← convertToolResultOutput
-//	normalizeToolCallID     ← convertResponsesMessages 里的 normalizeToolCallId
-//	normalizeIDPart         ← normalizeIdPart
-//	encodeTextSignature     ← encodeTextSignatureV1
-//	parseTextSignature      ← parseTextSignature
-//	shortHash               ← utils/hash.ts 的 shortHash
-//
-// 和 Anthropic 最大的不同：Responses 的历史不是"消息里放内容块"，而是一串扁平的 item：
-// 一条 assistant 消息拆成 reasoning item、message item、function_call item……；工具结果是单独的
-// function_call_output item。pi 的 ToolCall.id 存成 "call_id|item_id"，两个 id 都要留着回放。
-//
-// 没有移植（pi 为 OpenAI 自家后端做的）：grammar / custom 工具、additional_tools 和 tool_search、
-// configuration_update、prompt_cache_key 和缓存保留时间、service_tier、ChatGPT 账号登录的特殊处理、
-// strict 模式。goPi 的 system prompt 只是一个字符串（没有 pi 的 system 消息），放在 input 的第一个 item。
-
 import (
 	"bytes"
 	"encoding/json"
@@ -32,18 +10,15 @@ import (
 	"gopi/ai"
 )
 
-// minOutputTokens：OpenAI Responses 不接受小于 16 的 max_output_tokens（pi 的 OPENAI_RESPONSES_MIN_OUTPUT_TOKENS）。
 const minOutputTokens = 16
 
-// openAIToolCallProviders 是工具调用 id 保留 "call_id|item_id" 两段的 provider（pi 的 OPENAI_TOOL_CALL_PROVIDERS）。
-// 别的兼容端点（例如 DeepSeek）只认 call_id，item id 回放时整段处理成 call_id。
 var openAIToolCallProviders = map[string]bool{"openai": true, "openai-codex": true, "opencode": true}
 
 type request struct {
 	Model           string     `json:"model"`
 	Input           []any      `json:"input"`
 	Stream          bool       `json:"stream"`
-	Store           bool       `json:"store"` // 必须明确发 false：不让服务端保存对话，每次都带完整历史（无状态）
+	Store           bool       `json:"store"`
 	MaxOutputTokens int        `json:"max_output_tokens,omitempty"`
 	Tools           []tool     `json:"tools,omitempty"`
 	Reasoning       *reasoning `json:"reasoning,omitempty"`
@@ -62,11 +37,9 @@ type tool struct {
 	Parameters  json.RawMessage `json:"parameters"`
 }
 
-// 下面是 input 里的各种 item。
-
 type roleMessage struct {
 	Role    string `json:"role"`
-	Content any    `json:"content"` // system / developer 是字符串，user 是 inputPart 数组
+	Content any    `json:"content"`
 }
 
 type inputPart struct {
@@ -102,10 +75,9 @@ type functionCall struct {
 type functionCallOutput struct {
 	Type   string `json:"type"` // function_call_output
 	CallID string `json:"call_id"`
-	Output any    `json:"output"` // 字符串，或者带图片时的 inputPart 数组
+	Output any    `json:"output"`
 }
 
-// buildRequest 构造请求体（pi 的 buildParams）。
 func buildRequest(model ai.Model, c ai.Context, opts ai.StreamOptions) *request {
 	req := &request{
 		Model:  model.ID,
@@ -119,9 +91,6 @@ func buildRequest(model ai.Model, c ai.Context, opts ai.StreamOptions) *request 
 	if len(c.Tools) > 0 {
 		req.Tools = convertTools(c.Tools)
 	}
-	// 推理：开了思考时要 effort、摘要（summary: auto），并且要求返回 encrypted_content，
-	// 这样 store: false 时下一轮还能把推理原样带回去（服务端不保存，只能靠我们回放）。
-	// 关了思考时，pi 对推理模型明确发 effort: none（不发的话服务端会用它自己的默认强度）。
 	if model.Reasoning {
 		if opts.Reasoning != "" && opts.Reasoning != ai.ThinkingOff {
 			req.Reasoning = &reasoning{Effort: string(opts.Reasoning), Summary: "auto"}
@@ -133,10 +102,8 @@ func buildRequest(model ai.Model, c ai.Context, opts ai.StreamOptions) *request 
 	return req
 }
 
-// convertMessages 把历史转成 input item 列表（pi 的 convertResponsesMessages）。
 func convertMessages(model ai.Model, c ai.Context) []any {
 	var items []any
-	// system prompt：推理模型用 developer 角色（OpenAI 推理模型的约定），其余用 system（pi 的 instructionRole）。
 	if c.SystemPrompt != "" {
 		role := "system"
 		if model.Reasoning {
@@ -146,7 +113,6 @@ func convertMessages(model ai.Model, c ai.Context) []any {
 	}
 
 	msgs := limitRequestImages(ai.TransformMessages(c.Messages, model, normalizeToolCallID(model)))
-	// msgIndex 只给"真的转出了 item"的消息计数（pi 在 continue 时也不加），用来生成 msg_pi_N 这样的备用 id。
 	msgIndex := 0
 	for _, msg := range msgs {
 		switch m := msg.(type) {
@@ -186,8 +152,6 @@ func convertUserContent(content []ai.Content) []inputPart {
 	return parts
 }
 
-// convertAssistant 把一条 assistant 消息拆成 item：思考 → reasoning item（原样回放），文本 → message item，
-// 工具调用 → function_call item。
 func convertAssistant(model ai.Model, m *ai.AssistantMessage, msgIndex int) []any {
 	var out []any
 	sameProviderAndAPI := m.Provider == model.Provider && m.API == model.API
@@ -196,8 +160,6 @@ func convertAssistant(model ai.Model, m *ai.AssistantMessage, msgIndex int) []an
 	for _, block := range m.Content {
 		switch b := block.(type) {
 		case ai.ThinkingContent:
-			// ThinkingSignature 里存的是整个 reasoning item 的 JSON（带 encrypted_content），原样发回。
-			// 没有签名的（例如被中断时没收到 output_item.done）不发：服务端没法校验它。
 			if b.ThinkingSignature != "" && json.Valid([]byte(b.ThinkingSignature)) {
 				out = append(out, json.RawMessage(b.ThinkingSignature))
 			}
@@ -208,7 +170,6 @@ func convertAssistant(model ai.Model, m *ai.AssistantMessage, msgIndex int) []an
 				fallback += "_" + strconv.Itoa(textBlockIndex)
 			}
 			textBlockIndex++
-			// OpenAI 要求 id 最长 64 个字符。
 			if id == "" {
 				id = fallback
 			} else if len(id) > 64 {
@@ -217,8 +178,6 @@ func convertAssistant(model ai.Model, m *ai.AssistantMessage, msgIndex int) []an
 			out = append(out, outputMessage{Type: "message", Role: "assistant", Content: []outputText{{Type: "output_text", Text: b.Text, Annotations: []any{}}}, Status: "completed", ID: id, Phase: phase})
 		case ai.ToolCall:
 			callID, itemID, _ := strings.Cut(b.ID, "|")
-			// 同一个 provider 的另一个模型产生的调用不带 item id：OpenAI 会校验 item id 和 reasoning item 的配对，
-			// 换了模型就对不上。item id 也必须以 fc_ 开头，否则不发（例如 DeepSeek 的 item id 是 UUID）。
 			if differentModel || !strings.HasPrefix(itemID, "fc_") {
 				itemID = ""
 			}
@@ -228,9 +187,6 @@ func convertAssistant(model ai.Model, m *ai.AssistantMessage, msgIndex int) []an
 	return out
 }
 
-// convertToolResultOutput 把工具结果转成 function_call_output 的 output（pi 的 convertToolResultOutput）：
-// 只有文字时是一个字符串；有图片时是 input_text + input_image 的数组。
-// goPi 没有模型能力表，假定模型都能看图（pi 在模型不支持图片时写 "(see attached image)"）。
 func convertToolResultOutput(content []ai.Content) any {
 	var texts []string
 	var images []ai.ImageContent
@@ -260,7 +216,6 @@ func convertToolResultOutput(content []ai.Content) any {
 	return parts
 }
 
-// convertTools 转换工具定义（pi 的 convertResponsesTools，不带 strict：pi 对非 OpenAI 自家的端点默认不发）。
 func convertTools(tools []ai.Tool) []tool {
 	out := make([]tool, len(tools))
 	for i, t := range tools {
@@ -273,15 +228,6 @@ func convertTools(tools []ai.Tool) []tool {
 	return out
 }
 
-// normalizeToolCallID 返回给 ai.TransformMessages 用的 id 改写函数：只作用于别的模型产生的工具调用
-// （pi 的 normalizeToolCallId）。
-//
-//   - 目标不是 OpenAI 自家的 provider，或者 id 里没有 "|"：整个 id 换成合法字符（字母、数字、_、-），最长 64；
-//   - 否则两段分开处理：item id 必须以 fc_ 开头，别处来的 item id 用 fc_ + 哈希代替。
-//
-// 和 pi 的一处差别：pi 按"来源消息的 provider/api 是否不同"决定要不要哈希 item id；goPi 的改写函数
-// 拿不到来源消息，改成按"item id 是不是已经以 fc_ 开头"判断。OpenAI 自家的 item id 都以 fc_ 开头，
-// 所以结果相同。
 func normalizeToolCallID(model ai.Model) func(string) string {
 	return func(id string) string {
 		callID, itemID, ok := strings.Cut(id, "|")
@@ -306,7 +252,6 @@ func normalizeToolCallID(model ai.Model) func(string) string {
 
 var invalidIDChars = regexp.MustCompile(`[^a-zA-Z0-9_-]`)
 
-// normalizeIDPart：非法字符换成 _，最长 64，去掉末尾的 _（pi 的 normalizeIdPart）。
 func normalizeIDPart(part string) string {
 	s := invalidIDChars.ReplaceAllString(part, "_")
 	if len(s) > 64 {
@@ -315,20 +260,17 @@ func normalizeIDPart(part string) string {
 	return strings.TrimRight(s, "_")
 }
 
-// textSignature 是 TextContent.TextSignature 里存的内容（pi 的 TextSignatureV1）：message item 的 id 和 phase。
 type textSignature struct {
 	V     int    `json:"v"`
 	ID    string `json:"id"`
 	Phase string `json:"phase,omitempty"`
 }
 
-// encodeTextSignature 把 message item 的 id 和 phase 存进文本块的签名（pi 的 encodeTextSignatureV1）。
 func encodeTextSignature(id, phase string) string {
 	b, _ := json.Marshal(textSignature{V: 1, ID: id, Phase: phase})
 	return string(b)
 }
 
-// parseTextSignature 取回 id 和 phase（pi 的 parseTextSignature）。旧格式的签名就是 id 本身。
 func parseTextSignature(sig string) (id, phase string) {
 	if sig == "" {
 		return "", ""
@@ -345,8 +287,6 @@ func parseTextSignature(sig string) (id, phase string) {
 	return sig, ""
 }
 
-// shortHash 是一个快速、确定的字符串哈希，用来缩短太长的 id（pi 的 shortHash，逐位相同：
-// 两个 32 位的乘法哈希，最后各自转成 36 进制拼起来）。JS 的 charCodeAt 按 UTF-16 码元遍历，这里也一样。
 func shortHash(s string) string {
 	h1, h2 := uint32(0xdeadbeef), uint32(0x41c6ce57)
 	for _, ch := range utf16Units(s) {
@@ -358,7 +298,6 @@ func shortHash(s string) string {
 	return strconv.FormatUint(uint64(h2), 36) + strconv.FormatUint(uint64(h1), 36)
 }
 
-// utf16Units 把字符串按 UTF-16 码元展开（和 JS 字符串的下标一致）。
 func utf16Units(s string) []uint16 {
 	var out []uint16
 	for _, r := range s {
@@ -372,7 +311,6 @@ func utf16Units(s string) []uint16 {
 	return out
 }
 
-// compactJSON 把工具参数压成紧凑的 JSON 字符串（pi 是 JSON.stringify(arguments)，没有多余空格）。
 func compactJSON(raw json.RawMessage) string {
 	if len(raw) == 0 {
 		return "{}"

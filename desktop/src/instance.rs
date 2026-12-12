@@ -1,5 +1,3 @@
-//! 同一份桌面配置由一个窗口管理。其他启动请求通过本地命名管道交给该窗口。
-
 use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -98,7 +96,6 @@ fn serve(pipe: File, tx: UnboundedSender<Option<PathBuf>>) {
             if tx.unbounded_send(folder).is_err() {
                 break;
             }
-            // 等客户端读到收件确认，再断开以接收下一次启动。
             if stream.write_all(b"\n").is_ok() {
                 let _ = pipe.sync_all();
             }

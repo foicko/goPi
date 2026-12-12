@@ -10,13 +10,7 @@ import (
 	"gopi/ai"
 )
 
-// Check 检查一次 Run 发出的事件序列（从 agent_start 到 agent_end）是否满足契约。
-// 运行时插入的审批事件也可以混在里面一起检查。返回的错误指出第几个事件（从 0 起）违反了哪条规则。
-//
-// 规则和 docs/event-contract.md 的"顺序规则"一节一一对应。
 func Check(events []json.RawMessage) error {
-	// checker 是一个状态机：每喂一个事件，先检查"在当前状态下这个事件合不合法"，再更新状态。
-	// 状态分三层，和事件的嵌套结构一致：运行（started/ended）→ 回合（turn）→ 消息（open）。
 	c := newChecker()
 	for i, raw := range events {
 		if err := c.step(raw); err != nil {
@@ -29,9 +23,6 @@ func Check(events []json.RawMessage) error {
 	return nil
 }
 
-// CheckStream 检查用 Envelope 包装的完整 JSONL 事件流。
-// 除了每次运行内部的规则，还检查 id 连续、时间戳不倒退、每次运行后紧跟一个 agent_settled（规则 22–23），
-// session_loaded 的位置（规则 24）、自动重试事件的位置（规则 25–27）、压缩事件的位置（规则 28–29）和队列（规则 30）。
 func CheckStream(r io.Reader) error {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
@@ -39,27 +30,20 @@ func CheckStream(r io.Reader) error {
 		line   int
 		prevID int64
 		prevAt int64
-		run    *checker // 当前运行；nil 表示两次运行之间
-		ended  bool     // 当前运行已发出 agent_end，等待 agent_settled（或者重试）
+		run    *checker
+		ended  bool
 
-		// 自动重试的状态。一轮重试从第一个 auto_retry_start 开始，到 auto_retry_end 结束；
-		// 中间可能有好几次运行（每次重试一次）。
-		lastStop     ai.StopReason // 当前运行最后一个 turn_end 的 stopReason
-		retrying     bool          // 一轮重试正在进行
-		attempt      int           // 最近一次 auto_retry_start 的 attempt
-		waitingRetry bool          // 发了 auto_retry_start，还没开始重试的那次运行
-		prevOKEnd    bool          // 上一个事件是一条正常结束的 assistant 消息的 message_end
+		lastStop     ai.StopReason
+		retrying     bool
+		attempt      int
+		waitingRetry bool
+		prevOKEnd    bool
 
-		// 一次"操作"是运行时的一次 Run 或 Compact：从第一个事件到 agent_settled。
-		opActive bool
-		// 压缩的状态：compacting 表示发了 compaction_start、还没 end；waitingCompactRetry 表示
-		// compaction_end 说了 willRetry，下一个事件必须是重跑那一回合的 agent_start。
+		opActive            bool
 		compacting          bool
 		compactReason       string
 		waitingCompactRetry bool
 
-		// queued：最近一个 queue_update 里还有排队的消息。这时一次运行结束后可以直接开始下一次运行
-		// （插话 / 追加在上一次运行快结束时才到，AgentSession 用 Continue 把它们送进去）。
 		queued bool
 	)
 	fail := func(id int64, typ, format string, args ...any) error {
@@ -89,7 +73,6 @@ func CheckStream(r io.Reader) error {
 		wasOKEnd := prevOKEnd
 		prevOKEnd = false
 
-		// 下面几种事件不属于任何一次运行（agent 不发它们），所以在交给 checker 之前单独处理。
 		switch typ {
 		case SessionLoaded:
 			var ev struct {
@@ -98,7 +81,6 @@ func CheckStream(r io.Reader) error {
 			json.Unmarshal(env.Event, &ev)
 			switch {
 			case env.ID != 1 && (run != nil || opActive):
-				// 分支之后也会发 session_loaded，但只能在两次操作之间（没有运行、没有压缩的时候）。
 				return fail(env.ID, typ, "session_loaded must be the first event or come between operations")
 			case ev.Messages == nil:
 				return fail(env.ID, typ, "missing messages")
@@ -152,7 +134,6 @@ func CheckStream(r io.Reader) error {
 			case ev.Aborted == nil:
 				return fail(env.ID, typ, "missing aborted")
 			case ev.WillRetry && (!ok || run == nil || !ended):
-				// 只有"运行结束后、因为超长而压缩成功"才会重跑。
 				return fail(env.ID, typ, "willRetry needs a successful compaction after agent_end")
 			}
 			compacting, waitingCompactRetry = false, ev.WillRetry
@@ -171,7 +152,6 @@ func CheckStream(r io.Reader) error {
 			case run != nil && !ended:
 				return fail(env.ID, typ, "run settled before agent_end")
 			case run == nil && !opActive && ev.ErrorMessage == "":
-				// 既没有运行也没有压缩的 agent_settled 只表示 Run 一开始就失败了。
 				return fail(env.ID, typ, "agent_settled without a run needs errorMessage")
 			case retrying:
 				return fail(env.ID, typ, "auto_retry_end missing before agent_settled")
@@ -223,10 +203,8 @@ func CheckStream(r io.Reader) error {
 			case ev.Attempt != attempt:
 				return fail(env.ID, typ, "attempt %d, want %d", ev.Attempt, attempt)
 			case *ev.Success && !wasOKEnd:
-				// 成功：在重试拿到的第一条正常回复的 message_end 之后马上发（pi 也是这样），界面能尽早撤掉"正在重试"。
 				return fail(env.ID, typ, "success must directly follow the message_end of a successful assistant message")
 			case !*ev.Success && (run == nil || !ended):
-				// 失败（次数用完、被中断）：在运行结束之后、agent_settled 之前。
 				return fail(env.ID, typ, "a failed retry ends after agent_end")
 			}
 			retrying, attempt, waitingRetry = false, 0, false
@@ -243,7 +221,7 @@ func CheckStream(r io.Reader) error {
 			if typ != AgentStart || !(waitingRetry || waitingCompactRetry || queued) {
 				return fail(env.ID, typ, "expected agent_settled after agent_end")
 			}
-			run, ended, waitingRetry, waitingCompactRetry = nil, false, false, false // 重试的那次运行开始了
+			run, ended, waitingRetry, waitingCompactRetry = nil, false, false, false
 		}
 		if typ == AgentStart {
 			opActive = true
@@ -252,7 +230,6 @@ func CheckStream(r io.Reader) error {
 			if typ != AgentStart {
 				return fail(env.ID, typ, "only agent_start or agent_settled may appear between runs")
 			}
-			// 每次运行用一个新的 checker：运行之间不共享状态（回合、工具都从零开始）。
 			run = newChecker()
 			lastStop = ""
 		}
@@ -285,8 +262,6 @@ func CheckStream(r io.Reader) error {
 	return nil
 }
 
-// wireEvent 是所有事件字段的并集；每种事件只用到其中几个。
-// 指针字段（*bool）用来区分"没有这个字段"和"值是 false"：isError 缺失也是一种错误。
 type wireEvent struct {
 	Type                  string            `json:"type"`
 	Message               json.RawMessage   `json:"message"`
@@ -302,51 +277,43 @@ type wireEvent struct {
 	Decision              Decision          `json:"decision"`
 }
 
-// checker 的状态。messageEnds 用来核对 agent_end.messages 的条数。
 type checker struct {
 	started, ended bool
-	turn           *turnState // nil 表示不在回合里
+	turn           *turnState
 	open           *openMessage
 	messageEnds    int
 }
 
-// turnState 是一个回合内的状态：assistant 消息有没有开始 / 结束、它的工具调用、每个工具执行到哪一步。
 type turnState struct {
 	assistantStarted bool
-	assistant        *ai.AssistantMessage // assistant 的 message_end 之后才有
+	assistant        *ai.AssistantMessage
 	calls            map[string]ai.ToolCall
 	tools            map[string]*toolState
-	results          []string // 按顺序出现的 toolResult 消息的 toolCallId
+	results          []string
 	pendingApproval  string
 }
 
-// toolState 跟踪一个工具调用的生命周期：start → （审批）→ update… → end → toolResult 消息。
 type toolState struct {
 	name     string
 	ended    bool
 	isError  bool
-	approval Decision // "" 没问过；"pending" 等待中
+	approval Decision
 	result   bool
 }
 
-// openMessage 是 message_start 之后、message_end 之前的消息。
-// 对 assistant 消息，blocks / closed 跟踪流式块：第 i 个块的种类，以及它是否已经 *_end。
 type openMessage struct {
 	role       string
 	toolCallID string
-	blocks     []string // 每个已开始的块的种类：text / thinking / toolcall
+	blocks     []string
 	closed     []bool
 }
 
 func newChecker() *checker { return &checker{} }
 
-// isTerminalStop：error 和 aborted 的回复是"终结性"的，不能再执行工具，下一次请求前也会被丢掉。
 func isTerminalStop(r ai.StopReason) bool {
 	return r == ai.StopReasonError || r == ai.StopReasonAborted
 }
 
-// step 处理一个事件：先做所有事件都要满足的检查，再按 type 分派。
-// 简单的事件直接在 switch 里处理，复杂的（消息、回合结束）交给单独的方法。
 func (c *checker) step(raw json.RawMessage) error {
 	var ev wireEvent
 	if err := json.Unmarshal(raw, &ev); err != nil {
@@ -490,7 +457,6 @@ func (c *checker) step(raw json.RawMessage) error {
 	return nil
 }
 
-// inTurn 是很多事件共同的前提：必须在回合里，而且没有正在发送中的消息（消息之间不能插入别的事件）。
 func (c *checker) inTurn() (*turnState, error) {
 	if c.turn == nil {
 		return nil, fmt.Errorf("must be inside a turn (after turn_start)")
@@ -501,7 +467,6 @@ func (c *checker) inTurn() (*turnState, error) {
 	return c.turn, nil
 }
 
-// runningTool 是 update / end / 审批事件的共同前提：这个工具已经开始、还没结束，名字也对得上。
 func (c *checker) runningTool(ev wireEvent) (*toolState, error) {
 	t, err := c.inTurn()
 	if err != nil {
@@ -520,8 +485,6 @@ func (c *checker) runningTool(ev wireEvent) (*toolState, error) {
 	return ts, nil
 }
 
-// messageStart 按角色检查消息出现的位置：user 在 assistant 之前；assistant 每回合一条；
-// toolResult 必须在它的工具执行结束之后，并且和执行结果一致。
 func (c *checker) messageStart(ev wireEvent) error {
 	t, err := c.inTurn()
 	if err != nil {
@@ -567,7 +530,6 @@ func (c *checker) messageStart(ev wireEvent) error {
 	return nil
 }
 
-// blockKinds 把 9 种块事件拆成"种类 + 阶段"，messageUpdate 就能用同一套逻辑处理三种块。
 var blockKinds = map[ai.EventType]struct{ kind, phase string }{
 	ai.EventTextStart:     {"text", "start"},
 	ai.EventTextDelta:     {"text", "delta"},
@@ -580,7 +542,6 @@ var blockKinds = map[ai.EventType]struct{ kind, phase string }{
 	ai.EventToolCallEnd:   {"toolcall", "end"},
 }
 
-// messageUpdate 检查流式块的编号和开闭顺序（规则 8–10）。前端按 contentIndex 拼内容，编号错了界面就会错位。
 func (c *checker) messageUpdate(ev wireEvent) error {
 	if c.open == nil || c.open.role != ai.RoleAssistant {
 		return fmt.Errorf("message_update must be inside an assistant message")
@@ -627,7 +588,6 @@ func (c *checker) messageUpdate(ev wireEvent) error {
 	return nil
 }
 
-// messageEnd 检查最终消息和流式过程是否一致，并记下 assistant 消息的工具调用，供后面的工具事件核对。
 func (c *checker) messageEnd(ev wireEvent) error {
 	o := c.open
 	if o == nil {
@@ -676,7 +636,6 @@ func (c *checker) messageEnd(ev wireEvent) error {
 	return nil
 }
 
-// turnEnd 是最重要的检查点（规则 15–18）：回合结束时，每个工具调用都必须有结果，没有悬而未决的审批。
 func (c *checker) turnEnd(ev wireEvent) error {
 	t, err := c.inTurn()
 	if err != nil {
@@ -707,7 +666,6 @@ func (c *checker) turnEnd(ev wireEvent) error {
 		for id, call := range t.calls {
 			ts, ok := t.tools[id]
 			if !ok || !ts.result {
-				// 这是最容易破坏的不变量：每个 tool_use 都必须有 tool_result，否则下一次请求 400。
 				return fmt.Errorf("tool call %q (%s) has no toolResult message", id, call.Name)
 			}
 		}
@@ -734,7 +692,6 @@ func (c *checker) turnEnd(ev wireEvent) error {
 	return nil
 }
 
-// asToolCall 兼容内容块是值或指针两种情况（ai 包约定用值，但 agent 的实现可能不小心放了指针）。
 func asToolCall(c ai.Content) (ai.ToolCall, bool) {
 	switch v := c.(type) {
 	case ai.ToolCall:

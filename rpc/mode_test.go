@@ -1,4 +1,3 @@
-// 【RPC 模式】本文件属于 2026-12-10 移植的 RPC 模式（分支 rpc-mode，回退点是标签 pre-rpc-mode）。
 package rpc
 
 import (
@@ -26,7 +25,6 @@ import (
 // ---------------------------------------------------------------------------
 
 func TestReadJSONLinesFraming(t *testing.T) {
-	// big 超过 bufio.Scanner 默认的 64 KiB 上限；input 里有 CRLF、空行、行内 U+2028，最后一行没有 \n。
 	big := strings.Repeat("x", 200_000)
 	input := "{\"a\":1}\r\n\n{\"b\":\" \"}\n{\"c\":\"" + big + "\"}"
 	var got []string
@@ -57,16 +55,12 @@ func TestSerializeJSONLineEscapesLineSeparators(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// 测试用的客户端：像宿主程序那样写命令、读一行行输出
-// ---------------------------------------------------------------------------
-
 type client struct {
 	t     *testing.T
 	in    *io.PipeWriter
 	lines chan json.RawMessage
 	done  chan error
-	all   []json.RawMessage // 读到的全部记录（回应 + 事件）
+	all   []json.RawMessage
 }
 
 func startRPC(t *testing.T, runner protocol.Runner, needs func(string) bool) *client {
@@ -98,7 +92,6 @@ func (c *client) send(cmd string) {
 	}
 }
 
-// next 读下一条记录，最多等 5 秒。
 func (c *client) next() map[string]any {
 	c.t.Helper()
 	select {
@@ -118,7 +111,6 @@ func (c *client) next() map[string]any {
 	}
 }
 
-// until 一直读，直到读到 pred 为真的记录，返回它。
 func (c *client) until(pred func(map[string]any) bool) map[string]any {
 	c.t.Helper()
 	for {
@@ -136,7 +128,6 @@ func isResponse(id string) func(map[string]any) bool {
 	return func(v map[string]any) bool { return v["type"] == "response" && v["id"] == id }
 }
 
-// events 返回读到的事件（去掉回应），用来跑 protocol.CheckStream。
 func (c *client) checkEvents() {
 	c.t.Helper()
 	var buf bytes.Buffer
@@ -155,11 +146,10 @@ func (c *client) checkEvents() {
 	}
 }
 
-// close 关掉 stdin，等 Run 返回。
 func (c *client) close() {
 	c.t.Helper()
 	c.in.Close()
-	for line := range c.lines { // 读完剩下的输出，Run 才能写完
+	for line := range c.lines {
 		c.all = append(c.all, line)
 	}
 	select {
@@ -277,7 +267,6 @@ func TestAbortWhileWaitingForApproval(t *testing.T) {
 	c.send(`{"id":"1","type":"prompt","message":"run it"}`)
 	c.until(isType("tool_approval_request"))
 	c.send(`{"id":"2","type":"abort"}`)
-	// abort 的回应要等会话空闲：agent_settled 一定在它前面。
 	var sawSettled bool
 	c.until(func(v map[string]any) bool {
 		if v["type"] == "agent_settled" {
@@ -397,15 +386,16 @@ func TestStdinCloseAbortsTheRun(t *testing.T) {
 }
 
 func TestPagedHistory(t *testing.T) {
-	h := &historySnapshot{id: 1}
+	var messages []ai.Message
 	for i := 0; i < 12; i++ {
-		h.messages = append(h.messages, &ai.UserMessage{Timestamp: int64(i)})
+		messages = append(messages, &ai.UserMessage{Timestamp: int64(i)})
 	}
-	h.messages = append(h.messages, &ai.AssistantMessage{Content: []ai.Content{ai.ToolCall{ID: "call", Name: "read", Arguments: json.RawMessage("{}")}}}, &ai.ToolResultMessage{ToolCallID: "call", Content: []ai.Content{ai.TextContent{Text: "large-result"}}})
+	messages = append(messages, &ai.AssistantMessage{Content: []ai.Content{ai.ToolCall{ID: "call", Name: "read", Arguments: json.RawMessage("{}")}}}, &ai.ToolResultMessage{ToolCallID: "call", Content: []ai.Content{ai.TextContent{Text: "large-result"}}})
 	for i := 0; i < historyPageSize-1; i++ {
-		h.messages = append(h.messages, &ai.UserMessage{Content: []ai.Content{ai.ImageContent{Data: "large-image"}}})
+		messages = append(messages, &ai.UserMessage{Content: []ai.Content{ai.ImageContent{Data: "large-image"}}})
 	}
-	page := h.page(len(h.messages))
+	h := &historySnapshot{id: 1, entries: entriesFromMessages(messages)}
+	page := h.page(len(messages))
 	buf, err := json.Marshal(page)
 	if err != nil || bytes.Contains(buf, []byte("large-")) || page["before"] != 12 {
 		t.Fatalf("page boundary or leaked detail: %v %v", page["before"], err)
@@ -487,7 +477,6 @@ func TestDesktopStagesAndFailedAttachment(t *testing.T) {
 	runner := desktopPreflight{newSession(t, faux.New())}
 	var output bytes.Buffer
 	cmd := `{"id":"1","type":"prompt","message":"draft","images":[{"type":"image","data":"YWJj","mimeType":"image/png"}]}`
-	// 等到操作启动再关闭输入，确保模拟连接阶段不受 EOF 中断。
 	m := &mode{out: &writer{w: &output}, history: &historySnapshot{}}
 	m.setRunnerLocked(runner)
 	var c Command
@@ -505,19 +494,55 @@ func TestDesktopStagesAndFailedAttachment(t *testing.T) {
 }
 
 func TestDesktopConversationExportAndUsage(t *testing.T) {
-	h := historySnapshot{durations: map[int64]int64{1: 100, 2: 200}, messages: []ai.Message{
+	messages := []ai.Message{
 		&ai.UserMessage{Timestamp: 1, Content: []ai.Content{ai.TextContent{Text: "中文"}, ai.ImageContent{Data: "secret"}}},
 		&ai.AssistantMessage{Usage: ai.Usage{TotalTokens: 12, Output: 3}, Content: []ai.Content{ai.ThinkingContent{Thinking: "secret"}}},
 		&ai.ToolResultMessage{Content: []ai.Content{ai.TextContent{Text: "secret"}}},
 		&ai.AssistantMessage{Usage: ai.Usage{Input: 1, Output: 3, Reasoning: 2, CacheRead: 4}, Content: []ai.Content{ai.TextContent{Text: "**ok**"}}},
 		&ai.UserMessage{Timestamp: 2},
 		&ai.AssistantMessage{Usage: ai.Usage{TotalTokens: 9}},
-	}}
+	}
+	h := historySnapshot{durations: map[int64]int64{1: 100, 2: 200}, entries: entriesFromMessages(messages)}
 	row := h.page(1)["messages"].([]any)[0].(map[string]any)
 	if usage := row["taskUsage"].(ai.Usage); row["taskTokens"] != 20 || usage.Output != 6 || usage.CacheRead != 4 || usage.Input != 1 {
 		t.Fatalf("split turn: %v", row)
 	}
-	if got := conversationMarkdown(h.messages); got != "# goPi 会话\n\n## 用户\n\n中文\n[图片已省略]\n\n## 助手\n\n**ok**\n" {
+	if got := conversationMarkdown(messages); got != "# goPi 会话\n\n## 用户\n\n中文\n[图片已省略]\n\n## 助手\n\n**ok**\n" {
 		t.Fatalf("export: %q", got)
+	}
+}
+
+func TestPagedCompactionUsesStoredEntryType(t *testing.T) {
+	r := newSession(t, faux.New())
+	sm := r.Session()
+	userID, err := sm.AppendMessage(session.CompactionSummaryMessage("user input", 123))
+	if err != nil {
+		t.Fatal(err)
+	}
+	summaryID, err := sm.AppendCompaction("checkpoint", userID, 100, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := mode{history: &historySnapshot{}}
+	rows := m.loadedEvent(r).(map[string]any)["messages"].([]any)
+	if len(rows) != 2 || rows[0].(map[string]any)["role"] != ai.RoleUser {
+		t.Fatal(rows)
+	}
+	summary := rows[1].(map[string]any)
+	if summary["role"] != "compaction" || summary["summary"] != "checkpoint" || summary["content"] != nil {
+		t.Fatal(summary)
+	}
+	if forks := forkMessages(r); len(forks) != 1 || forks[0].EntryID != userID {
+		t.Fatal(forks)
+	}
+	if _, err := userMessageTimestamp(r, summaryID); err == nil {
+		t.Fatal("compaction accepted as branch target")
+	}
+	if _, err := editImages(r, 123); err != nil {
+		t.Fatal(err)
+	}
+	full := (&mode{}).loadedEvent(r).(protocol.SessionLoadedEvent)
+	if sum, ok := session.SummaryOf(full.Messages[1]); !ok || sum != "checkpoint" {
+		t.Fatal("unpaged transcript changed")
 	}
 }

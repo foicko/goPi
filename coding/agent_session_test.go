@@ -38,7 +38,6 @@ func prompt(text string) protocol.RunRequest {
 	return protocol.RunRequest{Prompt: &ai.UserMessage{Content: []ai.Content{ai.TextContent{Text: text}}}}
 }
 
-// checkRun 像运行时那样在最后补上 agent_settled，再用 CheckStream 检查整条流（重试事件的规则在流这一层）。
 func checkRun(t *testing.T, rec *protocol.Recorder, aborted bool) {
 	t.Helper()
 	var buf bytes.Buffer
@@ -63,7 +62,6 @@ func count(types []string, typ string) int {
 	return n
 }
 
-// 消息在 message_end 时写进文件；重新打开文件创建的 AgentSession 带着完整的历史继续对话。
 func TestAgentSessionPersistsAndRestores(t *testing.T) {
 	dir := t.TempDir()
 	sm, err := session.Create("/proj", dir)
@@ -85,7 +83,6 @@ func TestAgentSessionPersistsAndRestores(t *testing.T) {
 	for _, e := range sm.Entries() {
 		types = append(types, e.Type)
 	}
-	// 第一次运行前记下模型和思考强度，然后是 user → assistant(toolCall) → toolResult → assistant。
 	if got := strings.Join(types, ","); got != "model_change,thinking_level_change,message,message,message,message" {
 		t.Fatalf("entries = %s", got)
 	}
@@ -102,14 +99,11 @@ func TestAgentSessionPersistsAndRestores(t *testing.T) {
 	if n := len(p2.Calls()[0].Messages); n != 5 {
 		t.Fatalf("restored context has %d messages, want 5 (4 restored + new prompt)", n)
 	}
-	// 模型、思考强度没变：不重复记录。
 	if n := len(reopened.Entries()); n != 8 {
 		t.Errorf("want 8 entries after the second run, got %d", n)
 	}
 }
 
-// 两次 529 之后成功：auto_retry_start 两次（attempt 1、2），成功的回复一结束就发 auto_retry_end {success: true}。
-// 失败的回复不留在 agent 的历史里，但会话文件里都有。
 func TestAgentSessionRetriesTransientErrors(t *testing.T) {
 	sm := session.InMemory("/proj")
 	p := faux.New(
@@ -139,13 +133,11 @@ func TestAgentSessionRetriesTransientErrors(t *testing.T) {
 	if n := len(sm.Transcript()); n != 4 {
 		t.Errorf("session has %d messages, want 4 (prompt, two failures, reply)", n)
 	}
-	// 第三次请求的上下文里只有用户消息，没有前两次失败的回复。
 	if n := len(p.Calls()[2].Messages); n != 1 {
 		t.Errorf("retry request has %d messages, want 1", n)
 	}
 }
 
-// 次数用完：最后发 auto_retry_end {success: false}，带着最后一次的错误。
 func TestAgentSessionRetryExhausted(t *testing.T) {
 	p := faux.New(faux.Reply(faux.Error(overloaded)), faux.Reply(faux.Error(overloaded)))
 	s := newTestSession(t, p, nil, ai.RetryPolicy{Enabled: true, MaxRetries: 1, BaseDelay: time.Millisecond})
@@ -161,7 +153,6 @@ func TestAgentSessionRetryExhausted(t *testing.T) {
 	}
 }
 
-// 不是临时性的错误（例如 key 不对）：不重试。
 func TestAgentSessionDoesNotRetryPermanentErrors(t *testing.T) {
 	p := faux.New(faux.Reply(faux.Error("HTTP 401 authentication_error: invalid x-api-key")))
 	s := newTestSession(t, p, nil, ai.DefaultRetryPolicy)
@@ -174,7 +165,6 @@ func TestAgentSessionDoesNotRetryPermanentErrors(t *testing.T) {
 	}
 }
 
-// 等待重试时被中断：马上返回，发 auto_retry_end {finalError: "Retry cancelled"}。
 func TestAgentSessionAbortDuringRetryWait(t *testing.T) {
 	p := faux.New(faux.Reply(faux.Error(overloaded)))
 	s := newTestSession(t, p, nil, ai.RetryPolicy{Enabled: true, MaxRetries: 3, BaseDelay: time.Hour})

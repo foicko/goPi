@@ -39,8 +39,6 @@ func TestParseFrontmatter(t *testing.T) {
 	}
 }
 
-// 技能的发现规则（pi 的 loadSkillsFromDirInternal）：有 SKILL.md 的目录是一个技能；根目录下带说明的 .md 也算；
-// 没有说明的不算；名字默认是目录名；同名的先到先得。
 func TestLoadSkills(t *testing.T) {
 	root := t.TempDir()
 	a := filepath.Join(root, "a")
@@ -127,7 +125,6 @@ func TestPromptTemplates(t *testing.T) {
 	}
 }
 
-// prompt 和插话都会展开模板和技能；会话文件里记的是展开之后的消息。附带的图片原样（小图不缩放）进入请求。
 func TestAgentSessionExpandsInputAndKeepsImages(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, filepath.Join(dir, "fix.md"), "Fix the bug in $1.")
@@ -158,7 +155,6 @@ func TestAgentSessionExpandsInputAndKeepsImages(t *testing.T) {
 	}
 }
 
-// ClearQueue 清掉排队的消息并返回它们；之后的请求里没有它们。
 func TestAgentSessionClearQueue(t *testing.T) {
 	p := faux.New()
 	var s *AgentSession
@@ -182,7 +178,6 @@ func TestAgentSessionClearQueue(t *testing.T) {
 	}
 }
 
-// AbortRetry 只取消重试：运行正常结束（不是 aborted），auto_retry_end 说 Retry cancelled。
 func TestAgentSessionAbortRetry(t *testing.T) {
 	p := faux.New(faux.Reply(faux.Error(overloaded)))
 	s := newTestSession(t, p, nil, ai.RetryPolicy{Enabled: true, MaxRetries: 3, BaseDelay: time.Hour})
@@ -217,7 +212,6 @@ func TestAgentSessionAbortRetry(t *testing.T) {
 	}
 }
 
-// 名字、统计、fork 和 clone。
 func TestAgentSessionManage(t *testing.T) {
 	dir := t.TempDir()
 	sm, err := session.Create("/proj", dir)
@@ -250,7 +244,6 @@ func TestAgentSessionManage(t *testing.T) {
 	if f.Text != "second" || len(f.History) != 2 || f.SessionID == sm.ID() || f.Title != "first" {
 		t.Fatalf("fork = %+v", f)
 	}
-	// fork 点在起名字之前，所以新会话没有名字，标题是第一条消息；clone 复制整条路径，名字也带过去。
 	c, err := s.Fork(0, true)
 	if err != nil || len(c.History) != 4 || c.Text != "" || c.Title != "my work" {
 		t.Fatalf("clone = %+v, %v", c, err)
@@ -258,7 +251,6 @@ func TestAgentSessionManage(t *testing.T) {
 	if _, err := s.Fork(999, false); err != ErrMessageNotFound {
 		t.Fatalf("unknown message: %v", err)
 	}
-	// 新会话能接着对话，写的是自己的文件。
 	p.Push(func(ai.Context) *ai.AssistantMessage { return faux.Message(faux.Text("forked")) })
 	ns := f.Runner.(*AgentSession)
 	if err := ns.Run(context.Background(), prompt("again"), protocol.RunIO{}); err != nil {

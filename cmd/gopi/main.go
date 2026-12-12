@@ -1,17 +1,3 @@
-// Command gopi 启动原生桌面端，或通过 -rpc 提供桌面端使用的 JSONL 协议。
-//
-//	main.go     启动桌面端，或读取 RPC 参数和设置
-//	rpc.go      接线，RPC 协议在 gopi/rpc（对应 pi 的 modes/rpc/rpc-mode.ts）
-//	settings.go 从设置创建模型和 provider，每次运行前重新读取设置
-//	sessions.go 创建、继续和打开会话
-//	sysprompts.go 列出桌面端的系统提示词预设
-//	demo.go     -demo 使用 faux 假模型演示，不联网
-//
-// 可以配置多个模型服务商（各自的接口地址、协议、key 和模型），在桌面端的设置页里管理，保存在
-// <用户配置目录>/gopi/settings.json。命令行参数只影响这次启动，环境变量是没有设置文件时的起点（见 gopi/config）。
-//
-// 对话默认存进 <用户配置目录>/gopi/sessions/--<工作目录>--/ 下的 JSONL 文件（和 pi 的格式相同）：
-// -c 接着上一次的会话说，-no-session 不保存。
 package main
 
 import (
@@ -31,7 +17,6 @@ import (
 	"gopi/tools"
 )
 
-// options 是命令行参数。model、baseURL、effort、maxTokens 只在命令行上明确写出时才覆盖设置（零值表示没写）。
 type options struct {
 	model           string
 	baseURL         string
@@ -55,15 +40,12 @@ type options struct {
 	demo         bool
 }
 
-// stringList 是可以写多次的参数（flag.Var 要求实现 flag.Value 的 String 和 Set）：每次 Set 追加一个值。
 type stringList []string
 
 func (l *stringList) String() string     { return strings.Join(*l, ", ") }
 func (l *stringList) Set(v string) error { *l = append(*l, v); return nil }
 
 func main() {
-	// 真正的逻辑放在 run() 里并返回退出码：os.Exit 会跳过所有 defer，
-	// 所以只在最外层调用一次，run 里的 defer（例如 stop()）都能正常执行。
 	os.Exit(run())
 }
 
@@ -75,8 +57,6 @@ func run() int {
 		}
 		return 0
 	}
-	// flag.String 等函数把命令行的值写进指针指向的变量，flag.Parse() 之后才有值。
-	// 模型相关的参数默认值都是零值：没写就用设置文件、环境变量或默认值（config.Load 按优先级合并）。
 	var c options
 	defaultPath, _ := config.DefaultPath()
 	flag.StringVar(&c.model, "model", "", "用哪个模型：设置里的 模型ID 或 服务商ID/模型ID（默认是设置里的默认模型）")
@@ -120,8 +100,6 @@ func run() int {
 		fmt.Fprintln(os.Stderr, "gopi:", err)
 		return 2
 	}
-	// Ctrl+C 取消 ctx：agent 会中断当前的模型请求或工具，并且仍然把事件序列收尾。
-	// stop 恢复默认的信号处理，之后再按一次 Ctrl+C 就会直接结束进程。
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 

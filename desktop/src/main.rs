@@ -1,9 +1,3 @@
-//! goPi 桌面端（docs/desktop-prototype.md）：GPUI 写的界面，每个工作区驱动一个 `gopi -rpc -cwd <文件夹>` 子进程。
-//!
-//! 用法：`gopi-desktop [给 gopi 的参数…]`，例如 `gopi-desktop -demo` 让每个工作区都用演示模型。
-//! gopi 由 Cargo 构建，发布时可放在桌面程序旁边，也可用 `GOPI_BIN` 指定；工作区列表存在 `<用户配置目录>/gopi/desktop.json`
-//! （`GOPI_DESKTOP_CONFIG` 可以换一个）。
-
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod app;
@@ -55,7 +49,6 @@ fn main() {
             cx.set_app_identity("goPi.Desktop", "goPi");
             Theme::change(ThemeMode::Dark, None, cx);
             let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
-            // 标题栏由界面自己画（ui.rs 的 render_title_bar），和侧栏、对话区连成一体（原型的样子）。
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(760.), px(480.))),

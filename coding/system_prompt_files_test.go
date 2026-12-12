@@ -12,7 +12,6 @@ import (
 	"gopi/session"
 )
 
-// 命令行的值：是文件就读文件（去掉 BOM），否则就是文字本身。
 func TestResolvePromptInput(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "p.md")
@@ -25,8 +24,6 @@ func TestResolvePromptInput(t *testing.T) {
 	}
 }
 
-// 不给命令行参数时找文件：项目的 .gopi/ 优先于全局的；给了命令行参数就不找文件。
-// 追加的几段用空行连起来。
 func TestLoadResourcesSystemPrompts(t *testing.T) {
 	cwd, global := t.TempDir(), t.TempDir()
 	writeFile(t, filepath.Join(global, "SYSTEM.md"), "global system")
@@ -47,8 +44,6 @@ func TestLoadResourcesSystemPrompts(t *testing.T) {
 	}
 }
 
-// 自定义 prompt 替换开场白、去掉 <tools> 和 <rules>；追加的放进 <addendum>。
-// 重载时重新读文件，下一次请求就用新的 system prompt。
 func TestAgentSessionUsesAndReloadsSystemPrompts(t *testing.T) {
 	cwd := t.TempDir()
 	appendFile := filepath.Join(cwd, ".gopi", "APPEND_SYSTEM.md")
@@ -85,7 +80,6 @@ func TestAgentSessionUsesAndReloadsSystemPrompts(t *testing.T) {
 		t.Fatalf("custom prompt not applied after reload:\n%s", sys)
 	}
 
-	// Reload 之后 Fork/Clone 出的新会话也应该继承重载后的 SYSTEM.md 和 APPEND_SYSTEM.md。
 	forked, err := s.Fork(0, true)
 	if err != nil {
 		t.Fatalf("Fork clone: %v", err)
@@ -114,7 +108,6 @@ func TestSystemPromptPresetsLoadingAndModes(t *testing.T) {
 		t.Fatalf("expected 1 collision diagnostic, got %+v", diags)
 	}
 
-	// preamble 模式：替换开场白但保留 <tools> 和 <rules>
 	r := LoadResources(cwd, global, ResourceOptions{})
 	if r.Preamble != "Project intro" || r.SystemPrompt != "" {
 		t.Fatalf("default preamble load: %+v", r)
@@ -124,15 +117,29 @@ func TestSystemPromptPresetsLoadingAndModes(t *testing.T) {
 		t.Fatalf("preamble mode should keep tools & rules:\n%s", built)
 	}
 
-	// replace 模式：进入 SystemPrompt（CustomPrompt），不生成 <tools>/<rules>
 	r = LoadResources(cwd, global, ResourceOptions{SystemPromptPreset: "strict"})
 	if r.SystemPrompt != "Only review." || r.Preamble != "" {
 		t.Fatalf("replace preset load: %+v", r)
 	}
 
-	// append 模式：追加到 AppendSystemPrompt
 	r = LoadResources(cwd, global, ResourceOptions{SystemPromptPreset: "extra"})
 	if r.AppendSystemPrompt != "Always use Go 1.27." || r.SystemPrompt != "" {
 		t.Fatalf("append preset load: %+v", r)
+	}
+}
+
+func TestPromptRefreshSkipsProjectResources(t *testing.T) {
+	cwd, global := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(cwd, "AGENTS.md"), "project")
+	writeFile(t, filepath.Join(global, "prompts", "example.md"), "hello")
+	writeFile(t, filepath.Join(global, "SYSTEM.md"), "updated prompt")
+	opts := ResourceOptions{ContextFiles: true}
+	full := LoadResources(cwd, global, opts)
+	prompt := LoadPromptResources(cwd, global, opts)
+	if len(full.ContextFiles) == 0 || len(full.PromptTemplates) == 0 || prompt.SystemPrompt != full.SystemPrompt || prompt.SystemPrompt != "updated prompt" {
+		t.Fatal("unexpected full or prompt-only load")
+	}
+	if len(prompt.ContextFiles)+len(prompt.Skills)+len(prompt.PromptTemplates) != 0 {
+		t.Fatal("prompt refresh included unrelated resources")
 	}
 }

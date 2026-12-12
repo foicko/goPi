@@ -1,4 +1,3 @@
-// 对应 pi 的 agent-session.ts 压缩测试；goPi 补充持久化后的压缩保真回归测试。
 package coding
 
 import (
@@ -18,7 +17,6 @@ import (
 	"gopi/tools/shell"
 )
 
-// summaryStep 回答总结请求（system prompt 是 compaction.SummarizationSystemPrompt），其余请求按 replies 顺序回答。
 func scripted(replies ...*ai.AssistantMessage) *faux.Provider {
 	p := faux.New()
 	i := 0
@@ -38,7 +36,6 @@ func compactingSession(t *testing.T, p *faux.Provider) (*AgentSession, *session.
 	t.Helper()
 	sm := session.InMemory("/proj")
 	s := newTestSession(t, p, sm, ai.RetryPolicy{})
-	// 上下文窗口 600、预留 200：超过 400 token 就压缩；最近 5 token 原样保留。
 	m := s.Agent().State().Model
 	m.ContextWindow = 600
 	s.Agent().SetModel(m)
@@ -48,7 +45,6 @@ func compactingSession(t *testing.T, p *faux.Provider) (*AgentSession, *session.
 
 func types(rec *protocol.Recorder) string { return strings.Join(rec.Types(), ",") }
 
-// 运行结束后上下文超过阈值：压缩，不重跑；之后 agent 的历史是"摘要 + 保留的消息"。
 func TestAgentSessionCompactsOverThreshold(t *testing.T) {
 	p := scripted(faux.Message(faux.Text("one")), faux.Message(faux.Text("two")))
 	s, sm := compactingSession(t, p)
@@ -75,15 +71,11 @@ func TestAgentSessionCompactsOverThreshold(t *testing.T) {
 	}
 }
 
-// 模型报上下文超长：压缩，然后重跑那一回合（不加新的用户消息），失败的回复不在重跑的请求里。
 func TestAgentSessionOverflowCompactsAndRetries(t *testing.T) {
 	overflow := faux.Error("HTTP 400 invalid_request_error: prompt is too long: 213462 tokens > 200000 maximum")
 	p := scripted(faux.Message(faux.Text("one")), overflow, faux.Message(faux.Text("after compaction")))
 	s, _ := compactingSession(t, p)
-	s.SetCompactionSettings(compaction.Settings{Enabled: true, ReserveTokens: 0, KeepRecentTokens: 5}) // 只看超长，不看阈值
-	// 窗口放大：这里只测"错误信息说超长"这条路。窗口太小的话，重跑得到的正常回复的 usage（faux 估算约 1100）
-	// 本身就超过窗口，会被当成"静默超长"再压缩一次（pi 的 isContextOverflow 也这样判断）；它和压缩条目落在
-	// 同一毫秒时又会被当成"压缩之前的消息"跳过，测试就时过时不过。
+	s.SetCompactionSettings(compaction.Settings{Enabled: true, ReserveTokens: 0, KeepRecentTokens: 5})
 	m := s.Agent().State().Model
 	m.ContextWindow = 100_000
 	s.Agent().SetModel(m)
@@ -104,7 +96,6 @@ func TestAgentSessionOverflowCompactsAndRetries(t *testing.T) {
 	}
 	calls := p.Calls()
 	last := calls[len(calls)-1]
-	// 重跑的请求：摘要开头、"second question" 结尾，中间没有那条超长失败的回复。
 	if _, ok := session.SummaryOf(last.Messages[0]); !ok {
 		t.Fatalf("retry request does not start with the summary")
 	}
@@ -118,11 +109,10 @@ func TestAgentSessionOverflowCompactsAndRetries(t *testing.T) {
 	}
 }
 
-// 手动压缩：单独一次操作；太短的会话报 "Nothing to compact"。
 func TestAgentSessionManualCompact(t *testing.T) {
 	p := scripted(faux.Message(faux.Text("one")), faux.Message(faux.Text("two")))
 	s, _ := compactingSession(t, p)
-	s.SetCompactionSettings(compaction.Settings{Enabled: false, KeepRecentTokens: 5}) // 关掉自动压缩
+	s.SetCompactionSettings(compaction.Settings{Enabled: false, KeepRecentTokens: 5})
 	var rec protocol.Recorder
 	if err := s.Compact(context.Background(), "", protocol.RunIO{Emit: rec.Emit}); err != nil {
 		t.Fatal(err)
@@ -146,7 +136,6 @@ func TestAgentSessionManualCompact(t *testing.T) {
 	}
 }
 
-// TestCompactionPreservesEvidenceAcrossThreeCheckpoints 验证同一会话跨三次压缩和磁盘恢复保留关键原文。
 func TestCompactionPreservesEvidenceAcrossThreeCheckpoints(t *testing.T) {
 	ctx := context.Background()
 	sm, err := session.Create("/proj", t.TempDir())
@@ -188,7 +177,7 @@ func TestCompactionPreservesEvidenceAcrossThreeCheckpoints(t *testing.T) {
 	var wantUsers []string
 	var lastCheckpoint string
 	type source struct{ id, text string }
-	sources := make([]source, 3) // 待办、用户纠正、命令错误。
+	sources := make([]source, 3)
 	citation := func(i int) string { return "[msg:" + sources[i].id + "]" }
 	for range 20 {
 		p.Push(func(conv ai.Context) *ai.AssistantMessage {
@@ -358,7 +347,7 @@ func TestCompactionPreservesEvidenceAcrossThreeCheckpoints(t *testing.T) {
 		}
 		msgs := sm.BuildSessionContext().Messages
 		var gotUsers []string
-		for _, m := range msgs[1:] { // 第一条用户角色消息是压缩摘要。
+		for _, m := range msgs[1:] {
 			if u, ok := m.(*ai.UserMessage); ok {
 				gotUsers = append(gotUsers, u.Content[0].(ai.TextContent).Text)
 			}
@@ -378,7 +367,6 @@ func TestCompactionPreservesEvidenceAcrossThreeCheckpoints(t *testing.T) {
 	t.Log("all three checkpoints resolved the task, correction, and full command error exactly")
 }
 
-// 分支：回到第二条用户消息之前，那条消息的文字交回来；再发一条消息时，模型看不到原来的第二轮。
 func TestAgentSessionBranch(t *testing.T) {
 	p := scripted(faux.Message(faux.Text("one")), faux.Message(faux.Text("two")), faux.Message(faux.Text("two again")))
 	s, sm := compactingSession(t, p)
@@ -401,7 +389,6 @@ func TestAgentSessionBranch(t *testing.T) {
 	if n := len(calls[len(calls)-1].Messages); n != 3 {
 		t.Fatalf("after branching the model saw %d messages, want 3", n)
 	}
-	// 原来的第二轮还在文件里：条目一个没少。
 	n := 0
 	for _, e := range sm.Entries() {
 		if e.Type == session.TypeMessage {

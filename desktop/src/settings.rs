@@ -1,15 +1,3 @@
-//! 设置页（docs/desktop-prototype.md 第 3 节"设置页"）：模型服务商、对话、工作区、通用四个分页。
-//!
-//! 存在哪里：
-//! - 模型服务商、对话：gopi 的 settings.json，所有工作区共用。桌面端不自己读写这个文件，而是通过某个工作区的
-//!   gopi 子进程发设置命令（rpc/settings.go：get_settings、set_defaults、put_provider、delete_provider、
-//!   discover_models、list_system_prompts），校验和原子写入都留在 Go 那边（config.Store）。
-//!   API key 永远不会从 gopi 回到这里：只有 apiKeyHint（掩码后的提示）和 apiKeyEnv（`$变量名` 的变量名）。
-//! - 工作区、通用：桌面端自己的 desktop.json（workspaces.rs）。
-//!
-//! 和 app.rs 的关系：设置命令的回应带 `Pending::Settings(SettingsReply)`，app.rs 收到后交给 `on_settings_reply`，
-//! 错误显示在设置页上，不进工作区的错误条。
-
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -32,7 +20,6 @@ pub enum Tab {
 }
 
 impl Tab {
-    /// 冒烟测试用（GOPI_DESKTOP_SETTINGS）：按英文名找分页。
     pub fn from_name(name: &str) -> Tab {
         match name {
             "chat" => Tab::Chat,
@@ -53,7 +40,6 @@ impl Tab {
         }
     }
 
-    /// 页面标题下的一句"存在哪里"。
     fn stored(self) -> &'static str {
         match self {
             Tab::Providers | Tab::Chat => {
@@ -64,50 +50,37 @@ impl Tab {
     }
 }
 
-/// 设置命令的回应到了以后做什么。
 #[derive(Clone, Debug)]
 pub enum SettingsReply {
-    /// get_settings：整份设置（config.Public）。
     Load,
-    /// list_system_prompts。
     Prompts,
-    /// set_defaults：回应是新的整份设置。
     Defaults,
-    /// put_provider：保存成功后关掉编辑器。
     Saved,
-    /// delete_provider。
     Deleted,
-    /// discover_models：`{models}`，合并进编辑器。
     Discovered,
 }
 
 #[derive(Default)]
 pub struct SettingsState {
     pub tab: Tab,
-    /// get_settings 的结果（config.Public 的 JSON）。
     pub data: Option<Value>,
     pub prompts: Option<Result<Value, String>>,
     pub error: Option<String>,
     pub notice: Option<String>,
     pub editor: Option<Editor>,
-    /// 点过一次"删除"的服务商：再点一次才真删。
     pub confirm_delete: Option<String>,
 }
 
-/// 服务商编辑器（就地展开在卡片的位置；新建时在列表最上面）。
 pub struct Editor {
-    /// 已有服务商的 id；None 表示新建。
     pub id: Option<String>,
     pub id_input: Entity<InputState>,
     pub name: Entity<InputState>,
     pub base_url: Entity<InputState>,
     pub api_key: Entity<InputState>,
     pub api: String,
-    /// API key 输入框下的说明（已保存的掩码提示或环境变量名）。
     pub key_label: String,
     pub models: Vec<ModelRow>,
     pub discovering: bool,
-    /// discover_models 带回来、还没变成输入框的模型：创建输入框要 `Window`，回应处理时没有，留到下次渲染。
     pub discovered: Vec<Value>,
 }
 
@@ -115,7 +88,6 @@ pub struct ModelRow {
     pub id: Entity<InputState>,
     pub window: Entity<InputState>,
     pub reasoning: bool,
-    /// 这个模型原来的其他字段（name、maxTokens、input），保存时原样带回去。
     pub extra: Value,
 }
 
@@ -153,7 +125,6 @@ impl ModelRow {
     }
 }
 
-/// 开关（自己画的小药丸，开是素白底）。
 fn switch(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
     div()
         .id(id)
@@ -176,7 +147,6 @@ fn switch(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
         )
 }
 
-/// 分段选择里的一段。
 fn segment(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
     div()
         .id(id)
@@ -204,7 +174,6 @@ fn segments() -> Div {
         .border_color(rgb(BORDER))
 }
 
-/// 一个带标签的表单行。
 fn field(label: &'static str, control: impl IntoElement) -> Div {
     div()
         .flex()
@@ -214,7 +183,6 @@ fn field(label: &'static str, control: impl IntoElement) -> Div {
         .child(control)
 }
 
-/// 一节设置：标题 + 内容。
 fn section(title: &'static str) -> Div {
     div()
         .flex()
@@ -223,7 +191,6 @@ fn section(title: &'static str) -> Div {
         .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
 }
 
-/// 开关行：标题、说明、右边一个开关。
 fn switch_row(title: &'static str, desc: &'static str, toggle: impl IntoElement) -> Div {
     div()
         .flex()
@@ -258,9 +225,6 @@ fn status_text(w: &Workspace) -> (u32, &'static str) {
 }
 
 impl DesktopApp {
-    // ---- 命令 ----
-
-    /// 执行设置命令用的工作区：当前工作区的进程就绪就用它，否则用任何一个就绪的。
     fn settings_ws(&self) -> Option<u64> {
         let ready = |w: &&Workspace| w.status == Status::Ready && w.has_process();
         self.current_ws()
@@ -284,7 +248,6 @@ impl DesktopApp {
         true
     }
 
-    /// 打开设置页；没有就绪的 gopi 进程就启动当前工作区的（就绪后 app.rs 会再调 `load_settings`）。
     pub fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.view = View::Settings;
         self.menu = None;
@@ -303,7 +266,6 @@ impl DesktopApp {
         }
     }
 
-    /// 设置命令的回应（app.rs 的 `handle` 转过来）。
     pub(crate) fn on_settings_reply(
         &mut self,
         reply: SettingsReply,
@@ -350,7 +312,6 @@ impl DesktopApp {
                 self.settings.data = Some(data);
                 self.settings.editor = None;
                 self.settings.confirm_delete = None;
-                // 模型列表变了：每个运行中的工作区重新取一遍，输入栏的模型菜单才跟得上。
                 self.refresh_all(true);
             }
             SettingsReply::Discovered => {
@@ -364,7 +325,6 @@ impl DesktopApp {
         }
     }
 
-    /// 让所有就绪的工作区重新取状态（审批模式、模型标签），`models` 为真时也取模型列表。
     pub(crate) fn refresh_all(&mut self, models: bool) {
         let ids: Vec<u64> = self
             .workspaces
@@ -512,10 +472,7 @@ impl DesktopApp {
         }
     }
 
-    // ---- 渲染 ----
-
     pub fn render_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        // 接口发现的模型合并进编辑器（已有的 id 不重复加）。
         if let Some(ed) = self.settings.editor.as_mut() {
             if !ed.discovered.is_empty() {
                 let found = std::mem::take(&mut ed.discovered);
@@ -651,7 +608,6 @@ impl DesktopApp {
             .into_any_element()
     }
 
-    /// 设置还没读到时的占位。
     fn settings_loading(&self) -> AnyElement {
         div()
             .text_label()

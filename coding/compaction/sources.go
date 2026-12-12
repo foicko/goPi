@@ -1,4 +1,3 @@
-// 对应 pi 的 packages/coding-agent/src/core/compaction/compaction.ts；goPi 增加原文引用。
 package compaction
 
 import (
@@ -14,13 +13,11 @@ const sourceInstructions = `In Key Decisions, unfinished work (including Next St
 
 var sourceCitation = regexp.MustCompile(`\[msg:([^\]\r\n]*)\]`)
 
-// summarySources 是 goPi 扩展，只允许引用此次提供的原文和上一份摘要仍可回查的引用。
 type summarySources struct {
 	byMessage map[ai.Message]string
 	allowed   map[string]bool
 }
 
-// newSummarySources 对应 pi 的 prepareCompaction 的额外来源整理。
 func newSummarySources(path, prefix []*session.Entry, previous string) summarySources {
 	s := summarySources{byMessage: map[ai.Message]string{}, allowed: map[string]bool{}}
 	previousIDs := map[string]bool{}
@@ -47,7 +44,6 @@ func newSummarySources(path, prefix []*session.Entry, previous string) summarySo
 	return s
 }
 
-// validate 是 goPi 的压缩校验，过滤没有原文依据的 ID。
 func (s summarySources) validate(summary string) string {
 	return sourceCitation.ReplaceAllStringFunc(summary, func(citation string) string {
 		id := citation[len("[msg:") : len(citation)-1]
@@ -58,7 +54,6 @@ func (s summarySources) validate(summary string) string {
 	})
 }
 
-// prefixIndex 是 goPi 的缓存复用路径所用的来源索引。只追加索引，保持已有请求前缀不变。
 func (s summarySources) prefixIndex(messages []ai.Message) string {
 	var index strings.Builder
 	for _, m := range messages {

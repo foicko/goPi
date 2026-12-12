@@ -1,19 +1,17 @@
-// 对应 pi 的 rpc-mode.ts，扩展桌面端历史分页与消息编辑。
 package rpc
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 
 	"gopi/ai"
+	"gopi/protocol"
 	"gopi/session"
 )
 
-// 快照只持有消息引用。新事件追加时序号不变，切换会话或分支时旧请求失效。
-// 读写都在 RPC 命令循环中执行。
 type historySnapshot struct {
 	id        uint64
-	messages  []ai.Message
 	entries   []session.HistoryEntry
 	durations map[int64]int64
 }
@@ -22,14 +20,19 @@ const historyPageSize = 48
 
 func (h *historySnapshot) page(end int) map[string]any {
 	start := max(0, end-historyPageSize)
-	// 工具调用与结果必须在同一页。
-	for start > 0 && start < end && h.messages[start].Role() == ai.RoleToolResult {
+	// Never split tool results from their assistant call.
+	for start > 0 && start < end && h.entries[start].Message.Role() == ai.RoleToolResult {
 		start--
 	}
 	rows := make([]any, 0, end-start)
 	durations := map[int64]int64{}
 	for i := start; i < end; i++ {
-		switch msg := h.messages[i].(type) {
+		entry := h.entries[i]
+		if summary, ok := entry.CompactionSummary(); ok {
+			rows = append(rows, map[string]any{"role": "compaction", "summary": summary})
+			continue
+		}
+		switch msg := entry.Message.(type) {
 		case *ai.UserMessage:
 			row := map[string]any{"role": ai.RoleUser, "timestamp": msg.Timestamp}
 			var text []ai.Content
@@ -72,17 +75,13 @@ func (h *historySnapshot) page(end int) map[string]any {
 func (m *mode) historyCommand(c Command) Response {
 	h := m.history
 	if h != nil && h.id == c.HistoryID {
-		if c.Type == "history_page" && c.Before > 0 && c.Before <= len(h.messages) {
+		if c.Type == "history_page" && c.Before > 0 && c.Before <= len(h.entries) {
 			return success(c.ID, c.Type, h.page(c.Before))
 		}
-		if c.Type == "history_detail" && c.Index >= 0 && c.Index < len(h.messages) {
-			message := h.messages[c.Index]
-			if len(h.entries) > c.Index {
-				full, err := h.entries[c.Index].FullMessage()
-				if err != nil {
-					return fail(c.ID, c.Type, err)
-				}
-				message = full
+		if c.Type == "history_detail" && c.Index >= 0 && c.Index < len(h.entries) {
+			message, err := h.entries[c.Index].FullMessage()
+			if err != nil {
+				return fail(c.ID, c.Type, err)
 			}
 			switch msg := message.(type) {
 			case *ai.ToolResultMessage:
@@ -101,49 +100,42 @@ func (m *mode) historyCommand(c Command) Response {
 	return fail(c.ID, c.Type, errors.New("历史记录已切换或位置无效，请重新加载"))
 }
 
-// forkForEdit 对应 pi 的 fork，桌面端按时间戳定位，拒绝有歧义的记录。
-// 只在用户点击编辑时传回原图，不把图片放进分页列表。
-func (m *mode) forkForEdit(id, t string, ts int64) Response {
-	h, ok := m.current().(historyReader)
+func editImages(r protocol.Runner, ts int64) ([]ai.ImageContent, error) {
+	h, ok := r.(historyReader)
 	if !ok || ts <= 0 {
-		return fail(id, t, errors.New("无法定位原消息"))
+		return nil, errors.New("无法定位原消息")
 	}
-	var entryID string
-	var images []ai.ImageContent
+	var target *ai.UserMessage
 	for _, e := range h.HistoryEntries() {
-		msg, ok := e.Message.(*ai.UserMessage)
+		msg, ok := e.UserMessage()
 		if !ok || msg.Timestamp != ts {
 			continue
 		}
-		if _, summary := session.SummaryOf(msg); summary {
-			continue
+		if target != nil {
+			return nil, errors.New("存在相同时间戳的消息，无法确定分支位置")
 		}
-		if entryID != "" {
-			return fail(id, t, errors.New("存在相同时间戳的消息，无法确定分支位置"))
-		}
-		entryID = e.ID
-		for _, part := range msg.Content {
-			if img, ok := part.(ai.ImageContent); ok {
-				images = append(images, img)
-			}
+		target = msg
+	}
+	if target == nil {
+		return nil, errors.New("当前分支找不到原消息")
+	}
+	var images []ai.ImageContent
+	for _, part := range target.Content {
+		if img, ok := part.(ai.ImageContent); ok {
+			images = append(images, img)
 		}
 	}
-	if entryID == "" {
-		return fail(id, t, errors.New("当前分支找不到原消息"))
-	}
-	response := m.fork(id, t, entryID, false)
-	if response.Success {
-		response.Data.(map[string]any)["images"] = images
-	}
-	return response
+	return images, nil
 }
 
-// 按任务边界汇总，翻页截断工具循环时仍包含下一页的调用。
 func (h *historySnapshot) taskUsage(start int) ai.Usage {
 	var total ai.Usage
-	for _, message := range h.messages[start:] {
-		switch m := message.(type) {
+	for _, entry := range h.entries[start:] {
+		switch m := entry.Message.(type) {
 		case *ai.UserMessage:
+			if _, summary := entry.CompactionSummary(); summary {
+				continue
+			}
 			if _, ok := h.durations[m.Timestamp]; ok {
 				return total
 			}
@@ -163,7 +155,6 @@ func (h *historySnapshot) taskUsage(start int) ai.Usage {
 	return total
 }
 
-// 只导出对话正文，不展开工具日志、推理内容或图片数据。
 func conversationMarkdown(messages []ai.Message) string {
 	var out strings.Builder
 	out.WriteString("# goPi 会话\n")
@@ -192,4 +183,120 @@ func conversationMarkdown(messages []ai.Message) string {
 		}
 	}
 	return out.String()
+}
+
+type historyReader interface {
+	HistoryEntries() []session.HistoryEntry
+}
+
+type forkMessage struct {
+	EntryID string `json:"entryId"`
+	Text    string `json:"text"`
+}
+
+func forkMessages(r protocol.Runner) []forkMessage {
+	out := []forkMessage{}
+	h, ok := r.(historyReader)
+	if !ok {
+		return out
+	}
+	for _, e := range h.HistoryEntries() {
+		if u, ok := e.UserMessage(); ok {
+			out = append(out, forkMessage{EntryID: e.ID, Text: textOf(u.Content)})
+		}
+	}
+	return out
+}
+
+func userMessageTimestamp(r protocol.Runner, entryID string) (int64, error) {
+	if entryID == "" {
+		return 0, errors.New("entryId is required")
+	}
+	if h, ok := r.(historyReader); ok {
+		for _, e := range h.HistoryEntries() {
+			if u, ok := e.UserMessage(); ok && e.ID == entryID {
+				return u.Timestamp, nil
+			}
+		}
+	}
+	return 0, fmt.Errorf("Entry not found: %s", entryID)
+}
+
+func historyEntries(r protocol.Runner) []session.HistoryEntry {
+	if reader, ok := r.(historyReader); ok {
+		return reader.HistoryEntries()
+	}
+	return entriesFromMessages(transcript(r))
+}
+
+func entriesFromMessages(messages []ai.Message) []session.HistoryEntry {
+	entries := make([]session.HistoryEntry, len(messages))
+	for i, msg := range messages {
+		entries[i].Message = msg
+	}
+	return entries
+}
+
+func exportMessages(r protocol.Runner) []ai.Message {
+	if reader, ok := r.(historyReader); ok {
+		entries := reader.HistoryEntries()
+		out := make([]ai.Message, len(entries))
+		for i, e := range entries {
+			out[i] = e.Message
+		}
+		return out
+	}
+	return transcript(r)
+}
+
+func transcript(r protocol.Runner) []ai.Message {
+	if t, ok := r.(protocol.TranscriptReader); ok {
+		if msgs := t.Transcript(); msgs != nil {
+			return msgs
+		}
+	}
+	return []ai.Message{}
+}
+
+func lastAssistantText(r protocol.Runner) *string {
+	msgs := transcript(r)
+	for i := len(msgs) - 1; i >= 0; i-- {
+		a, ok := msgs[i].(*ai.AssistantMessage)
+		if !ok {
+			continue
+		}
+		if text := textOf(a.Content); text != "" {
+			return &text
+		}
+	}
+	return nil
+}
+
+func (m *mode) loadedEvent(r protocol.Runner) any {
+	var ev protocol.SessionLoadedEvent
+	var file string
+	if s, ok := r.(protocol.StatsReporter); ok {
+		stats := s.SessionStats()
+		ev.SessionID, file = stats.SessionID, stats.SessionFile
+	}
+	if reporter, ok := r.(protocol.UsageReporter); ok {
+		usage, compactions := reporter.SessionUsage()
+		ev.Usage = &usage
+		ev.CompactionUsage = compactions
+	}
+	if timer, ok := r.(protocol.TaskTimer); ok {
+		ev.TaskDurations = timer.TaskDurations()
+	}
+	if h := m.history; h != nil {
+		h.id++
+		h.entries, h.durations = historyEntries(r), ev.TaskDurations
+		page := h.page(len(h.entries))
+		page["type"] = protocol.SessionLoaded
+		page["sessionId"] = ev.SessionID
+		page["sessionFile"] = file
+		page["usage"] = ev.Usage
+		return page
+	}
+	ev.Messages = transcript(r)
+	return ev
 }

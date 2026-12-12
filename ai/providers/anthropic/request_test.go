@@ -11,8 +11,6 @@ import (
 	"gopi/ai"
 )
 
-// golden 文件测试：把生成的请求体和 testdata/request.golden.json 逐字节比较。
-// 改了请求构造逻辑后，用 go test -run Golden -update 重新生成，再用 git diff 人工检查变化是否符合预期。
 var update = flag.Bool("update", false, "rewrite golden files")
 
 var testModel = ai.Model{
@@ -30,7 +28,6 @@ var readFileTool = ai.Tool{
 	Parameters:  json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}`),
 }
 
-// goldenContext：user → assistant（thinking + text + 两个 toolCall）→ 两条 toolResult。
 func goldenContext() ai.Context {
 	return ai.Context{
 		SystemPrompt: "You are a coding agent.",
@@ -53,8 +50,6 @@ func goldenContext() ai.Context {
 	}
 }
 
-// 请求体的完整形状：system 的缓存标记、thinking 带签名回传、两条 toolResult 合并成一条 user 消息、
-// 最后一个块的缓存标记、adaptive 思考和 effort。
 func TestBuildRequestGolden(t *testing.T) {
 	req := buildRequest(testModel, goldenContext(), ai.StreamOptions{Reasoning: ai.ThinkingMedium})
 	got, err := json.MarshalIndent(req, "", "  ")
@@ -76,7 +71,6 @@ func TestBuildRequestGolden(t *testing.T) {
 		t.Fatalf("request differs from %s\n--- got ---\n%s", golden, got)
 	}
 
-	// 除了整体比对，再把完成标准里的三条单独断言出来，失败时更好懂。
 	if len(req.Messages) != 3 {
 		t.Fatalf("want 3 messages (user, assistant, merged tool results), got %d", len(req.Messages))
 	}
@@ -93,7 +87,6 @@ func TestBuildRequestGolden(t *testing.T) {
 	}
 }
 
-// 被中断的 assistant 消息（半截思考、半截工具参数）不能回放给模型，否则请求会被拒绝或让模型困惑。
 func TestBuildRequestAbortedAssistantIsDropped(t *testing.T) {
 	c := ai.Context{Messages: []ai.Message{
 		&ai.UserMessage{Content: []ai.Content{ai.TextContent{Text: "hi"}}},
@@ -101,7 +94,7 @@ func TestBuildRequestAbortedAssistantIsDropped(t *testing.T) {
 			API: ai.APIAnthropicMessages, Provider: "anthropic", Model: "claude-opus-5-5",
 			StopReason: ai.StopReasonAborted,
 			Content: []ai.Content{
-				ai.ThinkingContent{Thinking: "half a thought"}, // 签名还没到就被中断了
+				ai.ThinkingContent{Thinking: "half a thought"},
 				ai.ToolCall{ID: "toolu_x", Name: "read_file", Arguments: json.RawMessage(`{"pa`)},
 			},
 		},
@@ -117,12 +110,11 @@ func TestBuildRequestAbortedAssistantIsDropped(t *testing.T) {
 	}
 }
 
-// 没签名的 thinking 降级成 text；redacted 的作为 redacted_thinking 原样回传；空白文本被过滤。
 func TestConvertUnsignedThinkingBecomesText(t *testing.T) {
 	msgs := convertMessages([]ai.Message{&ai.AssistantMessage{Content: []ai.Content{
 		ai.ThinkingContent{Thinking: "no signature"},
 		ai.ThinkingContent{Thinking: "[redacted]", ThinkingSignature: "opaque", Redacted: true},
-		ai.TextContent{Text: "   "}, // 空文本被过滤
+		ai.TextContent{Text: "   "},
 	}}})
 	data, _ := json.Marshal(msgs)
 	want := `[{"role":"assistant","content":[{"type":"text","text":"no signature"},{"type":"redacted_thinking","data":"opaque"}]}]`
@@ -131,7 +123,6 @@ func TestConvertUnsignedThinkingBecomesText(t *testing.T) {
 	}
 }
 
-// 思考参数只在"要求了、且模型支持"时才出现；MaxTokens 参数覆盖模型的默认值。
 func TestBuildRequestThinkingOptions(t *testing.T) {
 	c := ai.Context{Messages: []ai.Message{&ai.UserMessage{Content: []ai.Content{ai.TextContent{Text: "hi"}}}}}
 	if r := buildRequest(testModel, c, ai.StreamOptions{}); r.Thinking != nil || r.OutputConfig != nil {
@@ -151,7 +142,6 @@ func TestBuildRequestThinkingOptions(t *testing.T) {
 	}
 }
 
-// 别家的工具调用 id 里的非法字符换成下划线，超长的截到 64 个字符；本来合法的保持不变。
 func TestNormalizeToolCallID(t *testing.T) {
 	long := strings.Repeat("a", 80)
 	cases := map[string]string{
@@ -168,8 +158,6 @@ func TestNormalizeToolCallID(t *testing.T) {
 	}
 }
 
-// 会话中途从 OpenAI Responses 换到 Anthropic（阶段 8）：别的模型的推理 item（签名是 Responses 的 JSON）丢掉，
-// 文本的 Responses 签名去掉，"call_id|item_id" 形式的工具调用 id 改成 Anthropic 接受的字符，工具结果跟着改。
 func TestHistoryFromOpenAIResponses(t *testing.T) {
 	resp := &ai.AssistantMessage{
 		API: ai.APIOpenAIResponses, Provider: "deepseek", Model: "deepseek-flash", StopReason: ai.StopReasonToolUse,

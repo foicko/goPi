@@ -1,6 +1,6 @@
 # goPi
 
-goPi 是用 Go 重写的 [Pi 编码 agent](https://github.com/badlogic/pi-mono)（`pi-mono`）。分层与行为对齐 pi；交互界面是 `desktop/` 里的原生桌面端（Rust + GPUI），它通过 `gopi -rpc` 驱动 agent。
+goPi 是用 Go 重写的 [Pi 编码 agent](https://github.com/badlogic/pi-mono)（`pi-mono`）。核心循环沿用 pi 的设计。交互界面是 `desktop/` 里的原生桌面端（Rust + GPUI），它通过 `gopi -rpc` 驱动 agent。
 
 > Web UI、交互教程和学习资料已归档在标签 `archive/web-and-tutorials`。
 
@@ -22,14 +22,22 @@ goPi 是用 Go 重写的 [Pi 编码 agent](https://github.com/badlogic/pi-mono)�
 在项目目录运行 `gopi .`，可将当前目录添加为工作区或切换到已有的同一目录。桌面端已经打开时会复用当前窗口。
 
 ```bash
-go install ./cmd/gopi                       # 安装 gopi
-gopi -c -p "继续刚才的修改"                   # 接着当前目录最近的会话
+gopi .                                     # 打开桌面端并切换到当前工作区
+gopi -rpc -c                               # 用 RPC 继续当前目录最近的会话
 gopi -rpc -demo                             # RPC 模式，假模型，不联网
 
 cargo +stable-x86_64-pc-windows-msvc run --manifest-path desktop/Cargo.toml   # 桌面端
 ```
 
-常用参数：`-tools read,bash,edit,write,grep,find,ls`；`-model` / `-api` / `-base-url` / `-effort` / `-max-tokens`（只对这次运行）；`-system-prompt` / `-append-system-prompt`；`-settings`（默认 `<UserConfigDir>/gopi/settings.json`）；`-yes`、`-no-session`、`-demo`。
+RPC 模式常用参数：`-tools read,bash,edit,write,grep,find,ls`；`-model` / `-api` / `-base-url` / `-effort` / `-max-tokens`（只对这次运行）；`-system-prompt` / `-append-system-prompt`；`-settings`（默认 `<UserConfigDir>/gopi/settings.json`）；`-yes`、`-no-session`、`-demo`。
+
+## 一次对话如何运行
+
+桌面端把输入交给工作区的 Go 子进程。`rpc` 接收命令、管理运行和审批，`cmd/gopi` 组装会话并读取配置。`coding.AgentSession` 负责持久化、重试和压缩，`agent` 负责反复请求模型、执行工具和发出事件。
+
+每轮请求开始时，模型、凭据、自动重试、自动压缩和提示词预设取自同一份设置。工具审批在每次调用时单独检查。技能、模板和项目说明在创建会话或执行 `reload_context` 时加载。
+
+会话文件保存原始条目。Go 分别生成模型上下文和桌面历史页。桌面端按事件更新界面，摘要由 Go 根据条目类型标明。分页格式见[桌面端历史分页](docs/rpc.md#桌面端历史分页)。
 
 ## 目录
 
@@ -42,7 +50,7 @@ cargo +stable-x86_64-pc-windows-msvc run --manifest-path desktop/Cargo.toml   # 
 | `session/` | JSONL v3 会话树 |
 | `config/` | 多服务商设置 |
 | `protocol/` | 事件契约、`Runner` 接口、审批门、`Check` 与 golden 事件流 |
-| `rpc/` | RPC 模式 |
+| `rpc/` | 命令分发与运行控制、会话切换和分支、历史分页、设置命令 |
 | `cmd/gopi` | 桌面启动器和 RPC 入口 |
 | `desktop/` | GPUI 桌面端 |
 | `system-prompts/` | 系统提示词预设 |

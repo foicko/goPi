@@ -27,12 +27,15 @@ cargo +stable-x86_64-pc-windows-msvc run --manifest-path desktop/Cargo.toml -- -
 
 | 文件 | 内容 |
 |---|---|
-| `rpc.rs` | `RpcClient`：`CREATE_NO_WINDOW` 启动 `gopi -rpc -cwd`。读线程按 `\n` 切行，送进通道。stderr 转到桌面端的 stderr。Drop 时关 stdin，在后台等待退出，超过 10 秒才强制清理 |
+| `rpc.rs` | `RpcClient`：`CREATE_NO_WINDOW` 启动 `gopi -rpc -paged-history -cwd`。读线程按 `\n` 切行，送进通道。stderr 转到桌面端的 stderr。Drop 时关 stdin，在后台等待退出，超过 10 秒才强制清理 |
 | `state.rs` | `SessionView::apply(event)`。RPC 事件没有 Envelope，所以不按 id 去重；时间用收到事件的时刻；历史消息按页向前加载，工具输出和图片按需获取 |
 | `workspaces.rs` | `desktop.json` 读写（先写临时文件再改名）。文件读坏了就在侧栏报错，不覆盖。还存 `idle_minutes`（空闲关闭，默认 10，0 = 从不）和 `restore_last`（启动时回到上次的会话，默认是） |
 | `app.rs` | 工作区和子进程：只启动当前工作区，空闲超过 `idle_minutes` 关掉其他的。合批：每批最多处理 64 条记录，只 `notify` 一次。回应按 id 对应：记下"回来后做什么"。启动后回到上次的会话 |
 | `settings.rs` | 设置页：模型服务商（卡片、就地编辑、从接口发现模型、两次点击确认删除，默认服务商不能删）、对话（系统提示词预设、Turbo / 自动压缩 / 自动重试）、工作区（列表、移除、空闲关闭时长）、通用（回到上次会话、关于）。前两页通过当前（或任一就绪的）工作区的 gopi 发设置命令，回应走 `Pending::Settings`，错误显示在设置页上；保存服务商后所有运行中的工作区重新取模型列表 |
-| `ui.rs` | 标题栏（自己画：左段和侧栏同宽同色，右段是"工作区 › 会话"和运行状态；整条是拖动区，不放按钮）、侧栏（工作区 ▸ 会话、状态点、箭头单独折叠、悬停才出现的 ✕ 移除、找不到文件夹、底部"设置"）、对话（Markdown、可折叠思考、工具卡片 + 内嵌审批、提示、用时）、输入栏（模型菜单 + 思考强度、审批模式切换、上下文用量和"立即压缩"、发送 / 插话 / 停止） |
+| `ui.rs` | 顶层布局、标题栏和共用控件 |
+| `ui/sidebar.rs` | 工作区、会话列表、筛选与删除确认 |
+| `ui/thread.rs` | 消息、思考过程、工具卡片和用时 |
+| `ui/composer.rs` | 输入栏、工具审批和模型菜单 |
 
 **实测**（Windows 11、调试版、演示模式）：
 
@@ -60,7 +63,7 @@ cargo +stable-x86_64-pc-windows-msvc run --manifest-path desktop/Cargo.toml -- -
 
 ## 2. 工作区和进程结构
 
-**一个工作区 = 一个文件夹 = 一个 `gopi -rpc -cwd <文件夹>` 子进程。** gopi 的工具环境、AGENTS.md、技能、会话目录都按 cwd 决定，一个进程固定一个 cwd 最简单，RPC 不用改。
+**一个工作区 = 一个文件夹 = 一个 `gopi -rpc -paged-history -cwd <文件夹>` 子进程。** gopi 的工具环境、AGENTS.md、技能、会话目录都按 cwd 决定，一个进程固定一个 cwd 最简单，RPC 不用改。
 
 ```
 ┌──────────────────── gopi-desktop.exe（Rust / GPUI）────────────────────┐
@@ -71,7 +74,7 @@ cargo +stable-x86_64-pc-windows-msvc run --manifest-path desktop/Cargo.toml -- -
 │  WorkspaceHost × N：每个管一个子进程（读线程 + stdin 写入 + 待回复表）     │
 └────────┬──────────────────────┬───────────────────────┬─────────────────┘
          │ stdin/stdout JSONL    │                       │
-   gopi -rpc -cwd D:\proj\goPi   gopi -rpc -cwd D:\blog   （未展开的工作区不启动）
+   gopi -rpc -paged-history -cwd D:\proj\goPi   gopi -rpc -paged-history -cwd D:\blog   （未展开的工作区不启动）
 ```
 
 - **工作区列表归桌面端管**，存在 `<用户配置目录>/gopi/desktop.json`：`{"workspaces":[{"path","name"}],"last":{"workspace","session"}}`。它不是 gopi 的 `settings.json`，模型、服务商仍由 gopi 的设置决定，所有工作区共用。
@@ -138,19 +141,23 @@ cargo +stable-x86_64-pc-windows-msvc run --manifest-path desktop/Cargo.toml -- -
 
 ```
 desktop/
-  Cargo.toml          gpui、gpui-component（输入框、按钮、Markdown、滚动列表）、serde_json
+  Cargo.toml          gpui-kit、serde_json 等依赖
+  build.rs            构建配套的 Go 后端和 Windows 图标资源
   src/
-    main.rs           打开窗口、主题、快捷键
-    workspaces.rs     desktop.json 的读写；工作区列表、按需启动和空闲关闭
-    rpc.rs            WorkspaceHost：启动一个子进程、读线程、按 id 对应回应（id → oneshot）、事件带上工作区 id 转给 UI
-    protocol.rs       Command / Response / 事件的 serde 类型（只写原型用到的字段，其余忽略）
-    state.rs          ViewState + reduce(event)：reducer.ts 的移植，纯函数，可单测
+    main.rs           窗口与应用入口
+    app.rs            工作区生命周期、请求匹配、事件分发
+    workspaces.rs     desktop.json 读写
+    rpc.rs            子进程生命周期、JSONL 收发
+    state.rs          SessionView 根据事件更新会话状态
+    timeline.rs       虚拟列表和活动分组
+    composer.rs       输入内容、补全和草稿
+    compose_ui.rs     编辑器交互、附件和快捷键
+    settings.rs       设置页
+    ui.rs             主布局、标题栏和共享控件
     ui/
-      workspace.rs    三块布局、子进程状态横幅
-      sidebar.rs      工作区分组 + 会话列表
-      thread.rs       虚拟列表（gpui 的 list）+ 各类条目的渲染
-      tool_card.rs    工具卡片和内嵌审批
-      composer.rs     输入框
+      sidebar.rs      工作区与会话列表
+      thread.rs       时间线条目、工具卡片和详情
+      composer.rs     输入栏、工具审批和菜单
 ```
 
 关键做法：
@@ -183,14 +190,11 @@ desktop/
 ## 7. 风险和待定
 
 - **GPUI 还在 1.0 之前**：crates.io 上 `gpui` 是 0.3.0、`gpui-component` 是 0.13.0（2026-12-10 查询），接口会变。原型锁定版本，M0 先验证这一组在 Windows 上能编译运行。
-- **工具链**：本机 Rust 默认是 `windows-gnu`（MSYS2 GCC），也装了 `windows-msvc`。GPUI 在 Windows 上用 DirectX，官方按 MSVC 构建，桌面端预计用 `cargo +stable-x86_64-pc-windows-msvc`，M0 确认（需要 VS Build Tools 的链接器）。
+- **工具链**：本机 Rust 默认是 `windows-gnu`（MSYS2 GCC），也装了 `windows-msvc`。GPUI 在 Windows 上用 DirectX，官方按 MSVC 构建，桌面端使用 `cargo +stable-x86_64-pc-windows-msvc`（需要 VS Build Tools 的链接器）。
 - **Markdown 和代码高亮**：优先用 `gpui-component` 自带的；不够用再说，原型阶段可以接受朴素显示。
 - **中文输入法**：GPUI 在 Windows 上的 IME 支持要在 M0/M2 里实际试。
 - **多工作区的开销**：每个打开的工作区一个 gopi 进程（工作集约 13 MB）。同时打开很多个时靠"空闲 10 分钟关闭"控制，M4 实测。
 - **同一工作区并发运行**：v1 不支持（一个进程一次一个会话）。要支持就给同一文件夹多开进程，会话文件各自独立、有文件锁，后端不用改。
-- **RPC 缺口：输入栏底部要的两样**（M2 前补到 `rpc/`，同时记进 `docs/rpc.md`）：
-  - `set_approval_mode {mode: "default"|"turbo"}`（goPi 增加）：写进 `settings.json` 的 `approvalMode`。RPC 的审批判断本来就在每次工具调用时读当前设置，所以下一个工具调用立刻生效；`get_state` 里也带上 `approvalMode`。
-  - 上下文拆分：`SessionStats` 现在只有总的 `contextTokens`、`contextWindow`、`reserveTokens`。加一个 goPi 字段 `systemPromptTokens`（system prompt + 工具定义，按 chars/4 估算，和 compaction 的估算口径一致），"对话" = `contextTokens - systemPromptTokens`。圆环在每次 `agent_settled`、`compaction_end`、切换会话后重新取一次，不在流式输出时轮询。
-- **RPC 缺口：设置页**（M3 之后补）：`get_settings`（`Store.Public` 的内容）、`set_defaults`、`put_provider` / `delete_provider`、`discover_models`、`list_system_prompts`。它们改的是所有工作区共用的 `settings.json`，任意一个工作区的 gopi 进程执行都行，桌面端固定用当前工作区的进程；其他进程每次运行前会重新读设置（`settingsRunner`），不用通知。
+- **上下文用量**：目前显示总用量、窗口和预留值。系统提示词与对话内容的分项估算仍待评估。
 
 参考：deepseek-harness（dsh）的 `docs/architecture.md`、`docs/subsystems/working-directory.md` 和桌面宿主的做法（借鉴了"会话固定一个目录、只有宿主能改""宿主拥有子进程、等就绪记录"两点，没有借鉴它的插件框架）；UI Hub MCP 的 `ui-hub://recipes`（`agent-workspace`、`agent-chat`）和 `ui-hub://anti-patterns`。

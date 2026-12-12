@@ -178,8 +178,8 @@ func (r *settingsRunner) choiceNow() config.Choice {
 	return r.choice
 }
 
-func (r *settingsRunner) Fork(ts int64, clone bool) (coding.Runtime, string, error) {
-	child, text, err := r.AgentSession.Fork(ts, clone)
+func (r *settingsRunner) Fork(entryID string, clone bool) (coding.Runtime, string, error) {
+	child, text, err := r.AgentSession.Fork(entryID, clone)
 	if err != nil {
 		return nil, "", err
 	}

@@ -2,20 +2,14 @@ package coding
 
 import (
 	"context"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"gopi/agent"
 	"gopi/ai"
 	"gopi/protocol"
 )
-
-type queuedMessage struct {
-	followUp bool
-	text     string
-	msg      *ai.UserMessage
-}
 
 func (s *AgentSession) Steer(text string, images []ai.ImageContent) error {
 	return s.enqueue(false, text, images)
@@ -29,25 +23,20 @@ func (s *AgentSession) enqueue(followUp bool, text string, images []ai.ImageCont
 	msg := s.prepareUserMessage(userMessage(text, images, time.Now().UnixMilli()))
 	s.queueMu.Lock()
 	defer s.queueMu.Unlock()
-	s.mu.Lock()
 	if s.runIO == nil {
-		s.mu.Unlock()
 		return protocol.ErrNotRunning
 	}
 	shown := text
 	if len(images) > 0 {
 		shown = strings.TrimSpace(text + " [图片 ×" + strconv.Itoa(len(images)) + "]")
 	}
-	s.queued = append(s.queued, queuedMessage{followUp: followUp, text: shown, msg: msg})
-	ev := s.queueEventLocked(nil)
-	io := *s.runIO
+	s.queueLabels[msg] = shown
 	if followUp {
 		s.agent.FollowUp(msg)
 	} else {
 		s.agent.Steer(msg)
 	}
-	s.mu.Unlock()
-	emit(io, ev)
+	emit(*s.runIO, s.queueEvent(s.agent.QueuedMessages()))
 	return nil
 }
 
@@ -58,59 +47,58 @@ func (s *AgentSession) dequeue(m ai.Message, io protocol.RunIO) {
 	}
 	s.queueMu.Lock()
 	defer s.queueMu.Unlock()
-	s.mu.Lock()
-	i := slices.IndexFunc(s.queued, func(q queuedMessage) bool { return q.msg == u })
-	if i < 0 {
-		s.mu.Unlock()
-		return
+	if _, ok := s.queueLabels[u]; ok {
+		delete(s.queueLabels, u)
+		emit(io, s.queueEvent(s.agent.QueuedMessages()))
 	}
-	s.queued = slices.Delete(s.queued, i, i+1)
-	ev := s.queueEventLocked(nil)
-	s.mu.Unlock()
-	emit(io, ev)
 }
 
-func (s *AgentSession) queueEventLocked(discarded []string) protocol.QueueUpdateEvent {
-	ev := protocol.QueueUpdateEvent{Steering: []string{}, FollowUp: []string{}, Discarded: discarded}
-	for _, q := range s.queued {
-		if q.followUp {
-			ev.FollowUp = append(ev.FollowUp, q.text)
+// Labels preserve the original input before prompt expansion. The agent owns delivery.
+func (s *AgentSession) queueEvent(messages []agent.QueuedMessage) protocol.QueueUpdateEvent {
+	ev := protocol.QueueUpdateEvent{Steering: []string{}, FollowUp: []string{}}
+	for _, q := range messages {
+		u, _ := q.Message.(*ai.UserMessage)
+		label, ok := s.queueLabels[u]
+		if !ok {
+			continue
+		}
+		if q.FollowUp {
+			ev.FollowUp = append(ev.FollowUp, label)
 		} else {
-			ev.Steering = append(ev.Steering, q.text)
+			ev.Steering = append(ev.Steering, label)
 		}
 	}
 	return ev
 }
 
 func (s *AgentSession) openQueue(io protocol.RunIO) {
-	s.mu.Lock()
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
 	s.runIO = &io
-	s.mu.Unlock()
+	s.queueLabels = make(map[*ai.UserMessage]string)
 }
 
 func (s *AgentSession) closeQueue(ctx context.Context, force bool) bool {
 	s.queueMu.Lock()
 	defer s.queueMu.Unlock()
-	s.mu.Lock()
 	if s.runIO == nil {
-		s.mu.Unlock()
 		return true
 	}
 	if !force && ctx.Err() == nil && s.agent.HasQueuedMessages() && s.lastRunEndedNormally() {
-		s.mu.Unlock()
 		return false
 	}
 	io := *s.runIO
 	s.runIO = nil
-	s.agent.ClearAllQueues()
-	var discarded []string
-	for _, q := range s.queued {
-		discarded = append(discarded, q.text)
+	ev := s.queueEvent(nil)
+	for _, q := range s.agent.ClearAllQueues() {
+		u, _ := q.Message.(*ai.UserMessage)
+		if text, ok := s.queueLabels[u]; ok {
+			ev.Discarded = append(ev.Discarded, text)
+		}
 	}
-	s.queued = nil
-	s.mu.Unlock()
-	if len(discarded) > 0 {
-		emit(io, protocol.QueueUpdateEvent{Steering: []string{}, FollowUp: []string{}, Discarded: discarded})
+	s.queueLabels = nil
+	if len(ev.Discarded) > 0 {
+		emit(io, ev)
 	}
 	return true
 }
@@ -118,26 +106,13 @@ func (s *AgentSession) closeQueue(ctx context.Context, force bool) bool {
 func (s *AgentSession) ClearQueue() (steering, followUp []string) {
 	s.queueMu.Lock()
 	defer s.queueMu.Unlock()
-	s.mu.Lock()
-	steering, followUp = []string{}, []string{}
 	if s.runIO == nil {
-		s.mu.Unlock()
-		return steering, followUp
+		return []string{}, []string{}
 	}
-	s.agent.ClearAllQueues()
-	for _, q := range s.queued {
-		if q.followUp {
-			followUp = append(followUp, q.text)
-		} else {
-			steering = append(steering, q.text)
-		}
-	}
-	s.queued = nil
-	io := *s.runIO
-	ev := s.queueEventLocked(nil)
-	s.mu.Unlock()
-	emit(io, ev)
-	return steering, followUp
+	removed := s.queueEvent(s.agent.ClearAllQueues())
+	clear(s.queueLabels)
+	emit(*s.runIO, s.queueEvent(nil))
+	return removed.Steering, removed.FollowUp
 }
 
 func (s *AgentSession) lastRunEndedNormally() bool {

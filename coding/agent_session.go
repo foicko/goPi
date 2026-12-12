@@ -2,6 +2,7 @@ package coding
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -38,9 +39,9 @@ type AgentSession struct {
 	retryCancel      chan struct{}
 	busy             bool
 
-	queueMu sync.Mutex
-	runIO   *protocol.RunIO
-	queued  []queuedMessage
+	queueMu     sync.Mutex
+	runIO       *protocol.RunIO
+	queueLabels map[*ai.UserMessage]string
 }
 
 // Runtime contains the operations affected by per-session model settings.
@@ -50,7 +51,7 @@ type Runtime interface {
 	Core() *AgentSession
 	Compact(context.Context, string, protocol.RunIO) error
 	SessionStats() protocol.SessionStats
-	Fork(timestamp int64, clone bool) (Runtime, string, error)
+	Fork(entryID string, clone bool) (Runtime, string, error)
 }
 
 var _ Runtime = (*AgentSession)(nil)
@@ -62,13 +63,11 @@ type sessionMessage struct {
 	runPrompt *ai.UserMessage
 }
 
-func (m sessionMessage) appendTo(sm *session.Manager) error {
+func (m sessionMessage) appendTo(sm *session.Manager) (string, error) {
 	if m.runPrompt != nil {
-		_, err := sm.AppendRunPrompt(m.runPrompt)
-		return err
+		return sm.AppendRunPrompt(m.runPrompt)
 	}
-	_, err := sm.AppendMessage(m.message)
-	return err
+	return sm.AppendMessage(m.message)
 }
 
 func NewSession(o Options, sm *session.Manager, retry ai.RetryPolicy) (*AgentSession, error) {
@@ -127,6 +126,27 @@ func (s *AgentSession) ApplySystemPrompt(preamble, custom, appendText string) {
 	s.agent.SetSystemPrompt(BuildSystemPrompt(opts))
 }
 
+// FlushPending must succeed before the host releases its reference to this session.
+func (s *AgentSession) FlushPending() error {
+	if !s.begin() {
+		return agent.ErrAlreadyRunning
+	}
+	defer s.end()
+	return s.flushPending()
+}
+
+func (s *AgentSession) flushPending() error {
+	for len(s.unsaved) > 0 {
+		if _, err := s.unsaved[0].appendTo(s.session); err != nil {
+			return fmt.Errorf("仍有会话记录未保存，已保留当前会话。请检查文件权限或其他进程的写入冲突：%w", err)
+		}
+		s.unsaved[0] = sessionMessage{}
+		s.unsaved = s.unsaved[1:]
+	}
+	s.unsaved = nil
+	return nil
+}
+
 func (s *AgentSession) Run(ctx context.Context, req protocol.RunRequest, io protocol.RunIO) error {
 	if !s.begin() {
 		return agent.ErrAlreadyRunning
@@ -135,11 +155,8 @@ func (s *AgentSession) Run(ctx context.Context, req protocol.RunRequest, io prot
 	s.mu.Lock()
 	s.lastAssistant, s.persistErr = nil, nil
 	s.mu.Unlock()
-	for len(s.unsaved) > 0 {
-		if err := s.unsaved[0].appendTo(s.session); err != nil {
-			return fmt.Errorf("上次的会话记录仍无法保存，请检查目录权限或重新打开会话：%w", err)
-		}
-		s.unsaved = s.unsaved[1:]
+	if err := s.flushPending(); err != nil {
+		return err
 	}
 	if err := s.recordSettings(); err != nil {
 		return err
@@ -159,14 +176,18 @@ func (s *AgentSession) Run(ctx context.Context, req protocol.RunRequest, io prot
 				record.runPrompt, _ = end.Message.(*ai.UserMessage)
 				startsRun = false
 			}
+			if s.persistErr == nil {
+				id, err := record.appendTo(s.session)
+				if err != nil {
+					s.persistErr = err
+					cancel()
+				} else if end.Message.Role() == ai.RoleUser {
+					end.EntryID = id
+					ev = end
+				}
+			}
 			if s.persistErr != nil {
 				s.unsaved = append(s.unsaved, record)
-			} else {
-				if err := record.appendTo(s.session); err != nil {
-					s.persistErr = err
-					s.unsaved = append(s.unsaved, record)
-					cancel()
-				}
 			}
 		}
 		if output != nil {
@@ -203,7 +224,8 @@ func (s *AgentSession) Run(ctx context.Context, req protocol.RunRequest, io prot
 		if s.closeQueue(ctx, false) {
 			break
 		}
-		if err := s.agent.Continue(ctx, io); err != nil {
+		// ClearQueue can win the race with a late continuation.
+		if err := s.agent.Continue(ctx, io); err != nil && !errors.Is(err, agent.ErrNoQueuedMessages) {
 			return err
 		}
 	}
@@ -311,12 +333,7 @@ func (s *AgentSession) isRetryableError(m *ai.AssistantMessage) bool {
 func (s *AgentSession) prepareRetry(ctx context.Context, io protocol.RunIO, msg *ai.AssistantMessage) bool {
 	s.mu.Lock()
 	policy := s.retry
-	s.mu.Unlock()
-	if !policy.Enabled {
-		return false
-	}
-	s.mu.Lock()
-	if s.retryAttempt >= policy.MaxRetries {
+	if !policy.Enabled || s.retryAttempt >= policy.MaxRetries {
 		s.mu.Unlock()
 		return false
 	}
@@ -326,8 +343,10 @@ func (s *AgentSession) prepareRetry(ctx context.Context, io protocol.RunIO, msg 
 	if !ok || !s.omitAttempt(msg) {
 		return false
 	}
+	cancelled := make(chan struct{})
 	s.mu.Lock()
 	s.retryAttempt = attempt
+	s.retryCancel = cancelled
 	s.mu.Unlock()
 
 	errMsg := msg.ErrorMessage
@@ -336,27 +355,21 @@ func (s *AgentSession) prepareRetry(ctx context.Context, io protocol.RunIO, msg 
 	}
 	emit(io, protocol.AutoRetryStartEvent{Attempt: attempt, MaxAttempts: policy.MaxRetries, DelayMs: delay.Milliseconds(), ErrorMessage: errMsg})
 
-	cancelled := make(chan struct{})
-	s.mu.Lock()
-	s.retryCancel = cancelled
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		s.retryCancel = nil
-		s.mu.Unlock()
-	}()
 	t := time.NewTimer(delay)
 	defer t.Stop()
 	select {
 	case <-t.C:
-		return true
 	case <-ctx.Done():
-		s.finishCancelledRetry(io)
-		return false
 	case <-cancelled:
-		s.finishCancelledRetry(io)
-		return false
 	}
+	s.mu.Lock()
+	retry := s.retryCancel != nil && ctx.Err() == nil
+	s.retryCancel = nil
+	s.mu.Unlock()
+	if !retry {
+		s.finishCancelledRetry(io)
+	}
+	return retry
 }
 
 func (s *AgentSession) omitAttempt(msg *ai.AssistantMessage) bool {

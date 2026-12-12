@@ -188,11 +188,9 @@ func TestAgentSessionAbortRetry(t *testing.T) {
 	emit := func(ev any) {
 		rec.Emit(ev)
 		if _, ok := ev.(protocol.AutoRetryStartEvent); ok {
-			go func() {
-				for !s.AbortRetry() {
-					time.Sleep(time.Millisecond)
-				}
-			}()
+			if !s.AbortRetry() {
+				t.Error("retry was not cancellable when announced")
+			}
 		}
 	}
 	done := make(chan error, 1)
@@ -237,7 +235,7 @@ func TestAgentSessionManage(t *testing.T) {
 		t.Fatalf("stats = %+v", st)
 	}
 
-	f, text, err := s.Fork(200, false)
+	f, text, err := s.Fork(sm.HistoryEntries()[2].ID, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,11 +244,11 @@ func TestAgentSessionManage(t *testing.T) {
 	if text != "second" || len(history) != 2 || ns.Session().ID() == sm.ID() || userText(history[0].(*ai.UserMessage)) != "first" {
 		t.Fatalf("fork = %+v", f)
 	}
-	c, text, err := s.Fork(0, true)
+	c, text, err := s.Fork("", true)
 	if err != nil || len(c.Core().Session().Transcript()) != 4 || text != "" || c.Core().SessionName() != "my work" {
 		t.Fatalf("clone = %+v, %v", c, err)
 	}
-	if _, _, err := s.Fork(999, false); err != ErrMessageNotFound {
+	if _, _, err := s.Fork("missing", false); err != ErrMessageNotFound {
 		t.Fatalf("unknown message: %v", err)
 	}
 	p.Push(func(ai.Context) *ai.AssistantMessage { return faux.Message(faux.Text("forked")) })

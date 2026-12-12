@@ -105,7 +105,7 @@ func TestSettingsRunnerUsesTheSessionsModel(t *testing.T) {
 		t.Fatalf("second run: %+v %+v %s", second.model, second.opts, second.key)
 	}
 
-	child, _, err := r.Fork(0, true)
+	child, _, err := r.Fork("", true)
 	if err != nil {
 		t.Fatal(err)
 	}

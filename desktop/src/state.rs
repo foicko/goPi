@@ -42,6 +42,7 @@ pub enum Tone {
 #[derive(Clone, Debug)]
 pub enum Item {
     User {
+        entry_id: Option<String>,
         timestamp: i64,
         text: String,
         detail: Option<u64>,
@@ -214,6 +215,7 @@ impl SessionView {
                         ));
                     }
                     self.items.push(Item::User {
+                        entry_id: opt_s(m, "entryId"),
                         timestamp: ts,
                         text,
                         detail: m["detailIndex"].as_u64(),
@@ -424,6 +426,7 @@ impl SessionView {
                 let m = &ev["message"];
                 match m["role"].as_str() {
                     Some("user") => self.items.push(Item::User {
+                        entry_id: None,
                         timestamp: m["timestamp"].as_i64().unwrap_or_default(),
                         detail: None,
                         text: text_of(&m["content"]),
@@ -441,6 +444,11 @@ impl SessionView {
             "message_end" => {
                 self.request_phase = None;
                 let m = &ev["message"];
+                if m["role"] == "user"
+                    && let Some(Item::User { entry_id, .. }) = self.items.last_mut()
+                {
+                    *entry_id = opt_s(ev, "entryId");
+                }
                 if m["role"] == "assistant" {
                     let usage = &m["usage"];
                     let details = TokenDetails::read(usage);
@@ -1009,6 +1017,27 @@ mod pagination_tests {
             v.items.last(),
             Some(Item::Duration { tokens: 20, .. })
         ));
+    }
+
+    #[test]
+    fn edits_can_distinguish_same_time_messages() {
+        let mut view = SessionView::default();
+        view.apply(&json!({"type":"session_loaded","messages":[{"role":"user","entryId":"first","timestamp":1}]}),0);
+        let message = json!({"role":"user","timestamp":1});
+        view.apply(&json!({"type":"message_start","message":message}), 1);
+        view.apply(
+            &json!({"type":"message_end","message":message,"entryId":"second"}),
+            2,
+        );
+        let ids: Vec<_> = view
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::User { entry_id, .. } => entry_id.as_deref(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, ["first", "second"]);
     }
 
     #[test]

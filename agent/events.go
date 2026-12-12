@@ -35,6 +35,7 @@ type MessageUpdate struct {
 
 type MessageEnd struct {
 	Message ai.Message
+	EntryID string
 }
 
 type ToolExecutionStart struct {
@@ -133,7 +134,8 @@ func (e MessageEnd) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		Type    string     `json:"type"`
 		Message ai.Message `json:"message"`
-	}{e.EventType(), e.Message})
+		EntryID string     `json:"entryId,omitempty"`
+	}{e.EventType(), e.Message, e.EntryID})
 }
 
 func (e ToolExecutionStart) MarshalJSON() ([]byte, error) {

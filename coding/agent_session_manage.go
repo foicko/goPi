@@ -4,10 +4,8 @@ import (
 	"errors"
 
 	"gopi/agent"
-	"gopi/ai"
 	"gopi/coding/compaction"
 	"gopi/protocol"
-	"gopi/session"
 )
 
 func (s *AgentSession) SetAutoCompactionEnabled(on bool) {
@@ -67,13 +65,13 @@ func (s *AgentSession) SessionStats() protocol.SessionStats {
 	}
 }
 
-func (s *AgentSession) Fork(userMessageTimestamp int64, clone bool) (Runtime, string, error) {
+func (s *AgentSession) Fork(entryID string, clone bool) (Runtime, string, error) {
 	if !s.begin() {
 		return nil, "", agent.ErrAlreadyRunning
 	}
 	defer s.end()
-	if len(s.unsaved) > 0 {
-		return nil, "", errors.New("请先继续会话以补写上次未保存的记录")
+	if err := s.flushPending(); err != nil {
+		return nil, "", err
 	}
 	leaf, text := s.session.LeafID(), ""
 	if clone {
@@ -81,11 +79,11 @@ func (s *AgentSession) Fork(userMessageTimestamp int64, clone bool) (Runtime, st
 			return nil, "", errors.New("Cannot clone session: no current entry selected")
 		}
 	} else {
-		target := findUserEntry(s.session.GetBranch(""), userMessageTimestamp)
+		target, parent := s.session.BranchUser(entryID)
 		if target == nil {
 			return nil, "", ErrMessageNotFound
 		}
-		leaf, text = target.ParentID, userText(target.Message.(*ai.UserMessage))
+		leaf, text = parent, userText(target)
 	}
 	sm, err := s.session.CreateBranchedSession(leaf)
 	if err != nil {
@@ -105,13 +103,4 @@ func (s *AgentSession) Fork(userMessageTimestamp int64, clone bool) (Runtime, st
 	}
 	ns.SetCompactionSettings(comp)
 	return ns, text, nil
-}
-
-func findUserEntry(path []*session.Entry, ts int64) *session.Entry {
-	for i := len(path) - 1; i >= 0; i-- {
-		if u, ok := path[i].Message.(*ai.UserMessage); ok && path[i].Type == session.TypeMessage && u.Timestamp == ts {
-			return path[i]
-		}
-	}
-	return nil
 }

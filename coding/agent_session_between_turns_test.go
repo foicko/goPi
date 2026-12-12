@@ -23,8 +23,10 @@ func TestCompactionBetweenToolTurns(t *testing.T) {
 		fail       bool
 		cancel     bool
 		queue      bool
+		clear      bool
 	}{
 		{name: "reuses prefix and preserves queued messages", resultSize: 10000, queue: true},
+		{name: "clear steering during compaction", resultSize: 10000, clear: true},
 		{name: "under threshold", resultSize: 10},
 		{name: "tool ends the run", resultSize: 10000, terminate: true},
 		{name: "summary fails and old context continues", resultSize: 10000, fail: true},
@@ -81,7 +83,7 @@ func TestCompactionBetweenToolTurns(t *testing.T) {
 				rec.Emit(event)
 				switch event.(type) {
 				case agent.TurnEnd:
-					if tc.queue && count(rec.Types(), protocol.TurnEnd) == 1 {
+					if (tc.queue || tc.clear) && count(rec.Types(), protocol.TurnEnd) == 1 {
 						if err := s.Steer("steer before compaction", nil); err != nil {
 							t.Fatal(err)
 						}
@@ -89,6 +91,12 @@ func TestCompactionBetweenToolTurns(t *testing.T) {
 				case protocol.CompactionStartEvent:
 					if tc.cancel {
 						cancel()
+					}
+					if tc.clear {
+						steering, follow := s.ClearQueue()
+						if len(steering) != 1 || steering[0] != "steer before compaction" || len(follow) != 0 {
+							t.Fatalf("cleared %v / %v", steering, follow)
+						}
 					}
 					if tc.queue {
 						if err := s.FollowUp("follow up during compaction", nil); err != nil {

@@ -2,7 +2,6 @@ package rpc
 
 import (
 	"errors"
-	"fmt"
 	"strings"
 
 	"gopi/ai"
@@ -35,7 +34,7 @@ func (h *historySnapshot) page(end int) map[string]any {
 		}
 		switch msg := entry.Message.(type) {
 		case *ai.UserMessage:
-			row := map[string]any{"role": ai.RoleUser, "timestamp": msg.Timestamp}
+			row := map[string]any{"role": ai.RoleUser, "timestamp": msg.Timestamp, "entryId": entry.ID}
 			var text []ai.Content
 			for _, c := range msg.Content {
 				if _, ok := c.(ai.ImageContent); ok {
@@ -101,23 +100,25 @@ func (m *mode) historyCommand(c Command) Response {
 	return fail(c.ID, c.Type, errors.New("历史记录已切换或位置无效，请重新加载"))
 }
 
-func editImages(r coding.Runtime, ts int64) ([]ai.ImageContent, error) {
-	if ts <= 0 {
-		return nil, errors.New("无法定位原消息")
-	}
-	var target *ai.UserMessage
-	for _, e := range r.Core().Session().HistoryEntries() {
-		msg, ok := e.UserMessage()
-		if !ok || msg.Timestamp != ts {
-			continue
+func editTarget(r coding.Runtime, cmd Command) (string, []ai.ImageContent, error) {
+	sm := r.Core().Session()
+	id := cmd.EntryID
+	if id == "" {
+		if cmd.EditTimestamp <= 0 {
+			return "", nil, errors.New("无法定位原消息")
 		}
-		if target != nil {
-			return nil, errors.New("存在相同时间戳的消息，无法确定分支位置")
+		for _, e := range sm.HistoryEntries() {
+			if msg, ok := e.UserMessage(); ok && msg.Timestamp == cmd.EditTimestamp {
+				if id != "" {
+					return "", nil, errors.New("存在相同时间戳的消息，无法确定分支位置")
+				}
+				id = e.ID
+			}
 		}
-		target = msg
 	}
+	target, _ := sm.BranchUser(id)
 	if target == nil {
-		return nil, errors.New("当前分支找不到原消息")
+		return "", nil, errors.New("当前分支找不到原消息")
 	}
 	var images []ai.ImageContent
 	for _, part := range target.Content {
@@ -125,7 +126,7 @@ func editImages(r coding.Runtime, ts int64) ([]ai.ImageContent, error) {
 			images = append(images, img)
 		}
 	}
-	return images, nil
+	return id, images, nil
 }
 
 func (h *historySnapshot) taskUsage(start int) ai.Usage {
@@ -198,18 +199,6 @@ func forkMessages(r coding.Runtime) []forkMessage {
 		}
 	}
 	return out
-}
-
-func userMessageTimestamp(r coding.Runtime, entryID string) (int64, error) {
-	if entryID == "" {
-		return 0, errors.New("entryId is required")
-	}
-	for _, e := range r.Core().Session().HistoryEntries() {
-		if u, ok := e.UserMessage(); ok && e.ID == entryID {
-			return u.Timestamp, nil
-		}
-	}
-	return 0, fmt.Errorf("Entry not found: %s", entryID)
 }
 
 func historyMessages(entries []session.HistoryEntry) []ai.Message {

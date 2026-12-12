@@ -178,6 +178,11 @@ func TestSessionWithoutModelSelector(t *testing.T) {
 
 func newSession(t testing.TB, p *faux.Provider) *coding.AgentSession {
 	t.Helper()
+	return testSession(t, p, session.InMemory("/proj"))
+}
+
+func testSession(t testing.TB, p *faux.Provider, sm *session.Manager) *coding.AgentSession {
+	t.Helper()
 	sh := shell.Shell{Kind: shell.Bash, Path: "bash"}
 	s, err := coding.NewSession(coding.Options{
 		Model:         ai.Model{ID: "m", API: faux.API, Provider: "faux"},
@@ -185,7 +190,7 @@ func newSession(t testing.TB, p *faux.Provider) *coding.AgentSession {
 		Env:           env.NewMemory("/proj", nil),
 		Shell:         &sh,
 		ThinkingLevel: ai.ThinkingLow,
-	}, session.InMemory("/proj"), ai.RetryPolicy{})
+	}, sm, ai.RetryPolicy{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -356,13 +361,14 @@ func TestForkSwitchesSessionAndReloads(t *testing.T) {
 	p := faux.New(faux.Reply(faux.Message(faux.Text("one"))), faux.Reply(faux.Message(faux.Text("two"))))
 	c := startRPC(t, newSession(t, p), nil)
 	c.send(`{"id":"1","type":"prompt","message":"first question"}`)
+	first := c.until(isType("message_end"))
 	c.until(isType("agent_settled"))
 	c.send(`{"id":"2","type":"prompt","message":"second question"}`)
 	c.until(isType("agent_settled"))
 
 	c.send(`{"id":"3","type":"get_fork_messages"}`)
 	msgs := c.until(isResponse("3"))["data"].(map[string]any)["messages"].([]any)
-	if len(msgs) != 2 {
+	if len(msgs) != 2 || first["entryId"] != msgs[0].(map[string]any)["entryId"] {
 		t.Fatalf("fork messages = %v", msgs)
 	}
 	second := msgs[1].(map[string]any)
@@ -547,7 +553,7 @@ func TestPagedCompactionUsesStoredEntryType(t *testing.T) {
 	}
 	m := mode{history: &historySnapshot{}}
 	rows := m.loadedEvent(r).(map[string]any)["messages"].([]any)
-	if len(rows) != 2 || rows[0].(map[string]any)["role"] != ai.RoleUser {
+	if len(rows) != 2 || rows[0].(map[string]any)["role"] != ai.RoleUser || rows[0].(map[string]any)["entryId"] != userID {
 		t.Fatal(rows)
 	}
 	summary := rows[1].(map[string]any)
@@ -557,10 +563,10 @@ func TestPagedCompactionUsesStoredEntryType(t *testing.T) {
 	if forks := forkMessages(r); len(forks) != 1 || forks[0].EntryID != userID {
 		t.Fatal(forks)
 	}
-	if _, err := userMessageTimestamp(r, summaryID); err == nil {
+	if _, err := r.Branch(summaryID); err == nil {
 		t.Fatal("compaction accepted as branch target")
 	}
-	if _, err := editImages(r, 123); err != nil {
+	if _, _, err := editTarget(r, Command{EditTimestamp: 123}); err != nil {
 		t.Fatal(err)
 	}
 	full := (&mode{}).loadedEvent(r).(protocol.SessionLoadedEvent)

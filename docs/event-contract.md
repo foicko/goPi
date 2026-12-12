@@ -85,7 +85,7 @@ type RunIO struct {
 | `turn_end` | `message`, `toolResults` | `message` 是本回合 assistant 消息的最终版；`toolResults` 是本回合的 toolResult 消息，按发出顺序，没有时为 `[]` |
 | `message_start` | `message` | 任何消息开始。assistant 消息此时只有消息头（`content: []`，`stopReason: ""`） |
 | `message_update` | `assistantMessageEvent` | 只用于 assistant 消息，内容是一个 `ai.Event`，类型只能是块事件：`text_*`、`thinking_*`、`toolcall_*`（`start` / `done` / `error` 分别对应 `message_start` / `message_end`，不出现在这里） |
-| `message_end` | `message` | 消息的**最终权威版本**。前端应该用它整个替换流式累积出来的内容 |
+| `message_end` | `message`, `entryId?` | 消息的最终内容。用户消息成功写入会话后，`entryId` 标识对应的会话条目。 |
 | `tool_execution_start` | `toolCallId`, `toolName`, `args` | 开始处理一个工具调用（审批也在这之后） |
 | `tool_execution_update` | `toolCallId`, `toolName`, `args`, `partialResult` | 工具的流式进度，`partialResult` 是到目前为止的累积结果 `{content, details?}` |
 | `tool_execution_end` | `toolCallId`, `toolName`, `result`, `isError`, `durationMs?` | `result` 是 `{content, details?}`；工具没真正执行（被拒绝、被中断、参数无效）时没有 `durationMs` |

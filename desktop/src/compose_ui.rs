@@ -139,7 +139,7 @@ impl DesktopApp {
             cx.notify();
         }
     }
-    pub(crate) fn edit_message(&mut self, ts: i64, cx: &mut Context<Self>) {
+    pub(crate) fn edit_message(&mut self, entry_id: Option<&str>, ts: i64, cx: &mut Context<Self>) {
         if let Some(w) = self.current_ws()
             && w.can_submit()
             && !w.view.running
@@ -147,7 +147,7 @@ impl DesktopApp {
             self.send(
                 w.id,
                 "fork_for_edit",
-                json!({"editTimestamp":ts}),
+                json!({"entryId":entry_id,"editTimestamp":ts}),
                 Pending::Edit,
             );
             cx.notify();

@@ -339,19 +339,39 @@ func (m *Manager) Entry(id string) *Entry { m.mu.Lock(); defer m.mu.Unlock(); re
 func (m *Manager) ReadBranchMessage(id string) (ai.Message, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	e := m.branchMessage(id)
+	if e == nil {
+		return nil, nil
+	}
+	return (HistoryEntry{Message: e.Message, source: e}).FullMessage()
+}
+
+// BranchUser returns the original user message and its parent on the active branch.
+func (m *Manager) BranchUser(id string) (*ai.UserMessage, string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e := m.branchMessage(id)
+	if e == nil {
+		return nil, ""
+	}
+	u, _ := e.Message.(*ai.UserMessage)
+	return u, e.ParentID
+}
+
+func (m *Manager) branchMessage(id string) *Entry {
 	target := m.byID[id]
 	if target == nil || target.Type != TypeMessage {
-		return nil, nil
+		return nil
 	}
 	for e, remaining := m.byID[m.leafID], len(m.byID); e != nil && remaining > 0; e, remaining = m.byID[e.ParentID], remaining-1 {
 		if e.OmitTargetID == id {
 			break
 		}
 		if e == target {
-			return (HistoryEntry{Message: e.Message, source: e}).FullMessage()
+			return e
 		}
 	}
-	return nil, nil
+	return nil
 }
 
 func (m *Manager) Entries() []*Entry {

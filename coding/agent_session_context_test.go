@@ -373,9 +373,9 @@ func TestAgentSessionBranch(t *testing.T) {
 	s.SetCompactionSettings(compaction.Settings{})
 	s.Run(context.Background(), prompt("first"), protocol.RunIO{})
 	s.Run(context.Background(), prompt("second"), protocol.RunIO{})
-	second := s.Agent().State().Messages[2].(*ai.UserMessage)
+	second := sm.HistoryEntries()[2]
 
-	res, err := s.Branch(second.Timestamp)
+	res, err := s.Branch(second.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -398,7 +398,7 @@ func TestAgentSessionBranch(t *testing.T) {
 	if n != 6 {
 		t.Errorf("session has %d message entries, want 6", n)
 	}
-	if _, err := s.Branch(12345); err != ErrMessageNotFound {
-		t.Errorf("unknown timestamp: %v", err)
+	if _, err := s.Branch("missing"); err != ErrMessageNotFound {
+		t.Errorf("unknown entry ID: %v", err)
 	}
 }

@@ -46,7 +46,7 @@ gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
 | `prompt` | `message`, `images?`, `streamingBehavior?` | `{disposition}` | 空闲时 `started`；运行中带 `streamingBehavior` 时 `queued` |
 | `steer` / `follow_up` | `message`, `images?` | `{disposition}` | 运行中 `queued`；**空闲时直接开始一次运行，`started`**（pi 会排队） |
 | `abort` | | | 中断，等会话空闲后才回复 |
-| `clear_queue` | | `{steering, followUp}` | 清空插话 / 追加队列，返回文字 |
+| `clear_queue` | | `{steering, followUp}` | 返回实际撤回的插话和追加消息。准备下一轮上下文时仍可撤回 |
 | `new_session` | | `{cancelled:false}` | 空闲时才行；pi 的 `parentSession` 被忽略 |
 | `get_state` | | `SessionState` | `model` 是 `{provider, model, thinkingLevel, label}`（演示模式没有）；`steeringMode` / `followUpMode` 固定 `one-at-a-time`；goPi 加了 `approvalMode` |
 | `set_model` | `provider`, `modelId` | 新的 `model` | 同时成为新会话的默认模型（pi 的 persist） |
@@ -56,7 +56,7 @@ gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
 | `get_available_thinking_levels` | | `{levels}` | 不支持思考的模型只有 `off` |
 | `compact` | `customInstructions?` | 压缩结果 | 等压缩做完才回复；它是一个单独的操作，事件里也有 `compaction_*` 和 `agent_settled` |
 | `set_auto_compaction` / `set_auto_retry` | `enabled` | | 写进设置文件（演示模式只改当前会话） |
-| `abort_retry` | | | 取消正在等待的自动重试 |
+| `abort_retry` | | | 收到 `auto_retry_start` 后即可取消正在等待的重试 |
 | `get_session_stats` | | `SessionStats` | |
 | `switch_session` | `sessionPath` | `{cancelled:false}` | 只允许打开会话头中工作目录与当前工作区一致的文件。`-no-session` / `-demo` 时不可用 |
 | `fork` | `entryId` | `{text, cancelled:false}` | 从某条用户消息之前分出新会话并切过去，`text` 是那条消息 |
@@ -112,7 +112,9 @@ gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
 - `history_detail` 接收 `historyId` 和 `index`（消息的 `detailIndex`），返回 `content` 数组。
 - 每次 `session_loaded` 更新 `historyId`，旧快照的请求会失败。后续实时消息照常通过事件发送。
 
-分页模式下，`session_loaded` 还包括已保存会话的 `sessionFile`。桌面端用 `fork_for_edit` 和 `editTimestamp` 在当前分支中定位原始用户消息，成功时先发送新分支的 `session_loaded`，随后响应携带 `text` 和 `images`。时间戳重复或已不在当前分支会被拒绝。
+分页模式下，`session_loaded` 还包括已保存会话的 `sessionFile`。历史分页中的用户消息和新用户消息的 `message_end` 事件都提供 `entryId`。桌面端用该 ID 调用 `fork_for_edit`，成功时先收到新分支的 `session_loaded`，随后响应携带 `text` 和 `images`。仅在未提供 ID 时才按 `editTimestamp` 查找，时间戳重复或目标已不在当前分支时会拒绝请求。
+
+如果上一轮有消息写入失败，新建、切换、删除当前会话、分支、克隆和压缩前会先尝试补写。补写仍失败时，命令返回错误并保留当前会话。待补写的消息只保存在当前进程内，退出前请先恢复写入。
 
 分页模式的 `request_phase` 事件有 `connecting` 和 `waiting` 两个阶段，分别表示开始获取连接和请求写入完成。预检失败且用户消息尚未进入对话时，`prompt_returned` 将原文和图片退回桌面端。
 

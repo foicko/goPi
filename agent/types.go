@@ -92,6 +92,7 @@ type LoopConfig struct {
 	PrepareNextTurn func(context.Context) []ai.Message
 	OnModelRequest  func(ai.Model, ai.Context, ai.StreamOptions)
 
+	HasQueuedMessages   func() bool
 	GetSteeringMessages func() []ai.Message
 	GetFollowUpMessages func() []ai.Message
 

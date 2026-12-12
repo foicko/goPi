@@ -80,7 +80,7 @@ func TestAgentSessionUsesAndReloadsSystemPrompts(t *testing.T) {
 		t.Fatalf("custom prompt not applied after reload:\n%s", sys)
 	}
 
-	forked, _, err := s.Fork(0, true)
+	forked, _, err := s.Fork("", true)
 	if err != nil {
 		t.Fatalf("Fork clone: %v", err)
 	}

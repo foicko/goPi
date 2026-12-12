@@ -12,6 +12,8 @@ import (
 	"gopi/protocol"
 )
 
+var ErrNoQueuedMessages = errors.New("Cannot continue from message role: assistant")
+
 var ErrAlreadyRunning = errors.New("Agent is already processing a prompt. Use steer() or followUp() to queue messages, or wait for completion.")
 
 const DeniedReason = "The user denied this tool call."
@@ -63,9 +65,9 @@ type Agent struct {
 
 	emitMu sync.Mutex
 
-	opts      Options
-	steering  pendingMessageQueue
-	followUps pendingMessageQueue
+	opts    Options
+	queueMu sync.Mutex
+	queue   []QueuedMessage
 }
 
 var _ protocol.Runner = (*Agent)(nil)
@@ -83,8 +85,6 @@ func New(opts Options) *Agent {
 	a := &Agent{
 		opts:      opts,
 		listeners: map[int]func(Event){},
-		steering:  pendingMessageQueue{mode: orDefault(opts.SteeringMode)},
-		followUps: pendingMessageQueue{mode: orDefault(opts.FollowUpMode)},
 	}
 	a.state = State{
 		SystemPrompt:  opts.SystemPrompt,
@@ -94,13 +94,6 @@ func New(opts Options) *Agent {
 		Messages:      slices.Clone(opts.Messages),
 	}
 	return a
-}
-
-func orDefault(m QueueMode) QueueMode {
-	if m == "" {
-		return QueueOneAtATime
-	}
-	return m
 }
 
 func defaultConvertToLLM(messages []ai.Message) []ai.Message {
@@ -163,8 +156,7 @@ func (a *Agent) Reset() error {
 	a.mu.Lock()
 	a.state.ErrorMessage = ""
 	a.mu.Unlock()
-	a.steering.clear()
-	a.followUps.clear()
+	a.ClearAllQueues()
 	return nil
 }
 
@@ -180,14 +172,6 @@ func (a *Agent) Subscribe(listener func(Event)) (unsubscribe func()) {
 		a.mu.Unlock()
 	}
 }
-
-func (a *Agent) Steer(m ai.Message) { a.steering.enqueue(m) }
-
-func (a *Agent) FollowUp(m ai.Message) { a.followUps.enqueue(m) }
-
-func (a *Agent) ClearAllQueues() { a.steering.clear(); a.followUps.clear() }
-
-func (a *Agent) HasQueuedMessages() bool { return a.steering.hasItems() || a.followUps.hasItems() }
 
 func (a *Agent) Run(ctx context.Context, req protocol.RunRequest, io protocol.RunIO) error {
 	if req.Prompt == nil {
@@ -213,13 +197,13 @@ func (a *Agent) Continue(ctx context.Context, io protocol.RunIO) error {
 	lastIsAssistant := len(msgs) > 0 && msgs[len(msgs)-1].Role() == ai.RoleAssistant
 	a.mu.Unlock()
 	if lastIsAssistant {
-		if queued := a.steering.drain(); len(queued) > 0 {
+		if queued := a.drain(false); len(queued) > 0 {
 			return a.runPromptMessages(ctx, io, queued, true)
 		}
-		if queued := a.followUps.drain(); len(queued) > 0 {
+		if queued := a.drain(true); len(queued) > 0 {
 			return a.runPromptMessages(ctx, io, queued, false)
 		}
-		return errors.New("Cannot continue from message role: assistant")
+		return ErrNoQueuedMessages
 	}
 	return a.runWithLifecycle(ctx, io, false, func(ctx context.Context, c Context, cfg LoopConfig, emit EmitFunc) error {
 		_, err := RunAgentLoopContinue(ctx, c, cfg, emit)
@@ -263,7 +247,7 @@ func (a *Agent) runWithLifecycle(ctx context.Context, io protocol.RunIO, skipIni
 }
 
 func (a *Agent) createLoopConfig(io protocol.RunIO, skipInitialSteeringPoll bool) LoopConfig {
-	steering := a.steering.drain
+	steering := func() []ai.Message { return a.drain(false) }
 	if skipInitialSteeringPoll {
 		skip := true
 		steering = func() []ai.Message {
@@ -271,7 +255,7 @@ func (a *Agent) createLoopConfig(io protocol.RunIO, skipInitialSteeringPoll bool
 				skip = false
 				return nil
 			}
-			return a.steering.drain()
+			return a.drain(false)
 		}
 	}
 	opts := a.opts.StreamOptions
@@ -298,7 +282,8 @@ func (a *Agent) createLoopConfig(io protocol.RunIO, skipInitialSteeringPoll bool
 		PrepareNextTurn:     prepareNextTurn,
 		OnModelRequest:      io.OnModelRequest,
 		GetSteeringMessages: steering,
-		GetFollowUpMessages: a.followUps.drain,
+		GetFollowUpMessages: func() []ai.Message { return a.drain(true) },
+		HasQueuedMessages:   a.HasQueuedMessages,
 		ToolExecution:       a.opts.ToolExecution,
 		BeforeToolCall:      a.beforeToolCall(io.Approve),
 		AfterToolCall:       a.opts.AfterToolCall,
@@ -404,41 +389,55 @@ func (a *Agent) finishRun() {
 	a.state.PendingToolCalls = nil
 }
 
-type pendingMessageQueue struct {
-	mu       sync.Mutex
-	mode     QueueMode
-	messages []ai.Message
+type QueuedMessage struct {
+	Message  ai.Message
+	FollowUp bool
 }
 
-func (q *pendingMessageQueue) enqueue(m ai.Message) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	q.messages = append(q.messages, m)
+func (a *Agent) Steer(m ai.Message)    { a.enqueue(QueuedMessage{Message: m}) }
+func (a *Agent) FollowUp(m ai.Message) { a.enqueue(QueuedMessage{Message: m, FollowUp: true}) }
+
+func (a *Agent) enqueue(m QueuedMessage) {
+	a.queueMu.Lock()
+	defer a.queueMu.Unlock()
+	a.queue = append(a.queue, m)
 }
 
-func (q *pendingMessageQueue) hasItems() bool {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return len(q.messages) > 0
+func (a *Agent) HasQueuedMessages() bool {
+	a.queueMu.Lock()
+	defer a.queueMu.Unlock()
+	return len(a.queue) > 0
 }
 
-func (q *pendingMessageQueue) drain() []ai.Message {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	n := len(q.messages)
-	if n == 0 {
-		return nil
+func (a *Agent) QueuedMessages() []QueuedMessage {
+	a.queueMu.Lock()
+	defer a.queueMu.Unlock()
+	return slices.Clone(a.queue)
+}
+
+// ClearAllQueues returns only messages that have not been claimed for delivery.
+func (a *Agent) ClearAllQueues() []QueuedMessage {
+	a.queueMu.Lock()
+	defer a.queueMu.Unlock()
+	removed := a.queue
+	a.queue = nil
+	return removed
+}
+
+func (a *Agent) drain(followUp bool) []ai.Message {
+	a.queueMu.Lock()
+	defer a.queueMu.Unlock()
+	mode := a.opts.SteeringMode
+	if followUp {
+		mode = a.opts.FollowUpMode
 	}
-	if q.mode != QueueAll {
-		n = 1
-	}
-	out := slices.Clone(q.messages[:n])
-	q.messages = q.messages[n:]
-	return out
-}
-
-func (q *pendingMessageQueue) clear() {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	q.messages = nil
+	var batch []ai.Message
+	a.queue = slices.DeleteFunc(a.queue, func(q QueuedMessage) bool {
+		if q.FollowUp != followUp || (mode != QueueAll && len(batch) > 0) {
+			return false
+		}
+		batch = append(batch, q.Message)
+		return true
+	})
+	return batch
 }

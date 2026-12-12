@@ -47,82 +47,82 @@ func RunAgentLoopContinue(ctx context.Context, c Context, cfg LoopConfig, emit E
 
 // Steering interrupts between turns. Follow-ups wait until the tool loop drains.
 func runLoop(ctx context.Context, cur *Context, newMessages *[]ai.Message, cfg *LoopConfig, emit EmitFunc) {
-	firstTurn := true
-
 	pending := poll(cfg.GetSteeringMessages)
-
 	for {
-		hasMoreToolCalls := true
-
-		for hasMoreToolCalls || len(pending) > 0 {
-			if !firstTurn {
-				if cfg.PrepareNextTurn != nil && ctx.Err() == nil {
-					if messages := cfg.PrepareNextTurn(ctx); messages != nil {
-						cur.Messages = messages
-					}
-				}
-				if ctx.Err() != nil {
-					emit(AgentEnd{Messages: *newMessages})
-					return
-				}
-				emit(TurnStart{})
-			}
-			firstTurn = false
-
-			for _, m := range pending {
-				emit(MessageStart{Message: m})
-				emit(MessageEnd{Message: m})
-				cur.Messages = append(cur.Messages, m)
-				*newMessages = append(*newMessages, m)
-			}
-			pending = nil
-
-			message := streamAssistantResponse(ctx, cur, cfg, emit)
-			*newMessages = append(*newMessages, message)
-
-			if message.StopReason == ai.StopReasonError || message.StopReason == ai.StopReasonAborted {
-				emit(TurnEnd{Message: message})
-				emit(AgentEnd{Messages: *newMessages})
-				return
-			}
-
-			toolCalls := message.ToolCalls()
-			var toolResults []*ai.ToolResultMessage
-			hasMoreToolCalls = false
-			if len(toolCalls) > 0 {
-				var batch executedToolCallBatch
-				if message.StopReason == ai.StopReasonLength {
-					batch = failToolCallsFromTruncatedMessage(toolCalls, emit)
-				} else {
-					batch = executeToolCalls(ctx, cur, message, cfg, emit)
-				}
-				toolResults = batch.messages
-				hasMoreToolCalls = !batch.terminate
-				for _, r := range toolResults {
-					cur.Messages = append(cur.Messages, r)
-					*newMessages = append(*newMessages, r)
-				}
-			}
-
-			emit(TurnEnd{Message: message, ToolResults: toolResults})
-
-			if ctx.Err() != nil {
-				emit(AgentEnd{Messages: *newMessages})
-				return
-			}
-
-			pending = poll(cfg.GetSteeringMessages)
+		for _, m := range pending {
+			emit(MessageStart{Message: m})
+			emit(MessageEnd{Message: m})
+			cur.Messages = append(cur.Messages, m)
+			*newMessages = append(*newMessages, m)
 		}
 
-		if followUps := poll(cfg.GetFollowUpMessages); len(followUps) > 0 {
-			pending = followUps
-			continue
+		message := streamAssistantResponse(ctx, cur, cfg, emit)
+		*newMessages = append(*newMessages, message)
+
+		if message.StopReason == ai.StopReasonError || message.StopReason == ai.StopReasonAborted {
+			emit(TurnEnd{Message: message})
+			emit(AgentEnd{Messages: *newMessages})
+			return
 		}
 
-		break
+		toolCalls := message.ToolCalls()
+		var toolResults []*ai.ToolResultMessage
+		hasMoreToolCalls := false
+		if len(toolCalls) > 0 {
+			var batch executedToolCallBatch
+			if message.StopReason == ai.StopReasonLength {
+				batch = failToolCallsFromTruncatedMessage(toolCalls, emit)
+			} else {
+				batch = executeToolCalls(ctx, cur, message, cfg, emit)
+			}
+			toolResults = batch.messages
+			hasMoreToolCalls = !batch.terminate
+			for _, r := range toolResults {
+				cur.Messages = append(cur.Messages, r)
+				*newMessages = append(*newMessages, r)
+			}
+		}
+
+		emit(TurnEnd{Message: message, ToolResults: toolResults})
+
+		if ctx.Err() != nil {
+			emit(AgentEnd{Messages: *newMessages})
+			return
+		}
+
+		// Keep messages retractable while preparing the next turn.
+		if cfg.HasQueuedMessages == nil {
+			pending = nextMessages(cfg, hasMoreToolCalls)
+			if !hasMoreToolCalls && len(pending) == 0 {
+				break
+			}
+		} else if !hasMoreToolCalls && !cfg.HasQueuedMessages() {
+			break
+		}
+		if cfg.PrepareNextTurn != nil {
+			if messages := cfg.PrepareNextTurn(ctx); messages != nil {
+				cur.Messages = messages
+			}
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		if cfg.HasQueuedMessages != nil {
+			pending = nextMessages(cfg, hasMoreToolCalls)
+			if !hasMoreToolCalls && len(pending) == 0 {
+				break
+			}
+		}
+		emit(TurnStart{})
 	}
-
 	emit(AgentEnd{Messages: *newMessages})
+}
+
+func nextMessages(cfg *LoopConfig, toolsPending bool) []ai.Message {
+	if steering := poll(cfg.GetSteeringMessages); len(steering) > 0 || toolsPending {
+		return steering
+	}
+	return poll(cfg.GetFollowUpMessages)
 }
 
 func poll(get func() []ai.Message) []ai.Message {

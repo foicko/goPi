@@ -226,57 +226,64 @@ impl DesktopApp {
     ) -> AnyElement {
         match &w.view.items[i] {
             Item::User {
+                entry_id,
                 text,
                 detail,
                 timestamp,
-            } => div()
-                .flex()
-                .justify_end()
-                .child(
-                    div()
-                        .min_w_0()
-                        .max_w(px(640. + self.metrics.extra * 48.))
-                        .px_3()
-                        .py_2()
-                        .rounded_lg()
-                        .bg(rgb(PANEL))
-                        .child(if text.is_empty() {
-                            "图片消息".to_owned()
-                        } else {
-                            text.clone()
-                        })
-                        .child(
-                            div()
-                                .mt_1()
-                                .flex()
-                                .justify_end()
-                                .items_center()
-                                .gap_1()
-                                .text_meta()
-                                .text_color(rgb(FAINT))
-                                .child(crate::display::clock(*timestamp))
-                                .when(!text.is_empty(), |d| {
-                                    d.child(copy_button(i, text.clone(), cx))
-                                })
-                                .when(*timestamp > 0 && !w.view.running && w.can_submit(), |d| {
-                                    let ts = *timestamp;
-                                    d.child(
-                                        icon_button(
-                                            SharedString::from(format!("edit-{i}")),
-                                            IconName::Pencil,
-                                            "编辑并分支",
-                                        )
-                                        .on_click(
-                                            cx.listener(move |app, _, _, cx| {
-                                                app.edit_message(ts, cx)
-                                            }),
-                                        ),
-                                    )
-                                }),
-                        )
-                        .when_some(*detail, |d, index| d.child(self.render_detail(index, cx))),
-                )
-                .into_any_element(),
+            } => {
+                div()
+                    .flex()
+                    .justify_end()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .max_w(px(640. + self.metrics.extra * 48.))
+                            .px_3()
+                            .py_2()
+                            .rounded_lg()
+                            .bg(rgb(PANEL))
+                            .child(if text.is_empty() {
+                                "图片消息".to_owned()
+                            } else {
+                                text.clone()
+                            })
+                            .child(
+                                div()
+                                    .mt_1()
+                                    .flex()
+                                    .justify_end()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_meta()
+                                    .text_color(rgb(FAINT))
+                                    .child(crate::display::clock(*timestamp))
+                                    .when(!text.is_empty(), |d| {
+                                        d.child(copy_button(i, text.clone(), cx))
+                                    })
+                                    .when(
+                                        (entry_id.is_some() || *timestamp > 0)
+                                            && !w.view.running
+                                            && w.can_submit(),
+                                        |d| {
+                                            let entry_id = entry_id.clone();
+                                            let ts = *timestamp;
+                                            d.child(
+                                                icon_button(
+                                                    SharedString::from(format!("edit-{i}")),
+                                                    IconName::Pencil,
+                                                    "编辑并分支",
+                                                )
+                                                .on_click(cx.listener(move |app, _, _, cx| {
+                                                    app.edit_message(entry_id.as_deref(), ts, cx)
+                                                })),
+                                            )
+                                        },
+                                    ),
+                            )
+                            .when_some(*detail, |d, index| d.child(self.render_detail(index, cx))),
+                    )
+                    .into_any_element()
+            }
             Item::Assistant {
                 timestamp,
                 blocks,

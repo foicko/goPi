@@ -22,6 +22,9 @@ func (m *mode) replaceSession(cmd Command) Response {
 	if m.host == nil {
 		return fail(id, t, errNoHost)
 	}
+	if err := m.runner.Core().FlushPending(); err != nil {
+		return fail(id, t, err)
+	}
 	var r coding.Runtime
 	var err error
 	if t == "new_session" {
@@ -49,20 +52,16 @@ func (m *mode) fork(cmd Command) Response {
 	if m.running {
 		return fail(id, t, errRunning)
 	}
-	var ts int64
+	entryID := cmd.EntryID
 	var images []ai.ImageContent
-	var err error
-	switch t {
-	case "fork_for_edit":
-		ts = cmd.EditTimestamp
-		images, err = editImages(m.runner, ts)
-	case "fork":
-		ts, err = userMessageTimestamp(m.runner, cmd.EntryID)
+	if t == "fork_for_edit" {
+		var err error
+		entryID, images, err = editTarget(m.runner, cmd)
+		if err != nil {
+			return fail(id, t, err)
+		}
 	}
-	if err != nil {
-		return fail(id, t, err)
-	}
-	next, text, err := m.runner.Fork(ts, clone)
+	next, text, err := m.runner.Fork(entryID, clone)
 	if err != nil {
 		return fail(id, t, err)
 	}
@@ -83,11 +82,7 @@ func (m *mode) branch(id, t, entryID string) Response {
 	if m.running {
 		return fail(id, t, errRunning)
 	}
-	ts, err := userMessageTimestamp(m.runner, entryID)
-	if err != nil {
-		return fail(id, t, err)
-	}
-	text, err := m.runner.Core().Branch(ts)
+	text, err := m.runner.Core().Branch(entryID)
 	if err != nil {
 		return fail(id, t, err)
 	}
@@ -108,6 +103,9 @@ func (m *mode) deleteSession(ctx context.Context, id, t, sessionID string) Respo
 	if m.runner.Core().Session().ID() == sessionID {
 		if m.running {
 			return fail(id, t, errRunning)
+		}
+		if err := m.runner.Core().FlushPending(); err != nil {
+			return fail(id, t, err)
 		}
 		var err error
 		replacement, err = m.host.NewSession()

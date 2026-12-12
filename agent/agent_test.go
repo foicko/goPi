@@ -490,6 +490,46 @@ func TestSteeringAndFollowUp(t *testing.T) {
 	}
 }
 
+func TestClearOnlyFollowUpDuringTurnPreparation(t *testing.T) {
+	p := faux.New(faux.Reply(faux.Message(faux.Text("done"))))
+	a := newAgent(p)
+	msg := userMsg("withdraw")
+	a.FollowUp(msg)
+	var rec protocol.Recorder
+	prepared := false
+	err := a.Run(context.Background(), protocol.RunRequest{Prompt: userMsg("question")}, protocol.RunIO{
+		Emit: rec.Emit,
+		PrepareNextTurn: func(context.Context, ai.Model, ai.ThinkingLevel) []ai.Message {
+			prepared = true
+			if removed := a.ClearAllQueues(); len(removed) != 1 || removed[0].Message != msg || !removed[0].FollowUp {
+				t.Fatalf("removed = %+v", removed)
+			}
+			return nil
+		},
+	})
+	if err != nil || !prepared || len(p.Calls()) != 1 || len(a.State().Messages) != 2 {
+		t.Fatalf("unexpected turn after clear: %v, %v", err, rec.Types())
+	}
+	if err := protocol.Check(rec.Events()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestQueueModesPreserveOrder(t *testing.T) {
+	a := New(Options{SteeringMode: QueueAll})
+	first, second, third, fourth := userMsg("1"), userMsg("2"), userMsg("3"), userMsg("4")
+	a.FollowUp(first)
+	a.Steer(second)
+	a.FollowUp(third)
+	a.Steer(fourth)
+	if !slices.Equal(a.drain(false), []ai.Message{second, fourth}) || !slices.Equal(a.drain(true), []ai.Message{first}) {
+		t.Fatal("wrong batch or order")
+	}
+	if removed := a.ClearAllQueues(); len(removed) != 1 || removed[0].Message != third || a.HasQueuedMessages() {
+		t.Fatalf("removed = %+v", removed)
+	}
+}
+
 func TestAlreadyRunning(t *testing.T) {
 	release := make(chan struct{})
 	entered := make(chan struct{})

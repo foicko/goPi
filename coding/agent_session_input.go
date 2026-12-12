@@ -9,8 +9,6 @@ import (
 	"gopi/tools"
 )
 
-var _ protocol.CommandLister = (*AgentSession)(nil)
-
 func (s *AgentSession) prepareUserMessage(msg *ai.UserMessage) *ai.UserMessage {
 	s.mu.Lock()
 	skills, templates := s.skills, s.templates

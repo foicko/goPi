@@ -237,22 +237,23 @@ func TestAgentSessionManage(t *testing.T) {
 		t.Fatalf("stats = %+v", st)
 	}
 
-	f, err := s.Fork(200, false)
+	f, text, err := s.Fork(200, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.Text != "second" || len(f.History) != 2 || f.SessionID == sm.ID() || f.Title != "first" {
+	ns := f.Core()
+	history := ns.Session().Transcript()
+	if text != "second" || len(history) != 2 || ns.Session().ID() == sm.ID() || userText(history[0].(*ai.UserMessage)) != "first" {
 		t.Fatalf("fork = %+v", f)
 	}
-	c, err := s.Fork(0, true)
-	if err != nil || len(c.History) != 4 || c.Text != "" || c.Title != "my work" {
+	c, text, err := s.Fork(0, true)
+	if err != nil || len(c.Core().Session().Transcript()) != 4 || text != "" || c.Core().SessionName() != "my work" {
 		t.Fatalf("clone = %+v, %v", c, err)
 	}
-	if _, err := s.Fork(999, false); err != ErrMessageNotFound {
+	if _, _, err := s.Fork(999, false); err != ErrMessageNotFound {
 		t.Fatalf("unknown message: %v", err)
 	}
 	p.Push(func(ai.Context) *ai.AssistantMessage { return faux.Message(faux.Text("forked")) })
-	ns := f.Runner.(*AgentSession)
 	if err := ns.Run(context.Background(), prompt("again"), protocol.RunIO{}); err != nil {
 		t.Fatal(err)
 	}

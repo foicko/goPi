@@ -426,18 +426,6 @@ func (s *Store) Public() Public {
 	return out
 }
 
-func (s *Store) CheckWritable() error {
-	dir := filepath.Dir(s.path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(dir, ".gopi-settings-*")
-	if err != nil {
-		return err
-	}
-	return errors.Join(f.Close(), os.Remove(f.Name()))
-}
-
 type DefaultsUpdate struct {
 	DefaultProvider      *string           `json:"defaultProvider"`
 	DefaultModel         *string           `json:"defaultModel"`

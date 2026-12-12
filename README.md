@@ -46,7 +46,7 @@ RPC 模式常用参数：`-tools read,bash,edit,write,grep,find,ls`；`-model` /
 | `ai/` | 消息与内容块、`EventStream`、`TransformMessages`、重试、SSE 切分，`providers/anthropic`、`openai`、`faux` |
 | `agent/` | 主循环、工具执行、事件、`Agent`（不依赖 `net/http`） |
 | `tools/` | 工具实现、截断、图片处理、`env`、`shell`、`diff` |
-| `coding/` | system prompt、资源加载、`compaction/`、`AgentSession` |
+| `coding/` | system prompt、资源加载、`compaction/`、`AgentSession` 和 RPC 所需的 `Runtime` |
 | `session/` | JSONL v3 会话树 |
 | `config/` | 多服务商设置 |
 | `protocol/` | 事件契约、`Runner` 接口、审批门、`Check` 与 golden 事件流 |

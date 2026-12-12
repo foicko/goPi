@@ -6,14 +6,14 @@
 agent 和 RPC 宿主（例如桌面端）之间只通过两样东西交流：
 
 1. **事件**：agent 通过 `RunIO.Emit` 交出的 JSON 对象，前端只认这里定义的格式；
-2. **`protocol.Runner` 接口**：前端怎样驱动 agent。
+2. **`protocol.Runner` 接口**描述单次运行，`coding.Runtime` 提供 RPC 需要的会话操作。
 
 agent 包怎样设计自己的 Go 事件类型不受限制，只要 `json.Marshal` 的结果满足本文。验收方式：
 
 ```go
 var rec protocol.Recorder
 err := myAgent.Run(ctx, protocol.RunRequest{Prompt: prompt}, protocol.RunIO{Emit: rec.Emit})
-// err 为 nil，rec.Err() 为 nil，protocol.Check(rec.Events()) 为 nil
+// Expect err, rec.Err() and protocol.Check(rec.Events()) to be nil.
 ```
 
 配合 `ai/providers/faux` 的脚本化回复，可以离线把下文每条规则都测到。
@@ -56,8 +56,10 @@ type Runner interface {
 }
 type RunRequest struct{ Prompt *ai.UserMessage }
 type RunIO struct {
-	Emit    func(event any)
-	Approve func(ctx context.Context, req ApprovalRequest) (Decision, error) // nil = 全部允许
+	Emit            func(event any)
+	Approve         ApproveFunc
+	PrepareNextTurn func(context.Context, ai.Model, ai.ThinkingLevel) []ai.Message
+	OnModelRequest  func(ai.Model, ai.Context, ai.StreamOptions)
 }
 ```
 
@@ -66,7 +68,8 @@ type RunIO struct {
 - 模型出错**不是** `Run` 的错误：它表现为 `stopReason: "error"` 的 assistant 消息，`Run` 返回 nil。`Run` 只在根本没法开始时返回 error，这时一个事件都不发。
 - `Emit` 同步返回，顺序即调用顺序，可以并发调用（并行执行的工具、运行中到来的插话都会从别的 goroutine 发事件）。
 - `agent_settled` 和审批事件由运行时发，agent 不发。
-- 插话和追加不经过 `RunIO`：Runner 另外实现 `protocol.Queuer`（`Steer` / `FollowUp`），运行时在 `Run` 进行中调用它；不在运行时它返回 `ErrNotRunning`，运行时把消息当作新的 prompt。
+- `Approve` 为空时默认允许。`PrepareNextTurn` 可以在两轮之间替换上下文，`OnModelRequest` 用于观察模型请求。
+- RPC 通过 `coding.Runtime.Core()` 取得 `AgentSession`，直接调用 `Steer` 和 `FollowUp`。会话空闲时返回 `ErrNotRunning`，RPC 将输入作为新 prompt 处理。
 
 ## 事件
 

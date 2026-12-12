@@ -3,6 +3,8 @@
 > 入口在 [cmd/gopi](../cmd/gopi/)。[mode.go](../rpc/mode.go) 负责命令分发与并发控制，[sessions.go](../rpc/sessions.go) 负责会话切换和分支，[history.go](../rpc/history.go) 负责历史读取与分页，[settings.go](../rpc/settings.go) 负责设置命令。
 > pi 的原文档：`reference/pi-mono/packages/coding-agent/docs/rpc.md`。本文只写 goPi 的用法和与 pi 的差别。
 
+直接在 Go 进程中嵌入 RPC 时，`rpc.Options.Runner` 和 `rpc.Host` 的会话方法使用 `coding.Runtime`。普通会话可直接传入 `*coding.AgentSession`。支持切换模型的实现还需提供 `protocol.ModelSelector`。通过 stdin/stdout 通信的客户端无需适配这些 Go 接口。
+
 RPC 模式把 gopi 当成一个长期运行的子进程：宿主程序（桌面端界面、IDE 插件……）往它的 **stdin 写命令**，从 **stdout 读回应和事件**。子进程的生命周期由宿主管理。
 
 ```bash

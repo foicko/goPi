@@ -349,6 +349,7 @@ func TestPagedToolOutputRestoration(t *testing.T) {
 	}
 	check(paged.Entry(active).Message)
 	check(must(paged.ReadBranchMessage(archived)))
+	check(must(paged.FullTranscript())[1])
 	snapshot := paged.HistoryEntries()[1]
 	check(must(snapshot.FullMessage()))
 	fork := must(paged.CreateBranchedSession(archived))

@@ -379,7 +379,7 @@ func TestAgentSessionBranch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Text != "second" || len(res.Messages) != 2 {
+	if res != "second" || len(s.Session().Transcript()) != 2 {
 		t.Fatalf("branch result = %+v", res)
 	}
 	if err := s.Run(context.Background(), prompt("second, rephrased"), protocol.RunIO{}); err != nil {

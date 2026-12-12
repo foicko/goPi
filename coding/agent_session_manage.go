@@ -2,21 +2,12 @@ package coding
 
 import (
 	"errors"
-	"strings"
 
 	"gopi/agent"
 	"gopi/ai"
 	"gopi/coding/compaction"
 	"gopi/protocol"
 	"gopi/session"
-)
-
-var (
-	_ protocol.RetryAborter    = (*AgentSession)(nil)
-	_ protocol.SessionNamer    = (*AgentSession)(nil)
-	_ protocol.SessionArchiver = (*AgentSession)(nil)
-	_ protocol.StatsReporter   = (*AgentSession)(nil)
-	_ protocol.Forker          = (*AgentSession)(nil)
 )
 
 func (s *AgentSession) SetAutoCompactionEnabled(on bool) {
@@ -49,8 +40,6 @@ func (s *AgentSession) SetSessionName(name string) error {
 	return err
 }
 
-func (s *AgentSession) Archived() bool { return s.session.Archived() }
-
 func (s *AgentSession) SetArchived(archived bool) error {
 	_, err := s.session.AppendArchived(archived)
 	return err
@@ -69,7 +58,7 @@ func (s *AgentSession) SessionStats() protocol.SessionStats {
 	autoCompaction, autoRetry, reserve := s.compaction.Enabled, s.retry.Enabled, s.compaction.ReserveTokens
 	s.mu.Unlock()
 	return protocol.SessionStats{
-		BranchMessages: &count,
+		BranchMessages: count,
 		SessionFile:    st.SessionFile, SessionID: st.SessionID,
 		UserMessages: st.UserMessages, AssistantMessages: st.AssistantMessages,
 		ToolCalls: st.ToolCalls, ToolResults: st.ToolResults, TotalMessages: st.TotalMessages,
@@ -78,29 +67,29 @@ func (s *AgentSession) SessionStats() protocol.SessionStats {
 	}
 }
 
-func (s *AgentSession) Fork(userMessageTimestamp int64, clone bool) (protocol.ForkResult, error) {
+func (s *AgentSession) Fork(userMessageTimestamp int64, clone bool) (Runtime, string, error) {
 	if !s.begin() {
-		return protocol.ForkResult{}, agent.ErrAlreadyRunning
+		return nil, "", agent.ErrAlreadyRunning
 	}
 	defer s.end()
 	if len(s.unsaved) > 0 {
-		return protocol.ForkResult{}, errors.New("请先继续会话以补写上次未保存的记录")
+		return nil, "", errors.New("请先继续会话以补写上次未保存的记录")
 	}
 	leaf, text := s.session.LeafID(), ""
 	if clone {
 		if leaf == "" {
-			return protocol.ForkResult{}, errors.New("Cannot clone session: no current entry selected")
+			return nil, "", errors.New("Cannot clone session: no current entry selected")
 		}
 	} else {
 		target := findUserEntry(s.session.GetBranch(""), userMessageTimestamp)
 		if target == nil {
-			return protocol.ForkResult{}, ErrMessageNotFound
+			return nil, "", ErrMessageNotFound
 		}
 		leaf, text = target.ParentID, userText(target.Message.(*ai.UserMessage))
 	}
 	sm, err := s.session.CreateBranchedSession(leaf)
 	if err != nil {
-		return protocol.ForkResult{}, err
+		return nil, "", err
 	}
 	opts := s.opts
 	s.mu.Lock()
@@ -112,10 +101,10 @@ func (s *AgentSession) Fork(userMessageTimestamp int64, clone bool) (protocol.Fo
 	opts.Model, opts.ThinkingLevel = st.Model, st.ThinkingLevel
 	ns, err := NewSession(opts, sm, retry)
 	if err != nil {
-		return protocol.ForkResult{}, err
+		return nil, "", err
 	}
 	ns.SetCompactionSettings(comp)
-	return protocol.ForkResult{Runner: ns, SessionID: sm.ID(), Title: forkTitle(sm), History: sm.Transcript(), Text: text}, nil
+	return ns, text, nil
 }
 
 func findUserEntry(path []*session.Entry, ts int64) *session.Entry {
@@ -125,17 +114,4 @@ func findUserEntry(path []*session.Entry, ts int64) *session.Entry {
 		}
 	}
 	return nil
-}
-
-func forkTitle(sm *session.Manager) string {
-	if name := sm.SessionName(); name != "" {
-		return name
-	}
-	for _, m := range sm.Transcript() {
-		if u, ok := m.(*ai.UserMessage); ok {
-			line, _, _ := strings.Cut(strings.TrimSpace(userText(u)), "\n")
-			return line
-		}
-	}
-	return ""
 }

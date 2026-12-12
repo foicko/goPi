@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http/httptrace"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +15,7 @@ import (
 
 	"gopi/agent"
 	"gopi/ai"
+	"gopi/coding"
 	"gopi/protocol"
 )
 
@@ -21,7 +23,7 @@ type Options struct {
 	PagedHistory  bool
 	In            io.Reader
 	Out           io.Writer
-	Runner        protocol.Runner
+	Runner        coding.Runtime
 	Host          Host
 	NeedsApproval func(toolName string) bool
 }
@@ -47,7 +49,7 @@ type mode struct {
 	pendingCount atomic.Int64
 
 	mu         sync.Mutex
-	runner     protocol.Runner
+	runner     coding.Runtime
 	gate       *protocol.ApprovalGate
 	running    bool
 	compacting bool
@@ -60,6 +62,9 @@ type mode struct {
 }
 
 func Run(ctx context.Context, o Options) error {
+	if o.Runner == nil {
+		return errors.New("RPC requires a session")
+	}
 	m := &mode{
 		out:     &writer{w: o.Out},
 		host:    o.Host,
@@ -159,11 +164,7 @@ func (m *mode) handle(ctx context.Context, cmd Command) (resp Response, ok bool)
 		return Response{}, false
 
 	case "clear_queue":
-		c, ok := m.current().(protocol.QueueClearer)
-		if !ok {
-			return fail(id, t, errNoSupport(t)), true
-		}
-		steering, followUp := c.ClearQueue()
+		steering, followUp := m.session().ClearQueue()
 		return success(id, t, map[string][]string{"steering": nonNil(steering), "followUp": nonNil(followUp)}), true
 
 	case "new_session", "switch_session":
@@ -174,35 +175,13 @@ func (m *mode) handle(ctx context.Context, cmd Command) (resp Response, ok bool)
 		return success(id, t, m.state()), true
 
 	// ---------------- Model ----------------
-	case "set_model":
-		sel, ok := m.current().(protocol.ModelSelector)
-		if !ok {
-			return fail(id, t, errNoSupport(t)), true
-		}
-		if err := sel.SelectModel(protocol.ModelChoice{Provider: cmd.Provider, Model: cmd.ModelID}, true); err != nil {
-			return fail(id, t, fmt.Errorf("Model not found: %s/%s (%w)", cmd.Provider, cmd.ModelID, err)), true
-		}
-		return success(id, t, sel.CurrentModel()), true
+	case "set_model", "set_thinking_level", "cycle_thinking_level", "get_available_thinking_levels":
+		return m.modelCommand(cmd), true
 	case "get_available_models":
 		if m.host == nil {
 			return fail(id, t, errNoHost), true
 		}
 		return success(id, t, map[string][]ModelInfo{"models": nonNil(m.host.AvailableModels())}), true
-
-	// ---------------- Thinking ----------------
-	case "set_thinking_level":
-		sel, ok := m.current().(protocol.ModelSelector)
-		if !ok {
-			return fail(id, t, errNoSupport(t)), true
-		}
-		if err := sel.SelectModel(protocol.ModelChoice{ThinkingLevel: cmd.Level}, true); err != nil {
-			return fail(id, t, err), true
-		}
-		return success(id, t, nil), true
-	case "cycle_thinking_level":
-		return m.cycleThinkingLevel(id, t), true
-	case "get_available_thinking_levels":
-		return success(id, t, map[string][]string{"levels": m.thinkingLevels()}), true
 
 	// ---------------- Compaction ----------------
 	case "compact":
@@ -237,20 +216,12 @@ func (m *mode) handle(ctx context.Context, cmd Command) (resp Response, ok bool)
 
 	// ---------------- Retry ----------------
 	case "abort_retry":
-		a, ok := m.current().(protocol.RetryAborter)
-		if !ok {
-			return fail(id, t, errNoSupport(t)), true
-		}
-		a.AbortRetry()
+		m.session().AbortRetry()
 		return success(id, t, nil), true
 
 	// ---------------- Session ----------------
 	case "get_session_stats":
-		r, ok := m.current().(protocol.StatsReporter)
-		if !ok {
-			return fail(id, t, errNoSupport(t)), true
-		}
-		return success(id, t, r.SessionStats()), true
+		return success(id, t, m.current().SessionStats()), true
 	case "fork_for_edit", "fork", "clone":
 		return m.fork(cmd), true
 	case "get_fork_messages":
@@ -258,21 +229,16 @@ func (m *mode) handle(ctx context.Context, cmd Command) (resp Response, ok bool)
 	case "get_last_assistant_text":
 		return success(id, t, map[string]any{"text": lastAssistantText(m.current())}), true
 	case "export_markdown":
-		return success(id, t, map[string]string{"markdown": conversationMarkdown(exportMessages(m.current()))}), true
+		return success(id, t, map[string]string{"markdown": conversationMarkdown(m.session().Session().Transcript())}), true
 	case "set_session_archived":
 		if cmd.Archived == nil {
 			return fail(id, t, errors.New("archived is required")), true
 		}
-		runner := m.current()
-		archiver, ok := runner.(protocol.SessionArchiver)
-		if !ok {
-			return fail(id, t, errNoSupport(t)), true
-		}
-		stats, ok := runner.(protocol.StatsReporter)
-		if !ok || cmd.SessionID == "" || stats.SessionStats().SessionID != cmd.SessionID {
+		core := m.session()
+		if cmd.SessionID == "" || core.Session().ID() != cmd.SessionID {
 			return fail(id, t, errors.New("会话已经切换，请重试")), true
 		}
-		if err := archiver.SetArchived(*cmd.Archived); err != nil {
+		if err := core.SetArchived(*cmd.Archived); err != nil {
 			return fail(id, t, err), true
 		}
 		return success(id, t, nil), true
@@ -281,11 +247,7 @@ func (m *mode) handle(ctx context.Context, cmd Command) (resp Response, ok bool)
 		if name == "" {
 			return fail(id, t, errors.New("Session name cannot be empty")), true
 		}
-		n, ok := m.current().(protocol.SessionNamer)
-		if !ok {
-			return fail(id, t, errNoSupport(t)), true
-		}
-		if err := n.SetSessionName(name); err != nil {
+		if err := m.session().SetSessionName(name); err != nil {
 			return fail(id, t, err), true
 		}
 		return success(id, t, nil), true
@@ -294,25 +256,13 @@ func (m *mode) handle(ctx context.Context, cmd Command) (resp Response, ok bool)
 	case "history_page", "history_detail":
 		return m.historyCommand(cmd), true
 	case "get_messages":
-		if reader, ok := m.current().(historyReader); ok && m.history != nil {
-			entries := reader.HistoryEntries()
-			messages := make([]ai.Message, 0, len(entries))
-			for _, e := range entries {
-				message, err := e.FullMessage()
-				if err != nil {
-					return fail(id, t, err), true
-				}
-				messages = append(messages, message)
-			}
-			return success(id, t, map[string]any{"messages": messages}), true
+		messages, err := m.session().Session().FullTranscript()
+		if err != nil {
+			return fail(id, t, err), true
 		}
-		return success(id, t, map[string]any{"messages": transcript(m.current())}), true
+		return success(id, t, map[string]any{"messages": nonNil(messages)}), true
 	case "get_commands":
-		var commands []protocol.Command
-		if c, ok := m.current().(protocol.CommandLister); ok {
-			commands = c.Commands()
-		}
-		return success(id, t, map[string]any{"commands": nonNil(commands)}), true
+		return success(id, t, map[string]any{"commands": nonNil(m.session().Commands())}), true
 
 	case "approve":
 		if err := m.resolve(cmd.ToolCallID, protocol.Decision(cmd.Decision)); err != nil {
@@ -327,11 +277,7 @@ func (m *mode) handle(ctx context.Context, cmd Command) (resp Response, ok bool)
 		if m.running {
 			return fail(id, t, errRunning), true
 		}
-		r, ok := m.runner.(protocol.ContextReloader)
-		if !ok {
-			return fail(id, t, errNoSupport(t)), true
-		}
-		files, err := r.ReloadContextFiles()
+		files, err := m.runner.Core().ReloadContextFiles()
 		if err != nil {
 			return fail(id, t, err), true
 		}
@@ -355,13 +301,15 @@ func (m *mode) handle(ctx context.Context, cmd Command) (resp Response, ok bool)
 	return fail(id, t, fmt.Errorf("Unknown command: %s", t)), true
 }
 
-func (m *mode) current() protocol.Runner {
+func (m *mode) current() coding.Runtime {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.runner
 }
 
-func (m *mode) setRunnerLocked(r protocol.Runner) {
+func (m *mode) session() *coding.AgentSession { return m.current().Core() }
+
+func (m *mode) setRunnerLocked(r coding.Runtime) {
 	m.runner = r
 	m.gate = &protocol.ApprovalGate{Needs: m.needs, Ask: m.ask}
 	m.pendingCount.Store(0)
@@ -369,7 +317,7 @@ func (m *mode) setRunnerLocked(r protocol.Runner) {
 
 func (m *mode) startPrompt(text string, images []ai.ImageContent) error {
 	prompt := userMessage(text, images)
-	return m.start(false, func(ctx context.Context, io protocol.RunIO, r protocol.Runner) error {
+	return m.start(false, func(ctx context.Context, io protocol.RunIO, r coding.Runtime) error {
 		var delivered atomic.Bool
 		emit := io.Emit
 		io.Emit = func(ev any) {
@@ -405,7 +353,7 @@ func (m *mode) startPrompt(text string, images []ai.ImageContent) error {
 	})
 }
 
-func (m *mode) start(compacting bool, op func(context.Context, protocol.RunIO, protocol.Runner) error) error {
+func (m *mode) start(compacting bool, op func(context.Context, protocol.RunIO, coding.Runtime) error) error {
 	m.mu.Lock()
 	if m.closing {
 		m.mu.Unlock()
@@ -426,8 +374,8 @@ func (m *mode) start(compacting bool, op func(context.Context, protocol.RunIO, p
 	return nil
 }
 
-func (m *mode) operate(ctx context.Context, cancel context.CancelFunc, r protocol.Runner, gate *protocol.ApprovalGate,
-	op func(context.Context, protocol.RunIO, protocol.Runner) error) {
+func (m *mode) operate(ctx context.Context, cancel context.CancelFunc, r coding.Runtime, gate *protocol.ApprovalGate,
+	op func(context.Context, protocol.RunIO, coding.Runtime) error) {
 	defer cancel()
 	err := op(ctx, protocol.RunIO{Emit: m.emit, Approve: gate.Approve(m.emit)}, r)
 	settled := protocol.AgentSettledEvent{Aborted: ctx.Err() != nil}
@@ -480,10 +428,7 @@ func (m *mode) trySubmit(text string, images []ai.ImageContent, followUp bool) (
 			}
 			return "started", nil, err
 		}
-		q, ok := runner.(protocol.Queuer)
-		if !ok {
-			return "", nil, errRunning
-		}
+		q := runner.Core()
 		if followUp {
 			err = q.FollowUp(text, images)
 		} else {
@@ -497,13 +442,9 @@ func (m *mode) trySubmit(text string, images []ai.ImageContent, followUp bool) (
 }
 
 func (m *mode) compact(id, t, instructions string) (Response, bool) {
-	c, ok := m.current().(protocol.Compactor)
-	if !ok {
-		return fail(id, t, errNoSupport(t)), true
-	}
 	var result protocol.CompactionEndEvent
 	var opErr error
-	err := m.start(true, func(ctx context.Context, io protocol.RunIO, _ protocol.Runner) error {
+	err := m.start(true, func(ctx context.Context, io protocol.RunIO, c coding.Runtime) error {
 		emit := io.Emit
 		io.Emit = func(ev any) {
 			if end, ok := ev.(protocol.CompactionEndEvent); ok {
@@ -589,64 +530,57 @@ func (m *mode) state() SessionState {
 		FollowUpMode:        "one-at-a-time",
 		PendingMessageCount: int(m.pendingCount.Load()),
 	}
-	if sel, ok := r.(protocol.ModelSelector); ok {
-		if c := sel.CurrentModel(); c.Model != "" {
-			st.Model, st.ThinkingLevel = &c, c.ThinkingLevel
-		}
+	stats := r.SessionStats()
+	st.Model = stats.Model
+	if st.Model != nil {
+		st.ThinkingLevel = st.Model.ThinkingLevel
 	}
-	var count *int
-	if s, ok := r.(protocol.StatsReporter); ok {
-		stats := s.SessionStats()
-		count = stats.BranchMessages
-		if m.history != nil {
-			st.Stats = &stats
-		}
-		st.SessionFile, st.SessionID, st.AutoCompactionEnabled = stats.SessionFile, stats.SessionID, stats.AutoCompaction
+	if m.history != nil {
+		st.Stats = &stats
 	}
-	if count != nil {
-		st.MessageCount = *count
-	} else {
-		st.MessageCount = len(transcript(r))
-	}
-	if n, ok := r.(protocol.SessionNamer); ok {
-		st.SessionName = n.SessionName()
-	}
+	st.SessionFile, st.SessionID, st.AutoCompactionEnabled = stats.SessionFile, stats.SessionID, stats.AutoCompaction
+	st.MessageCount = stats.BranchMessages
+	st.SessionName = r.Core().SessionName()
 	if m.host != nil {
 		st.ApprovalMode = m.host.ApprovalMode()
 	}
 	return st
 }
 
-func (m *mode) thinkingLevels() []string {
+func (m *mode) modelCommand(cmd Command) Response {
+	id, t := cmd.ID, cmd.Type
 	sel, ok := m.current().(protocol.ModelSelector)
-	if !ok || m.host == nil {
-		return []string{string(ai.ThinkingOff)}
-	}
-	c := sel.CurrentModel()
-	levels := m.host.ThinkingLevels(c.Provider, c.Model)
-	if len(levels) == 0 {
-		return []string{string(ai.ThinkingOff)}
-	}
-	return levels
-}
-
-func (m *mode) cycleThinkingLevel(id, t string) Response {
-	sel, ok := m.current().(protocol.ModelSelector)
-	if !ok {
+	if !ok && t != "get_available_thinking_levels" {
 		return fail(id, t, errNoSupport(t))
 	}
-	levels := m.thinkingLevels()
+	switch t {
+	case "set_model":
+		if err := sel.SelectModel(protocol.ModelChoice{Provider: cmd.Provider, Model: cmd.ModelID}, true); err != nil {
+			return fail(id, t, fmt.Errorf("Model not found: %s/%s (%w)", cmd.Provider, cmd.ModelID, err))
+		}
+		return success(id, t, sel.CurrentModel())
+	case "set_thinking_level":
+		if err := sel.SelectModel(protocol.ModelChoice{ThinkingLevel: cmd.Level}, true); err != nil {
+			return fail(id, t, err)
+		}
+		return success(id, t, nil)
+	}
+	var levels []string
+	var current protocol.ModelChoice
+	if ok && m.host != nil {
+		current = sel.CurrentModel()
+		levels = m.host.ThinkingLevels(current.Provider, current.Model)
+	}
+	if len(levels) == 0 {
+		levels = []string{string(ai.ThinkingOff)}
+	}
+	if t == "get_available_thinking_levels" {
+		return success(id, t, map[string][]string{"levels": levels})
+	}
 	if len(levels) <= 1 {
 		return success(id, t, jsonNull)
 	}
-	cur := sel.CurrentModel().ThinkingLevel
-	next := levels[0]
-	for i, l := range levels {
-		if l == cur {
-			next = levels[(i+1)%len(levels)]
-			break
-		}
-	}
+	next := levels[(slices.Index(levels, current.ThinkingLevel)+1)%len(levels)]
 	if err := sel.SelectModel(protocol.ModelChoice{ThinkingLevel: next}, true); err != nil {
 		return fail(id, t, err)
 	}

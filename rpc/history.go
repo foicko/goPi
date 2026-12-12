@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"gopi/ai"
+	"gopi/coding"
 	"gopi/protocol"
 	"gopi/session"
 )
@@ -100,13 +101,12 @@ func (m *mode) historyCommand(c Command) Response {
 	return fail(c.ID, c.Type, errors.New("历史记录已切换或位置无效，请重新加载"))
 }
 
-func editImages(r protocol.Runner, ts int64) ([]ai.ImageContent, error) {
-	h, ok := r.(historyReader)
-	if !ok || ts <= 0 {
+func editImages(r coding.Runtime, ts int64) ([]ai.ImageContent, error) {
+	if ts <= 0 {
 		return nil, errors.New("无法定位原消息")
 	}
 	var target *ai.UserMessage
-	for _, e := range h.HistoryEntries() {
+	for _, e := range r.Core().Session().HistoryEntries() {
 		msg, ok := e.UserMessage()
 		if !ok || msg.Timestamp != ts {
 			continue
@@ -185,22 +185,14 @@ func conversationMarkdown(messages []ai.Message) string {
 	return out.String()
 }
 
-type historyReader interface {
-	HistoryEntries() []session.HistoryEntry
-}
-
 type forkMessage struct {
 	EntryID string `json:"entryId"`
 	Text    string `json:"text"`
 }
 
-func forkMessages(r protocol.Runner) []forkMessage {
+func forkMessages(r coding.Runtime) []forkMessage {
 	out := []forkMessage{}
-	h, ok := r.(historyReader)
-	if !ok {
-		return out
-	}
-	for _, e := range h.HistoryEntries() {
+	for _, e := range r.Core().Session().HistoryEntries() {
 		if u, ok := e.UserMessage(); ok {
 			out = append(out, forkMessage{EntryID: e.ID, Text: textOf(u.Content)})
 		}
@@ -208,33 +200,16 @@ func forkMessages(r protocol.Runner) []forkMessage {
 	return out
 }
 
-func userMessageTimestamp(r protocol.Runner, entryID string) (int64, error) {
+func userMessageTimestamp(r coding.Runtime, entryID string) (int64, error) {
 	if entryID == "" {
 		return 0, errors.New("entryId is required")
 	}
-	if h, ok := r.(historyReader); ok {
-		for _, e := range h.HistoryEntries() {
-			if u, ok := e.UserMessage(); ok && e.ID == entryID {
-				return u.Timestamp, nil
-			}
+	for _, e := range r.Core().Session().HistoryEntries() {
+		if u, ok := e.UserMessage(); ok && e.ID == entryID {
+			return u.Timestamp, nil
 		}
 	}
 	return 0, fmt.Errorf("Entry not found: %s", entryID)
-}
-
-func entriesFromMessages(messages []ai.Message) []session.HistoryEntry {
-	entries := make([]session.HistoryEntry, len(messages))
-	for i, msg := range messages {
-		entries[i].Message = msg
-	}
-	return entries
-}
-
-func exportMessages(r protocol.Runner) []ai.Message {
-	if reader, ok := r.(historyReader); ok {
-		return historyMessages(reader.HistoryEntries())
-	}
-	return transcript(r)
 }
 
 func historyMessages(entries []session.HistoryEntry) []ai.Message {
@@ -245,17 +220,8 @@ func historyMessages(entries []session.HistoryEntry) []ai.Message {
 	return out
 }
 
-func transcript(r protocol.Runner) []ai.Message {
-	if t, ok := r.(protocol.TranscriptReader); ok {
-		if msgs := t.Transcript(); msgs != nil {
-			return msgs
-		}
-	}
-	return []ai.Message{}
-}
-
-func lastAssistantText(r protocol.Runner) *string {
-	msgs := transcript(r)
+func lastAssistantText(r coding.Runtime) *string {
+	msgs := r.Core().Session().Transcript()
 	for i := len(msgs) - 1; i >= 0; i-- {
 		a, ok := msgs[i].(*ai.AssistantMessage)
 		if !ok {
@@ -268,33 +234,8 @@ func lastAssistantText(r protocol.Runner) *string {
 	return nil
 }
 
-// A native session supplies one snapshot. Smaller runners can expose individual capabilities.
-func loadHistory(r protocol.Runner) session.History {
-	if loader, ok := r.(interface{ History() session.History }); ok {
-		return loader.History()
-	}
-	var h session.History
-	if s, ok := r.(protocol.StatsReporter); ok {
-		stats := s.SessionStats()
-		h.SessionID, h.SessionFile = stats.SessionID, stats.SessionFile
-	}
-	if reporter, ok := r.(protocol.UsageReporter); ok {
-		total, compactions := reporter.SessionUsage()
-		h.Usage, h.CompactionUsage = &total, compactions
-	}
-	if timer, ok := r.(protocol.TaskTimer); ok {
-		h.TaskDurations = timer.TaskDurations()
-	}
-	if reader, ok := r.(historyReader); ok {
-		h.Entries = reader.HistoryEntries()
-	} else {
-		h.Entries = entriesFromMessages(transcript(r))
-	}
-	return h
-}
-
-func (m *mode) loadedEvent(r protocol.Runner) any {
-	snapshot := loadHistory(r)
+func (m *mode) loadedEvent(r coding.Runtime) any {
+	snapshot := r.Core().Session().History()
 	h := m.history
 	if h == nil {
 		return protocol.SessionLoadedEvent{

@@ -114,10 +114,6 @@ func textOf(content []ai.Content, sep string) string {
 	return strings.Join(parts, sep)
 }
 
-func SerializeConversation(messages []ai.Message) string {
-	return serializeConversation(messages, nil)
-}
-
 func serializeConversation(messages []ai.Message, sources map[ai.Message]string) string {
 	var parts []string
 	for _, message := range messages {

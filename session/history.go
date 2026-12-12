@@ -138,3 +138,19 @@ func indexResult(path string, offset int64, data []byte, e *Entry) {
 		e.archive = &archivedResult{path, offset, len(data), sha256.Sum256(data)}
 	}
 }
+
+// FullTranscript rehydrates archived tool results only on explicit full-history requests.
+func (m *Manager) FullTranscript() ([]ai.Message, error) {
+	path := m.GetBranch("")
+	messages := make([]ai.Message, 0, len(path))
+	for _, e := range path {
+		full, err := e.fullEntry()
+		if err != nil {
+			return nil, err
+		}
+		if msg := EntryMessage(full); msg != nil {
+			messages = append(messages, msg)
+		}
+	}
+	return messages, nil
+}

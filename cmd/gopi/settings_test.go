@@ -105,6 +105,21 @@ func TestSettingsRunnerUsesTheSessionsModel(t *testing.T) {
 		t.Fatalf("second run: %+v %+v %s", second.model, second.opts, second.key)
 	}
 
+	child, _, err := r.Fork(0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if child.Core().Session().ID() == r.Core().Session().ID() {
+		t.Fatal("clone reused the parent session")
+	}
+	original := r.CurrentModel()
+	if err := r.SelectModel(protocol.ModelChoice{Provider: "openai", Model: "gpt-6"}, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := child.SessionStats().Model; got == nil || *got != original {
+		t.Fatalf("cloned model = %+v, want %+v", got, original)
+	}
+
 	if err := r.SelectModel(protocol.ModelChoice{Provider: "openai", Model: "nope"}, false); err == nil {
 		t.Fatal("selecting an unknown model should fail")
 	}
@@ -128,7 +143,7 @@ func TestInitialSessionResumesOnlyPersistedWorkspace(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return r.(*coding.AgentSession)
+		return r.Core()
 	}
 	if open().SessionStats().SessionFile != "" {
 		t.Fatal("demo must default to memory")
@@ -144,12 +159,12 @@ func TestInitialSessionResumesOnlyPersistedWorkspace(t *testing.T) {
 	for _, paged := range []bool{false, true} {
 		opts.pagedHistory = paged
 		resumed := open()
-		if resumed.Session().ID() != s.Session().ID() || len(resumed.Transcript()) != 2 {
+		if resumed.Session().ID() != s.Session().ID() || len(resumed.Session().Transcript()) != 2 {
 			t.Fatalf("failed to restore session, paged=%v", paged)
 		}
 	}
 	opts.noSession = true
-	if len(open().Transcript()) != 0 {
+	if len(open().Session().Transcript()) != 0 {
 		t.Fatal("no-session resumed saved history")
 	}
 }

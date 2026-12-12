@@ -63,7 +63,7 @@ type client struct {
 	all   []json.RawMessage
 }
 
-func startRPC(t *testing.T, runner protocol.Runner, needs func(string) bool) *client {
+func startRPC(t *testing.T, runner coding.Runtime, needs func(string) bool) *client {
 	t.Helper()
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
@@ -159,6 +159,20 @@ func (c *client) close() {
 		}
 	case <-time.After(5 * time.Second):
 		c.t.Fatal("Run did not return after stdin closed")
+	}
+}
+
+func TestSessionWithoutModelSelector(t *testing.T) {
+	m := mode{runner: newSession(t, faux.New())}
+	resp, _ := m.handle(context.Background(), Command{Type: "get_available_thinking_levels"})
+	if levels := resp.Data.(map[string][]string)["levels"]; len(levels) != 1 || levels[0] != "off" {
+		t.Fatalf("levels = %v", levels)
+	}
+	for _, command := range []string{"set_model", "set_thinking_level", "cycle_thinking_level"} {
+		resp, _ := m.handle(context.Background(), Command{Type: command})
+		if resp.Success || resp.Error != errNoSupport(command).Error() {
+			t.Fatalf("%s: %+v", command, resp)
+		}
 	}
 }
 
@@ -385,6 +399,14 @@ func TestStdinCloseAbortsTheRun(t *testing.T) {
 	c.checkEvents()
 }
 
+func entriesFromMessages(messages []ai.Message) []session.HistoryEntry {
+	entries := make([]session.HistoryEntry, len(messages))
+	for i, msg := range messages {
+		entries[i].Message = msg
+	}
+	return entries
+}
+
 func TestPagedHistory(t *testing.T) {
 	var messages []ai.Message
 	for i := 0; i < 12; i++ {
@@ -416,7 +438,7 @@ func TestPagedHistory(t *testing.T) {
 	}
 }
 
-type rejectedPrompt struct{ protocol.Runner }
+type rejectedPrompt struct{ coding.Runtime }
 
 func (rejectedPrompt) Run(context.Context, protocol.RunRequest, protocol.RunIO) error {
 	return io.ErrUnexpectedEOF
@@ -463,7 +485,7 @@ func TestDesktopEditForkPreservesOriginalAndImages(t *testing.T) {
 	c.close()
 }
 
-type desktopPreflight struct{ protocol.Runner }
+type desktopPreflight struct{ coding.Runtime }
 
 func (desktopPreflight) Run(ctx context.Context, req protocol.RunRequest, io protocol.RunIO) error {
 	trace := httptrace.ContextClientTrace(ctx)

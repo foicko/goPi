@@ -11,11 +11,6 @@ import (
 	"gopi/protocol"
 )
 
-var (
-	_ protocol.Queuer       = (*AgentSession)(nil)
-	_ protocol.QueueClearer = (*AgentSession)(nil)
-)
-
 type queuedMessage struct {
 	followUp bool
 	text     string

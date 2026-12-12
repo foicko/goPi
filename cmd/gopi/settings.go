@@ -81,13 +81,6 @@ type settingsRunner struct {
 }
 
 func newSettingsRunner(sess *coding.AgentSession, store *config.Store, choice config.Choice) *settingsRunner {
-	if !store.Exists(choice) {
-		def := store.Default()
-		choice.Provider, choice.Model = def.Provider, def.Model
-		if choice.ThinkingLevel == "" {
-			choice.ThinkingLevel = def.ThinkingLevel
-		}
-	}
 	return &settingsRunner{AgentSession: sess, store: store, choice: choice}
 }
 
@@ -126,12 +119,16 @@ func (r *settingsRunner) Compact(ctx context.Context, instructions string, io pr
 	return r.AgentSession.Compact(context.WithValue(ctx, requestKey{}, res.Key), instructions, io)
 }
 
+func modelChoice(res config.Resolved, level ai.ThinkingLevel) protocol.ModelChoice {
+	return protocol.ModelChoice{Provider: res.ProviderID, Model: res.Model.ID, ThinkingLevel: string(level), Label: modelLabel(res)}
+}
+
 func (r *settingsRunner) CurrentModel() protocol.ModelChoice {
 	res, level, err := r.store.Resolve(r.choiceNow())
 	if err != nil {
 		return protocol.ModelChoice{}
 	}
-	return protocol.ModelChoice{Provider: res.ProviderID, Model: res.Model.ID, ThinkingLevel: string(level), Label: modelLabel(res)}
+	return modelChoice(res, level)
 }
 
 func (r *settingsRunner) SelectModel(c protocol.ModelChoice, persist bool) error {
@@ -164,7 +161,9 @@ func (r *settingsRunner) SelectModel(c protocol.ModelChoice, persist bool) error
 
 func (r *settingsRunner) SessionStats() protocol.SessionStats {
 	st := r.AgentSession.SessionStats()
-	if res, _, err := r.store.Resolve(r.choiceNow()); err == nil {
+	if res, level, err := r.store.Resolve(r.choiceNow()); err == nil {
+		choice := modelChoice(res, level)
+		st.Model = &choice
 		st.AutoCompaction, st.AutoRetry = res.AutoCompaction, res.AutoRetry
 		st.ContextWindow = res.Model.Window()
 	} else {
@@ -179,15 +178,14 @@ func (r *settingsRunner) choiceNow() config.Choice {
 	return r.choice
 }
 
-func (r *settingsRunner) Fork(ts int64, clone bool) (protocol.ForkResult, error) {
-	res, err := r.AgentSession.Fork(ts, clone)
+func (r *settingsRunner) Fork(ts int64, clone bool) (coding.Runtime, string, error) {
+	child, text, err := r.AgentSession.Fork(ts, clone)
 	if err != nil {
-		return res, err
+		return nil, "", err
 	}
-	next := newSettingsRunner(res.Runner.(*coding.AgentSession), r.store, r.choiceNow())
+	next := newSettingsRunner(child.Core(), r.store, r.choiceNow())
 	next.loadPrompt = r.loadPrompt
-	res.Runner = next
-	return res, nil
+	return next, text, nil
 }
 
 func (h *rpcHost) DiscoverModels(ctx context.Context, req rpc.DiscoverRequest) ([]config.Model, error) {

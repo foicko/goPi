@@ -14,15 +14,6 @@ type PromptContribution struct {
 	Guidelines []string
 }
 
-func CodingTools(e env.Env, sh shell.Shell) []*agent.Tool {
-	return []*agent.Tool{
-		NewReadTool(e),
-		NewShellTool(e, sh),
-		NewEditTool(e),
-		NewWriteTool(e),
-	}
-}
-
 var DefaultToolNames = []string{"read", "bash", "edit", "write"}
 
 var AllToolNames = []string{"read", "bash", "edit", "write", "grep", "find", "ls"}

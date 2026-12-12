@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 
 	"gopi/ai"
+	"gopi/coding"
 	"gopi/config"
 	"gopi/protocol"
 )
@@ -108,14 +109,14 @@ type SessionSummary struct {
 }
 
 type Host interface {
-	NewSession() (protocol.Runner, error)
-	SwitchSession(path string) (protocol.Runner, error)
+	NewSession() (coding.Runtime, error)
+	SwitchSession(path string) (coding.Runtime, error)
 	ListSessions(ctx context.Context) ([]SessionSummary, error)
 	DeleteSession(ctx context.Context, sessionID string) error
 	AvailableModels() []ModelInfo
 	ThinkingLevels(provider, model string) []string
-	SetAutoCompaction(r protocol.Runner, on bool) error
-	SetAutoRetry(r protocol.Runner, on bool) error
+	SetAutoCompaction(r coding.Runtime, on bool) error
+	SetAutoRetry(r coding.Runtime, on bool) error
 	ApprovalMode() string
 	SetApprovalMode(mode string) error
 }

@@ -88,13 +88,6 @@ func openWorkspace(path, cwd string, paged bool) (*Manager, error) {
 	return m, nil
 }
 
-func ContinueRecent(cwd, dir string) (*Manager, error) {
-	if path := FindMostRecent(dir, cwd); path != "" {
-		return OpenForWorkspace(path, cwd)
-	}
-	return Create(cwd, dir)
-}
-
 func (m *Manager) newSession() {
 	now := time.Now()
 	m.header = Header{Type: TypeSession, Version: CurrentVersion, ID: newSessionID(now), Timestamp: isoTime(now), Cwd: m.cwd}
@@ -337,18 +330,11 @@ func (m *Manager) Header() Header { m.mu.Lock(); defer m.mu.Unlock(); return m.h
 
 func (m *Manager) File() string { m.mu.Lock(); defer m.mu.Unlock(); return m.file }
 
-func (m *Manager) Persisted() bool { return m.persistent }
-
 func (m *Manager) Cwd() string { m.mu.Lock(); defer m.mu.Unlock(); return m.cwd }
 
 func (m *Manager) LeafID() string { m.mu.Lock(); defer m.mu.Unlock(); return m.leafID }
 
 func (m *Manager) Entry(id string) *Entry { m.mu.Lock(); defer m.mu.Unlock(); return m.byID[id] }
-
-func (m *Manager) BranchMessage(id string) ai.Message {
-	msg, _ := m.ReadBranchMessage(id)
-	return msg
-}
 
 func (m *Manager) ReadBranchMessage(id string) (ai.Message, error) {
 	m.mu.Lock()
@@ -542,14 +528,6 @@ func (e *Entry) HasMessage() bool {
 	return e.Type == TypeCompaction || (e.Type == TypeMessage && e.Message != nil)
 }
 
-// Deprecated: use EntryMessage for the single message represented by an entry.
-func EntryMessages(e *Entry) []ai.Message {
-	if msg := EntryMessage(e); msg != nil {
-		return []ai.Message{msg}
-	}
-	return nil
-}
-
 func EntryMessage(e *Entry) ai.Message {
 	switch e.Type {
 	case TypeMessage:
@@ -621,12 +599,6 @@ func taskDurations(path []*Entry) map[int64]int64 {
 	return out
 }
 
-func (m *Manager) Usage() (ai.Usage, []ai.Usage) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return usage(m.entries)
-}
-
 func usage(entries []*Entry) (ai.Usage, []ai.Usage) {
 	var total ai.Usage
 	var compactions []ai.Usage
@@ -680,20 +652,38 @@ func retainedEntries(path []*Entry) []*Entry {
 	return append(out, path[ci+1:]...)
 }
 
-func BuildSessionContext(path []*Entry) Context {
-	c := Context{ThinkingLevel: string(ai.ThinkingOff)}
-	for _, e := range path {
+func (m *Manager) RecordedModel() (*ModelRef, string) {
+	return recordedModel(m.GetBranch(""))
+}
+
+func recordedModel(path []*Entry) (*ModelRef, string) {
+	var model *ModelRef
+	level := string(ai.ThinkingOff)
+	foundLevel := false
+	for i := len(path) - 1; i >= 0 && (model == nil || !foundLevel); i-- {
+		e := path[i]
 		switch e.Type {
 		case TypeThinkingLevelChange:
-			c.ThinkingLevel = e.ThinkingLevel
+			if !foundLevel {
+				level = e.ThinkingLevel
+				foundLevel = true
+			}
 		case TypeModelChange:
-			c.Model = &ModelRef{Provider: e.Provider, ModelID: e.ModelID}
+			if model == nil {
+				model = &ModelRef{Provider: e.Provider, ModelID: e.ModelID}
+			}
 		case TypeMessage:
-			if a, ok := e.Message.(*ai.AssistantMessage); ok {
-				c.Model = &ModelRef{Provider: a.Provider, ModelID: a.Model}
+			if a, ok := e.Message.(*ai.AssistantMessage); ok && model == nil {
+				model = &ModelRef{Provider: a.Provider, ModelID: a.Model}
 			}
 		}
 	}
+	return model, level
+}
+
+func BuildSessionContext(path []*Entry) Context {
+	var c Context
+	c.Model, c.ThinkingLevel = recordedModel(path)
 	for _, e := range ContextEntries(path) {
 		if msg := EntryMessage(e); msg != nil {
 			c.Messages = append(c.Messages, msg)

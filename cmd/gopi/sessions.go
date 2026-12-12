@@ -9,11 +9,10 @@ import (
 	"gopi/ai"
 	"gopi/coding"
 	"gopi/config"
-	"gopi/protocol"
 	"gopi/session"
 )
 
-func (h *rpcHost) initialSession() (protocol.Runner, error) {
+func (h *rpcHost) initialSession() (coding.Runtime, error) {
 	if h.c.continueLast && h.dir != "" {
 		if path := session.FindMostRecent(h.dir, h.c.cwd); path != "" {
 			return h.SwitchSession(path)
@@ -36,7 +35,7 @@ func sessionDir(c options) (string, error) {
 	return session.DefaultDir(root, c.cwd), nil
 }
 
-func (h *rpcHost) runner(sm *session.Manager) (protocol.Runner, error) {
+func (h *rpcHost) runner(sm *session.Manager) (coding.Runtime, error) {
 	c := h.c
 	dir := agentDir()
 	resources := coding.ResourceOptions{
@@ -106,16 +105,16 @@ func agentDir() string {
 }
 
 func sessionChoice(store *config.Store, sm *session.Manager) config.Choice {
-	ctx := sm.BuildSessionContext()
+	model, level := sm.RecordedModel()
 	c := store.Default()
-	if ctx.Model != nil {
-		recorded := config.Choice{Provider: ctx.Model.Provider, Model: ctx.Model.ModelID, ThinkingLevel: c.ThinkingLevel}
+	if model != nil {
+		recorded := config.Choice{Provider: model.Provider, Model: model.ModelID, ThinkingLevel: c.ThinkingLevel}
 		if store.Exists(recorded) {
 			c = recorded
 		}
 	}
-	if ctx.ThinkingLevel != "" && ctx.Model != nil {
-		c.ThinkingLevel = ai.ThinkingLevel(ctx.ThinkingLevel)
+	if level != "" && model != nil {
+		c.ThinkingLevel = ai.ThinkingLevel(level)
 	}
 	return c
 }

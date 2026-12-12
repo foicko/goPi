@@ -43,7 +43,19 @@ type AgentSession struct {
 	queued  []queuedMessage
 }
 
-var _ protocol.Runner = (*AgentSession)(nil)
+// Runtime contains the operations affected by per-session model settings.
+// The underlying AgentSession owns all other session behavior.
+type Runtime interface {
+	protocol.Runner
+	Core() *AgentSession
+	Compact(context.Context, string, protocol.RunIO) error
+	SessionStats() protocol.SessionStats
+	Fork(timestamp int64, clone bool) (Runtime, string, error)
+}
+
+var _ Runtime = (*AgentSession)(nil)
+
+func (s *AgentSession) Core() *AgentSession { return s }
 
 type sessionMessage struct {
 	message   ai.Message
@@ -83,16 +95,6 @@ func NewSession(o Options, sm *session.Manager, retry ai.RetryPolicy) (*AgentSes
 func (s *AgentSession) Agent() *agent.Agent { return s.agent }
 
 func (s *AgentSession) Session() *session.Manager { return s.session }
-
-func (s *AgentSession) History() session.History { return s.session.History() }
-
-func (s *AgentSession) SessionUsage() (ai.Usage, []ai.Usage) { return s.session.Usage() }
-
-func (s *AgentSession) TaskDurations() map[int64]int64 { return s.session.TaskDurations() }
-
-func (s *AgentSession) Transcript() []ai.Message { return s.session.Transcript() }
-
-func (s *AgentSession) HistoryEntries() []session.HistoryEntry { return s.session.HistoryEntries() }
 
 func (s *AgentSession) ReloadContextFiles() ([]string, error) {
 	if !s.begin() {

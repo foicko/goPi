@@ -3,7 +3,6 @@ package session
 import (
 	"bufio"
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -81,14 +80,6 @@ func sessionFiles(dir string) ([]string, error) {
 		}
 	}
 	return out, nil
-}
-
-func ReadInfo(path string) (Info, error) {
-	info, ok := buildInfo(path)
-	if !ok {
-		return Info{}, fmt.Errorf("%s is not a session file", path)
-	}
-	return info, nil
 }
 
 func buildInfo(path string) (info Info, ok bool) {

@@ -11,7 +11,6 @@ import (
 	"gopi/ai"
 	"gopi/coding"
 	"gopi/config"
-	"gopi/protocol"
 	"gopi/rpc"
 	"gopi/session"
 )
@@ -57,7 +56,7 @@ type rpcHost struct {
 
 var _ rpc.Host = (*rpcHost)(nil)
 
-func (h *rpcHost) NewSession() (protocol.Runner, error) {
+func (h *rpcHost) NewSession() (coding.Runtime, error) {
 	if h.dir == "" {
 		return h.runner(session.InMemory(h.c.cwd))
 	}
@@ -68,7 +67,7 @@ func (h *rpcHost) NewSession() (protocol.Runner, error) {
 	return h.runner(sm)
 }
 
-func (h *rpcHost) SwitchSession(path string) (protocol.Runner, error) {
+func (h *rpcHost) SwitchSession(path string) (coding.Runtime, error) {
 	if h.dir == "" {
 		return nil, errors.New("sessions are not saved in this run (-no-session or -demo), so there is nothing to switch to")
 	}
@@ -154,16 +153,18 @@ func (h *rpcHost) ThinkingLevels(provider, model string) []string {
 	return out
 }
 
-func (h *rpcHost) SetAutoCompaction(r protocol.Runner, on bool) error {
+func (h *rpcHost) SetAutoCompaction(r coding.Runtime, on bool) error {
 	if h.c.demo {
-		return demoToggle(r, func(s *coding.AgentSession) { s.SetAutoCompactionEnabled(on) })
+		r.Core().SetAutoCompactionEnabled(on)
+		return nil
 	}
 	return h.Store.SetDefaults(config.DefaultsUpdate{AutoCompaction: &on})
 }
 
-func (h *rpcHost) SetAutoRetry(r protocol.Runner, on bool) error {
+func (h *rpcHost) SetAutoRetry(r coding.Runtime, on bool) error {
 	if h.c.demo {
-		return demoToggle(r, func(s *coding.AgentSession) { s.SetAutoRetryEnabled(on) })
+		r.Core().SetAutoRetryEnabled(on)
+		return nil
 	}
 	return h.Store.SetDefaults(config.DefaultsUpdate{AutoRetry: &on})
 }
@@ -196,12 +197,3 @@ var _ rpc.SettingsHost = (*rpcHost)(nil)
 
 func (h *rpcHost) Settings() config.Public { return h.Store.Public() }
 func (h *rpcHost) SystemPrompts() any      { return listSystemPrompts(h.c, h.Store) }
-
-func demoToggle(r protocol.Runner, set func(*coding.AgentSession)) error {
-	s, ok := r.(*coding.AgentSession)
-	if !ok {
-		return errors.New("unexpected runner in demo mode")
-	}
-	set(s)
-	return nil
-}

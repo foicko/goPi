@@ -6,7 +6,7 @@ import (
 	"strings"
 
 	"gopi/ai"
-	"gopi/protocol"
+	"gopi/coding"
 )
 
 func (m *mode) replaceSession(cmd Command) Response {
@@ -22,7 +22,7 @@ func (m *mode) replaceSession(cmd Command) Response {
 	if m.host == nil {
 		return fail(id, t, errNoHost)
 	}
-	var r protocol.Runner
+	var r coding.Runtime
 	var err error
 	if t == "new_session" {
 		r, err = m.host.NewSession()
@@ -36,7 +36,7 @@ func (m *mode) replaceSession(cmd Command) Response {
 	return success(id, t, map[string]bool{"cancelled": false})
 }
 
-func (m *mode) loadSessionLocked(r protocol.Runner) {
+func (m *mode) loadSessionLocked(r coding.Runtime) {
 	m.setRunnerLocked(r)
 	m.emit(m.loadedEvent(r))
 }
@@ -48,10 +48,6 @@ func (m *mode) fork(cmd Command) Response {
 	defer m.mu.Unlock()
 	if m.running {
 		return fail(id, t, errRunning)
-	}
-	f, ok := m.runner.(protocol.Forker)
-	if !ok {
-		return fail(id, t, errNoSupport(t))
 	}
 	var ts int64
 	var images []ai.ImageContent
@@ -66,15 +62,15 @@ func (m *mode) fork(cmd Command) Response {
 	if err != nil {
 		return fail(id, t, err)
 	}
-	res, err := f.Fork(ts, clone)
+	next, text, err := m.runner.Fork(ts, clone)
 	if err != nil {
 		return fail(id, t, err)
 	}
-	m.loadSessionLocked(res.Runner)
+	m.loadSessionLocked(next)
 	if clone {
 		return success(id, t, map[string]bool{"cancelled": false})
 	}
-	data := map[string]any{"text": res.Text, "cancelled": false}
+	data := map[string]any{"text": text, "cancelled": false}
 	if t == "fork_for_edit" {
 		data["images"] = images
 	}
@@ -87,20 +83,16 @@ func (m *mode) branch(id, t, entryID string) Response {
 	if m.running {
 		return fail(id, t, errRunning)
 	}
-	b, ok := m.runner.(protocol.Brancher)
-	if !ok {
-		return fail(id, t, errNoSupport(t))
-	}
 	ts, err := userMessageTimestamp(m.runner, entryID)
 	if err != nil {
 		return fail(id, t, err)
 	}
-	res, err := b.Branch(ts)
+	text, err := m.runner.Core().Branch(ts)
 	if err != nil {
 		return fail(id, t, err)
 	}
 	m.emit(m.loadedEvent(m.runner))
-	return success(id, t, map[string]string{"text": res.Text})
+	return success(id, t, map[string]string{"text": text})
 }
 
 func (m *mode) deleteSession(ctx context.Context, id, t, sessionID string) Response {
@@ -112,8 +104,8 @@ func (m *mode) deleteSession(ctx context.Context, id, t, sessionID string) Respo
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	var replacement protocol.Runner
-	if stats, ok := m.runner.(protocol.StatsReporter); ok && stats.SessionStats().SessionID == sessionID {
+	var replacement coding.Runtime
+	if m.runner.Core().Session().ID() == sessionID {
 		if m.running {
 			return fail(id, t, errRunning)
 		}

@@ -12,12 +12,7 @@ import (
 	"gopi/session"
 )
 
-var (
-	_ protocol.Compactor = (*AgentSession)(nil)
-	_ protocol.Brancher  = (*AgentSession)(nil)
-)
-
-var ErrMessageNotFound = protocol.ErrBranchMessageNotFound
+var ErrMessageNotFound = errors.New("no user message with this timestamp on the current branch")
 
 func (s *AgentSession) SetCompactionSettings(c compaction.Settings) {
 	s.mu.Lock()
@@ -219,33 +214,33 @@ func emitCompactionEnd(ctx context.Context, io protocol.RunIO, reason string, re
 	emit(io, protocol.CompactionEndEvent{Reason: reason, Result: res, WillRetry: willRetry})
 }
 
-func (s *AgentSession) Branch(userMessageTimestamp int64) (protocol.BranchResult, error) {
+func (s *AgentSession) Branch(userMessageTimestamp int64) (string, error) {
 	if !s.begin() {
-		return protocol.BranchResult{}, agent.ErrAlreadyRunning
+		return "", agent.ErrAlreadyRunning
 	}
 	defer s.end()
 	if len(s.unsaved) > 0 {
-		return protocol.BranchResult{}, errors.New("请先继续会话以补写上次未保存的记录")
+		return "", errors.New("请先继续会话以补写上次未保存的记录")
 	}
 	target := findUserEntry(s.session.GetBranch(""), userMessageTimestamp)
 	if target == nil {
-		return protocol.BranchResult{}, ErrMessageNotFound
+		return "", ErrMessageNotFound
 	}
 	if target.ParentID == "" {
 		s.session.ResetLeaf()
 	} else if err := s.session.Branch(target.ParentID); err != nil {
-		return protocol.BranchResult{}, err
+		return "", err
 	}
 	state := s.session.BuildSessionContext()
 	if err := s.agent.SetMessages(state.Messages); err != nil {
-		return protocol.BranchResult{}, err
+		return "", err
 	}
 	s.recordedModel = session.ModelRef{}
 	if state.Model != nil {
 		s.recordedModel = *state.Model
 	}
 	s.recordedThinking = state.ThinkingLevel
-	return protocol.BranchResult{Text: userText(target.Message.(*ai.UserMessage)), Messages: s.session.Transcript()}, nil
+	return userText(target.Message.(*ai.UserMessage)), nil
 }
 
 func userText(u *ai.UserMessage) string {

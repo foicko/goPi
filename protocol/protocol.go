@@ -74,37 +74,12 @@ type RunIO struct {
 	OnModelRequest func(ai.Model, ai.Context, ai.StreamOptions)
 }
 
-type Compactor interface {
-	Compact(ctx context.Context, customInstructions string, io RunIO) error
-}
-
-type Brancher interface {
-	Branch(userMessageTimestamp int64) (BranchResult, error)
-}
-
-var ErrBranchMessageNotFound = errors.New("no user message with this timestamp on the current branch")
-
-type Queuer interface {
-	Steer(text string, images []ai.ImageContent) error
-	FollowUp(text string, images []ai.ImageContent) error
-}
-
-type QueueClearer interface {
-	ClearQueue() (steering, followUp []string)
-}
-
-type RetryAborter interface {
-	AbortRetry() bool
-}
-
-type SessionNamer interface {
-	SessionName() string
-	SetSessionName(name string) error
-}
+var ErrNotRunning = errors.New("not running")
 
 type SessionStats struct {
+	Model *ModelChoice `json:"-"`
 	// The active branch may include summaries and exclude messages on other branches.
-	BranchMessages    *int     `json:"-"`
+	BranchMessages    int      `json:"-"`
 	SessionFile       string   `json:"sessionFile,omitempty"`
 	SessionID         string   `json:"sessionId"`
 	UserMessages      int      `json:"userMessages"`
@@ -120,60 +95,12 @@ type SessionStats struct {
 	AutoRetry         bool     `json:"autoRetry"`
 }
 
-type StatsReporter interface {
-	SessionStats() SessionStats
-}
-
 type Command struct {
 	Name         string `json:"name"`
 	Description  string `json:"description"`
 	Source       string `json:"source"`
 	ArgumentHint string `json:"argumentHint,omitempty"`
 	Path         string `json:"path"`
-}
-
-type CommandLister interface {
-	Commands() []Command
-}
-
-type ForkResult struct {
-	Runner    Runner
-	SessionID string
-	Title     string
-	History   []ai.Message
-	Text      string
-}
-
-type Forker interface {
-	Fork(userMessageTimestamp int64, clone bool) (ForkResult, error)
-}
-
-var ErrNotRunning = errors.New("not running")
-
-type BranchResult struct {
-	Text     string
-	Messages []ai.Message
-}
-
-type UsageReporter interface {
-	SessionUsage() (total ai.Usage, compactions []ai.Usage)
-}
-
-type TaskTimer interface {
-	TaskDurations() map[int64]int64
-}
-
-type TranscriptReader interface {
-	Transcript() []ai.Message
-}
-
-type ContextReloader interface {
-	ReloadContextFiles() ([]string, error)
-}
-
-type SessionArchiver interface {
-	Archived() bool
-	SetArchived(archived bool) error
 }
 
 type ModelChoice struct {

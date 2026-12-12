@@ -695,8 +695,7 @@ impl DesktopApp {
                     "message_end"
                         if ev["message"]["role"] == "user" && w.session_file.is_none() =>
                     {
-                        self.send(id, "get_state", Value::Null, Pending::State);
-                        self.send(id, "list_sessions", Value::Null, Pending::ListSessions);
+                        self.refresh(id, false);
                     }
                     "agent_settled" | "compaction_end" => self.refresh(id, false),
                     _ => {}
@@ -891,7 +890,7 @@ impl DesktopApp {
                             })
                             .collect()
                     }
-                    Pending::Approval => self.refresh_all(false),
+                    Pending::Approval => self.refresh_preferences(false),
                     Pending::Submission(_) => {}
                     Pending::Page => {
                         let old = w.view.items.len();
@@ -935,8 +934,24 @@ impl DesktopApp {
         let _ = cx;
     }
 
-    pub(crate) fn refresh(&mut self, id: u64, models: bool) {
+    pub(crate) fn refresh_preferences(&mut self, models: bool) {
+        let ids: Vec<u64> = self
+            .workspaces
+            .iter()
+            .filter(|w| w.status == Status::Ready && w.has_process())
+            .map(|w| w.id)
+            .collect();
+        for id in ids {
+            self.refresh_state(id, models);
+        }
+    }
+
+    fn refresh(&mut self, id: u64, models: bool) {
         self.send(id, "list_sessions", Value::Null, Pending::ListSessions);
+        self.refresh_state(id, models);
+    }
+
+    fn refresh_state(&mut self, id: u64, models: bool) {
         self.send(id, "get_state", Value::Null, Pending::State);
         if models {
             self.send(id, "get_available_models", Value::Null, Pending::Models);

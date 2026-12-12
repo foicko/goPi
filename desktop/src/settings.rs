@@ -307,7 +307,7 @@ impl DesktopApp {
             SettingsReply::Prompts => unreachable!(),
             SettingsReply::Defaults => {
                 self.settings.data = Some(data);
-                self.refresh_all(false);
+                self.refresh_preferences(false);
             }
             SettingsReply::Saved | SettingsReply::Deleted => {
                 self.settings.notice = Some(if matches!(reply, SettingsReply::Saved) {
@@ -318,7 +318,7 @@ impl DesktopApp {
                 self.settings.data = Some(data);
                 self.settings.editor = None;
                 self.settings.confirm_delete = None;
-                self.refresh_all(true);
+                self.refresh_preferences(true);
             }
             SettingsReply::Discovered(_) => {
                 if let Some(ed) = self.settings.editor.as_mut() {
@@ -328,18 +328,6 @@ impl DesktopApp {
                     }
                 }
             }
-        }
-    }
-
-    pub(crate) fn refresh_all(&mut self, models: bool) {
-        let ids: Vec<u64> = self
-            .workspaces
-            .iter()
-            .filter(|w| w.status == Status::Ready && w.has_process())
-            .map(|w| w.id)
-            .collect();
-        for id in ids {
-            self.refresh(id, models);
         }
     }
 

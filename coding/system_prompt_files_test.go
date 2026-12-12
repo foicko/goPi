@@ -80,11 +80,11 @@ func TestAgentSessionUsesAndReloadsSystemPrompts(t *testing.T) {
 		t.Fatalf("custom prompt not applied after reload:\n%s", sys)
 	}
 
-	forked, err := s.Fork(0, true)
+	forked, _, err := s.Fork(0, true)
 	if err != nil {
 		t.Fatalf("Fork clone: %v", err)
 	}
-	forkedSys := forked.Runner.(*AgentSession).Agent().State().SystemPrompt
+	forkedSys := forked.Core().Agent().State().SystemPrompt
 	if !strings.HasPrefix(forkedSys, "You are a reviewer.") || !strings.Contains(forkedSys, "<addendum>\nAlways answer in Chinese.\n</addendum>") {
 		t.Fatalf("forked session lost reloaded system prompts:\n%s", forkedSys)
 	}

@@ -1,4 +1,6 @@
 //! 时间和文件名仅用于展示，不改变会话身份。
+use std::time::{Duration, Instant};
+
 use time::{OffsetDateTime, UtcOffset};
 
 fn local(ms: i64) -> Option<OffsetDateTime> {
@@ -120,6 +122,94 @@ impl Metrics {
     }
     pub fn left(self, collapsed: bool) -> f32 {
         if collapsed { self.rail } else { self.sidebar }
+    }
+}
+
+/// 界面缩放相对默认字号的范围（像素），存成 `DesktopConfig::font_delta`。
+pub(crate) const ZOOM_MIN: i8 = -3;
+pub(crate) const ZOOM_MAX: i8 = 5;
+
+/// 缩放后在标题栏短暂显示的文字，`root` 是缩放前的根字号。
+pub(crate) fn zoom_label(root: f32, delta: i8) -> String {
+    let percent = ((root + delta as f32) / root * 100.).round();
+    match delta {
+        0 => "缩放 100%".into(),
+        ZOOM_MIN => format!("缩放 {percent}%（最小） · Ctrl+0 恢复"),
+        ZOOM_MAX => format!("缩放 {percent}%（最大） · Ctrl+0 恢复"),
+        _ => format!("缩放 {percent}% · Ctrl+0 恢复"),
+    }
+}
+
+/// 把 Ctrl+滚轮的滚动量换算成缩放档数。触控板一次滑动会发出许多不足一格的事件，
+/// 逐个事件调档会一下滑到底，所以累计满一格才调一档，一个事件最多调一档。
+#[derive(Default)]
+pub(crate) struct ZoomWheel {
+    lines: f32,
+    last: Option<Instant>,
+}
+
+impl ZoomWheel {
+    /// 鼠标滚轮一格的行数（Windows 默认值）。
+    const NOTCH: f32 = 3.;
+    /// 停顿超过这个时间算新的手势，之前不足一格的余量作废。
+    const PAUSE: Duration = Duration::from_millis(400);
+
+    pub fn step(&mut self, lines: f32, now: Instant) -> i8 {
+        let paused = self
+            .last
+            .is_none_or(|last| now.duration_since(last) > Self::PAUSE);
+        if paused || self.lines * lines < 0. {
+            self.lines = 0.;
+        }
+        self.last = Some(now);
+        self.lines += lines;
+        // 触控板的小数行累加有舍入误差，留一点余地。
+        if self.lines.abs() < Self::NOTCH - 0.01 {
+            return 0;
+        }
+        let step = self.lines.signum() as i8;
+        self.lines = 0.;
+        step
+    }
+}
+
+#[cfg(test)]
+mod zoom_tests {
+    use super::{ZoomWheel, zoom_label};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn mouse_notch_is_one_step() {
+        let (mut wheel, now) = (ZoomWheel::default(), Instant::now());
+        assert_eq!(wheel.step(3., now), 1);
+        assert_eq!(wheel.step(3., now), 1);
+        assert_eq!(wheel.step(-3., now), -1);
+        // 系统设成一次滚很多行时，一格仍然只调一档。
+        assert_eq!(wheel.step(30., now), 1);
+        assert_eq!(wheel.step(0.1, now), 0);
+    }
+
+    #[test]
+    fn touchpad_events_accumulate() {
+        let (mut wheel, now) = (ZoomWheel::default(), Instant::now());
+        let total: i8 = (0..30).map(|_| wheel.step(-0.1, now)).sum();
+        assert_eq!(total, -1);
+    }
+
+    #[test]
+    fn pause_and_reversal_drop_the_remainder() {
+        let (mut wheel, now) = (ZoomWheel::default(), Instant::now());
+        assert_eq!(wheel.step(2., now), 0);
+        assert_eq!(wheel.step(2., now + Duration::from_secs(1)), 0);
+        assert_eq!(wheel.step(-2., now + Duration::from_secs(1)), 0);
+        assert_eq!(wheel.step(-1., now + Duration::from_secs(1)), -1);
+    }
+
+    #[test]
+    fn label_shows_percent_and_limits() {
+        assert_eq!(zoom_label(16., 0), "缩放 100%");
+        assert_eq!(zoom_label(16., -3), "缩放 81%（最小） · Ctrl+0 恢复");
+        assert_eq!(zoom_label(16., 2), "缩放 113% · Ctrl+0 恢复");
     }
 }
 

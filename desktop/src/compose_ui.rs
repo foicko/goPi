@@ -225,16 +225,17 @@ impl DesktopApp {
         }
         self.submit(secondary, window, cx);
     }
+    /// 全局快捷键，由 app.rs 在按键分发之前调用，不依赖焦点。返回是否处理了这个按键。
     pub(crate) fn shortcut(
         &mut self,
-        ev: &KeyDownEvent,
+        keystroke: &Keystroke,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self.view != View::Chat {
-            return;
+            return false;
         }
-        let key = ev.keystroke.key.as_str();
+        let key = keystroke.key.as_str();
         if let Some((id, path, input)) = self.rename.clone()
             && input.focus_handle(cx).is_focused(window)
             && !input.read(cx).is_composing()
@@ -245,15 +246,13 @@ impl DesktopApp {
             } else {
                 self.session_action(id, &path, Some(input.read(cx).value().to_string()), cx);
             }
-            window.prevent_default();
-            cx.stop_propagation();
             cx.notify();
-            return;
+            return true;
         }
-        if !ev.keystroke.modifiers.control {
-            return;
+        if !keystroke.modifiers.control {
+            return false;
         }
-        if !ev.keystroke.modifiers.shift && matches!(key, "b" | "k") {
+        if !keystroke.modifiers.shift && matches!(key, "b" | "k") {
             if key == "b" {
                 self.config.sidebar_collapsed = !self.config.sidebar_collapsed;
             } else {
@@ -266,25 +265,24 @@ impl DesktopApp {
                 });
             }
             self.save_config();
-            cx.stop_propagation();
-            window.prevent_default();
             cx.notify();
-            return;
+            return true;
         }
-        let Some(w) = self.current_ws() else { return };
+        let Some(w) = self.current_ws() else {
+            return false;
+        };
         if w.input.is_none() || w.input().read(cx).is_composing() {
-            return;
+            return false;
         }
         let id = w.id;
-        match (ev.keystroke.key.as_str(), ev.keystroke.modifiers.shift) {
+        match (keystroke.key.as_str(), keystroke.modifiers.shift) {
             ("n", false) => self.new_session(id, cx),
             ("l", false) => w.input().update(cx, |s, cx| s.focus(window, cx)),
             ("enter", true) => self.expand_editor(window, cx),
-            _ => return,
+            _ => return false,
         }
-        cx.stop_propagation();
-        window.prevent_default();
         cx.notify();
+        true
     }
     fn expand_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.current

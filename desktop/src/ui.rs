@@ -154,11 +154,11 @@ impl Render for DesktopApp {
                     if phase != DispatchPhase::Capture || !ev.modifiers.control {
                         return;
                     }
-                    let dy = f32::from(ev.delta.pixel_delta(px(16.)).y);
-                    if dy == 0. {
+                    let lines = f32::from(ev.delta.pixel_delta(px(16.)).y) / 16.;
+                    if lines == 0. {
                         return;
                     }
-                    let _ = owner.update(cx, |app, cx| app.zoom(if dy > 0. { 1 } else { -1 }, cx));
+                    let _ = owner.update(cx, |app, cx| app.zoom_wheel(lines, cx));
                     window.prevent_default();
                     cx.stop_propagation();
                 });
@@ -177,9 +177,6 @@ impl Render for DesktopApp {
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .text_body()
-            .capture_key_down(
-                cx.listener(|this, ev: &KeyDownEvent, window, cx| this.shortcut(ev, window, cx)),
-            )
             .child(zoom)
             .child(self.render_title_bar(window))
             .child(
@@ -218,8 +215,19 @@ impl DesktopApp {
             .flex()
             .items_center()
             .gap_2();
+        let feedback = self.feedback.clone().map(|text| {
+            div()
+                .flex_none()
+                .whitespace_nowrap()
+                .text_label()
+                .text_color(rgb(MUTED))
+                .child(text)
+        });
         if self.view == View::Settings {
-            right = right.child(div().font_weight(FontWeight::MEDIUM).child("设置"));
+            right = right
+                .child(div().font_weight(FontWeight::MEDIUM).child("设置"))
+                .child(div().flex_1())
+                .children(feedback);
         } else if let Some(w) = self.current_ws() {
             let title = w
                 .session_name
@@ -260,15 +268,7 @@ impl DesktopApp {
                         .child(title),
                 )
                 .child(div().flex_1())
-                .when_some(self.feedback.clone(), |d, text| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .text_label()
-                            .text_color(rgb(MUTED))
-                            .child(text),
-                    )
-                })
+                .children(feedback)
                 .when(!state.is_empty(), |d| {
                     d.child(
                         div()
@@ -289,6 +289,8 @@ impl DesktopApp {
                             .child(state),
                     )
                 });
+        } else {
+            right = right.child(div().flex_1()).children(feedback);
         }
         TitleBar::new()
             .h(px(40. + self.metrics.extra * 2.))

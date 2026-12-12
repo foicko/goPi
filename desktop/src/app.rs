@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::*;
 use serde_json::{Value, json};
@@ -147,6 +148,7 @@ pub struct DesktopApp {
     pub show_archived: bool,
     base_font: Pixels,
     pub(crate) metrics: crate::display::Metrics,
+    zoom_wheel: crate::display::ZoomWheel,
     window_active: bool,
     pub search: Entity<InputState>,
     pub rename: Option<(u64, String, Entity<InputState>)>,
@@ -294,6 +296,20 @@ impl DesktopApp {
             }
         })
         .detach();
+        // 按键只发给有焦点的元素，刚启动或点过侧栏后没有焦点。快捷键要随时可用，所以在分发之前拦截。
+        // 打开确认对话框时只留缩放，其余快捷键不越过对话框操作后面的界面。
+        let app = cx.weak_entity();
+        cx.intercept_keystrokes(move |ev, window, cx| {
+            let dialog = window.has_active_dialog(cx);
+            let handled = app.update(cx, |app, cx| {
+                app.zoom_key(&ev.keystroke, cx)
+                    || (!dialog && app.shortcut(&ev.keystroke, window, cx))
+            });
+            if handled.unwrap_or(false) {
+                cx.stop_propagation();
+            }
+        })
+        .detach();
         cx.observe_window_activation(window, |app, window, _| {
             app.window_active = window.is_window_active()
         })
@@ -311,6 +327,7 @@ impl DesktopApp {
             show_archived: false,
             base_font,
             metrics: crate::display::Metrics::for_window(window),
+            zoom_wheel: Default::default(),
             window_active: window.is_window_active(),
             search,
             rename: None,
@@ -332,7 +349,11 @@ impl DesktopApp {
             app.push_workspace(entry);
         }
         app.config = config;
-        app.zoom(0, cx);
+        app.config.font_delta = app
+            .config
+            .font_delta
+            .clamp(crate::display::ZOOM_MIN, crate::display::ZOOM_MAX);
+        app.apply_scale(cx);
         // 启动时只拉起上次用的工作区（没有记录就用第一个），并回到上次的会话。
         let last = app.config.last.clone();
         let previous = last.and_then(|last| {
@@ -1323,16 +1344,41 @@ impl DesktopApp {
 }
 
 impl DesktopApp {
-    pub fn zoom(&mut self, delta: i8, cx: &mut Context<Self>) {
-        let next = self.config.font_delta.saturating_add(delta).clamp(-3, 5);
-        if delta != 0 && self.config.font_delta == next {
-            return;
+    /// Ctrl+加号、减号和 0。返回是否处理了这个按键。
+    /// Shift+= 已由 gpui 换成 "+"，小键盘的键名和主键盘相同。
+    fn zoom_key(&mut self, key: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let m = &key.modifiers;
+        if !m.control || m.alt || m.shift || m.platform {
+            return false;
         }
-        self.config.font_delta = next;
-        if delta != 0 {
+        let delta = match key.key.as_str() {
+            "0" => 0,
+            "-" => self.config.font_delta - 1,
+            "=" | "+" => self.config.font_delta + 1,
+            _ => return false,
+        };
+        self.zoom_to(delta, cx);
+        true
+    }
+
+    /// Ctrl+滚轮的一个事件，累计满一格才调一档。
+    pub fn zoom_wheel(&mut self, lines: f32, cx: &mut Context<Self>) {
+        let step = self.zoom_wheel.step(lines, std::time::Instant::now());
+        if step != 0 {
+            self.zoom_to(self.config.font_delta + step, cx);
+        }
+    }
+
+    /// 把缩放设为 `delta`（0 是默认大小）。到了上下限也显示比例，让人知道不能再调。
+    pub fn zoom_to(&mut self, delta: i8, cx: &mut Context<Self>) {
+        let next = delta.clamp(crate::display::ZOOM_MIN, crate::display::ZOOM_MAX);
+        if self.config.font_delta != next {
+            self.config.font_delta = next;
             self.save_config();
+            self.apply_scale(cx);
         }
-        self.apply_scale(cx);
+        let root = f32::from(self.base_font) + self.metrics.extra;
+        self.flash(&crate::display::zoom_label(root, next), cx);
     }
 
     fn apply_scale(&self, cx: &mut Context<Self>) {

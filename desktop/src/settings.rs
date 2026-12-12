@@ -16,6 +16,7 @@ use gpui_kit::*;
 use serde_json::{Map, Value, json};
 
 use crate::app::{DesktopApp, Pending, Status, View, Workspace};
+use crate::scale::{CONTROL_SM, ROW, TextScale as _};
 use crate::ui::{
     ACCENT, ACCENT_FG, BORDER, DANGER, FAINT, HOVER, MUTED, OK, PANEL, Removal, SIDEBAR, TEXT,
     WARN, ghost, primary, status_dot,
@@ -157,8 +158,8 @@ fn switch(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
     div()
         .id(id)
         .flex_shrink_0()
-        .w(px(30.))
-        .h(px(16.))
+        .w(rems(2.))
+        .h(rems(1.125))
         .p(px(2.))
         .rounded_full()
         .cursor_pointer()
@@ -169,7 +170,7 @@ fn switch(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
         .border_color(rgb(if on { ACCENT } else { BORDER }))
         .child(
             div()
-                .size(px(10.))
+                .size(rems(0.75))
                 .rounded_full()
                 .bg(rgb(if on { ACCENT_FG } else { MUTED })),
         )
@@ -179,10 +180,12 @@ fn switch(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
 fn segment(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
     div()
         .id(id)
+        .flex()
+        .items_center()
+        .min_h(CONTROL_SM)
         .px_3()
-        .py_1()
         .rounded_md()
-        .text_xs()
+        .text_label()
         .cursor_pointer()
         .when(on, |d| d.bg(rgb(HOVER)).text_color(rgb(TEXT)))
         .when(!on, |d| {
@@ -207,7 +210,7 @@ fn field(label: &'static str, control: impl IntoElement) -> Div {
         .flex()
         .flex_col()
         .gap_1()
-        .child(div().text_xs().text_color(rgb(MUTED)).child(label))
+        .child(div().text_label().text_color(rgb(MUTED)).child(label))
         .child(control)
 }
 
@@ -233,11 +236,12 @@ fn switch_row(title: &'static str, desc: &'static str, toggle: impl IntoElement)
         .child(
             div()
                 .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap_0p5()
                 .child(title)
-                .child(div().text_xs().text_color(rgb(MUTED)).child(desc)),
+                .child(div().text_label().text_color(rgb(MUTED)).child(desc)),
         )
         .child(toggle)
 }
@@ -548,6 +552,7 @@ impl DesktopApp {
             .border_color(rgb(BORDER))
             .child(
                 ghost("settings-back", "← 返回对话")
+                    .px_3()
                     .mb_2()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.view = View::Chat;
@@ -558,8 +563,10 @@ impl DesktopApp {
             nav = nav.child(
                 div()
                     .id(SharedString::from(format!("tab-{}", t.label())))
+                    .flex()
+                    .items_center()
+                    .min_h(ROW)
                     .px_3()
-                    .py_1p5()
                     .rounded_md()
                     .cursor_pointer()
                     .when(t == tab, |d| {
@@ -594,11 +601,16 @@ impl DesktopApp {
                     .gap_1()
                     .child(
                         div()
-                            .text_lg()
+                            .text_title()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(tab.label()),
                     )
-                    .child(div().text_xs().text_color(rgb(MUTED)).child(tab.stored())),
+                    .child(
+                        div()
+                            .text_label()
+                            .text_color(rgb(MUTED))
+                            .child(tab.stored()),
+                    ),
             );
         if let Some(e) = &self.settings.error {
             page = page.child(
@@ -607,11 +619,11 @@ impl DesktopApp {
                     .py_2()
                     .rounded_md()
                     .bg(rgba(0xef6b6b22))
-                    .text_xs()
+                    .text_label()
                     .child(e.clone()),
             );
         } else if let Some(n) = &self.settings.notice {
-            page = page.child(div().text_xs().text_color(rgb(OK)).child(n.clone()));
+            page = page.child(div().text_label().text_color(rgb(OK)).child(n.clone()));
         }
         let body = match tab {
             Tab::Providers => self.render_providers(cx),
@@ -642,7 +654,7 @@ impl DesktopApp {
     /// 设置还没读到时的占位。
     fn settings_loading(&self) -> AnyElement {
         div()
-            .text_xs()
+            .text_label()
             .text_color(rgb(MUTED))
             .when(self.settings.error.is_none(), |d| d.child("正在读取设置…"))
             .into_any_element()
@@ -666,26 +678,37 @@ impl DesktopApp {
                 .flex()
                 .items_center()
                 .gap_2()
-                .text_xs()
+                .text_label()
                 .text_color(rgb(MUTED))
-                .child(if default_provider.is_empty() {
-                    "默认模型：（未设置）".to_string()
-                } else {
-                    format!("默认模型：{default_provider} / {default_model}")
-                })
                 .child(
                     div()
-                        .text_color(rgb(FAINT))
-                        .child("（在输入栏的模型菜单里换模型，会同时成为新会话的默认值）"),
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_wrap()
+                        .gap_x_2()
+                        .child(if default_provider.is_empty() {
+                            "默认模型：（未设置）".to_string()
+                        } else {
+                            format!("默认模型：{default_provider} / {default_model}")
+                        })
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_color(rgb(FAINT))
+                                .child("在输入栏的模型菜单里换模型，会同时成为新会话的默认值"),
+                        ),
                 )
-                .child(div().flex_1())
                 .when(!editing_new, |d| {
-                    d.child(ghost("add-provider", "+ 添加服务商").on_click(cx.listener(
-                        |this, _, window, cx| {
-                            this.edit_provider(None, window, cx);
-                            cx.notify();
-                        },
-                    )))
+                    d.child(
+                        ghost("add-provider", "+ 添加服务商")
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.edit_provider(None, window, cx);
+                                cx.notify();
+                            })),
+                    )
                 }),
         );
         if editing_new {
@@ -696,7 +719,7 @@ impl DesktopApp {
             col = col.child(
                 div()
                     .py_4()
-                    .text_xs()
+                    .text_label()
                     .text_color(rgb(MUTED))
                     .child("还没有服务商。点「+ 添加服务商」填上 Base URL、API key 和模型。"),
             );
@@ -764,17 +787,17 @@ impl DesktopApp {
                             .px_1p5()
                             .rounded_sm()
                             .bg(rgb(HOVER))
-                            .text_xs()
+                            .text_meta()
                             .text_color(rgb(MUTED))
                             .child(api_label.to_string()),
                     )
                     .when(is_default, |d| {
-                        d.child(div().text_xs().text_color(rgb(FAINT)).child("默认"))
+                        d.child(div().text_meta().text_color(rgb(FAINT)).child("默认"))
                     })
                     .when(transient, |d| {
                         d.child(
                             div()
-                                .text_xs()
+                                .text_meta()
                                 .text_color(rgb(FAINT))
                                 .child("命令行临时服务商，不能修改"),
                         )
@@ -812,7 +835,7 @@ impl DesktopApp {
             )
             .child(
                 div()
-                    .text_xs()
+                    .text_label()
                     .text_color(rgb(FAINT))
                     .child(p["baseUrl"].as_str().unwrap_or("").to_string()),
             )
@@ -820,7 +843,7 @@ impl DesktopApp {
                 div()
                     .flex()
                     .gap_2()
-                    .text_xs()
+                    .text_label()
                     .child(div().text_color(rgb(key.0)).child(key.1))
                     .child(
                         div()
@@ -855,11 +878,11 @@ impl DesktopApp {
             div()
                 .flex()
                 .gap_2()
-                .text_xs()
+                .text_label()
                 .text_color(rgb(FAINT))
                 .child(div().flex_1().child("模型 ID"))
-                .child(div().w(px(120.)).child("上下文窗口"))
-                .child(div().w(px(110.)).child("思考")),
+                .child(div().w(rems(7.5)).child("上下文窗口"))
+                .child(div().w(rems(7.)).child("思考")),
         );
         for (i, row) in ed.models.iter().enumerate() {
             let on = row.reasoning;
@@ -869,10 +892,10 @@ impl DesktopApp {
                     .items_center()
                     .gap_2()
                     .child(div().flex_1().child(Input::new(&row.id)))
-                    .child(div().w(px(120.)).child(Input::new(&row.window)))
+                    .child(div().w(rems(7.5)).child(Input::new(&row.window)))
                     .child(
                         div()
-                            .w(px(110.))
+                            .w(rems(7.))
                             .flex()
                             .items_center()
                             .gap_2()
@@ -908,7 +931,7 @@ impl DesktopApp {
         if ed.models.is_empty() {
             rows = rows.child(
                 div()
-                    .text_xs()
+                    .text_label()
                     .text_color(rgb(MUTED))
                     .child("还没有模型：手动添加，或者填好 Base URL 和 key 后从接口发现。"),
             );
@@ -967,7 +990,7 @@ impl DesktopApp {
             .child(
                 field("API key", Input::new(&ed.api_key).mask_toggle()).child(
                     div()
-                        .text_xs()
+                        .text_label()
                         .text_color(rgb(FAINT))
                         .child(ed.key_label.clone()),
                 ),
@@ -1005,20 +1028,21 @@ impl DesktopApp {
             None => {
                 prompts = prompts.child(
                     div()
-                        .text_xs()
+                        .text_label()
                         .text_color(rgb(MUTED))
                         .child("正在读取预设…"),
                 )
             }
             Some(Err(e)) => {
-                prompts = prompts.child(div().text_xs().text_color(rgb(DANGER)).child(e.clone()));
+                prompts =
+                    prompts.child(div().text_label().text_color(rgb(DANGER)).child(e.clone()));
             }
             Some(Ok(p)) => {
                 let active = p["active"].as_str().unwrap_or("").to_string();
                 if p["overridden"].as_bool().unwrap_or(false) {
                     prompts = prompts.child(
                         div()
-                            .text_xs()
+                            .text_label()
                             .text_color(rgb(WARN))
                             .child("gopi 是用 -system-prompt 启动的，它覆盖了这里选的预设。"),
                     );
@@ -1027,7 +1051,7 @@ impl DesktopApp {
                 if presets.is_empty() {
                     prompts = prompts.child(
                         div()
-                            .text_xs()
+                            .text_label()
                             .text_color(rgb(MUTED))
                             .child("没有找到预设（system-prompts/*.md），使用内置的系统提示词。"),
                     );
@@ -1050,9 +1074,9 @@ impl DesktopApp {
                             .hover(|s| s.bg(rgb(HOVER)))
                             .child(
                                 div()
-                                    .mt(px(3.))
+                                    .mt(rems(0.25))
                                     .flex_shrink_0()
-                                    .size(px(12.))
+                                    .size(rems(0.875))
                                     .rounded_full()
                                     .border_1()
                                     .border_color(rgb(if on { ACCENT } else { FAINT }))
@@ -1060,7 +1084,9 @@ impl DesktopApp {
                                     .items_center()
                                     .justify_center()
                                     .when(on, |d| {
-                                        d.child(div().size(px(6.)).rounded_full().bg(rgb(ACCENT)))
+                                        d.child(
+                                            div().size(rems(0.375)).rounded_full().bg(rgb(ACCENT)),
+                                        )
                                     }),
                             )
                             .child(
@@ -1081,7 +1107,7 @@ impl DesktopApp {
                                                     .unwrap_or(&id)
                                                     .to_string(),
                                             )
-                                            .child(div().text_xs().text_color(rgb(FAINT)).child(
+                                            .child(div().text_meta().text_color(rgb(FAINT)).child(
                                                 format!(
                                                     "{} · {}",
                                                     pr["mode"].as_str().unwrap_or("preamble"),
@@ -1089,7 +1115,7 @@ impl DesktopApp {
                                                 ),
                                             )),
                                     )
-                                    .child(div().text_xs().text_color(rgb(MUTED)).child(
+                                    .child(div().text_label().text_color(rgb(MUTED)).child(
                                         pr["description"].as_str().unwrap_or("").to_string(),
                                     )),
                             )
@@ -1150,7 +1176,7 @@ impl DesktopApp {
         if self.workspaces.is_empty() {
             list = list.child(
                 div()
-                    .text_xs()
+                    .text_label()
                     .text_color(rgb(MUTED))
                     .child("还没有工作区。"),
             );
@@ -1177,13 +1203,13 @@ impl DesktopApp {
                             .child(w.entry.name.clone())
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_label()
                                     .text_color(rgb(FAINT))
                                     .truncate()
                                     .child(w.entry.path.display().to_string()),
                             ),
                     )
-                    .child(div().text_xs().text_color(rgb(MUTED)).child(label))
+                    .child(div().text_label().text_color(rgb(MUTED)).child(label))
                     .child(ghost(format!("wsrm-{id}"), "移除").on_click(cx.listener(
                         move |this, _, window, cx| {
                             this.confirm_removal(Removal::Workspace(id), window, cx);
@@ -1212,7 +1238,7 @@ impl DesktopApp {
         }
         let idle =
             section("空闲关闭")
-                .child(div().text_xs().text_color(rgb(MUTED)).child(
+                .child(div().text_label().text_color(rgb(MUTED)).child(
                     "不是当前工作区、也没在运行的 gopi 进程空闲多久后关掉；再用时自动重启。",
                 ))
                 .child(div().flex().child(seg));
@@ -1248,8 +1274,8 @@ impl DesktopApp {
             div()
                 .flex()
                 .gap_4()
-                .text_xs()
-                .child(div().w(px(110.)).text_color(rgb(MUTED)).child(k))
+                .text_label()
+                .child(div().w(rems(7.)).text_color(rgb(MUTED)).child(k))
                 .child(div().flex_1().min_w_0().child(v))
         };
         let about = section("关于")

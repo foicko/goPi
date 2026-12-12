@@ -1,7 +1,7 @@
 //! 每个工作区维护独立的滚动锚点。只在可见行请求 Markdown 状态。
 use crate::state::{Block, Item, SessionView, ToolStatus};
-use gpui_kit::component::Sizable;
 use gpui_kit::component::text::{TextView, TextViewState};
+use gpui_kit::component::{Sizable, Size};
 use gpui_kit::*;
 use std::{cell::RefCell, collections::VecDeque, ops::Range};
 
@@ -164,7 +164,7 @@ impl Timeline {
                     "code-{}-{}-{offset}",
                     key.0, key.1
                 )))
-                .with_size(px(24.))
+                .with_size(Size::Small)
                 .value(code.code())
             })
             .into_any_element();

@@ -7,7 +7,7 @@
 //! （输入栏的发送、审批卡片的"允许"）。
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
+use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::input::{Input, InputState, Textarea};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
@@ -16,6 +16,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app::{DesktopApp, Menu, SessionInfo, Status, View, Workspace};
+use crate::scale::{
+    CONTROL, CONTROL_SM, DOT, LOGO, ROW, TextScale as _, icon_button, icon_md, icon_sm, nav_button,
+};
 use crate::state::{Block, Item, Tone, ToolStatus, ToolView};
 
 // 配色（原型的深色主题，强调色素白）。
@@ -62,10 +65,12 @@ pub(crate) enum Removal {
 pub(crate) fn ghost(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     div()
         .id(id)
+        .flex()
+        .items_center()
+        .min_h(CONTROL_SM)
         .px_2()
-        .py_0p5()
         .rounded_md()
-        .text_xs()
+        .text_label()
         .text_color(rgb(MUTED))
         .cursor_pointer()
         .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
@@ -76,10 +81,12 @@ pub(crate) fn ghost(id: impl Into<ElementId>, label: impl Into<SharedString>) ->
 pub(crate) fn primary(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     div()
         .id(id)
+        .flex()
+        .items_center()
+        .min_h(CONTROL)
         .px_3()
-        .py_1()
         .rounded_md()
-        .text_xs()
+        .text_label()
         .font_weight(FontWeight::SEMIBOLD)
         .bg(rgb(ACCENT))
         .text_color(rgb(ACCENT_FG))
@@ -89,36 +96,15 @@ pub(crate) fn primary(id: impl Into<ElementId>, label: impl Into<SharedString>) 
 }
 
 pub(crate) fn status_dot(color: u32) -> Div {
-    div().size(px(7.)).rounded_full().bg(rgb(color))
-}
-
-pub(crate) fn icon_button(id: impl Into<ElementId>, icon: IconName, label: &'static str) -> Button {
-    // GPUI Kit 的自定义尺寸按钮将图标绘制为按钮宽度的 75%。
-    let side = match icon {
-        IconName::Copy | IconName::Pencil | IconName::Close | IconName::Ellipsis => 24.,
-        _ => 26.,
-    };
-    Button::new(id)
-        .icon(icon)
-        .ghost()
-        .with_size(px(side))
-        .opacity(
-            if matches!(icon, IconName::Copy | IconName::Pencil | IconName::Close) {
-                0.74
-            } else {
-                0.88
-            },
-        )
-        .tooltip(label)
+    div().size(DOT).rounded_full().bg(rgb(color))
 }
 
 fn disclosure(open: bool) -> Icon {
-    Icon::new(if open {
+    icon_sm(if open {
         IconName::ChevronDown
     } else {
         IconName::ChevronRight
     })
-    .with_size(px(17.))
 }
 
 fn fmt_ms(ms: u64) -> String {
@@ -190,7 +176,7 @@ impl Render for DesktopApp {
             .flex_col()
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
-            .text_sm()
+            .text_body()
             .capture_key_down(
                 cx.listener(|this, ev: &KeyDownEvent, window, cx| this.shortcut(ev, window, cx)),
             )
@@ -278,7 +264,7 @@ impl DesktopApp {
                     d.child(
                         div()
                             .flex_none()
-                            .text_xs()
+                            .text_label()
                             .text_color(rgb(MUTED))
                             .child(text),
                     )
@@ -291,7 +277,7 @@ impl DesktopApp {
                             .items_center()
                             .gap_1p5()
                             .whitespace_nowrap()
-                            .text_xs()
+                            .text_label()
                             .text_color(rgb(MUTED))
                             .child(status_dot(
                                 if w.view.retry.is_some() || w.view.approval_pending() {
@@ -324,11 +310,11 @@ impl DesktopApp {
                     .border_color(rgb(BORDER))
                     .child(
                         div()
-                            .size(px(18. + self.metrics.extra))
+                            .size(LOGO)
                             .rounded_md()
                             .bg(rgb(ACCENT))
                             .text_color(rgb(ACCENT_FG))
-                            .text_xs()
+                            .text_meta()
                             .font_weight(FontWeight::BOLD)
                             .flex()
                             .items_center()
@@ -348,7 +334,7 @@ impl DesktopApp {
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let current = self.current;
         let collapsed = self.config.sidebar_collapsed;
-        let toggle = icon_button(
+        let toggle = nav_button(
             "toggle-sidebar",
             if collapsed {
                 IconName::PanelLeftOpen
@@ -382,7 +368,7 @@ impl DesktopApp {
                 .child(toggle)
                 .when_some(current, |d, id| {
                     d.child(
-                        icon_button("rail-new", IconName::SquarePen, "新建会话  Ctrl+N").on_click(
+                        nav_button("rail-new", IconName::SquarePen, "新建会话  Ctrl+N").on_click(
                             cx.listener(move |app, _, _, cx| {
                                 app.new_session(id, cx);
                                 cx.notify();
@@ -392,7 +378,7 @@ impl DesktopApp {
                 })
                 .child(div().flex_1())
                 .child(
-                    icon_button("rail-settings", IconName::Settings, "设置").on_click(cx.listener(
+                    nav_button("rail-settings", IconName::Settings, "设置").on_click(cx.listener(
                         |app, _, _, cx| {
                             app.open_settings(cx);
                             cx.notify();
@@ -413,16 +399,23 @@ impl DesktopApp {
             list = list.child(self.render_workspace(w, current == Some(w.id), cx));
         }
         if let Some(e) = &self.config_error {
-            list = list.child(div().px_2().py_2().text_xs().text_color(rgb(DANGER)).child(
-                format!("{e}（修好或删掉这个文件后重启；在此之前不会写入它）"),
-            ));
+            list = list.child(
+                div()
+                    .px_2()
+                    .py_2()
+                    .text_label()
+                    .text_color(rgb(DANGER))
+                    .child(format!(
+                        "{e}（修好或删掉这个文件后重启；在此之前不会写入它）"
+                    )),
+            );
         }
         if self.workspaces.is_empty() {
             list = list.child(
                 div()
                     .px_2()
                     .py_4()
-                    .text_xs()
+                    .text_label()
                     .text_color(rgb(MUTED))
                     .child("点击上方的文件夹图标添加工作区。"),
             );
@@ -444,7 +437,7 @@ impl DesktopApp {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .text_xs()
+                    .text_label()
                     .text_color(rgb(MUTED))
                     .child(div().flex_1().font_weight(FontWeight::MEDIUM).child(
                         if self.show_archived {
@@ -454,7 +447,7 @@ impl DesktopApp {
                         },
                     ))
                     .child(
-                        icon_button(
+                        nav_button(
                             "archive-list",
                             if self.show_archived {
                                 IconName::ArrowLeft
@@ -474,7 +467,7 @@ impl DesktopApp {
                         })),
                     )
                     .child(
-                        icon_button("add-folder", IconName::FolderPlus, "添加工作区")
+                        nav_button("add-folder", IconName::FolderPlus, "添加工作区")
                             .on_click(cx.listener(|app, _, _, cx| app.add_folder(cx))),
                     )
                     .child(toggle),
@@ -483,32 +476,36 @@ impl DesktopApp {
                 div()
                     .px_2()
                     .pb_2()
-                    .child(Input::new(&self.search).small().cleanable(true)),
+                    .child(Input::new(&self.search).small().h(CONTROL).cleanable(true)),
             )
             .when_some(self.rename.as_ref(), |d, (id, path, input)| {
                 let (id, path, input) = (*id, path.clone(), input.clone());
                 d.child(
-                    div().px_2().pb_2().child(Input::new(&input).small()).child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .child(ghost("cancel-name", "取消").on_click(cx.listener(
-                                |app, _, _, cx| {
-                                    app.rename = None;
-                                    cx.notify();
-                                },
-                            )))
-                            .child(ghost("save-name", "保存名称").on_click(cx.listener(
-                                move |app, _, _, cx| {
-                                    app.session_action(
-                                        id,
-                                        &path,
-                                        Some(input.read(cx).value().to_string()),
-                                        cx,
-                                    );
-                                },
-                            ))),
-                    ),
+                    div()
+                        .px_2()
+                        .pb_2()
+                        .child(Input::new(&input).small().h(CONTROL))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .child(ghost("cancel-name", "取消").on_click(cx.listener(
+                                    |app, _, _, cx| {
+                                        app.rename = None;
+                                        cx.notify();
+                                    },
+                                )))
+                                .child(ghost("save-name", "保存名称").on_click(cx.listener(
+                                    move |app, _, _, cx| {
+                                        app.session_action(
+                                            id,
+                                            &path,
+                                            Some(input.read(cx).value().to_string()),
+                                            cx,
+                                        );
+                                    },
+                                ))),
+                        ),
                 )
             })
             .child(list)
@@ -525,12 +522,12 @@ impl DesktopApp {
                             .items_center()
                             .gap_2()
                             .px_2()
-                            .py_1p5()
+                            .min_h(ROW)
                             .rounded_md()
                             .cursor_pointer()
                             .text_color(rgb(MUTED))
                             .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
-                            .child(Icon::new(IconName::Settings).with_size(px(19.)))
+                            .child(icon_md(IconName::Settings))
                             .child("设置")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_settings(cx);
@@ -598,7 +595,7 @@ impl DesktopApp {
             .group(group_name.clone())
             .flex()
             .items_center()
-            .min_h(px(32. + self.metrics.extra * 2.))
+            .min_h(ROW)
             .px_1()
             .rounded_md()
             .when(is_current, |d| d.bg(rgb(PANEL)))
@@ -688,7 +685,7 @@ impl DesktopApp {
                 self.show_archived,
             );
             if visible.is_empty() && (!query.is_empty() || self.show_archived) {
-                sessions = sessions.child(div().text_xs().text_color(rgb(FAINT)).child(
+                sessions = sessions.child(div().text_label().text_color(rgb(FAINT)).child(
                     if query.is_empty() {
                         "暂无归档会话"
                     } else {
@@ -745,9 +742,9 @@ impl DesktopApp {
             .flex()
             .items_center()
             .pr_1()
-            .min_h(px(28. + self.metrics.extra * 2.))
+            .min_h(CONTROL)
             .rounded_md()
-            .text_size(rems(0.8125))
+            .text_label()
             .text_color(rgb(if selected { TEXT } else { MUTED }))
             .when(selected, |d| d.bg(rgb(HOVER)))
             .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
@@ -796,7 +793,7 @@ impl DesktopApp {
                             div()
                                 .flex_none()
                                 .text_color(rgb(FAINT))
-                                .text_xs()
+                                .text_meta()
                                 .child(crate::display::modified(s.modified)),
                         )
                     })
@@ -975,7 +972,7 @@ impl DesktopApp {
                 .gap_3()
                 .child(
                     div()
-                        .text_lg()
+                        .text_title()
                         .font_weight(FontWeight::SEMIBOLD)
                         .child("goPi"),
                 )
@@ -1008,7 +1005,7 @@ impl DesktopApp {
                     .flex()
                     .items_center()
                     .px_3()
-                    .text_xs()
+                    .text_label()
                     .text_color(rgb(MUTED))
                     .child("当前会话已归档")
                     .child(ghost("restore-session", "恢复会话").on_click(
@@ -1032,7 +1029,7 @@ impl DesktopApp {
                             .id("process-error")
                             .flex_1()
                             .min_w_0()
-                            .max_h(px(82.))
+                            .max_h(rems(5.25))
                             .overflow_y_scroll()
                             .child(msg.clone()),
                     )
@@ -1053,7 +1050,7 @@ impl DesktopApp {
                     .py_2()
                     .rounded_md()
                     .bg(rgba(0xef6b6b18))
-                    .text_xs()
+                    .text_label()
                     .flex()
                     .gap_3()
                     .child(
@@ -1061,7 +1058,7 @@ impl DesktopApp {
                             .id("error-message")
                             .flex_1()
                             .min_w_0()
-                            .max_h(px(82.))
+                            .max_h(rems(5.25))
                             .overflow_y_scroll()
                             .child(err.clone()),
                     )
@@ -1165,13 +1162,13 @@ impl DesktopApp {
                     .gap_2()
                     .child(
                         div()
-                            .text_lg()
+                            .text_title()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(w.entry.name.clone()),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_label()
                             .text_color(rgb(FAINT))
                             .child(w.entry.path.display().to_string()),
                     )
@@ -1208,7 +1205,7 @@ impl DesktopApp {
             panel = panel.child(
                 layout
                     .column()
-                    .text_xs()
+                    .text_label()
                     .text_color(rgb(DANGER))
                     .flex()
                     .items_center()
@@ -1228,7 +1225,7 @@ impl DesktopApp {
             .flex()
             .items_center()
             .gap_2()
-            .text_xs()
+            .text_label()
             .text_color(rgb(MUTED));
         if let Some(phase) = w.phase().filter(|_| !w.view.approval_pending()) {
             let mut label = phase.to_string();
@@ -1306,9 +1303,9 @@ impl DesktopApp {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .min_h(px(26.))
+                    .min_h(CONTROL_SM)
                     .cursor_pointer()
-                    .text_xs()
+                    .text_label()
                     .text_color(rgb(MUTED))
                     .hover(|s| s.text_color(rgb(TEXT)))
                     .child(disclosure(open))
@@ -1363,7 +1360,7 @@ impl DesktopApp {
                                 .justify_end()
                                 .items_center()
                                 .gap_1()
-                                .text_xs()
+                                .text_meta()
                                 .text_color(rgb(FAINT))
                                 .child(crate::display::clock(*timestamp))
                                 .when(!text.is_empty(), |d| {
@@ -1429,7 +1426,7 @@ impl DesktopApp {
                             .flex()
                             .items_center()
                             .gap_1()
-                            .text_xs()
+                            .text_meta()
                             .text_color(rgb(FAINT))
                             .child(crate::display::clock(*timestamp))
                             .when(!body.is_empty(), |d| d.child(copy_button(i, body, cx))),
@@ -1438,17 +1435,17 @@ impl DesktopApp {
                 if let Some(e) = error_message {
                     col = col.child(
                         div()
-                            .text_xs()
+                            .text_label()
                             .text_color(rgb(DANGER))
                             .child(format!("出错：{e}"))
                             .child(copy_error(&format!("assistant-{i}"), e, cx)),
                     );
                 } else if stop_reason.as_deref() == Some("aborted") {
-                    col = col.child(div().text_xs().text_color(rgb(MUTED)).child("已中断"));
+                    col = col.child(div().text_label().text_color(rgb(MUTED)).child("已中断"));
                 } else if stop_reason.as_deref() == Some("length") {
                     col = col.child(
                         div()
-                            .text_xs()
+                            .text_label()
                             .text_color(rgb(WARN))
                             .child("回复达到长度上限，被截断"),
                     );
@@ -1473,7 +1470,7 @@ impl DesktopApp {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .text_xs()
+                    .text_label()
                     .text_color(rgb(color))
                     .child(text.clone());
                 if *tone == Tone::Error {
@@ -1509,7 +1506,7 @@ impl DesktopApp {
                             .py_2()
                             .rounded_md()
                             .bg(rgb(PANEL))
-                            .text_xs()
+                            .text_label()
                             .text_color(rgb(MUTED))
                             .child(clip(d, 8000)),
                     );
@@ -1536,7 +1533,7 @@ impl DesktopApp {
                     _ => {}
                 }
                 div()
-                    .text_xs()
+                    .text_meta()
                     .text_color(rgb(FAINT))
                     .child(t)
                     .id(SharedString::from(format!("cost-{i}")))
@@ -1548,7 +1545,7 @@ impl DesktopApp {
                             "输入 {}   输出 {}\n缓存命中 {}   缓存写入 {}",
                             usage.input, usage.output, usage.cache_read, usage.cache_write
                         );
-                        d.child(Icon::new(IconName::Info).with_size(px(15.)))
+                        d.child(icon_sm(IconName::Info))
                             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     })
                     .into_any_element()
@@ -1573,13 +1570,13 @@ impl DesktopApp {
             .child(
                 div()
                     .id(SharedString::from(key))
-                    .text_xs()
+                    .text_label()
                     .text_color(rgb(MUTED))
                     .cursor_pointer()
                     .flex()
                     .items_center()
                     .gap_1()
-                    .min_h(px(26.))
+                    .min_h(CONTROL_SM)
                     .hover(|s| s.text_color(rgb(TEXT)))
                     .child(disclosure(open))
                     .child(if done { "思考" } else { "思考中…" })
@@ -1594,7 +1591,7 @@ impl DesktopApp {
                         .pl_3()
                         .border_l_2()
                         .border_color(rgb(BORDER))
-                        .text_xs()
+                        .text_label()
                         .text_color(rgb(MUTED))
                         .child(clip(text, 20000)),
                 )
@@ -1614,7 +1611,7 @@ impl DesktopApp {
                 col = col.child(
                     div()
                         .font_family("Consolas")
-                        .text_xs()
+                        .text_label()
                         .child(clip(text, 12000)),
                 );
             }
@@ -1682,11 +1679,11 @@ impl DesktopApp {
                     .py_1p5()
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(PANEL)))
-                    .child(disclosure(open))
+                    .child(disclosure(open).text_color(rgb(MUTED)))
                     .child(
                         div()
                             .font_family("Consolas")
-                            .text_xs()
+                            .text_label()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(t.name.clone()),
                     )
@@ -1695,11 +1692,11 @@ impl DesktopApp {
                             .flex_1()
                             .truncate()
                             .font_family("Consolas")
-                            .text_xs()
+                            .text_label()
                             .text_color(rgb(MUTED))
                             .child(tool_summary(t)),
                     )
-                    .child(div().text_xs().text_color(rgb(color)).child(status))
+                    .child(div().text_label().text_color(rgb(color)).child(status))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle(&k);
                         cx.notify();
@@ -1718,7 +1715,7 @@ impl DesktopApp {
                     .border_t_1()
                     .border_color(rgb(BORDER))
                     .font_family("Consolas")
-                    .text_xs()
+                    .text_label()
                     .text_color(rgb(MUTED))
                     .child(clip(&t.args_text, 4000)),
             );
@@ -1745,7 +1742,7 @@ impl DesktopApp {
                     .border_t_1()
                     .border_color(rgb(BORDER))
                     .font_family("Consolas")
-                    .text_xs()
+                    .text_label()
                     .text_color(rgb(if t.status == ToolStatus::Error {
                         DANGER
                     } else {
@@ -1776,7 +1773,7 @@ impl DesktopApp {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_xs()
+                    .text_label()
                     .text_color(rgb(WARN))
                     .child(format!("审批 · {name}"))
                     .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx)),
@@ -1814,12 +1811,12 @@ impl DesktopApp {
             .child(
                 div()
                     .id(SharedString::from(format!("approval-args-{}", t.id)))
-                    .max_h(px(84.))
+                    .max_h(rems(5.5))
                     .overflow_y_scroll()
                     .px_3()
                     .py_1()
                     .font_family("Consolas")
-                    .text_xs()
+                    .text_label()
                     .border_b_1()
                     .border_color(rgb(BORDER))
                     .child(t.args_text.clone()),
@@ -1837,7 +1834,7 @@ impl DesktopApp {
 
         let mut queue = div()
             .id("message-queue")
-            .max_h(px(68.))
+            .max_h(rems(4.5))
             .overflow_y_scroll()
             .flex()
             .flex_col()
@@ -1845,7 +1842,7 @@ impl DesktopApp {
         for s in &w.view.queue_steering {
             queue = queue.child(
                 div()
-                    .text_xs()
+                    .text_label()
                     .text_color(rgb(MUTED))
                     .child(format!("插话（排队中）：{s}")),
             );
@@ -1853,7 +1850,7 @@ impl DesktopApp {
         for s in &w.view.queue_follow_up {
             queue = queue.child(
                 div()
-                    .text_xs()
+                    .text_label()
                     .text_color(rgb(MUTED))
                     .child(format!("追加（排队中）：{s}")),
             );
@@ -1877,10 +1874,12 @@ impl DesktopApp {
                 .id("stop")
                 .flex_none()
                 .whitespace_nowrap()
+                .flex()
+                .items_center()
+                .min_h(CONTROL)
                 .px_3()
-                .py_1()
                 .rounded_md()
-                .text_xs()
+                .text_label()
                 .font_weight(FontWeight::SEMIBOLD)
                 .bg(rgb(DANGER))
                 .text_color(rgb(0xffffff))
@@ -1912,9 +1911,9 @@ impl DesktopApp {
                     .flex()
                     .items_center()
                     .px_2()
-                    .py_0p5()
+                    .min_h(CONTROL_SM)
                     .gap_1()
-                    .text_xs()
+                    .text_label()
                     .text_color(rgb(MUTED))
                     .rounded_md()
                     .cursor_pointer()
@@ -2041,7 +2040,7 @@ impl DesktopApp {
             .when(running && !w.view.approval_pending(), |d| {
                 d.child(
                     div()
-                        .text_xs()
+                        .text_meta()
                         .text_color(rgb(FAINT))
                         .child("Enter 插话 · Ctrl+Enter 追加 · Esc 中断"),
                 )
@@ -2054,7 +2053,7 @@ impl DesktopApp {
         let w = self.current_ws().expect("current workspace");
         let panel = div()
             .id("composer-menu")
-            .max_h(px(214.))
+            .max_h(rems(14.))
             .overflow_y_scroll()
             .flex()
             .flex_col()
@@ -2071,7 +2070,7 @@ impl DesktopApp {
                 if w.models.is_empty() {
                     panel = panel.child(
                         div()
-                            .text_xs()
+                            .text_label()
                             .text_color(rgb(MUTED))
                             .child("没有配置模型（在左下角「设置」→ 模型服务商里添加）"),
                     );
@@ -2082,7 +2081,7 @@ impl DesktopApp {
                         panel = panel.child(
                             div()
                                 .pt_1()
-                                .text_xs()
+                                .text_meta()
                                 .text_color(rgb(FAINT))
                                 .child(m.provider_name.clone()),
                         );
@@ -2100,7 +2099,7 @@ impl DesktopApp {
                             .px_2()
                             .py_1()
                             .rounded_md()
-                            .text_xs()
+                            .text_label()
                             .when(selected, |d| d.bg(rgb(HOVER)))
                             .when(!has_key, |d| d.text_color(rgb(FAINT)))
                             .when(has_key, |d| d.cursor_pointer().hover(|s| s.bg(rgb(HOVER))))
@@ -2135,7 +2134,7 @@ impl DesktopApp {
                         .border_color(rgb(BORDER))
                         .child(
                             div()
-                                .text_xs()
+                                .text_label()
                                 .text_color(rgb(FAINT))
                                 .mr_1()
                                 .child("思考强度"),
@@ -2160,7 +2159,7 @@ impl DesktopApp {
                     return panel
                         .child(
                             div()
-                                .text_xs()
+                                .text_label()
                                 .text_color(rgb(MUTED))
                                 .child("还没有用量数据"),
                         )
@@ -2202,14 +2201,14 @@ impl DesktopApp {
                     );
                 panel
                     .gap_2()
-                    .child(div().text_xs().child(format!(
+                    .child(div().text_label().child(format!(
                         "上下文已用 {} / {}（{:.0}%）",
                         fmt_tokens(s.context_tokens),
                         fmt_tokens(s.context_window),
                         pct * 100.
                     )))
                     .child(bar)
-                    .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                    .child(div().text_label().text_color(rgb(MUTED)).child(format!(
                         "超过 {} 时自动压缩（橙色线）",
                         fmt_tokens(s.context_window.saturating_sub(s.reserve_tokens))
                     )))
@@ -2244,7 +2243,6 @@ fn visible_sessions<'a>(
 fn copy_error(key: &str, text: &str, cx: &mut Context<DesktopApp>) -> impl IntoElement {
     let text = text.to_owned();
     ghost(SharedString::from(format!("copy-error-{key}")), "复制错误")
-        .text_xs()
         .flex_none()
         .on_click(cx.listener(move |app, _, _, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));

@@ -2,8 +2,9 @@
 use crate::{
     app::{DesktopApp, Menu, Pending, View, Workspace},
     composer::{self, Attachment, Suggestion},
+    scale::{TextScale as _, icon_button},
     state::Item,
-    ui::{HOVER, MUTED, OK, ghost, icon_button},
+    ui::{HOVER, MUTED, OK, ghost},
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -388,11 +389,13 @@ impl DesktopApp {
     pub(crate) fn composer_tools(&self, w: &Workspace, cx: &mut Context<Self>) -> AnyElement {
         let id = w.id;
         let c = &w.composer;
-        let mut col = div().flex().flex_col().gap_1().text_xs();
+        let mut col = div().flex().flex_col().gap_1().text_label();
         let mut bar = div()
             .flex()
             .items_center()
             .gap_1()
+            // 图标在 24px 按钮里左右各空 5px，再补 3px，和输入文字、模型名左对齐。
+            .pl(rems(0.1875))
             .text_color(rgb(MUTED))
             .child(
                 icon_button("attach", IconName::Paperclip, "添加图片或文件")
@@ -476,7 +479,7 @@ impl DesktopApp {
                 .flex()
                 .flex_wrap()
                 .gap_1()
-                .max_h(px(86.))
+                .max_h(rems(5.5))
                 .overflow_y_scroll();
             for (i, f) in c.draft().files.iter().enumerate() {
                 let mut chip = div()
@@ -485,7 +488,7 @@ impl DesktopApp {
                     .rounded_md()
                     .bg(rgb(HOVER))
                     .pl_2()
-                    .child(div().truncate().max_w(px(195.)).child(f.label()));
+                    .child(div().truncate().max_w(rems(13.)).child(f.label()));
                 if matches!(f, Attachment::Paste(_)) {
                     chip = chip.child(ghost(("paste", i), "展开").on_click(cx.listener(
                         move |this, _, window, cx| {

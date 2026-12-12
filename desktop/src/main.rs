@@ -14,6 +14,7 @@ mod display;
 #[cfg(windows)]
 mod instance;
 mod rpc;
+mod scale;
 mod settings;
 mod state;
 mod timeline;

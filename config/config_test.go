@@ -281,3 +281,76 @@ func TestApprovalModePersistenceAndValidation(t *testing.T) {
 		t.Fatal("invalid approvalMode should fail")
 	}
 }
+
+func TestSharedStoreDoesNotRestoreTurbo(t *testing.T) {
+	a, path := load(t, `{"approvalMode":"turbo"}`, Overrides{})
+	b, err := Load(path, Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = a.SetDefaults(DefaultsUpdate{ApprovalMode: ptr("default")}); err != nil {
+		t.Fatal(err)
+	}
+	if b.ApprovalMode() != "default" {
+		t.Fatal("stale approval mode")
+	}
+	if err = b.SetDefaults(DefaultsUpdate{AutoRetry: ptr(false)}); err != nil {
+		t.Fatal(err)
+	}
+	if a.AutoRetry() || a.ApprovalMode() != "default" {
+		t.Fatal("stale write")
+	}
+	if err = b.SetDefaults(DefaultsUpdate{ApprovalMode: ptr("turbo")}); err != nil {
+		t.Fatal(err)
+	}
+	if a.ApprovalMode() != "turbo" {
+		t.Fatal("not refreshed")
+	}
+	if err = os.WriteFile(path, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if a.ApprovalMode() != "default" || a.SetDefaults(DefaultsUpdate{}) == nil {
+		t.Fatal("must fail closed on malformed settings")
+	}
+}
+
+func TestConcurrentSharedStore(t *testing.T) {
+	a, path := load(t, twoProviders, Overrides{})
+	b, err := Load(path, Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 10; i++ {
+		on := i%2 != 0
+		done := make(chan error, 2)
+		go func() { done <- a.SetDefaults(DefaultsUpdate{AutoRetry: &on}) }()
+		go func() { done <- b.SetDefaults(DefaultsUpdate{AutoCompaction: &on}) }()
+		for range 2 {
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if a.AutoCompaction() != on || b.AutoRetry() != on {
+			t.Fatal("lost concurrent update")
+		}
+	}
+}
+
+func TestSharedStoreRespectsEmptyProviders(t *testing.T) {
+	a, path := load(t, twoProviders, Overrides{})
+	b, err := Load(path, Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"deepseek", "anthropic"} {
+		if err := a.DeleteProvider(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b.SetDefaults(DefaultsUpdate{AutoRetry: ptr(false)}); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.Public().Providers) != 0 {
+		t.Fatal("deleted provider came back")
+	}
+}

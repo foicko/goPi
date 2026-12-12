@@ -32,7 +32,7 @@ gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
 
 ## 生命周期
 
-1. 启动后第一条输出是 `session_loaded`（goPi 增加，pi 没有）：带着当前会话的全部消息。换了会话（`new_session`、`switch_session`、`fork`、`clone`、`branch`）之后也会发。客户端用该事件重建会话界面。
+1. 启动后第一条输出是 `session_loaded`（goPi 增加，pi 没有）：默认带着当前会话的全部消息。换了会话（`new_session`、`switch_session`、`fork`、`clone`、`branch`）之后也会发。客户端用该事件重建会话界面。
 2. `prompt` 的回应只表示"已接受"（`disposition: "started"`），之后事件流式到来；**等到 `agent_settled` 才算做完**（中间可能有自动重试、压缩、插话、追加）。
 3. 一次只能有一个操作（运行或手动压缩）。运行中再发 `prompt` 要写 `streamingBehavior: "steer" | "followUp"`，否则报错。
 4. 工具审批（goPi 增加）：需要审批时发 `tool_approval_request` 事件，客户端回 `approve` 命令；`-yes` 或设置里的 Turbo 模式不问。审批的"总是允许"只在当前会话里有效，换会话后重新问。
@@ -57,7 +57,7 @@ gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
 | `set_auto_compaction` / `set_auto_retry` | `enabled` | | 写进设置文件（演示模式只改当前会话） |
 | `abort_retry` | | | 取消正在等待的自动重试 |
 | `get_session_stats` | | `SessionStats` | |
-| `switch_session` | `sessionPath` | `{cancelled:false}` | 打开一个会话文件；`-no-session` / `-demo` 时不可用 |
+| `switch_session` | `sessionPath` | `{cancelled:false}` | 只允许打开会话头中工作目录与当前工作区一致的文件。`-no-session` / `-demo` 时不可用 |
 | `fork` | `entryId` | `{text, cancelled:false}` | 从某条用户消息之前分出新会话并切过去，`text` 是那条消息 |
 | `clone` | | `{cancelled:false}` | 复制整条当前路线成新会话并切过去 |
 | `get_fork_messages` | | `{messages:[{entryId, text}]}` | 可以作为 `fork` / `branch` 起点的用户消息（不含压缩摘要） |
@@ -98,3 +98,21 @@ gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
 ## 检查事件流
 
 事件没有 Envelope。去掉回应、给每个事件包上 `{"id":n,"at":n,"event":…}` 后交给 `protocol.CheckStream`（`rpc/mode_test.go` 的 `checkEvents` 就是这样做的）。
+
+## 桌面端历史分页
+
+桌面端启动时传入 `-paged-history`。此时 `session_loaded` 只发送最新一页，通常 48 条。页首遇到工具结果时会向前扩展，确保包含对应的工具调用。消息中的图片和工具输出用 `detailIndex` 指向原始内容。默认 RPC 和 `get_messages` 仍返回完整消息。
+
+- `history_page` 接收 `historyId` 和上一页返回的 `before`，按时间顺序返回更早的一页。返回的 `before` 为零时已经到达开头。
+- `history_detail` 接收 `historyId` 和 `index`（消息的 `detailIndex`），返回 `content` 数组。
+- 每次 `session_loaded` 更新 `historyId`，旧快照的请求会失败。后续实时消息照常通过事件发送。
+
+分页模式下，`session_loaded` 还包括已保存会话的 `sessionFile`。桌面端用 `fork_for_edit` 和 `editTimestamp` 在当前分支中定位原始用户消息，成功时先发送新分支的 `session_loaded`，随后响应携带 `text` 和 `images`。时间戳重复或已不在当前分支会被拒绝。
+
+分页模式的 `request_phase` 事件有 `connecting` 和 `waiting` 两个阶段，分别表示开始获取连接和请求写入完成。预检失败且用户消息尚未进入对话时，`prompt_returned` 将原文和图片退回桌面端。
+
+- 桌面分页中的任务起始用户消息带有 taskTokens，按完整任务汇总模型返回的用量，跨页也只计一次。
+- export_markdown 返回 data.markdown 字符串，包含当前分支的用户和助手正文。客户端负责保存文件。
+
+- set_session_archived 接收当前会话的 sessionId 和布尔值 archived。传 true 归档，传 false 恢复。会话 ID 不匹配或未传布尔值时拒绝操作。list_sessions 同时返回普通和归档会话。
+- taskUsage 与 taskTokens 使用同一任务范围，包含 input、output、cacheRead、cacheWrite 和 totalTokens。输出已包含推理用量。

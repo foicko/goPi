@@ -6,7 +6,7 @@
 //! 和 reducer.ts 的差别：
 //! - RPC 的事件没有 Envelope（没有 id 和 at），所以没有"忽略重复 id"这一步，时间由调用方传入（收到事件的时刻）。
 //! - Rust 里就地修改（`&mut self`），不做不可变更新：GPUI 不靠引用比较判断重绘，改完调用 `cx.notify()` 即可。
-//! - 分页历史（`before`、`prependHistory`）先不做：桌面端拿到的 `session_loaded` 是完整的。
+//! - 历史分页只向前插入，保留正在运行的任务和审批状态。
 //! - 事件用 `serde_json::Value` 读，不为每种事件定义结构体：协议以 docs/event-contract.md 为准，
 //!   这里只取界面要的字段，不认识的事件和字段一律忽略。
 
@@ -38,6 +38,7 @@ pub struct ToolView {
     /// pending / once / always / deny / aborted
     pub approval: Option<String>,
     pub result_text: String,
+    pub detail: Option<u64>,
     pub partial_text: String,
     pub duration_ms: Option<u64>,
 }
@@ -59,9 +60,12 @@ pub enum Tone {
 #[derive(Clone, Debug)]
 pub enum Item {
     User {
+        timestamp: i64,
         text: String,
+        detail: Option<u64>,
     },
     Assistant {
+        timestamp: i64,
         blocks: Vec<Block>,
         stop_reason: Option<String>,
         error_message: Option<String>,
@@ -79,6 +83,8 @@ pub enum Item {
         ms: u64,
         outcome: Option<&'static str>,
         wait_ms: Option<u64>,
+        tokens: u64,
+        usage: TokenDetails,
     },
 }
 
@@ -98,14 +104,22 @@ pub struct Settled {
 
 #[derive(Clone, Debug, Default)]
 pub struct SessionView {
+    pub history_id: u64,
+    pub before: u64,
     pub items: Vec<Item>,
     pub tools: HashMap<String, ToolView>,
     /// agent_start（或 compaction_start）到 agent_settled 之间。
     pub running: bool,
+    pub request_phase: Option<&'static str>,
+    pub active_tools: usize,
+    pub tool_count: usize,
     pub turn: u32,
+    pub task_tokens: u64,
+    pub task_usage: TokenDetails,
     pub task_started_at: Option<u64>,
     approval_wait_ms: u64,
     approval_since: Option<u64>,
+    pending_approvals: Vec<String>,
     /// 正在流式输出的块类型：thinking / text / tool。
     pub streaming: Option<&'static str>,
     pub last_settled: Option<Settled>,
@@ -197,13 +211,15 @@ impl SessionView {
     /// fromMessages：从一组消息直接得到界面状态（session_loaded 用）。
     /// 恢复出来的工具都已经结束了：有结果的按 isError 显示，没有结果的（工具没执行）显示为失败。
     fn load_messages(&mut self, messages: &Value, durations: &Value) {
-        let mut pending: Option<u64> = None;
-        let flush = |items: &mut Vec<Item>, p: &mut Option<u64>| {
-            if let Some(ms) = p.take().filter(|ms| *ms > 0) {
+        let mut pending: Option<(u64, u64, TokenDetails)> = None;
+        let flush = |items: &mut Vec<Item>, p: &mut Option<(u64, u64, TokenDetails)>| {
+            if let Some((ms, tokens, usage)) = p.take().filter(|(ms, ..)| *ms > 0) {
                 items.push(Item::Duration {
                     ms,
                     outcome: None,
                     wait_ms: None,
+                    tokens,
+                    usage,
                 });
             }
         };
@@ -224,13 +240,22 @@ impl SessionView {
                     }
                     if let Some(ms) = durations.get(ts.to_string()).and_then(Value::as_u64) {
                         flush(&mut self.items, &mut pending);
-                        pending = Some(ms);
+                        pending = Some((
+                            ms,
+                            m["taskTokens"].as_u64().unwrap_or_default(),
+                            TokenDetails::read(&m["taskUsage"]),
+                        ));
                     }
-                    self.items.push(Item::User { text });
+                    self.items.push(Item::User {
+                        timestamp: m["timestamp"].as_i64().unwrap_or_default(),
+                        text,
+                        detail: m["detailIndex"].as_u64(),
+                    });
                 }
                 Some("assistant") => {
                     let blocks = self.blocks_of(m);
                     self.items.push(Item::Assistant {
+                        timestamp: m["timestamp"].as_i64().unwrap_or_default(),
                         blocks,
                         stop_reason: opt_s(m, "stopReason"),
                         error_message: opt_s(m, "errorMessage"),
@@ -243,6 +268,7 @@ impl SessionView {
                         } else {
                             ToolStatus::Success
                         };
+                        t.detail = m["detailIndex"].as_u64();
                         t.result_text = text_of(&m["content"]);
                     }
                 }
@@ -255,6 +281,20 @@ impl SessionView {
                 t.status = ToolStatus::Error;
             }
         }
+    }
+
+    pub fn prepend(&mut self, page: &Value) {
+        if u(page, "historyId") != self.history_id || u(page, "before") >= self.before {
+            return;
+        }
+        let mut older = Self::default();
+        older.load_messages(&page["messages"], &page["taskDurations"]);
+        older.items.append(&mut self.items);
+        self.items = older.items;
+        for (id, tool) in older.tools {
+            self.tools.entry(id).or_insert(tool);
+        }
+        self.before = u(page, "before");
     }
 
     fn last_assistant(&mut self) -> Option<&mut Vec<Block>> {
@@ -356,6 +396,15 @@ impl SessionView {
         }
     }
 
+    pub fn pending_tool(&self) -> Option<&ToolView> {
+        self.pending_approvals
+            .first()
+            .and_then(|id| self.tools.get(id))
+    }
+
+    pub fn approval_pending(&self) -> bool {
+        self.approval_since.is_some()
+    }
     fn end_approval_wait(&mut self, at: u64) {
         if let Some(since) = self.approval_since.take() {
             self.approval_wait_ms += at.saturating_sub(since);
@@ -377,24 +426,46 @@ impl SessionView {
         match ev["type"].as_str().unwrap_or("") {
             "session_loaded" => {
                 *self = SessionView::default();
+                self.history_id = u(ev, "historyId");
+                self.before = u(ev, "before");
                 self.load_messages(&ev["messages"], &ev["taskDurations"]);
             }
             "agent_start" => {
                 // 自动重试会再发一次 agent_start（同一个任务里），所以任务的开始时间只在第一次记。
                 self.running = true;
                 self.turn = 0;
+                if self.task_started_at.is_none() {
+                    self.task_tokens = 0;
+                    self.task_usage = TokenDetails::default();
+                    self.tool_count = 0;
+                    self.active_tools = 0;
+                }
                 self.task_started_at.get_or_insert(at);
                 self.last_settled = None;
                 self.retry = None;
             }
-            "turn_start" => self.turn += 1,
+            "turn_start" => {
+                self.turn += 1;
+                self.request_phase = None;
+            }
+            "request_phase" if self.running => {
+                self.request_phase = match ev["phase"].as_str() {
+                    Some("connecting") => Some("连接模型服务"),
+                    Some("waiting") => Some("等待首个 Token"),
+                    _ => None,
+                }
+            }
+
             "message_start" => {
                 let m = &ev["message"];
                 match m["role"].as_str() {
                     Some("user") => self.items.push(Item::User {
+                        timestamp: m["timestamp"].as_i64().unwrap_or_default(),
+                        detail: None,
                         text: text_of(&m["content"]),
                     }),
                     Some("assistant") => self.items.push(Item::Assistant {
+                        timestamp: m["timestamp"].as_i64().unwrap_or_default(),
                         blocks: Vec::new(),
                         stop_reason: None,
                         error_message: None,
@@ -404,17 +475,29 @@ impl SessionView {
             }
             "message_update" => self.apply_block_event(&ev["assistantMessageEvent"]),
             "message_end" => {
+                self.request_phase = None;
                 // message_end 带的是消息的最终权威版本：整个替换流式拼出来的内容。
                 let m = &ev["message"];
                 if m["role"] == "assistant" {
+                    let usage = &m["usage"];
+                    let details = TokenDetails::read(usage);
+                    self.task_tokens += usage["totalTokens"]
+                        .as_u64()
+                        .filter(|n| *n > 0)
+                        .unwrap_or_else(|| details.sum());
+                    self.task_usage.add(details);
                     let final_blocks = self.blocks_of(m);
                     if let Some(Item::Assistant {
+                        timestamp,
                         blocks,
                         stop_reason,
                         error_message,
                         ..
                     }) = self.items.last_mut()
                     {
+                        if let Some(ts) = m["timestamp"].as_i64().filter(|ts| *ts > 0) {
+                            *timestamp = ts;
+                        }
                         *blocks = final_blocks;
                         *stop_reason = opt_s(m, "stopReason");
                         *error_message = opt_s(m, "errorMessage");
@@ -423,6 +506,8 @@ impl SessionView {
                 }
             }
             "tool_execution_start" => {
+                self.active_tools += 1;
+                self.tool_count += 1;
                 if let Some(t) = self.tools.get_mut(ev["toolCallId"].as_str().unwrap_or("")) {
                     t.status = ToolStatus::Running;
                     t.args = ev["args"].clone();
@@ -430,14 +515,30 @@ impl SessionView {
                 }
             }
             "tool_approval_request" => {
-                self.approval_since.get_or_insert(at);
-                if let Some(t) = self.tools.get_mut(ev["toolCallId"].as_str().unwrap_or("")) {
-                    t.status = ToolStatus::Waiting;
-                    t.approval = Some("pending".into());
+                let id = s(ev, "toolCallId");
+                if id.is_empty() {
+                    return;
                 }
+                self.approval_since.get_or_insert(at);
+                if !self.pending_approvals.contains(&id) {
+                    self.pending_approvals.push(id.clone());
+                }
+                let t = self
+                    .tools
+                    .entry(id.clone())
+                    .or_insert_with(|| ToolView::new(&id, &s(ev, "toolName")));
+                if let Some(args) = ev.get("args") {
+                    t.args = args.clone();
+                    t.args_text = pretty(args);
+                }
+                t.status = ToolStatus::Waiting;
+                t.approval = Some("pending".into());
             }
             "tool_approval_resolved" => {
-                self.end_approval_wait(at);
+                self.pending_approvals.retain(|id| ev["toolCallId"] != *id);
+                if self.pending_approvals.is_empty() {
+                    self.end_approval_wait(at);
+                }
                 let decision = s(ev, "decision");
                 if let Some(t) = self.tools.get_mut(ev["toolCallId"].as_str().unwrap_or("")) {
                     if decision == "once" || decision == "always" {
@@ -452,6 +553,7 @@ impl SessionView {
                 }
             }
             "tool_execution_end" => {
+                self.active_tools = self.active_tools.saturating_sub(1);
                 if let Some(t) = self.tools.get_mut(ev["toolCallId"].as_str().unwrap_or("")) {
                     t.status = if ev["isError"].as_bool().unwrap_or(false) {
                         ToolStatus::Error
@@ -465,11 +567,14 @@ impl SessionView {
             }
             "agent_end" => self.streaming = None,
             "agent_settled" => {
+                self.pending_approvals.clear();
                 self.end_approval_wait(at); // 中断时可能还停在审批上
                 let wait = std::mem::take(&mut self.approval_wait_ms);
                 let aborted = ev["aborted"].as_bool().unwrap_or(false);
                 let error_message = opt_s(ev, "errorMessage");
                 self.running = false;
+                self.request_phase = None;
+                self.active_tools = 0;
                 self.streaming = None;
                 self.retry = None;
                 self.compacting = None;
@@ -490,6 +595,8 @@ impl SessionView {
                         ms: at.saturating_sub(start),
                         outcome,
                         wait_ms: (wait >= 1000).then_some(wait),
+                        tokens: self.task_tokens,
+                        usage: self.task_usage,
                     });
                 }
             }
@@ -507,6 +614,7 @@ impl SessionView {
                     _ => "手动",
                 };
                 self.compacting = None;
+                self.request_phase = None;
                 let result = &ev["result"];
                 if result.is_object() {
                     let tail = if ev["willRetry"].as_bool().unwrap_or(false) {
@@ -595,10 +703,7 @@ impl SessionView {
                 if !discarded.is_empty() {
                     self.items.push(Item::Notice {
                         tone: Tone::Warn,
-                        text: format!(
-                            "{} 条排队的消息没有送出（运行被中断或出错）",
-                            discarded.len()
-                        ),
+                        text: format!("{} 条消息没有送出（运行被中断或出错）", discarded.len()),
                         detail: None,
                         restore: Some(discarded.join("\n\n")),
                         retry: false,
@@ -620,6 +725,7 @@ impl ToolView {
             status: ToolStatus::Pending,
             approval: None,
             result_text: String::new(),
+            detail: None,
             partial_text: String::new(),
             duration_ms: None,
         }
@@ -865,5 +971,116 @@ mod tests {
             ] => assert_eq!(r, "再画个图"),
             other => panic!("unexpected tail: {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod pagination_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn pending_tool_stays_available_after_new_messages() {
+        let mut v = SessionView::default();
+        v.apply(&json!({"type":"session_loaded","messages":[{"role":"assistant","content":[{"type":"toolCall","id":"call","name":"read","arguments":{"path":"a.txt"}}]}]}),0);
+        v.apply(
+            &json!({"type":"tool_approval_request","toolCallId":"call"}),
+            1,
+        );
+        v.apply(
+            &json!({"type":"message_start","message":{"role":"assistant"}}),
+            2,
+        );
+        v.apply(&json!({"type":"tool_approval_request","toolCallId":"next","toolName":"write","args":{"path":"b.txt"}}),2);
+        assert_eq!(v.pending_tool().unwrap().name, "read");
+        v.apply(
+            &json!({"type":"tool_approval_resolved","toolCallId":"call","decision":"deny"}),
+            3,
+        );
+        assert_eq!(v.pending_tool().unwrap().args["path"], "b.txt");
+        assert!(v.approval_pending());
+        v.apply(&json!({"type":"agent_settled","aborted":true}), 4);
+        assert!(v.pending_tool().is_none());
+        assert!(!v.approval_pending());
+    }
+    #[test]
+    fn usage_survives_retry_and_resets_between_tasks() {
+        let mut v = SessionView::default();
+        for usage in [
+            json!({"totalTokens":12}),
+            json!({"input":1,"output":3,"reasoning":2,"cacheRead":4}),
+        ] {
+            v.apply(&json!({"type":"agent_start"}), 1);
+            v.apply(
+                &json!({"type":"message_end","message":{"role":"assistant","usage":usage}}),
+                2,
+            );
+        }
+        v.apply(&json!({"type":"agent_settled"}), 3);
+        assert!(matches!(
+            v.items.last(),
+            Some(Item::Duration { tokens: 20, .. })
+        ));
+        v.apply(&json!({"type":"agent_start"}), 4);
+        v.apply(&json!({"type":"agent_settled"}), 5);
+        assert!(matches!(
+            v.items.last(),
+            Some(Item::Duration { tokens: 0, .. })
+        ));
+        v.apply(&json!({"type":"session_loaded","messages":[{"role":"user","timestamp":1,"taskTokens":20}],"taskDurations":{"1":2}}),6);
+        assert!(matches!(
+            v.items.last(),
+            Some(Item::Duration { tokens: 20, .. })
+        ));
+    }
+
+    #[test]
+    fn prepend_preserves_stream_and_rejects_stale_pages() {
+        let mut view = SessionView::default();
+        view.apply(&json!({"type":"session_loaded","historyId":2,"before":3,"messages":[{"role":"user","content":[{"type":"text","text":"new"}],"detailIndex":3}]}),0);
+        view.apply(&json!({"type":"agent_start"}), 1);
+        let mut page = json!({"historyId":1,"before":0,"messages":[{"role":"user","content":[{"type":"text","text":"old"}]},{"role":"assistant","content":[{"type":"toolCall","id":"t","name":"read","arguments":{}}]},{"role":"toolResult","toolCallId":"t","detailIndex":2}]});
+        view.prepend(&page);
+        assert_eq!(view.items.len(), 1);
+        page["historyId"] = json!(2);
+        view.prepend(&page);
+        view.prepend(&page);
+        assert_eq!(view.items.len(), 3);
+        assert_eq!(view.before, 0);
+        assert!(view.running);
+        assert_eq!(view.tools["t"].detail, Some(2));
+        assert!(matches!(
+            &view.items[2],
+            Item::User {
+                detail: Some(3),
+                ..
+            }
+        ));
+    }
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+pub struct TokenDetails {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+}
+impl TokenDetails {
+    fn read(v: &Value) -> Self {
+        Self {
+            input: u(v, "input"),
+            output: u(v, "output"),
+            cache_read: u(v, "cacheRead"),
+            cache_write: u(v, "cacheWrite"),
+        }
+    }
+    fn add(&mut self, other: Self) {
+        self.input += other.input;
+        self.output += other.output;
+        self.cache_read += other.cache_read;
+        self.cache_write += other.cache_write;
+    }
+    pub fn sum(&self) -> u64 {
+        self.input + self.output + self.cache_read + self.cache_write
     }
 }

@@ -17,8 +17,8 @@ use serde_json::{Map, Value, json};
 
 use crate::app::{DesktopApp, Pending, Status, View, Workspace};
 use crate::ui::{
-    ACCENT, ACCENT_FG, BORDER, DANGER, FAINT, HOVER, MUTED, OK, PANEL, Removal, SIDEBAR,
-    SIDEBAR_WIDTH, TEXT, WARN, ghost, primary, status_dot,
+    ACCENT, ACCENT_FG, BORDER, DANGER, FAINT, HOVER, MUTED, OK, PANEL, Removal, SIDEBAR, TEXT,
+    WARN, ghost, primary, status_dot,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -361,7 +361,7 @@ impl DesktopApp {
     }
 
     /// 让所有就绪的工作区重新取状态（审批模式、模型标签），`models` 为真时也取模型列表。
-    fn refresh_all(&mut self, models: bool) {
+    pub(crate) fn refresh_all(&mut self, models: bool) {
         let ids: Vec<u64> = self
             .workspaces
             .iter()
@@ -535,7 +535,7 @@ impl DesktopApp {
 
         let tab = self.settings.tab;
         let mut nav = div()
-            .w(px(SIDEBAR_WIDTH))
+            .w(px(self.metrics.sidebar))
             .h_full()
             .flex_shrink_0()
             .flex()
@@ -579,7 +579,7 @@ impl DesktopApp {
         }
 
         let mut page = div()
-            .max_w(px(760.))
+            .max_w(px(self.metrics.column - 100.))
             .w_full()
             .mx_auto()
             .px_6()

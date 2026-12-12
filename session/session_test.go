@@ -130,6 +130,10 @@ func TestTruncatedLastLineIsSkipped(t *testing.T) {
 	f.Close()
 
 	o := must(Open(m.File()))
+	backups := must(filepath.Glob(m.File() + ".partial-*"))
+	if len(backups) != 1 || !strings.HasSuffix(string(must(os.ReadFile(backups[0]))), `"parentId":`) {
+		t.Fatal("missing partial record backup")
+	}
 	if n := len(o.Entries()); n != 1 {
 		t.Fatalf("want 1 entry, got %d", n)
 	}
@@ -295,5 +299,77 @@ func TestArchivePreservesNameAndDelete(t *testing.T) {
 	}
 	if _, err := os.Stat(m.File()); !os.IsNotExist(err) {
 		t.Fatalf("session file still exists after Delete: %v", err)
+	}
+}
+
+func TestWorkspaceAndBrokenHistory(t *testing.T) {
+	cwd := t.TempDir()
+	m := must(Create(cwd, t.TempDir()))
+	id := must(m.AppendMessage(user("first", 1)))
+	must(m.AppendMessage(user("middle", 2)))
+	must(m.AppendMessage(user("last", 3)))
+	orig := string(must(os.ReadFile(m.File())))
+	if _, err := OpenForWorkspace(m.File(), t.TempDir()); err == nil {
+		t.Fatal("accepted foreign session")
+	}
+	if len(must(OpenForWorkspace(m.File(), cwd)).Transcript()) != 3 {
+		t.Fatal("wrong history")
+	}
+	lines := strings.Split(orig, "\n")
+	for _, bad := range []string{"{", strings.Replace(lines[2], id, "missing", 1), lines[1], `{"type":"message","id":"broken","message":{"role":"user","content":42}}`} {
+		data := strings.Replace(orig, lines[2], bad, 1)
+		if err := os.WriteFile(m.File(), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Open(m.File()); err == nil || !strings.Contains(err.Error(), "第 3 行") {
+			t.Fatalf("accepted damaged line %s: %v", bad, err)
+		}
+		if string(must(os.ReadFile(m.File()))) != data {
+			t.Fatal("damaged file modified")
+		}
+	}
+}
+
+func TestPagedToolOutputRestoration(t *testing.T) {
+	cwd := t.TempDir()
+	sm := must(Create(cwd, t.TempDir()))
+	must(sm.AppendMessage(user("old", 1)))
+	large := strings.Repeat("content", 8192)
+	result := func(id string) *ai.ToolResultMessage {
+		return &ai.ToolResultMessage{ToolCallID: id, ToolName: "read", Content: []ai.Content{ai.TextContent{Text: large}}}
+	}
+	archived := must(sm.AppendMessage(result("old")))
+	kept := must(sm.AppendMessage(user("new", 3)))
+	active := must(sm.AppendMessage(result("new")))
+	must(sm.AppendCompaction("summary", kept, 50000, nil, nil))
+	paged := must(OpenPaged(sm.File(), cwd))
+	if paged.Entry(archived).archive == nil || paged.Entry(active).archive != nil {
+		t.Fatal("unexpected deferred set")
+	}
+	if got := paged.Entry(archived).Message.(*ai.ToolResultMessage); len(got.Content) != 0 {
+		t.Fatal("retained historical payload")
+	}
+	check := func(msg ai.Message) {
+		t.Helper()
+		if got := msg.(*ai.ToolResultMessage).Content; len(got) != 1 || got[0].(ai.TextContent).Text != large {
+			t.Fatal("incomplete restored output")
+		}
+	}
+	check(paged.Entry(active).Message)
+	check(must(paged.ReadBranchMessage(archived)))
+	snapshot := paged.HistoryEntries()[1]
+	check(must(snapshot.FullMessage()))
+	fork := must(paged.CreateBranchedSession(archived))
+	check(must(Open(fork.File())).Transcript()[1])
+	if err := paged.Branch(archived); err != nil {
+		t.Fatal(err)
+	}
+	check(paged.BuildSessionContext().Messages[1])
+	orig := string(must(os.ReadFile(sm.File())))
+	if err := os.WriteFile(sm.File(), []byte(strings.Replace(orig, large, strings.Repeat("X", len(large)), 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := snapshot.FullMessage(); err == nil {
+		t.Fatal("stale offset accepted")
 	}
 }

@@ -185,7 +185,7 @@ func (ps *Providers) UnmarshalJSON(data []byte) error {
 	if d, ok := tok.(json.Delim); !ok || d != '{' {
 		return errors.New("providers 应该是一个对象，键是服务商 ID")
 	}
-	var out Providers
+	out := Providers{}
 	for dec.More() {
 		tok, err := dec.Token()
 		if err != nil {

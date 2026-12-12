@@ -7,11 +7,16 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod app;
+mod assets;
+mod compose_ui;
+mod composer;
+mod display;
 #[cfg(windows)]
 mod instance;
 mod rpc;
 mod settings;
 mod state;
+mod timeline;
 mod ui;
 mod workspaces;
 
@@ -42,17 +47,12 @@ fn main() {
     let mut requests = futures::stream::empty::<Option<std::path::PathBuf>>();
     let started = std::time::Instant::now();
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_quit_mode(QuitMode::Explicit)
+        .with_assets(assets::DesktopAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            cx.set_app_identity("goPi.Desktop", "goPi");
             Theme::change(ThemeMode::Dark, None, cx);
-            // 关掉最后一个窗口就退出；子进程的 stdin 随 RpcClient 一起关掉，gopi 收尾后自己退出。
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit();
-                }
-            })
-            .detach();
             let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
             // 标题栏由界面自己画（ui.rs 的 render_title_bar），和侧栏、对话区连成一体（原型的样子）。
             let options = WindowOptions {
@@ -62,11 +62,27 @@ fn main() {
             };
             let opening = gpui_kit::open_window(options, cx, move |window, cx| {
                 let view = cx.new(|cx| app::DesktopApp::new(config, folder, gopi_args, window, cx));
+                let closing = view.clone();
+                cx.on_window_closed(move |cx, _| {
+                    if cx.windows().is_empty() {
+                        closing.update(cx, |app, _| app.shutdown());
+                        let finished = cx
+                            .background_executor()
+                            .spawn(async { rpc::finish_shutdown() });
+                        cx.spawn(async move |cx| {
+                            finished.await;
+                            let _ = cx.update(|cx| cx.quit());
+                        })
+                        .detach();
+                    }
+                })
+                .detach();
                 eprintln!("窗口就绪：{} ms", started.elapsed().as_millis());
                 view
             });
             cx.spawn(async move |cx| {
                 let Ok((window, view)) = opening.await else {
+                    let _ = cx.update(|cx| cx.quit());
                     return;
                 };
                 while let Some(folder) = requests.next().await {

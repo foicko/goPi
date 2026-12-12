@@ -28,6 +28,12 @@ func initialSession(c options) (*session.Manager, error) {
 	if err != nil {
 		return nil, err
 	}
+	if c.continueLast && c.pagedHistory {
+		if path := session.FindMostRecent(dir, c.cwd); path != "" {
+			return session.OpenPaged(path, c.cwd)
+		}
+		return session.Create(c.cwd, dir)
+	}
 	if c.continueLast {
 		return session.ContinueRecent(c.cwd, dir)
 	}

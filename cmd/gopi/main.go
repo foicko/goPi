@@ -51,7 +51,8 @@ type options struct {
 	sequentialTools bool
 	tools           string
 
-	demo bool
+	pagedHistory bool
+	demo         bool
 }
 
 // stringList 是可以写多次的参数（flag.Var 要求实现 flag.Value 的 String 和 Set）：每次 Set 追加一个值。
@@ -95,6 +96,7 @@ func run() int {
 	flag.BoolVar(&c.showRaw, "raw", false, "把实际发出的请求体打印到 stderr")
 	flag.BoolVar(&c.sequentialTools, "sequential-tools", false, "按模型给出的顺序逐个执行工具")
 	flag.StringVar(&c.tools, "tools", "", "启用哪些工具，逗号分隔（pi 的 --tools）：read,bash,edit,write,grep,find,ls；默认 read,bash,edit,write")
+	flag.BoolVar(&c.pagedHistory, "paged-history", false, "桌面端按页加载会话，按需获取图片和工具输出")
 	flag.BoolVar(&c.demo, "demo", false, "用内置的假模型演示（不联网，不需要 API key）")
 	var rpc bool
 	flag.BoolVar(&rpc, "rpc", false, "RPC 模式（pi 的 --mode rpc）：从 stdin 读 JSONL 命令，往 stdout 写回应和事件，供桌面端、IDE 插件等宿主程序驱动")

@@ -21,10 +21,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt;
-use gpui_kit::component::input::{InputEvent, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::*;
 use serde_json::{Value, json};
 
+use crate::composer::{Composer, Draft};
 use crate::rpc::{Incoming, RpcClient, gopi_bin};
 use crate::state::SessionView;
 use crate::workspaces::{DesktopConfig, Last, WorkspaceEntry, find_workspace};
@@ -45,12 +46,21 @@ pub enum Status {
 /// 回应到了以后要做的事。
 #[derive(Clone, Debug)]
 pub(crate) enum Pending {
+    Renamed,
+    Export(String),
+    Archived(bool),
     ListSessions,
     State,
     Stats,
     Models,
     SessionChange,
-    SessionDeleted,
+    SessionDeleted(String),
+    Submission(Draft),
+    Edit,
+    Commands,
+    Approval,
+    Page,
+    Detail(u64, u64),
     /// 只看成功与否，失败就显示错误。
     Plain,
     /// 设置页的命令：回应交给 settings.rs（不显示在工作区的错误条上）。
@@ -59,6 +69,8 @@ pub(crate) enum Pending {
 
 #[derive(Clone, Debug)]
 pub struct SessionInfo {
+    pub archived: bool,
+    pub modified: i64,
     pub id: String,
     pub path: String,
     pub title: String,
@@ -82,6 +94,12 @@ pub struct Stats {
 }
 
 pub struct Workspace {
+    pub(crate) input: Option<(Entity<TextareaState>, Subscription)>,
+    pub composer: Composer,
+    pub timeline: crate::timeline::Timeline,
+    pub stopping: bool,
+    pub detail: Option<(u64, String, Vec<Arc<Image>>)>,
+
     /// 进程内唯一的编号：工作区在列表里的位置会变，读通道的任务靠它找回自己的工作区。
     pub id: u64,
     pub entry: WorkspaceEntry,
@@ -90,7 +108,7 @@ pub struct Workspace {
     client: Option<Arc<RpcClient>>,
     /// 每次启动加一：旧进程的通道里迟到的记录不会写进新进程的状态。
     generation: u64,
-    /// 主动关掉的（空闲关闭、移除），它的退出不算失败。
+    /// 主动关闭后不再接受此进程的记录。
     closing: bool,
     pending: HashMap<String, Pending>,
     pub view: SessionView,
@@ -126,6 +144,14 @@ pub enum Menu {
 }
 
 pub struct DesktopApp {
+    pub show_archived: bool,
+    base_font: Pixels,
+    pub(crate) metrics: crate::display::Metrics,
+    window_active: bool,
+    pub search: Entity<InputState>,
+    pub rename: Option<(u64, String, Entity<InputState>)>,
+    pub feedback: Option<String>,
+    feedback_timer: Option<Task<()>>,
     config_path: PathBuf,
     pub config: DesktopConfig,
     pub workspaces: Vec<Workspace>,
@@ -134,8 +160,7 @@ pub struct DesktopApp {
     next_id: u64,
     /// 传给每个 gopi 的额外参数（桌面端自己的命令行参数原样转过去，例如 `-demo`）。
     gopi_args: Vec<String>,
-    pub input: Entity<TextareaState>,
-    pub scroll: ScrollHandle,
+
     pub menu: Option<Menu>,
     /// 展开了的工具卡片和思考块（按 id），界面状态，不属于事件。
     pub expanded: HashSet<String>,
@@ -143,7 +168,6 @@ pub struct DesktopApp {
     pub config_error: Option<String>,
     pub view: View,
     pub settings: crate::settings::SettingsState,
-    _subscriptions: Vec<Subscription>,
 }
 
 pub fn now_ms() -> u64 {
@@ -154,17 +178,97 @@ pub fn now_ms() -> u64 {
 }
 
 impl Workspace {
+    pub fn phase(&self) -> Option<&'static str> {
+        if self.stopping {
+            return Some("正在停止");
+        }
+        if self.view.running {
+            if self.view.approval_pending() {
+                return Some("等待审批");
+            }
+            if self.view.compacting.is_some() {
+                return Some("压缩上下文");
+            }
+            if self.view.retry.is_some() {
+                return Some("等待重试");
+            }
+            if self.view.active_tools > 0 {
+                return Some("执行工具");
+            }
+            return Some(match self.view.streaming {
+                Some("text") => "生成回复",
+                Some("thinking") => "思考中",
+                Some("tool") => "准备工具",
+                _ => self.view.request_phase.unwrap_or("等待模型响应"),
+            });
+        }
+        if self
+            .pending
+            .values()
+            .any(|p| matches!(p, Pending::Submission(_)))
+        {
+            return Some("正在提交");
+        }
+        None
+    }
+    pub fn input(&self) -> &Entity<TextareaState> {
+        &self.input.as_ref().expect("composer initialized").0
+    }
+    pub fn loading_page(&self) -> bool {
+        self.pending.values().any(|k| matches!(k, Pending::Page))
+    }
+    pub fn flush_draft(&mut self) {
+        if let Err(e) = self.composer.flush() {
+            self.error = Some(format!("草稿保存失败：{e}"));
+        }
+    }
+    fn disconnect(&mut self) {
+        for (_, kind) in self.pending.drain() {
+            if let Pending::Submission(text) = kind {
+                self.composer.recover(text);
+            }
+        }
+        self.detail = None;
+    }
+
     /// 子进程在不在。
     pub fn has_process(&self) -> bool {
         self.client.is_some()
     }
 
+    // RPC 可能返回绝对路径，而列表保留相对路径。优先用会话 ID 对齐。
+    pub fn is_open(&self, s: &SessionInfo) -> bool {
+        if !self.composer.session.is_empty() && !s.id.is_empty() {
+            self.composer.session == s.id
+        } else {
+            self.session_file.as_deref() == Some(s.path.as_str())
+        }
+    }
+
+    fn matches_path(&self, path: &str) -> bool {
+        self.sessions.iter().find(|s| s.path == path).map_or_else(
+            || self.session_file.as_deref() == Some(path),
+            |s| self.is_open(s),
+        )
+    }
+
+    pub fn changing_session(&self) -> bool {
+        self.pending.values().any(|k| {
+            matches!(
+                k,
+                Pending::SessionChange | Pending::SessionDeleted(_) | Pending::Edit
+            )
+        })
+    }
     pub fn can_submit(&self) -> bool {
         self.status == Status::Ready
+            && self.composer.loading == 0
+            && !self.stopping
+            && !self.changing_session()
             && !self
                 .pending
                 .values()
-                .any(|kind| matches!(kind, Pending::SessionChange | Pending::SessionDeleted))
+                .any(|k| matches!(k, Pending::Submission(_)))
     }
 }
 
@@ -183,46 +287,52 @@ impl DesktopApp {
                 Some(format!("读取 {} 失败：{e}", config_path.display())),
             ),
         };
-        let input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(1, 8)
-                .submit_on_enter(true)
-                .placeholder("给 goPi 发消息（Enter 发送，Shift+Enter 换行）")
-        });
-        let sub = cx.subscribe_in(
-            &input,
-            window,
-            |this: &mut Self, _, ev: &InputEvent, window, cx| match ev {
-                InputEvent::PressEnter {
-                    secondary,
-                    shift: false,
-                } => {
-                    this.submit(*secondary, window, cx);
-                }
-                InputEvent::Change => cx.notify(),
-                _ => {}
-            },
-        );
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索会话标题"));
+        cx.subscribe(&search, |_, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.observe_window_activation(window, |app, window, _| {
+            app.window_active = window.is_window_active()
+        })
+        .detach();
+        cx.observe_window_bounds(window, |app, window, cx| {
+            let metrics = crate::display::Metrics::for_window(window);
+            if app.metrics != metrics {
+                app.metrics = metrics;
+                app.apply_scale(cx);
+            }
+        })
+        .detach();
+        let base_font = gpui_kit::component::theme::Theme::global(cx).font_size;
         let mut app = DesktopApp {
+            show_archived: false,
+            base_font,
+            metrics: crate::display::Metrics::for_window(window),
+            window_active: window.is_window_active(),
+            search,
+            rename: None,
+            feedback: None,
+            feedback_timer: None,
             config_path,
             config: DesktopConfig::default(),
             workspaces: Vec::new(),
             current: None,
             next_id: 1,
             gopi_args,
-            input,
-            scroll: ScrollHandle::new(),
             menu: None,
             expanded: HashSet::new(),
             config_error: load_error,
             view: View::Chat,
             settings: Default::default(),
-            _subscriptions: vec![sub],
         };
         for entry in config.workspaces.clone() {
             app.push_workspace(entry);
         }
         app.config = config;
+        app.zoom(0, cx);
         // 启动时只拉起上次用的工作区（没有记录就用第一个），并回到上次的会话。
         let last = app.config.last.clone();
         let previous = last.and_then(|last| {
@@ -244,7 +354,65 @@ impl DesktopApp {
             app.open_settings(cx);
         }
         app.start_idle_timer(cx);
+        app.start_draft_timer(cx);
         app
+    }
+
+    pub fn ensure_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.current else { return };
+        let Some(w) = self.ws_mut(id) else { return };
+        if w.input.is_some() {
+            return;
+        }
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .default_value(w.composer.draft().text.clone())
+                .auto_grow(1, 8)
+                .submit_on_enter(true)
+                .placeholder("给 goPi 发消息（Enter 发送，Shift+Enter 换行）")
+        });
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            move |this: &mut Self, editor, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter {
+                    secondary,
+                    shift: false,
+                } => {
+                    if this.current == Some(id)
+                        && this
+                            .current_ws()
+                            .and_then(|w| w.input.as_ref())
+                            .is_some_and(|(input, _)| input == editor)
+                        && !editor.read(cx).is_composing()
+                    {
+                        this.enter(*secondary, window, cx);
+                    }
+                }
+                InputEvent::Change => {
+                    if let Some(w) = this.ws_mut(id)
+                        && w.input.as_ref().is_some_and(|(input, _)| input == editor)
+                    {
+                        let text = editor.read(cx).value().to_string();
+                        if text != w.composer.draft().text {
+                            w.composer.change().text = text;
+                            w.composer.history_pos = None;
+                        }
+                        if !editor.read(cx).is_composing() && w.composer.draft().text.contains('@')
+                        {
+                            this.index_files(id, cx);
+                        }
+                    }
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
+        let index = w.composer.draft().text.contains('@');
+        w.input = Some((input, sub));
+        if index {
+            self.index_files(id, cx);
+        }
     }
 
     fn push_workspace(&mut self, entry: WorkspaceEntry) -> u64 {
@@ -256,6 +424,11 @@ impl DesktopApp {
             Status::Missing
         };
         self.workspaces.push(Workspace {
+            input: None,
+            timeline: Default::default(),
+            stopping: false,
+            composer: Composer::new(&self.config_path, entry.path.clone()),
+            detail: None,
             id,
             entry,
             status,
@@ -285,7 +458,7 @@ impl DesktopApp {
         self.workspaces.iter().find(|w| w.id == id)
     }
 
-    fn ws_mut(&mut self, id: u64) -> Option<&mut Workspace> {
+    pub(crate) fn ws_mut(&mut self, id: u64) -> Option<&mut Workspace> {
         self.workspaces.iter_mut().find(|w| w.id == id)
     }
 
@@ -337,14 +510,15 @@ impl DesktopApp {
         w.status = Status::Starting;
         w.closing = false;
         w.generation += 1;
-        w.pending.clear();
+        w.disconnect();
         w.last_active = Instant::now();
         let generation = w.generation;
         cx.spawn(async move |this, cx| {
             while let Some(first) = rx.next().await {
-                // 合批：把此刻通道里已有的记录一起取出来。
+                // 限制每批的工作量，避免生产者持续写入时无限积攒。
                 let mut batch = vec![first];
-                while let Ok(rec) = rx.try_recv() {
+                while batch.len() < 64 {
+                    let Ok(rec) = rx.try_recv() else { break };
                     batch.push(rec);
                 }
                 let alive = this.update(cx, |app, cx| {
@@ -361,6 +535,15 @@ impl DesktopApp {
         .detach();
     }
 
+    pub fn shutdown(&mut self) {
+        for w in &mut self.workspaces {
+            w.closing = true;
+            w.disconnect();
+            w.flush_draft();
+            w.client.take();
+        }
+    }
+
     /// 主动关掉子进程（关 stdin，gopi 收尾后自己退出）。
     fn stop(&mut self, id: u64) {
         if let Some(w) = self.ws_mut(id) {
@@ -373,7 +556,9 @@ impl DesktopApp {
             }
             w.want_session = w.session_file.clone();
             w.view = SessionView::default();
-            w.pending.clear();
+            w.timeline = Default::default();
+            w.disconnect();
+            w.flush_draft();
         }
     }
 
@@ -385,6 +570,7 @@ impl DesktopApp {
                     .timer(Duration::from_secs(60))
                     .await;
                 let alive = this.update(cx, |app, cx| {
+                    cx.notify();
                     let Some(limit) = app.config.idle_limit() else {
                         return;
                     };
@@ -394,6 +580,7 @@ impl DesktopApp {
                         .filter(|w| {
                             Some(w.id) != app.current
                                 && w.client.is_some()
+                                && w.pending.is_empty()
                                 && !w.view.running
                                 && w.last_active.elapsed() > limit
                         })
@@ -402,7 +589,6 @@ impl DesktopApp {
                     for id in idle {
                         app.stop(id);
                     }
-                    cx.notify();
                 });
                 if alive.is_err() {
                     break;
@@ -417,6 +603,9 @@ impl DesktopApp {
         let Some(w) = self.ws_mut(id) else { return };
         w.last_active = Instant::now();
         let Some(client) = w.client.clone() else {
+            if let Pending::Submission(text) = kind {
+                w.composer.recover(text);
+            }
             w.error = Some("gopi 没有在运行".into());
             return;
         };
@@ -424,29 +613,71 @@ impl DesktopApp {
             Ok(cmd_id) => {
                 w.pending.insert(cmd_id, kind);
             }
-            Err(e) => w.error = Some(format!("{ty}：{e}")),
+            Err(e) => {
+                if let Pending::Submission(text) = kind {
+                    w.composer.recover(text);
+                }
+                w.error = Some(format!("{ty}：{e}"));
+            }
         }
     }
 
     /// 处理子进程的一条记录。
     fn handle(&mut self, id: u64, generation: u64, rec: Incoming, cx: &mut Context<Self>) {
         let is_current = self.current == Some(id);
+        let background = !self.window_active || !is_current || self.view != View::Chat;
         let Some(w) = self.ws_mut(id) else { return };
-        if w.generation != generation {
+        if w.generation != generation || w.closing {
             return; // 旧进程的迟到记录
         }
         w.last_active = Instant::now();
         match rec {
             Incoming::Event(ev) => {
                 let ty = ev["type"].as_str().unwrap_or("").to_string();
-                let at_bottom = is_current && self.near_bottom();
-                let Some(w) = self.ws_mut(id) else { return };
+                if ty == "agent_settled"
+                    && background
+                    && w.view.task_started_at.is_some()
+                    && ev["aborted"] != true
+                {
+                    let failed = ev["errorMessage"].as_str().is_some_and(|e| !e.is_empty());
+                    cx.show_system_notification(SystemNotification {
+                        tag: format!("gopi-task-{id}").into(),
+                        title: if failed {
+                            "goPi · 任务出错"
+                        } else {
+                            "goPi · 任务完成"
+                        }
+                        .into(),
+                        body: w.entry.name.clone().into(),
+                        actions: vec![],
+                    });
+                }
                 w.view.apply(&ev, now_ms());
+                w.timeline.event(&w.view, &ty);
+                if matches!(ty.as_str(), "session_loaded" | "agent_settled") {
+                    w.stopping = false;
+                }
                 match ty.as_str() {
+                    "prompt_returned" => w.composer.recover(Draft::edited(&ev)),
                     "session_loaded" => {
+                        w.detail = None;
+                        let session = ev["sessionId"].as_str().unwrap_or_default().to_owned();
+                        let file = ev["sessionFile"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        if let Err(e) = w.composer.switch(session, file.is_some()) {
+                            w.error = Some(format!("读取草稿失败：{e}"));
+                        } else {
+                            w.error = None;
+                        }
+                        w.input = None;
+                        w.composer.paths = None;
+                        w.session_file = file;
+                        w.session_name = None;
+
                         let starting = w.status == Status::Starting;
                         w.status = Status::Ready;
-                        w.error = None;
                         let smoke_prompt =
                             starting && is_current && w.generation == 1 && w.want_session.is_none();
                         if let Some(path) = w.want_session.take() {
@@ -458,6 +689,7 @@ impl DesktopApp {
                             );
                         }
                         self.refresh(id, true);
+                        self.send(id, "get_commands", Value::Null, Pending::Commands);
                         // 设置页开着却还没读到设置（打开时没有就绪的进程）：现在读。
                         if starting && self.view == View::Settings && self.settings.data.is_none() {
                             self.load_settings();
@@ -467,16 +699,16 @@ impl DesktopApp {
                                 self.send(id, "prompt", json!({ "message": text }), Pending::Plain);
                             }
                         }
-                        if is_current {
-                            self.scroll.scroll_to_bottom();
-                        }
                         return;
+                    }
+                    "message_end"
+                        if ev["message"]["role"] == "user" && w.session_file.is_none() =>
+                    {
+                        self.send(id, "get_state", Value::Null, Pending::State);
+                        self.send(id, "list_sessions", Value::Null, Pending::ListSessions);
                     }
                     "agent_settled" | "compaction_end" => self.refresh(id, false),
                     _ => {}
-                }
-                if at_bottom {
-                    self.scroll.scroll_to_bottom();
                 }
             }
             Incoming::Response {
@@ -494,17 +726,74 @@ impl DesktopApp {
                     return;
                 }
                 if !success {
+                    if let Pending::Submission(text) = kind {
+                        w.composer.recover(text);
+                    }
                     w.error = Some(format!("{command}：{}", error.unwrap_or_default()));
                     return;
                 }
                 match kind {
+                    Pending::Renamed => self.refresh(id, false),
+                    Pending::Archived(archived) => {
+                        self.show_archived = false;
+                        self.refresh(id, false);
+                        self.flash(
+                            if archived {
+                                "已归档，可在侧栏「归档」中恢复"
+                            } else {
+                                "已恢复会话"
+                            },
+                            cx,
+                        );
+                    }
+                    Pending::Export(filename) => {
+                        let Some(markdown) = data["markdown"].as_str() else {
+                            w.error = Some("导出内容为空".into());
+                            return;
+                        };
+                        let rx = cx.prompt_for_new_path(&w.entry.path, Some(&filename));
+                        let text = markdown.to_owned();
+                        cx.spawn(async move |this, cx| {
+                            let result = match rx.await {
+                                Ok(Ok(Some(mut path))) => {
+                                    if path.extension().is_none() {
+                                        path.set_extension("md");
+                                    }
+                                    cx.background_executor()
+                                        .spawn(async move {
+                                            use std::io::Write;
+                                            let mut file = std::fs::File::create_new(&path)?;
+                                            file.write_all(text.as_bytes())
+                                        })
+                                        .await
+                                        .map_err(|e| e.to_string())
+                                }
+                                Ok(Err(e)) => Err(e.to_string()),
+                                _ => return,
+                            };
+                            let _ = this.update(cx, |app, cx| {
+                                match result {
+                                    Ok(()) => app.flash("已导出 Markdown", cx),
+                                    Err(e) => {
+                                        if let Some(w) = app.ws_mut(id) {
+                                            w.error =
+                                                Some(format!("导出失败，请选择新文件名。{e}"));
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }
                     Pending::ListSessions => {
                         w.sessions = data["sessions"]
                             .as_array()
                             .into_iter()
                             .flatten()
-                            .filter(|s| !s["archived"].as_bool().unwrap_or(false))
                             .map(|s| SessionInfo {
+                                archived: s["archived"].as_bool().unwrap_or(false),
+                                modified: s["modified"].as_i64().unwrap_or_default(),
                                 id: s["id"].as_str().unwrap_or_default().into(),
                                 path: s["path"].as_str().unwrap_or_default().into(),
                                 title: s["name"]
@@ -517,11 +806,23 @@ impl DesktopApp {
                             .collect();
                     }
                     Pending::State => {
+                        let state_id = data["sessionId"].as_str().unwrap_or_default();
+                        if state_id != w.composer.session {
+                            return;
+                        }
+                        if data["sessionFile"].as_str().is_some_and(|s| !s.is_empty())
+                            && let Err(e) = w.composer.promote(state_id)
+                        {
+                            w.error = Some(format!("迁移草稿失败：{e}"));
+                        }
                         w.session_file = data["sessionFile"]
                             .as_str()
                             .filter(|s| !s.is_empty())
                             .map(str::to_string);
-                        w.session_name = data["sessionName"].as_str().map(str::to_string);
+                        w.session_name = data["sessionName"]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_string);
                         w.thinking = data["thinkingLevel"].as_str().unwrap_or_default().into();
                         w.approval_mode = data["approvalMode"].as_str().unwrap_or_default().into();
                         let m = &data["model"];
@@ -567,16 +868,81 @@ impl DesktopApp {
                             })
                             .collect();
                     }
-                    Pending::SessionDeleted => self.refresh(id, false),
+                    Pending::SessionDeleted(session) => {
+                        let removed = w
+                            .sessions
+                            .iter()
+                            .find(|s| s.id == session)
+                            .map(|s| s.path.clone());
+                        if let Err(e) = w.composer.delete(&session) {
+                            w.error = Some(e.to_string());
+                        }
+                        if let Some(path) = removed
+                            && self.config.pinned_sessions.remove(&path)
+                        {
+                            self.save_config();
+                        }
+                        self.refresh(id, false);
+                    }
+                    Pending::Edit => {
+                        let edited = Draft::edited(&data);
+                        if !w.composer.draft().empty() {
+                            let prior = std::mem::take(w.composer.change());
+                            w.composer.recover(prior);
+                        }
+                        *w.composer.change() = edited;
+                        w.input = None;
+                    }
+                    Pending::Commands => {
+                        w.composer.commands = data["commands"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|v| {
+                                Some((
+                                    v["name"].as_str()?.into(),
+                                    v["description"].as_str().unwrap_or_default().into(),
+                                ))
+                            })
+                            .collect()
+                    }
+                    Pending::Approval => self.refresh_all(false),
+                    Pending::Submission(_) => {}
+                    Pending::Page => {
+                        let old = w.view.items.len();
+                        w.view.prepend(&data);
+                        w.timeline.prepend(&w.view, w.view.items.len() - old);
+                    }
+                    Pending::Detail(history, index) => {
+                        if w.view.history_id == history {
+                            use base64::Engine as _;
+                            let mut images = Vec::new();
+                            for c in data["content"].as_array().into_iter().flatten() {
+                                if let (Some(format), Some(encoded)) = (
+                                    c["mimeType"].as_str().and_then(ImageFormat::from_mime_type),
+                                    c["data"].as_str(),
+                                ) {
+                                    if let Ok(bytes) =
+                                        base64::engine::general_purpose::STANDARD.decode(encoded)
+                                    {
+                                        images.push(Arc::new(Image::from_bytes(format, bytes)));
+                                    }
+                                }
+                            }
+                            w.timeline.list.remeasure();
+                            w.detail =
+                                Some((index, crate::state::text_of(&data["content"]), images));
+                        }
+                    }
                     Pending::Plain | Pending::SessionChange | Pending::Settings(_) => {}
                 }
             }
             Incoming::Closed => {
-                let expected = w.closing;
                 w.client = None;
-                w.pending.clear();
+                w.disconnect();
                 w.view.running = false;
-                if !expected && w.status != Status::Missing {
+                w.stopping = false;
+                if w.status != Status::Missing {
                     w.status = Status::Failed("gopi 意外退出".into());
                 }
             }
@@ -594,22 +960,19 @@ impl DesktopApp {
         }
     }
 
-    fn near_bottom(&self) -> bool {
-        let off = self.scroll.offset().y;
-        let max = self.scroll.max_offset().y;
-        // offset 是负数（向上滚了多少）；离底部 80px 以内算"在底部"，新内容来了就跟着滚。
-        max - (-off) < px(80.)
-    }
-
     // ---- 用户操作 ----
 
     /// 选中一个工作区（必要时启动它的子进程）。
     pub fn select(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.rename = None;
         self.current = Some(id);
         self.view = View::Chat;
         self.menu = None;
         self.start(id, cx);
-        self.scroll.scroll_to_bottom();
+        if self.ws(id).is_some_and(|w| w.status == Status::Ready) {
+            self.send(id, "get_state", Value::Null, Pending::State);
+        }
+
         self.save_config();
     }
 
@@ -630,7 +993,7 @@ impl DesktopApp {
         }
         self.select(id, cx);
         let Some(w) = self.ws_mut(id) else { return };
-        if w.session_file.as_deref() == Some(path.as_str()) && w.can_submit() {
+        if w.matches_path(&path) && w.can_submit() {
             return;
         }
         if w.view.running {
@@ -646,6 +1009,7 @@ impl DesktopApp {
     }
 
     pub fn new_session(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.show_archived = false;
         self.select(id, cx);
         let Some(w) = self.ws_mut(id) else { return };
         if w.view.running {
@@ -673,7 +1037,7 @@ impl DesktopApp {
                 id,
                 "delete_session",
                 json!({ "sessionId": session_id }),
-                Pending::SessionDeleted,
+                Pending::SessionDeleted(session_id.into()),
             );
         }
     }
@@ -721,7 +1085,6 @@ impl DesktopApp {
             self.menu = None;
             if let Some(next) = self.current {
                 self.start(next, cx);
-                self.scroll.scroll_to_bottom();
             }
         }
         self.save_config();
@@ -743,13 +1106,27 @@ impl DesktopApp {
 
     /// Enter：空闲时发送；运行中插话（Ctrl+Enter 追加）。
     pub fn submit(&mut self, follow_up: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(w) = self.current_ws().filter(|w| w.can_submit()) else {
+        let Some(w) = self
+            .current_ws()
+            .filter(|w| w.can_submit() && w.input.is_some())
+        else {
             return;
         };
         let id = w.id;
-        let text = self.input.read(cx).value().trim().to_string();
-        if text.is_empty() {
+        let input = w.input().clone();
+        if input.read(cx).is_composing() {
             return;
+        }
+        let Some(w) = self.ws_mut(id) else { return };
+        let mut draft = std::mem::take(w.composer.change());
+        draft.text = input.read(cx).value().to_string();
+        if draft.empty() {
+            return;
+        }
+        w.composer.history_pos = None;
+        if w.composer.expanded {
+            w.composer.expanded = false;
+            input.update(cx, |s, cx| s.set_auto_grow(1, 8, cx));
         }
         let running = w.view.running;
         let ty = match (running, follow_up) {
@@ -757,17 +1134,20 @@ impl DesktopApp {
             (true, false) => "steer",
             (true, true) => "follow_up",
         };
-        if let Some(w) = self.ws_mut(id) {
-            w.error = None;
+        w.error = None;
+        self.send(id, ty, draft.payload(), Pending::Submission(draft));
+        input.update(cx, |s, cx| s.set_value("", window, cx));
+        if let Some(w) = self.ws(id) {
+            w.timeline.list.set_follow_mode(FollowMode::Tail);
         }
-        self.send(id, ty, json!({ "message": text }), Pending::Plain);
-        self.input.update(cx, |s, cx| s.set_value("", window, cx));
-        self.scroll.scroll_to_bottom();
         cx.notify();
     }
 
     pub fn abort(&mut self) {
         if let Some(id) = self.current {
+            if let Some(w) = self.ws_mut(id) {
+                w.stopping = w.view.running;
+            }
             self.send(id, "abort", Value::Null, Pending::Plain);
         }
     }
@@ -820,9 +1200,35 @@ impl DesktopApp {
             id,
             "set_approval_mode",
             json!({ "mode": next }),
-            Pending::Plain,
+            Pending::Approval,
         );
-        self.send(id, "get_state", Value::Null, Pending::State);
+    }
+
+    pub fn history(&mut self, index: Option<u64>) {
+        let Some(w) = self.current_ws() else { return };
+        let id = w.id;
+        let history = w.view.history_id;
+        if let Some(index) = index {
+            if w.pending
+                .values()
+                .any(|kind| matches!(kind, Pending::Detail(..)))
+            {
+                return;
+            }
+            self.send(
+                id,
+                "history_detail",
+                json!({"historyId":history,"index":index}),
+                Pending::Detail(history, index),
+            );
+        } else if !w.loading_page() && w.view.before > 0 {
+            self.send(
+                id,
+                "history_page",
+                json!({"historyId":history,"before":w.view.before}),
+                Pending::Page,
+            );
+        }
     }
 
     pub fn compact(&mut self) {
@@ -834,13 +1240,136 @@ impl DesktopApp {
 
     /// 放回输入框：没送出去的排队消息。
     pub fn restore_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let text = text.to_string();
-        self.input.update(cx, |s, cx| s.set_value(text, window, cx));
+        let Some(w) = self.current_ws() else { return };
+        let input = w.input().clone();
+        let existing = input.read(cx).value().to_string();
+        let text = if existing.is_empty() {
+            text.to_owned()
+        } else {
+            format!("{existing}\n{text}")
+        };
+        if let Some(id) = self.current
+            && let Some(w) = self.ws_mut(id)
+        {
+            w.composer.change().text = text;
+        }
+        self.sync_editor(window, cx);
     }
 
     pub fn toggle(&mut self, key: &str) {
+        if let Some(w) = self.current_ws() {
+            w.timeline.list.remeasure();
+        }
         if !self.expanded.remove(key) {
             self.expanded.insert(key.to_string());
         }
+    }
+}
+
+impl DesktopApp {
+    pub fn flash(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.feedback = Some(text.to_owned());
+        self.feedback_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = this.update(cx, |app, cx| {
+                app.feedback = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    pub fn session_action(
+        &mut self,
+        id: u64,
+        path: &str,
+        name: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.current != Some(id)
+            || !self
+                .ws(id)
+                .is_some_and(|w| w.can_submit() && !w.view.running && w.matches_path(path))
+        {
+            self.flash("会话已切换或正在运行，请重试", cx);
+            return;
+        }
+        if let Some(name) = name {
+            if name.trim().is_empty() {
+                self.flash("会话名称不能为空", cx);
+                return;
+            }
+            self.send(
+                id,
+                "set_session_name",
+                json!({"name":name.trim()}),
+                Pending::Renamed,
+            );
+            self.rename = None;
+        } else {
+            let title = self
+                .ws(id)
+                .and_then(|w| w.sessions.iter().find(|s| s.path == path))
+                .map_or("goPi", |s| s.title.as_str());
+            self.send(
+                id,
+                "export_markdown",
+                Value::Null,
+                Pending::Export(crate::display::export_name(title)),
+            );
+        }
+        cx.notify();
+    }
+}
+
+impl DesktopApp {
+    pub fn zoom(&mut self, delta: i8, cx: &mut Context<Self>) {
+        let next = self.config.font_delta.saturating_add(delta).clamp(-3, 5);
+        if delta != 0 && self.config.font_delta == next {
+            return;
+        }
+        self.config.font_delta = next;
+        if delta != 0 {
+            self.save_config();
+        }
+        self.apply_scale(cx);
+    }
+
+    fn apply_scale(&self, cx: &mut Context<Self>) {
+        gpui_kit::component::theme::Theme::global_mut(cx).font_size =
+            self.base_font + px(self.metrics.extra + self.config.font_delta as f32);
+        for w in &self.workspaces {
+            w.timeline.list.remeasure();
+        }
+        cx.notify();
+        cx.refresh_windows();
+    }
+
+    pub fn reorder(&mut self, id: u64, step: isize, cx: &mut Context<Self>) {
+        let Some(i) = self.workspaces.iter().position(|w| w.id == id) else {
+            return;
+        };
+        if let Some(j) = i
+            .checked_add_signed(step)
+            .filter(|&j| j < self.workspaces.len())
+        {
+            self.workspaces.swap(i, j);
+            self.save_config();
+            cx.notify();
+        }
+    }
+    pub fn archive(&mut self, id: u64, sid: &str, archived: bool, cx: &mut Context<Self>) {
+        if !self.current_ws().is_some_and(|w| {
+            w.id == id && w.can_submit() && !w.view.running && w.composer.session == sid
+        }) {
+            self.flash("会话已切换或正在运行，请重试", cx);
+            return;
+        }
+        self.send(
+            id,
+            "set_session_archived",
+            json!({"sessionId":sid,"archived":archived}),
+            Pending::Archived(archived),
+        );
     }
 }

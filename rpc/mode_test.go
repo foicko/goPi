@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net/http/httptrace"
 	"strings"
 	"testing"
 	"time"
@@ -393,4 +394,130 @@ func TestStdinCloseAbortsTheRun(t *testing.T) {
 		t.Fatalf("last record = %s, want agent_settled aborted", last)
 	}
 	c.checkEvents()
+}
+
+func TestPagedHistory(t *testing.T) {
+	h := &historySnapshot{id: 1}
+	for i := 0; i < 12; i++ {
+		h.messages = append(h.messages, &ai.UserMessage{Timestamp: int64(i)})
+	}
+	h.messages = append(h.messages, &ai.AssistantMessage{Content: []ai.Content{ai.ToolCall{ID: "call", Name: "read", Arguments: json.RawMessage("{}")}}}, &ai.ToolResultMessage{ToolCallID: "call", Content: []ai.Content{ai.TextContent{Text: "large-result"}}})
+	for i := 0; i < historyPageSize-1; i++ {
+		h.messages = append(h.messages, &ai.UserMessage{Content: []ai.Content{ai.ImageContent{Data: "large-image"}}})
+	}
+	page := h.page(len(h.messages))
+	buf, err := json.Marshal(page)
+	if err != nil || bytes.Contains(buf, []byte("large-")) || page["before"] != 12 {
+		t.Fatalf("page boundary or leaked detail: %v %v", page["before"], err)
+	}
+	m := mode{history: h}
+	if m.historyCommand(Command{Type: "history_page", Before: 12, HistoryID: 2}).Success {
+		t.Fatal("accepted stale history")
+	}
+	if got := h.page(12); got["before"] != 0 || len(got["messages"].([]any)) != 12 {
+		t.Fatal("incorrect previous page")
+	}
+	for index, want := range map[int]string{13: "large-result", 14: "large-image"} {
+		r := m.historyCommand(Command{Type: "history_detail", HistoryID: 1, Index: index})
+		data, err := json.Marshal(r.Data)
+		if err != nil || !r.Success || !bytes.Contains(data, []byte(want)) {
+			t.Fatal("missing lazy content")
+		}
+	}
+}
+
+type rejectedPrompt struct{ protocol.Runner }
+
+func (rejectedPrompt) Run(context.Context, protocol.RunRequest, protocol.RunIO) error {
+	return io.ErrUnexpectedEOF
+}
+
+func TestRecoverPromptBeforeFirstEvent(t *testing.T) {
+	c := startRPC(t, rejectedPrompt{newSession(t, faux.New())}, nil)
+	c.send(`{"type":"prompt","message":"keep my draft"}`)
+	event := c.until(isType("queue_update"))
+	if discarded := event["discarded"].([]any); len(discarded) != 1 || discarded[0] != "keep my draft" {
+		t.Fatal(event)
+	}
+	c.until(isType("agent_settled"))
+	c.close()
+	c.checkEvents()
+}
+
+func TestDesktopEditForkPreservesOriginalAndImages(t *testing.T) {
+	r := newSession(t, faux.New())
+	sm := r.Session()
+	for _, msg := range []*ai.UserMessage{
+		{Timestamp: 10, Content: []ai.Content{ai.TextContent{Text: "same"}}},
+		{Timestamp: 20, Content: []ai.Content{ai.TextContent{Text: "same"}, ai.ImageContent{MimeType: "image/png", Data: "YWJj"}}},
+	} {
+		if _, err := sm.AppendMessage(msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := startRPC(t, r, nil)
+	c.next()
+	c.send(`{"type":"fork_for_edit","editTimestamp":20,"id":"edit"}`)
+	loaded := c.until(isType("session_loaded"))
+	if len(loaded["messages"].([]any)) != 1 || len(sm.Transcript()) != 2 {
+		t.Fatal("wrong fork position")
+	}
+	data := c.until(isResponse("edit"))["data"].(map[string]any)
+	if data["text"] != "same" || data["images"].([]any)[0].(map[string]any)["data"] != "YWJj" {
+		t.Fatal(data)
+	}
+	c.send(`{"type":"fork_for_edit","editTimestamp":20,"id":"stale"}`)
+	if c.until(isResponse("stale"))["success"] != false {
+		t.Fatal("stale edit accepted")
+	}
+	c.close()
+}
+
+type desktopPreflight struct{ protocol.Runner }
+
+func (desktopPreflight) Run(ctx context.Context, req protocol.RunRequest, io protocol.RunIO) error {
+	trace := httptrace.ContextClientTrace(ctx)
+	if trace != nil {
+		trace.GetConn("private-address")
+		trace.WroteRequest(httptrace.WroteRequestInfo{})
+	}
+	return context.Canceled
+}
+func TestDesktopStagesAndFailedAttachment(t *testing.T) {
+	runner := desktopPreflight{newSession(t, faux.New())}
+	var output bytes.Buffer
+	cmd := `{"id":"1","type":"prompt","message":"draft","images":[{"type":"image","data":"YWJj","mimeType":"image/png"}]}`
+	// 等到操作启动再关闭输入，确保模拟连接阶段不受 EOF 中断。
+	m := &mode{out: &writer{w: &output}, history: &historySnapshot{}}
+	m.setRunnerLocked(runner)
+	var c Command
+	if err := json.Unmarshal([]byte(cmd), &c); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.startPrompt(c.Message, c.Images); err != nil {
+		t.Fatal(err)
+	}
+	<-m.done
+	lines := output.String()
+	if strings.Contains(lines, "private-address") || !strings.Contains(lines, "connecting") || !strings.Contains(lines, "waiting") || !strings.Contains(lines, "prompt_returned") || !strings.Contains(lines, "YWJj") {
+		t.Fatal(lines)
+	}
+}
+
+func TestDesktopConversationExportAndUsage(t *testing.T) {
+	h := historySnapshot{durations: map[int64]int64{1: 100, 2: 200}, messages: []ai.Message{
+		&ai.UserMessage{Timestamp: 1, Content: []ai.Content{ai.TextContent{Text: "中文"}, ai.ImageContent{Data: "secret"}}},
+		&ai.AssistantMessage{Usage: ai.Usage{TotalTokens: 12, Output: 3}, Content: []ai.Content{ai.ThinkingContent{Thinking: "secret"}}},
+		&ai.ToolResultMessage{Content: []ai.Content{ai.TextContent{Text: "secret"}}},
+		&ai.AssistantMessage{Usage: ai.Usage{Input: 1, Output: 3, Reasoning: 2, CacheRead: 4}, Content: []ai.Content{ai.TextContent{Text: "**ok**"}}},
+		&ai.UserMessage{Timestamp: 2},
+		&ai.AssistantMessage{Usage: ai.Usage{TotalTokens: 9}},
+	}}
+	row := h.page(1)["messages"].([]any)[0].(map[string]any)
+	if usage := row["taskUsage"].(ai.Usage); row["taskTokens"] != 20 || usage.Output != 6 || usage.CacheRead != 4 || usage.Input != 1 {
+		t.Fatalf("split turn: %v", row)
+	}
+	if got := conversationMarkdown(h.messages); got != "# goPi 会话\n\n## 用户\n\n中文\n[图片已省略]\n\n## 助手\n\n**ok**\n" {
+		t.Fatalf("export: %q", got)
+	}
 }

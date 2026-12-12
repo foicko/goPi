@@ -12,12 +12,16 @@
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use futures::{
+    SinkExt,
+    channel::mpsc::{Receiver, Sender, channel},
+};
 use serde_json::{Map, Value, json};
+use std::sync::mpsc::{SyncSender, sync_channel};
 
 /// 从子进程读到的一条记录。
 #[derive(Debug, Clone)]
@@ -39,7 +43,7 @@ pub enum Incoming {
 impl Incoming {
     /// 把 stdout 的一行解析成记录；不是 JSON 对象的行返回 None（忽略）。
     pub fn parse(line: &str) -> Option<Incoming> {
-        let v: Value = serde_json::from_str(line.trim_end_matches('\r')).ok()?;
+        let mut v: Value = serde_json::from_str(line.trim_end_matches('\r')).ok()?;
         if !v.is_object() {
             return None;
         }
@@ -48,7 +52,7 @@ impl Incoming {
                 id: v["id"].as_str().map(str::to_string),
                 command: v["command"].as_str().unwrap_or_default().to_string(),
                 success: v["success"].as_bool().unwrap_or(false),
-                data: v["data"].clone(),
+                data: v["data"].take(),
                 error: v["error"].as_str().map(str::to_string),
             });
         }
@@ -57,8 +61,10 @@ impl Incoming {
 }
 
 pub struct RpcClient {
-    stdin: Mutex<Option<ChildStdin>>,
-    child: Mutex<Child>,
+    stdin: Mutex<Option<SyncSender<Vec<u8>>>>,
+    child: Option<Child>,
+    #[cfg(windows)]
+    job: Option<std::os::windows::io::OwnedHandle>,
     next_id: AtomicU64,
 }
 
@@ -83,9 +89,10 @@ impl RpcClient {
         bin: &Path,
         cwd: &Path,
         extra: &[&str],
-    ) -> io::Result<(RpcClient, UnboundedReceiver<Incoming>)> {
+    ) -> io::Result<(RpcClient, Receiver<Incoming>)> {
         let mut cmd = Command::new(bin);
         cmd.arg("-rpc")
+            .arg("-paged-history")
             .arg("-cwd")
             .arg(cwd)
             .args(extra)
@@ -102,9 +109,27 @@ impl RpcClient {
         let mut child = cmd.spawn()?;
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
-        let stdin = child.stdin.take();
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let (send, lines) = sync_channel::<Vec<u8>>(32);
+        let (tx, rx) = channel(128);
+        let client = RpcClient {
+            stdin: Mutex::new(Some(send)),
+            #[cfg(windows)]
+            job: attach_job(&child),
+            child: Some(child),
+            next_id: AtomicU64::new(1),
+        };
+        // 管道两端都有限流，慢读者不会阻塞界面线程。
+        std::thread::Builder::new()
+            .name("gopi-rpc-stdin".into())
+            .spawn(move || {
+                for line in lines {
+                    if stdin.write_all(&line).is_err() {
+                        break;
+                    }
+                }
+            })?;
 
-        let (tx, rx) = unbounded();
         std::thread::Builder::new()
             .name("gopi-rpc-stdout".into())
             .spawn(move || read_stdout(stdout, tx))?;
@@ -115,14 +140,7 @@ impl RpcClient {
                     eprintln!("[gopi] {line}");
                 }
             })?;
-        Ok((
-            RpcClient {
-                stdin: Mutex::new(stdin),
-                child: Mutex::new(child),
-                next_id: AtomicU64::new(1),
-            },
-            rx,
-        ))
+        Ok((client, rx))
     }
 
     /// 发一条命令。`fields` 是命令的其余字段（一个 JSON 对象，或 `Value::Null`）。返回这条命令的 id。
@@ -140,8 +158,14 @@ impl RpcClient {
         let stdin = guard
             .as_mut()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "gopi 已关闭"))?;
-        stdin.write_all(&line)?;
-        stdin.flush()?;
+        stdin.try_send(line).map_err(|err| match err {
+            std::sync::mpsc::TrySendError::Full(_) => {
+                io::Error::new(io::ErrorKind::WouldBlock, "命令队列已满，请稍后重试")
+            }
+            std::sync::mpsc::TrySendError::Disconnected(_) => {
+                io::Error::new(io::ErrorKind::BrokenPipe, "gopi 已关闭")
+            }
+        })?;
         Ok(id)
     }
 
@@ -151,23 +175,70 @@ impl RpcClient {
     }
 }
 
+// 正常退出保留用户启动的后台服务，仅在后端超时时终止整棵进程树。
+#[cfg(windows)]
+fn attach_job(child: &Child) -> Option<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+    // SAFETY: Job 句柄由 OwnedHandle 唯一持有，child 在调用期间有效。
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return None;
+        }
+        let handle = OwnedHandle::from_raw_handle(job);
+        (AssignProcessToJobObject(job, child.as_raw_handle()) != 0).then_some(handle)
+    }
+}
+
+// 退出最后一个窗口时等所有工作区并行收尾（包括刚从侧栏移除的工作区）。
+static REAPERS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+pub fn finish_shutdown() {
+    let handles = std::mem::take(&mut *REAPERS.lock().unwrap());
+    for handle in handles {
+        let _ = handle.join();
+    }
+}
+
 impl Drop for RpcClient {
     fn drop(&mut self) {
         self.close();
-        // 给它一点时间自己收尾；还不退出就强制结束，不留孤儿进程。
-        let mut child = self.child.lock().unwrap();
-        for _ in 0..20 {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                return;
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        #[cfg(windows)]
+        let job = self.job.take();
+        let worker = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        let _ = child.kill();
+            #[cfg(windows)]
+            if let Some(job) = job {
+                use std::os::windows::io::AsRawHandle;
+                // SAFETY: job 在调用期间持有该后端的 Job 句柄。
+                unsafe {
+                    windows_sys::Win32::System::JobObjects::TerminateJobObject(
+                        job.as_raw_handle(),
+                        1,
+                    );
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+        let mut handles = REAPERS.lock().unwrap();
+        handles.retain(|h| !h.is_finished());
+        handles.push(worker);
     }
 }
 
 /// 按 `\n` 切 stdout（不设行长上限：一行可能带 base64 图片），解析后送进通道。
-fn read_stdout(stdout: impl io::Read, tx: UnboundedSender<Incoming>) {
+fn read_stdout(stdout: impl io::Read, mut tx: Sender<Incoming>) {
     let mut reader = BufReader::new(stdout);
     let mut buf = Vec::new();
     loop {
@@ -177,14 +248,17 @@ fn read_stdout(stdout: impl io::Read, tx: UnboundedSender<Incoming>) {
             Ok(_) => {
                 let line = String::from_utf8_lossy(&buf);
                 if let Some(rec) = Incoming::parse(line.trim_end_matches('\n')) {
-                    if tx.unbounded_send(rec).is_err() {
+                    if futures::executor::block_on(tx.send(rec)).is_err() {
                         return; // 界面那边不要了
                     }
+                }
+                if buf.capacity() > 1024 * 1024 {
+                    buf = Vec::new();
                 }
             }
         }
     }
-    let _ = tx.unbounded_send(Incoming::Closed);
+    let _ = futures::executor::block_on(tx.send(Incoming::Closed));
 }
 
 #[cfg(test)]
@@ -239,6 +313,9 @@ mod tests {
                 matches!(&first, Incoming::Event(e) if e["type"] == "session_loaded"),
                 "{first:?}"
             );
+            if let Incoming::Event(ev) = first {
+                view.apply(&ev, 0);
+            }
             client
                 .send("prompt", json!({"message": "看看当前目录有什么"}))
                 .unwrap();
@@ -274,5 +351,14 @@ mod tests {
         assert!(got_response);
         assert!(!view.running);
         assert!(view.items.len() >= 2, "{:?}", view.items);
+        assert!(view.history_id > 0);
+        client.close();
+        assert!(client.send("get_state", Value::Null).is_err());
+        assert!(matches!(
+            futures::executor::block_on(rx.next()),
+            Some(Incoming::Closed)
+        ));
+        drop(client);
+        finish_shutdown();
     }
 }

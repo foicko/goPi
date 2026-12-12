@@ -55,6 +55,12 @@ pub struct Last {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct DesktopConfig {
     #[serde(default)]
+    pub font_delta: i8,
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
+    #[serde(default)]
+    pub pinned_sessions: std::collections::BTreeSet<String>,
+    #[serde(default)]
     pub workspaces: Vec<WorkspaceEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<Last>,
@@ -151,6 +157,8 @@ mod tests {
             Some(0)
         );
         assert_eq!(c.workspaces[1].name, "blog");
+        c.workspaces.swap(0, 1);
+        c.font_delta = 3;
         c.last = Some(Last {
             workspace: PathBuf::from("/x/blog"),
             session: Some("s.jsonl".into()),

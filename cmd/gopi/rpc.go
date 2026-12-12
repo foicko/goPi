@@ -56,7 +56,7 @@ func rpcMode(ctx context.Context, c options, store *config.Store) int {
 		}
 		return coding.NeedsApproval(toolName)
 	}
-	if err := rpc.Run(ctx, rpc.Options{In: os.Stdin, Out: out, Runner: runner, Host: host, NeedsApproval: needs}); err != nil {
+	if err := rpc.Run(ctx, rpc.Options{PagedHistory: c.pagedHistory, In: os.Stdin, Out: out, Runner: runner, Host: host, NeedsApproval: needs}); err != nil {
 		fmt.Fprintln(os.Stderr, "gopi: rpc:", err)
 		return 1
 	}
@@ -99,7 +99,11 @@ func (h *rpcHost) SwitchSession(path string) (protocol.Runner, error) {
 	if h.dir == "" {
 		return nil, errors.New("sessions are not saved in this run (-no-session or -demo), so there is nothing to switch to")
 	}
-	sm, err := session.Open(path)
+	open := session.OpenForWorkspace
+	if h.c.pagedHistory {
+		open = session.OpenPaged
+	}
+	sm, err := open(path, h.c.cwd)
 	if err != nil {
 		return nil, err
 	}

@@ -10,8 +10,8 @@ fn main() {
             .expect("无法嵌入 goPi 图标");
     }
     for source in [
-        "go.mod", "go.sum", "agent", "ai", "cmd/gopi", "coding", "config", "protocol", "rpc",
-        "session", "tools",
+        "go.mod", "go.sum", "agent", "ai", "cmd/gopi", "coding", "config", "internal", "protocol",
+        "rpc", "session", "tools",
     ] {
         println!("cargo:rerun-if-changed=../{source}");
     }

@@ -29,11 +29,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http/httptrace"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"gopi/agent"
 	"gopi/ai"
 	"gopi/protocol"
 	"gopi/session"
@@ -41,8 +43,9 @@ import (
 
 // Options 是 RPC 模式的输入。
 type Options struct {
-	In  io.Reader // 命令从这里读（通常是 os.Stdin）
-	Out io.Writer // 回应和事件写到这里（通常是 os.Stdout）；只放协议记录，日志一律写 stderr
+	PagedHistory bool
+	In           io.Reader // 命令从这里读（通常是 os.Stdin）
+	Out          io.Writer // 回应和事件写到这里（通常是 os.Stdout）；只放协议记录，日志一律写 stderr
 	// Runner 是一开始的会话。
 	Runner protocol.Runner
 	// Host 创建、切换会话，读写设置；可以为 nil（测试）。
@@ -67,9 +70,10 @@ var unsupported = map[string]bool{
 
 // mode 是一次 RPC 模式运行的全部状态（pi 的 runRpcMode 里那些闭包变量）。
 type mode struct {
-	out   *writer
-	host  Host
-	needs func(string) bool
+	history *historySnapshot
+	out     *writer
+	host    Host
+	needs   func(string) bool
 
 	// pendingCount 是插话 + 追加队列里的消息数，从 queue_update 事件里记下来（get_state 的 pendingMessageCount）。
 	// 用原子变量而不是 mu：emit 会在持有 mu 时被调用（agent_settled、session_loaded）。
@@ -99,8 +103,11 @@ func Run(ctx context.Context, o Options) error {
 		needs:   o.NeedsApproval,
 		pending: map[string]chan protocol.Decision{},
 	}
+	if o.PagedHistory {
+		m.history = &historySnapshot{}
+	}
 	m.setRunnerLocked(o.Runner)
-	m.emit(loadedEvent(o.Runner))
+	m.emit(m.loadedEvent(o.Runner))
 
 	// 读 stdin 放在单独的 goroutine 里：Read 没法被取消，ctx 被取消时主循环直接走，不等它。
 	lines := make(chan []byte)
@@ -311,12 +318,41 @@ func (m *mode) handle(ctx context.Context, cmd Command) (resp Response, ok bool)
 			}
 			return m.host.SwitchSession(cmd.SessionPath)
 		}, map[string]bool{"cancelled": false})
+	case "fork_for_edit":
+		return m.forkForEdit(id, t, cmd.EditTimestamp), true
 	case "fork", "clone":
 		return m.fork(id, t, cmd.EntryID, t == "clone"), true
 	case "get_fork_messages":
 		return success(id, t, map[string]any{"messages": forkMessages(m.current())}), true
 	case "get_last_assistant_text":
 		return success(id, t, map[string]any{"text": lastAssistantText(m.current())}), true
+	case "export_markdown":
+		messages := []ai.Message{}
+		if reader, ok := m.current().(historyReader); ok {
+			for _, entry := range reader.HistoryEntries() {
+				messages = append(messages, entry.Message)
+			}
+		} else {
+			messages = transcript(m.current())
+		}
+		return success(id, t, map[string]string{"markdown": conversationMarkdown(messages)}), true
+	case "set_session_archived":
+		if cmd.Archived == nil {
+			return fail(id, t, errors.New("archived is required")), true
+		}
+		runner := m.current()
+		archiver, ok := runner.(protocol.SessionArchiver)
+		if !ok {
+			return fail(id, t, errNoSupport(t)), true
+		}
+		stats, ok := runner.(protocol.StatsReporter)
+		if !ok || cmd.SessionID == "" || stats.SessionStats().SessionID != cmd.SessionID {
+			return fail(id, t, errors.New("会话已经切换，请重试")), true
+		}
+		if err := archiver.SetArchived(*cmd.Archived); err != nil {
+			return fail(id, t, err), true
+		}
+		return success(id, t, nil), true
 	case "set_session_name":
 		name := strings.TrimSpace(cmd.Name)
 		if name == "" {
@@ -332,7 +368,21 @@ func (m *mode) handle(ctx context.Context, cmd Command) (resp Response, ok bool)
 		return success(id, t, nil), true
 
 	// ---------------- Messages / commands ----------------
+	case "history_page", "history_detail":
+		return m.historyCommand(cmd), true
 	case "get_messages":
+		if reader, ok := m.current().(historyReader); ok && m.history != nil {
+			entries := reader.HistoryEntries()
+			messages := make([]ai.Message, 0, len(entries))
+			for _, e := range entries {
+				message, err := e.FullMessage()
+				if err != nil {
+					return fail(id, t, err), true
+				}
+				messages = append(messages, message)
+			}
+			return success(id, t, map[string]any{"messages": messages}), true
+		}
 		return success(id, t, map[string]any{"messages": transcript(m.current())}), true
 	case "get_commands":
 		var commands []protocol.Command
@@ -413,7 +463,40 @@ func (m *mode) setRunnerLocked(r protocol.Runner) {
 func (m *mode) startPrompt(text string, images []ai.ImageContent) error {
 	prompt := userMessage(text, images)
 	return m.start(false, func(ctx context.Context, io protocol.RunIO, r protocol.Runner) error {
-		return r.Run(ctx, protocol.RunRequest{Prompt: prompt}, io)
+		// started 只确认 RPC 已受理。配置或写盘预检失败时，把尚未进入会话的草稿退回。
+		var delivered atomic.Bool
+		emit := io.Emit
+		io.Emit = func(ev any) {
+			if start, ok := ev.(agent.MessageStart); ok && start.Message.Role() == ai.RoleUser {
+				delivered.Store(true)
+			}
+			emit(ev)
+		}
+		// 仅桌面端订阅连接阶段；不发送地址、请求头或密钥。
+		if m.history != nil {
+			phase := func(name string) {
+				if ctx.Err() == nil {
+					emit(map[string]string{"type": "request_phase", "phase": name})
+				}
+			}
+			ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+				GetConn: func(string) { phase("connecting") },
+				WroteRequest: func(info httptrace.WroteRequestInfo) {
+					if info.Err == nil {
+						phase("waiting")
+					}
+				},
+			})
+		}
+		err := r.Run(ctx, protocol.RunRequest{Prompt: prompt}, io)
+		if err != nil && !delivered.Load() {
+			if m.history != nil {
+				emit(map[string]any{"type": "prompt_returned", "text": text, "images": images})
+			} else if text != "" {
+				emit(protocol.QueueUpdateEvent{Discarded: []string{text}})
+			}
+		}
+		return err
 	})
 }
 
@@ -625,7 +708,7 @@ func (m *mode) replaceSession(id, t string, open func() (protocol.Runner, error)
 		return fail(id, t, err), true
 	}
 	m.setRunnerLocked(r)
-	m.emit(loadedEvent(r))
+	m.emit(m.loadedEvent(r))
 	return success(id, t, data), true
 }
 
@@ -653,7 +736,7 @@ func (m *mode) fork(id, t, entryID string, clone bool) Response {
 		return fail(id, t, err)
 	}
 	m.setRunnerLocked(res.Runner)
-	m.emit(loadedEvent(res.Runner))
+	m.emit(m.loadedEvent(res.Runner))
 	if clone {
 		return success(id, t, map[string]bool{"cancelled": false})
 	}
@@ -680,7 +763,7 @@ func (m *mode) branch(id, t, entryID string) Response {
 	if err != nil {
 		return fail(id, t, err)
 	}
-	m.emit(loadedEvent(m.runner))
+	m.emit(m.loadedEvent(m.runner))
 	return success(id, t, map[string]string{"text": res.Text})
 }
 
@@ -830,10 +913,24 @@ func lastAssistantText(r protocol.Runner) *string {
 }
 
 // loadedEvent 生成 session_loaded（和 server.Session.loadedEvent 相同，多一个会话 ID）。
-func loadedEvent(r protocol.Runner) protocol.SessionLoadedEvent {
-	ev := protocol.SessionLoadedEvent{Messages: transcript(r)}
+func (m *mode) loadedEvent(r protocol.Runner) any {
+	var ev protocol.SessionLoadedEvent
+	if reader, ok := r.(historyReader); ok && m.history != nil {
+		m.history.entries = reader.HistoryEntries()
+		ev.Messages = make([]ai.Message, len(m.history.entries))
+		for i, e := range m.history.entries {
+			ev.Messages[i] = e.Message
+		}
+	} else {
+		if m.history != nil {
+			m.history.entries = nil
+		}
+		ev.Messages = transcript(r)
+	}
+	var file string
 	if s, ok := r.(protocol.StatsReporter); ok {
-		ev.SessionID = s.SessionStats().SessionID
+		stats := s.SessionStats()
+		ev.SessionID, file = stats.SessionID, stats.SessionFile
 	}
 	if reporter, ok := r.(protocol.UsageReporter); ok {
 		usage, compactions := reporter.SessionUsage()
@@ -842,6 +939,16 @@ func loadedEvent(r protocol.Runner) protocol.SessionLoadedEvent {
 	}
 	if timer, ok := r.(protocol.TaskTimer); ok {
 		ev.TaskDurations = timer.TaskDurations()
+	}
+	if h := m.history; h != nil {
+		h.id++
+		h.messages, h.durations = ev.Messages, ev.TaskDurations
+		page := h.page(len(h.messages))
+		page["type"] = protocol.SessionLoaded
+		page["sessionId"] = ev.SessionID
+		page["sessionFile"] = file
+		page["usage"] = ev.Usage
+		return page
 	}
 	return ev
 }
@@ -958,7 +1065,7 @@ func (m *mode) deleteSession(ctx context.Context, id, t, sessionID string) Respo
 	}
 	if replacement != nil {
 		m.setRunnerLocked(replacement)
-		m.emit(loadedEvent(replacement))
+		m.emit(m.loadedEvent(replacement))
 	}
 	return success(id, t, nil)
 }

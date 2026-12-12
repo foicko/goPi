@@ -11,7 +11,7 @@ goPi 是用 Go 重写的 [Pi 编码 agent](https://github.com/badlogic/pi-mono)�
 - **工具**：默认 `read` / `write` / `edit` / `bash`（Windows 下 Git Bash 或 PowerShell，进程树清理），可选只读 `grep` / `find` / `ls`，图片缩放。
 - **会话与上下文**：只追加的 JSONL v3 会话树、分支与 fork / clone、阈值自动压缩与溢出恢复、`AGENTS.md` / `CLAUDE.md`、skills、提示词模板、系统提示词预设。
 - **RPC 模式**（`gopi -rpc`）：pi 的 `--mode rpc`，stdin / stdout 上的 JSONL 命令和事件，见 [docs/rpc.md](docs/rpc.md)。
-- **桌面端**：每个工作区（文件夹）一个 `gopi -rpc` 子进程，见 [docs/desktop-prototype.md](docs/desktop-prototype.md)。
+- **桌面端**：每个工作区（文件夹）一个 `gopi -rpc` 子进程，见[输入、草稿与快捷键](docs/desktop-polish.md)和[桌面端设计](docs/desktop-prototype.md)。
 
 ## 快速开始
 

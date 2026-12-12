@@ -84,7 +84,8 @@ type Entry struct {
 	FromHook         bool               // 由扩展生成（pi 的字段，goPi 不会写 true）
 
 	// raw 是读进来的原始 JSON。不认识的条目类型靠它原样写回去；认识的类型写的时候重新序列化。
-	raw json.RawMessage
+	raw     json.RawMessage
+	archive *archivedResult
 }
 
 // entryJSON 是 Entry 在文件里的样子。parentId 用 *string：根条目要写成 null，而不是省略或者 ""。
@@ -112,6 +113,13 @@ type entryJSON struct {
 }
 
 func (e Entry) MarshalJSON() ([]byte, error) {
+	if e.archive != nil {
+		full, err := e.fullEntry()
+		if err != nil {
+			return nil, err
+		}
+		return full.MarshalJSON()
+	}
 	known := e.Type == TypeModelChange || e.Type == TypeThinkingLevelChange || e.Type == TypeSessionInfo ||
 		e.Type == TypeCompaction || e.OmitTargetID != "" || (e.Type == TypeMessage && e.Message != nil)
 	if !known && len(e.raw) > 0 {
@@ -158,7 +166,7 @@ func (e *Entry) UnmarshalJSON(b []byte) error {
 	if err := json.Unmarshal(b, &j); err != nil {
 		return err
 	}
-	*e = Entry{Type: j.Type, ID: j.ID, Timestamp: j.Timestamp, raw: append(json.RawMessage(nil), b...)}
+	*e = Entry{Type: j.Type, ID: j.ID, Timestamp: j.Timestamp}
 	if j.ParentID != nil {
 		e.ParentID = *j.ParentID
 	}
@@ -169,6 +177,13 @@ func (e *Entry) UnmarshalJSON(b []byte) error {
 		if m, err := ai.DecodeMessage(j.Message); err == nil {
 			e.Message = m
 			e.StartsRun = j.StartsRun
+		} else {
+			var msg struct {
+				Role string `json:"role"`
+			}
+			if json.Unmarshal(j.Message, &msg) != nil || msg.Role == "" || msg.Role == ai.RoleUser || msg.Role == ai.RoleAssistant || msg.Role == ai.RoleToolResult {
+				return fmt.Errorf("invalid session message: %w", err)
+			}
 		}
 	case TypeModelChange:
 		e.Provider, e.ModelID = j.Provider, j.ModelID
@@ -190,6 +205,10 @@ func (e *Entry) UnmarshalJSON(b []byte) error {
 		if string(j.Replacement) == "null" {
 			e.OmitTargetID = j.TargetID
 		}
+	}
+	// 已解码消息（尤其是图片）不再额外保存一份原始 JSON。
+	if e.Message == nil {
+		e.raw = append(json.RawMessage(nil), b...)
 	}
 	return nil
 }

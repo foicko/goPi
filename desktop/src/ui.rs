@@ -8,11 +8,10 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
-use gpui_kit::component::input::Textarea;
+use gpui_kit::component::input::{Input, InputState, Textarea};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
-use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Sizable, TitleBar, WindowExt};
+use gpui_kit::component::{Icon, Sizable, TitleBar, WindowExt};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -33,7 +32,25 @@ pub(crate) const ACCENT_FG: u32 = 0x141414;
 pub(crate) const OK: u32 = 0x6fcf97;
 pub(crate) const WARN: u32 = 0xf0a35e;
 pub(crate) const DANGER: u32 = 0xef6b6b;
-pub(crate) const SIDEBAR_WIDTH: f32 = 260.;
+
+// 整个聊天区共用同一套宽度和留白。可用宽度由父容器决定，不用窗口坐标推算水平偏移。
+#[derive(Clone, Copy)]
+struct ChatLayout {
+    compact: bool,
+    max_width: f32,
+}
+
+impl ChatLayout {
+    fn column(self) -> Div {
+        div()
+            .w_full()
+            .max_w(px(self.max_width))
+            .mx_auto()
+            .min_w_0()
+            .when(self.compact, |d| d.px_3())
+            .when(!self.compact, |d| d.px_6())
+    }
+}
 
 #[derive(Clone)]
 pub(crate) enum Removal {
@@ -75,8 +92,33 @@ pub(crate) fn status_dot(color: u32) -> Div {
     div().size(px(7.)).rounded_full().bg(rgb(color))
 }
 
-fn sidebar_button(id: impl Into<ElementId>, icon: IconName, label: &'static str) -> Button {
-    Button::new(id).icon(icon).ghost().xsmall().tooltip(label)
+pub(crate) fn icon_button(id: impl Into<ElementId>, icon: IconName, label: &'static str) -> Button {
+    // GPUI Kit 的自定义尺寸按钮将图标绘制为按钮宽度的 75%。
+    let side = match icon {
+        IconName::Copy | IconName::Pencil | IconName::Close | IconName::Ellipsis => 24.,
+        _ => 26.,
+    };
+    Button::new(id)
+        .icon(icon)
+        .ghost()
+        .with_size(px(side))
+        .opacity(
+            if matches!(icon, IconName::Copy | IconName::Pencil | IconName::Close) {
+                0.74
+            } else {
+                0.88
+            },
+        )
+        .tooltip(label)
+}
+
+fn disclosure(open: bool) -> Icon {
+    Icon::new(if open {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    })
+    .with_size(px(17.))
 }
 
 fn fmt_ms(ms: u64) -> String {
@@ -116,9 +158,31 @@ fn tool_summary(t: &ToolView) -> String {
 
 impl Render for DesktopApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_input(window, cx);
+        let owner = cx.weak_entity();
+        // 在滚动列表之前捕获 Ctrl+滚轮，缩放时保持阅读位置。
+        let zoom = canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture || !ev.modifiers.control {
+                        return;
+                    }
+                    let dy = f32::from(ev.delta.pixel_delta(px(16.)).y);
+                    if dy == 0. {
+                        return;
+                    }
+                    let _ = owner.update(cx, |app, cx| app.zoom(if dy > 0. { 1 } else { -1 }, cx));
+                    window.prevent_default();
+                    cx.stop_propagation();
+                });
+            },
+        )
+        .absolute()
+        .size_full();
         let main = match self.view {
             View::Settings => self.render_settings(window, cx),
-            View::Chat => self.render_main(cx),
+            View::Chat => self.render_main(window, cx),
         };
         div()
             .size_full()
@@ -127,6 +191,10 @@ impl Render for DesktopApp {
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .text_sm()
+            .capture_key_down(
+                cx.listener(|this, ev: &KeyDownEvent, window, cx| this.shortcut(ev, window, cx)),
+            )
+            .child(zoom)
             .child(self.render_title_bar(window))
             .child(
                 div()
@@ -152,7 +220,9 @@ impl DesktopApp {
     /// 所以右段按窗口宽度给定宽度（减去侧栏和三个窗口按钮），标题在里面截断。
     fn render_title_bar(&self, window: &Window) -> AnyElement {
         let controls = 3. * f32::from(gpui_kit::component::TITLE_BAR_HEIGHT);
-        let right_w = (f32::from(window.viewport_size().width) - SIDEBAR_WIDTH - controls).max(0.);
+        let collapsed = self.view == View::Chat && self.config.sidebar_collapsed;
+        let left_w = self.metrics.left(collapsed);
+        let right_w = (f32::from(window.viewport_size().width) - left_w - controls).max(0.);
         let mut right = div()
             .w(px(right_w))
             .flex_none()
@@ -171,11 +241,13 @@ impl DesktopApp {
                 .or_else(|| {
                     w.sessions
                         .iter()
-                        .find(|s| Some(&s.path) == w.session_file.as_ref())
+                        .find(|s| w.is_open(s))
                         .map(|s| s.title.clone())
                 })
                 .unwrap_or_else(|| "新会话".into());
-            let state = if w.view.compacting.is_some() {
+            let state = if w.view.approval_pending() {
+                "等待审批".into()
+            } else if w.view.compacting.is_some() {
                 "正在压缩上下文…".to_string()
             } else if let Some(r) = &w.view.retry {
                 format!("等待重试（第 {}/{} 次）", r.attempt, r.max_attempts)
@@ -188,7 +260,7 @@ impl DesktopApp {
                 .child(
                     div()
                         .flex_none()
-                        .max_w(px(160.))
+                        .max_w(px((right_w * 0.32).min(160. + self.metrics.extra * 18.)))
                         .truncate()
                         .text_color(rgb(MUTED))
                         .child(w.entry.name.clone()),
@@ -202,6 +274,15 @@ impl DesktopApp {
                         .child(title),
                 )
                 .child(div().flex_1())
+                .when_some(self.feedback.clone(), |d, text| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(text),
+                    )
+                })
                 .when(!state.is_empty(), |d| {
                     d.child(
                         div()
@@ -212,22 +293,29 @@ impl DesktopApp {
                             .whitespace_nowrap()
                             .text_xs()
                             .text_color(rgb(MUTED))
-                            .child(status_dot(if w.view.retry.is_some() { WARN } else { OK }))
+                            .child(status_dot(
+                                if w.view.retry.is_some() || w.view.approval_pending() {
+                                    WARN
+                                } else {
+                                    OK
+                                },
+                            ))
                             .child(state),
                     )
                 });
         }
         TitleBar::new()
-            .h(px(40.))
+            .h(px(40. + self.metrics.extra * 2.))
             .pl(px(0.))
             .bg(rgb(BG))
             .border_color(rgb(BORDER))
             .child(
                 div()
-                    .w(px(SIDEBAR_WIDTH))
+                    .w(px(left_w))
                     .h_full()
                     .flex_shrink_0()
-                    .px_4()
+                    .when(!collapsed, |d| d.px_4())
+                    .when(collapsed, |d| d.justify_center())
                     .flex()
                     .items_center()
                     .gap_2()
@@ -236,7 +324,7 @@ impl DesktopApp {
                     .border_color(rgb(BORDER))
                     .child(
                         div()
-                            .size(px(18.))
+                            .size(px(18. + self.metrics.extra))
                             .rounded_md()
                             .bg(rgb(ACCENT))
                             .text_color(rgb(ACCENT_FG))
@@ -247,7 +335,9 @@ impl DesktopApp {
                             .justify_center()
                             .child("π"),
                     )
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("goPi")),
+                    .when(!collapsed, |d| {
+                        d.child(div().font_weight(FontWeight::SEMIBOLD).child("goPi"))
+                    }),
             )
             .child(right)
             .into_any_element()
@@ -257,6 +347,60 @@ impl DesktopApp {
 
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let current = self.current;
+        let collapsed = self.config.sidebar_collapsed;
+        let toggle = icon_button(
+            "toggle-sidebar",
+            if collapsed {
+                IconName::PanelLeftOpen
+            } else {
+                IconName::PanelLeftClose
+            },
+            if collapsed {
+                "展开侧栏  Ctrl+B"
+            } else {
+                "收起侧栏  Ctrl+B"
+            },
+        )
+        .on_click(cx.listener(|app, _, _, cx| {
+            app.config.sidebar_collapsed = !app.config.sidebar_collapsed;
+            app.save_config();
+            cx.notify();
+        }));
+        if collapsed {
+            return div()
+                .w(px(self.metrics.rail))
+                .flex_none()
+                .bg(rgb(SIDEBAR))
+                .h_full()
+                .border_r_1()
+                .border_color(rgb(BORDER))
+                .py_3()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_3()
+                .child(toggle)
+                .when_some(current, |d, id| {
+                    d.child(
+                        icon_button("rail-new", IconName::SquarePen, "新建会话  Ctrl+N").on_click(
+                            cx.listener(move |app, _, _, cx| {
+                                app.new_session(id, cx);
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                })
+                .child(div().flex_1())
+                .child(
+                    icon_button("rail-settings", IconName::Settings, "设置").on_click(cx.listener(
+                        |app, _, _, cx| {
+                            app.open_settings(cx);
+                            cx.notify();
+                        },
+                    )),
+                )
+                .into_any_element();
+        }
         let mut list = div()
             .id("ws-list")
             .flex()
@@ -280,11 +424,11 @@ impl DesktopApp {
                     .py_4()
                     .text_xs()
                     .text_color(rgb(MUTED))
-                    .child("还没有工作区。点上面的「+ 添加」选一个文件夹。"),
+                    .child("点击上方的文件夹图标添加工作区。"),
             );
         }
         div()
-            .w(px(SIDEBAR_WIDTH))
+            .w(px(self.metrics.sidebar))
             .flex_shrink_0()
             .h_full()
             .flex()
@@ -294,19 +438,79 @@ impl DesktopApp {
             .border_color(rgb(BORDER))
             .child(
                 div()
-                    .px_4()
-                    .py_3()
+                    .pl_3()
+                    .pr_2()
+                    .py_2()
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .gap_1()
                     .text_xs()
                     .text_color(rgb(MUTED))
-                    .child("工作区")
+                    .child(div().flex_1().font_weight(FontWeight::MEDIUM).child(
+                        if self.show_archived {
+                            "已归档会话"
+                        } else {
+                            "工作区"
+                        },
+                    ))
                     .child(
-                        ghost("add-folder", "+ 添加")
-                            .on_click(cx.listener(|this, _, _, cx| this.add_folder(cx))),
-                    ),
+                        icon_button(
+                            "archive-list",
+                            if self.show_archived {
+                                IconName::ArrowLeft
+                            } else {
+                                IconName::Archive
+                            },
+                            if self.show_archived {
+                                "返回会话列表"
+                            } else {
+                                "查看归档会话"
+                            },
+                        )
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.show_archived = !app.show_archived;
+                            app.rename = None;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        icon_button("add-folder", IconName::FolderPlus, "添加工作区")
+                            .on_click(cx.listener(|app, _, _, cx| app.add_folder(cx))),
+                    )
+                    .child(toggle),
             )
+            .child(
+                div()
+                    .px_2()
+                    .pb_2()
+                    .child(Input::new(&self.search).small().cleanable(true)),
+            )
+            .when_some(self.rename.as_ref(), |d, (id, path, input)| {
+                let (id, path, input) = (*id, path.clone(), input.clone());
+                d.child(
+                    div().px_2().pb_2().child(Input::new(&input).small()).child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .child(ghost("cancel-name", "取消").on_click(cx.listener(
+                                |app, _, _, cx| {
+                                    app.rename = None;
+                                    cx.notify();
+                                },
+                            )))
+                            .child(ghost("save-name", "保存名称").on_click(cx.listener(
+                                move |app, _, _, cx| {
+                                    app.session_action(
+                                        id,
+                                        &path,
+                                        Some(input.read(cx).value().to_string()),
+                                        cx,
+                                    );
+                                },
+                            ))),
+                    ),
+                )
+            })
             .child(list)
             .child(
                 div()
@@ -326,7 +530,7 @@ impl DesktopApp {
                             .cursor_pointer()
                             .text_color(rgb(MUTED))
                             .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
-                            .child("⚙")
+                            .child(Icon::new(IconName::Settings).with_size(px(19.)))
                             .child("设置")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_settings(cx);
@@ -359,9 +563,28 @@ impl DesktopApp {
         };
         let group_name = SharedString::from(format!("workspace-{id}"));
         let owner = cx.weak_entity();
-        let actions = sidebar_button("workspace-actions", IconName::Ellipsis, "工作区操作")
+        let folder = w.entry.path.clone();
+        let can_up = self.workspaces.first().is_some_and(|w| w.id != id);
+        let can_down = self.workspaces.last().is_some_and(|w| w.id != id);
+        let actions = icon_button("workspace-actions", IconName::Ellipsis, "工作区操作")
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                 let owner = owner.clone();
+                let folder = folder.clone();
+                let mut menu = menu.item(PopupMenuItem::new("打开工作区目录").on_click(
+                    move |_, _, cx| {
+                        if folder.is_dir() {
+                            cx.open_with_system(&folder);
+                        }
+                    },
+                ));
+                for (label, step, enabled) in [("上移", -1, can_up), ("下移", 1, can_down)] {
+                    if enabled {
+                        let reorder = owner.clone();
+                        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                            let _ = reorder.update(cx, |app, cx| app.reorder(id, step, cx));
+                        }));
+                    }
+                }
                 menu.item(PopupMenuItem::new("移除工作区").danger().on_click(
                     move |_, window, cx| {
                         let _ = owner.update(cx, |app, cx| {
@@ -375,13 +598,13 @@ impl DesktopApp {
             .group(group_name.clone())
             .flex()
             .items_center()
-            .min_h(px(32.))
+            .min_h(px(32. + self.metrics.extra * 2.))
             .px_1()
             .rounded_md()
             .when(is_current, |d| d.bg(rgb(PANEL)))
             .hover(|s| s.bg(rgb(HOVER)))
             .child(
-                sidebar_button(
+                icon_button(
                     "disclosure",
                     if w.expanded {
                         IconName::ChevronDown
@@ -421,14 +644,14 @@ impl DesktopApp {
                         cx.notify();
                     })),
             )
-            .when(!missing, |d| {
+            .when(!missing && !self.show_archived, |d| {
                 d.child(
-                    sidebar_button("new-session", IconName::Plus, "新建会话").on_click(
-                        cx.listener(move |this, _, _, cx| {
+                    icon_button("new-session", IconName::Plus, "新建会话").on_click(cx.listener(
+                        move |this, _, _, cx| {
                             this.new_session(id, cx);
                             cx.notify();
-                        }),
-                    ),
+                        },
+                    )),
                 )
             })
             .child(
@@ -440,20 +663,41 @@ impl DesktopApp {
                     .child(actions),
             );
         let mut group = div().flex().flex_col().gap_1().child(header);
-        if w.expanded && !missing {
+        let query = self.search.read(cx).value().trim().to_lowercase();
+        if (w.expanded || !query.is_empty()) && !missing {
             let mut sessions = div()
                 .flex()
                 .flex_col()
-                .ml_3()
-                .pl_2()
+                .ml_2()
+                .pl_1()
                 .border_l_1()
                 .border_color(rgb(BORDER))
                 .gap_0p5();
-            if w.status == Status::Ready && w.session_file.is_none() {
+            if !self.show_archived
+                && query.is_empty()
+                && w.status == Status::Ready
+                && w.session_file.is_none()
+                && !w.sessions.iter().any(|s| w.is_open(s))
+            {
                 sessions = sessions.child(self.session_row(w, None, true, cx));
             }
-            for s in &w.sessions {
-                let active = w.session_file.as_deref() == Some(s.path.as_str());
+            let visible = visible_sessions(
+                &w.sessions,
+                &query,
+                &self.config.pinned_sessions,
+                self.show_archived,
+            );
+            if visible.is_empty() && (!query.is_empty() || self.show_archived) {
+                sessions = sessions.child(div().text_xs().text_color(rgb(FAINT)).child(
+                    if query.is_empty() {
+                        "暂无归档会话"
+                    } else {
+                        "无匹配会话"
+                    },
+                ));
+            }
+            for s in visible {
+                let active = w.is_open(s);
                 sessions = sessions.child(self.session_row(w, Some(s), active, cx));
             }
             group = group.child(sessions);
@@ -469,9 +713,27 @@ impl DesktopApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let ws = workspace.id;
-        let running = active && (workspace.view.running || workspace.view.compacting.is_some());
+        let running = active && workspace.phase().is_some();
         let selected = active && self.current == Some(ws);
-        let title = session.map_or("新会话", |s| s.title.as_str()).to_owned();
+        let pinned = session.is_some_and(|s| self.config.pinned_sessions.contains(&s.path));
+        let mut title = session.map_or("新会话", |s| s.title.as_str()).to_owned();
+        if pinned {
+            title.insert_str(0, "★ ");
+        }
+        let finished = workspace
+            .view
+            .last_settled
+            .as_ref()
+            .filter(|_| active && !selected && !running)
+            .map(|s| {
+                if s.aborted {
+                    ("已停止", MUTED)
+                } else if s.error_message.is_some() {
+                    ("出错", DANGER)
+                } else {
+                    ("已完成", OK)
+                }
+            });
         let path = session.map(|s| s.path.clone());
         let key = SharedString::from(format!(
             "s-{ws}-{}",
@@ -483,9 +745,9 @@ impl DesktopApp {
             .flex()
             .items_center()
             .pr_1()
-            .min_h(px(28.))
+            .min_h(px(28. + self.metrics.extra * 2.))
             .rounded_md()
-            .text_xs()
+            .text_size(rems(0.8125))
             .text_color(rgb(if selected { TEXT } else { MUTED }))
             .when(selected, |d| d.bg(rgb(HOVER)))
             .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
@@ -500,8 +762,44 @@ impl DesktopApp {
                     .px_2()
                     .py_1()
                     .cursor_pointer()
-                    .when(running, |d| d.child(status_dot(OK).flex_shrink_0()))
-                    .child(div().truncate().child(title))
+                    .when(running, |d| {
+                        d.child(
+                            status_dot(if workspace.view.approval_pending() {
+                                WARN
+                            } else {
+                                OK
+                            })
+                            .flex_shrink_0(),
+                        )
+                        .child(
+                            div()
+                                .text_color(rgb(MUTED))
+                                .whitespace_nowrap()
+                                .child(workspace.phase().unwrap_or_default()),
+                        )
+                    })
+                    .when_some(finished, |d, (label, color)| {
+                        d.child(
+                            div()
+                                .text_color(rgb(color))
+                                .whitespace_nowrap()
+                                .child(label),
+                        )
+                    })
+                    .tooltip({
+                        let full = title.clone();
+                        move |window, cx| Tooltip::new(full.clone()).build(window, cx)
+                    })
+                    .child(div().flex_1().min_w_0().truncate().child(title))
+                    .when_some(session.filter(|s| !running && s.modified > 0), |d, s| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_color(rgb(FAINT))
+                                .text_xs()
+                                .child(crate::display::modified(s.modified)),
+                        )
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(path) = &path {
                             this.open_session(ws, path.clone(), cx);
@@ -511,16 +809,98 @@ impl DesktopApp {
                         cx.notify();
                     })),
             )
-            .when_some(session.filter(|_| !running), |row, s| {
+            .when_some(session, |row, s| {
                 let target = Removal::Session(ws, s.id.clone());
+                let path = s.path.clone();
+                let title = s.title.clone();
+                let sid = s.id.clone();
+                let archived = s.archived;
+                let owner = cx.weak_entity();
+                let actions = icon_button("session-actions", IconName::Ellipsis, "会话操作")
+                    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                        let pin = owner.clone();
+                        let p = path.clone();
+                        let menu = menu.item(
+                            PopupMenuItem::new(if pinned { "取消置顶" } else { "置顶" }).on_click(
+                                move |_, _, cx| {
+                                    let _ = pin.update(cx, |app, cx| {
+                                        if !app.config.pinned_sessions.remove(&p) {
+                                            app.config.pinned_sessions.insert(p.clone());
+                                        }
+                                        app.save_config();
+                                        cx.notify();
+                                    });
+                                },
+                            ),
+                        );
+                        if running {
+                            return menu;
+                        }
+                        let menu = if selected {
+                            let archive = owner.clone();
+                            let target_id = sid.clone();
+                            let rename = owner.clone();
+                            let export = owner.clone();
+                            let p = path.clone();
+                            let q = path.clone();
+                            let title = title.clone();
+                            menu.item(PopupMenuItem::new("重命名").on_click(
+                                move |_, window, cx| {
+                                    let _ = rename.update(cx, |app, cx| {
+                                        let input = cx.new(|cx| {
+                                            InputState::new(window, cx).default_value(title.clone())
+                                        });
+                                        app.rename = Some((ws, p.clone(), input));
+                                        cx.on_next_frame(window, |app, window, cx| {
+                                            if let Some((_, _, input)) = &app.rename {
+                                                input.update(cx, |s, cx| {
+                                                    s.focus(window, cx);
+                                                    s.select_all(window, cx);
+                                                });
+                                            }
+                                        });
+                                        cx.notify();
+                                    });
+                                },
+                            ))
+                            .item(
+                                PopupMenuItem::new("导出 Markdown").on_click(move |_, _, cx| {
+                                    let _ = export
+                                        .update(cx, |app, cx| app.session_action(ws, &q, None, cx));
+                                }),
+                            )
+                            .item(
+                                PopupMenuItem::new(if archived {
+                                    "恢复会话"
+                                } else {
+                                    "归档会话"
+                                })
+                                .on_click(move |_, _, cx| {
+                                    let _ = archive.update(cx, |app, cx| {
+                                        app.archive(ws, &target_id, !archived, cx)
+                                    });
+                                }),
+                            )
+                        } else {
+                            menu
+                        };
+                        let remove = owner.clone();
+                        let target = target.clone();
+                        menu.item(PopupMenuItem::new("删除会话").danger().on_click(
+                            move |_, window, cx| {
+                                let _ = remove.update(cx, |app, cx| {
+                                    app.confirm_removal(target.clone(), window, cx)
+                                });
+                            },
+                        ))
+                    });
                 row.child(
-                    ghost("delete", "删除")
+                    div()
                         .flex_shrink_0()
-                        .invisible()
-                        .group_hover(key, |s| s.visible())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.confirm_removal(target.clone(), window, cx);
-                        })),
+                        .when(!selected, |d| {
+                            d.invisible().group_hover(key, |s| s.visible())
+                        })
+                        .child(actions),
                 )
             })
     }
@@ -584,7 +964,7 @@ impl DesktopApp {
 
     // ---- 对话区 ----
 
-    fn render_main(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_main(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(w) = self.current_ws() else {
             return div()
                 .flex_1()
@@ -611,11 +991,34 @@ impl DesktopApp {
                 .into_any_element();
         };
         let id = w.id;
-        let mut banners = div().flex().flex_col();
+        let sidebar = self.metrics.left(self.config.sidebar_collapsed);
+        let layout = ChatLayout {
+            max_width: self
+                .metrics
+                .column
+                .min((f32::from(window.rem_size()) * 60.).max(860.)),
+            compact: f32::from(window.viewport_size().width) - sidebar
+                < f32::from(window.rem_size()) * 32.,
+        };
+        let mut banners = layout.column().flex().flex_col();
+        if let Some(s) = w.sessions.iter().find(|s| s.archived && w.is_open(s)) {
+            let sid = s.id.clone();
+            banners = banners.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .px_3()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("当前会话已归档")
+                    .child(ghost("restore-session", "恢复会话").on_click(
+                        cx.listener(move |app, _, _, cx| app.archive(id, &sid, false, cx)),
+                    )),
+            );
+        }
         if let Status::Failed(msg) = &w.status {
             banners = banners.child(
                 div()
-                    .mx_4()
                     .mt_2()
                     .px_3()
                     .py_2()
@@ -624,7 +1027,16 @@ impl DesktopApp {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(div().flex_1().child(msg.clone()))
+                    .child(
+                        div()
+                            .id("process-error")
+                            .flex_1()
+                            .min_w_0()
+                            .max_h(px(82.))
+                            .overflow_y_scroll()
+                            .child(msg.clone()),
+                    )
+                    .child(copy_error("process", msg, cx))
                     .child(primary("restart", "重启").on_click(cx.listener(
                         move |this, _, _, cx| {
                             this.restart(id, cx);
@@ -636,7 +1048,6 @@ impl DesktopApp {
         if let Some(err) = &w.error {
             banners = banners.child(
                 div()
-                    .mx_4()
                     .mt_2()
                     .px_3()
                     .py_2()
@@ -645,7 +1056,16 @@ impl DesktopApp {
                     .text_xs()
                     .flex()
                     .gap_3()
-                    .child(div().flex_1().child(err.clone()))
+                    .child(
+                        div()
+                            .id("error-message")
+                            .flex_1()
+                            .min_w_0()
+                            .max_h(px(82.))
+                            .overflow_y_scroll()
+                            .child(err.clone()),
+                    )
+                    .child(copy_error("request", err, cx))
                     .child(ghost("dismiss", "关闭").on_click(cx.listener(
                         move |this, _, _, cx| {
                             if let Some(w) = this.workspaces.iter_mut().find(|w| w.id == id) {
@@ -657,8 +1077,36 @@ impl DesktopApp {
             );
         }
 
-        let thread = self.render_thread(cx);
-        let composer = self.render_composer(cx);
+        if w.composer.recoveries() > 0 {
+            banners = banners.child(
+                ghost(
+                    "restore-unsent",
+                    format!(
+                        "有 {} 条消息未确认，点击恢复到输入框",
+                        w.composer.recoveries()
+                    ),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if let Some(w) = this.ws_mut(id) {
+                        w.composer.restore();
+                        this.sync_editor(window, cx);
+                    }
+                    cx.notify();
+                })),
+            );
+        }
+        if w.composer.expanded {
+            return div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .child(banners)
+                .child(self.render_composer(layout, cx))
+                .into_any_element();
+        }
+        let thread = self.render_thread(layout, cx);
+        let composer = self.render_composer(layout, cx);
         div()
             .flex_1()
             .h_full()
@@ -671,17 +1119,31 @@ impl DesktopApp {
             .into_any_element()
     }
 
-    fn render_thread(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_thread(&mut self, layout: ChatLayout, cx: &mut Context<Self>) -> AnyElement {
         let w = self.current_ws().expect("current workspace");
-        let mut col = div()
+        let mut col = layout
+            .column()
             .flex()
             .flex_col()
-            .gap_3()
-            .px_6()
-            .py_4()
-            .max_w(px(860.))
-            .w_full()
-            .mx_auto();
+            .items_center()
+            .gap_2()
+            .py_1();
+        if w.view.before > 0 {
+            col = col.child(
+                ghost(
+                    "history-page",
+                    if w.loading_page() {
+                        "正在加载…".to_string()
+                    } else {
+                        format!("加载更早的消息（还有 {} 条）", w.view.before)
+                    },
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.history(None);
+                    cx.notify();
+                })),
+            );
+        }
         if w.view.items.is_empty() {
             let hint = match w.status {
                 Status::Starting => "正在启动 gopi…",
@@ -694,7 +1156,9 @@ impl DesktopApp {
             };
             col = col.child(
                 div()
-                    .pt(px(96.))
+                    .w_full()
+                    .min_w_0()
+                    .text_center()
                     .flex()
                     .flex_col()
                     .items_center()
@@ -714,26 +1178,154 @@ impl DesktopApp {
                     .child(div().pt_2().text_color(rgb(MUTED)).child(hint)),
             );
         }
-        for (i, item) in w.view.items.iter().enumerate() {
-            col = col.child(self.render_item(w, i, item, cx));
+        let id = w.id;
+        let owner = cx.weak_entity();
+        let state = w.timeline.list.clone();
+        let mut panel = div().flex_1().min_h_0().flex().flex_col();
+        if w.view.before > 0 || w.view.items.is_empty() {
+            panel = panel.child(col.when(w.view.items.is_empty(), |d| {
+                d.flex_1().min_h_0().justify_center().overflow_hidden()
+            }));
         }
-        if let Some(s) = &w.view.last_settled {
-            if let Some(e) = &s.error_message {
-                col = col.child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(DANGER))
-                        .child(format!("运行出错：{e}")),
+        if !w.view.items.is_empty() {
+            panel = panel.child(
+                list(state.clone(), move |row, _, cx| {
+                    owner
+                        .update(cx, |this, cx| this.render_timeline_row(id, row, layout, cx))
+                        .unwrap_or_else(|_| div().into_any_element())
+                })
+                .flex_1()
+                .w_full()
+                .min_h_0(),
+            );
+        }
+        if let Some(e) = w
+            .view
+            .last_settled
+            .as_ref()
+            .and_then(|s| s.error_message.as_ref())
+        {
+            panel = panel.child(
+                layout
+                    .column()
+                    .text_xs()
+                    .text_color(rgb(DANGER))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(format!("运行出错：{e}")),
+                    )
+                    .child(copy_error("settled", e, cx)),
+            );
+        }
+        let mut status = layout
+            .column()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_xs()
+            .text_color(rgb(MUTED));
+        if let Some(phase) = w.phase().filter(|_| !w.view.approval_pending()) {
+            let mut label = phase.to_string();
+            if let Some(retry) = &w.view.retry {
+                label.push_str(&format!(
+                    " · 第 {}/{} 次 · {} 秒",
+                    retry.attempt,
+                    retry.max_attempts,
+                    retry
+                        .until
+                        .saturating_sub(crate::app::now_ms())
+                        .div_ceil(1000)
+                ));
+            }
+            if let Some(start) = w.view.task_started_at {
+                label.push_str(&format!(
+                    " · {} · {} 次工具调用",
+                    fmt_ms(crate::app::now_ms().saturating_sub(start)),
+                    w.view.tool_count
+                ));
+            }
+            status = status
+                .child(status_dot(if w.view.approval_pending() {
+                    WARN
+                } else {
+                    OK
+                }))
+                .child(div().min_w_0().truncate().child(label));
+        }
+        if !state.is_following_tail() && !w.view.items.is_empty() {
+            status = status
+                .child(div().flex_1())
+                .child(
+                    ghost("latest", "↓ 回到最新").on_click(cx.listener(move |_, _, _, cx| {
+                        state.set_follow_mode(FollowMode::Tail);
+                        cx.notify();
+                    })),
                 );
+        }
+        panel.child(status).into_any_element()
+    }
+
+    fn render_timeline_row(
+        &self,
+        id: u64,
+        row: usize,
+        layout: ChatLayout,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(w) = self.ws(id) else {
+            return div().into_any_element();
+        };
+        let Some(range) = w.timeline.rows.get(row).cloned() else {
+            return div().into_any_element();
+        };
+        let count = crate::timeline::Timeline::group_count(&w.view, range.clone());
+        // GPUI List 直接定位行根元素。由全宽行内部的 flex 布局居中内容，让两侧留白也能滚动。
+        let row_root = div().w_full().flex().justify_center();
+        let mut line = layout
+            .column()
+            .py(px(6. + self.metrics.extra))
+            .flex()
+            .flex_col()
+            .gap_2();
+        if count > 1 {
+            let key = format!(
+                "reads-{id}-{}-{}",
+                w.view.history_id,
+                w.timeline.stable(range.start)
+            );
+            let open = self.expanded.contains(&key);
+            line = line.child(
+                div()
+                    .id(SharedString::from(key.clone()))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .min_h(px(26.))
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .hover(|s| s.text_color(rgb(TEXT)))
+                    .child(disclosure(open))
+                    .child(format!("已完成 {count} 次读取与搜索"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle(&key);
+                        cx.notify();
+                    })),
+            );
+            if !open {
+                return row_root.child(line).into_any_element();
             }
         }
-        div()
-            .id("thread")
-            .flex_1()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .child(col)
-            .into_any_element()
+        for i in range {
+            line = line.child(self.render_item(w, i, &w.view.items[i], cx));
+        }
+        row_root.child(line).into_any_element()
     }
 
     fn render_item(
@@ -744,20 +1336,60 @@ impl DesktopApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match item {
-            Item::User { text, .. } => div()
+            Item::User {
+                text,
+                detail,
+                timestamp,
+            } => div()
                 .flex()
                 .justify_end()
                 .child(
                     div()
-                        .max_w(px(640.))
+                        .min_w_0()
+                        .max_w(px(640. + self.metrics.extra * 48.))
                         .px_3()
                         .py_2()
                         .rounded_lg()
                         .bg(rgb(PANEL))
-                        .child(text.clone()),
+                        .child(if text.is_empty() {
+                            "图片消息".to_owned()
+                        } else {
+                            text.clone()
+                        })
+                        .child(
+                            div()
+                                .mt_1()
+                                .flex()
+                                .justify_end()
+                                .items_center()
+                                .gap_1()
+                                .text_xs()
+                                .text_color(rgb(FAINT))
+                                .child(crate::display::clock(*timestamp))
+                                .when(!text.is_empty(), |d| {
+                                    d.child(copy_button(i, text.clone(), cx))
+                                })
+                                .when(*timestamp > 0 && !w.view.running && w.can_submit(), |d| {
+                                    let ts = *timestamp;
+                                    d.child(
+                                        icon_button(
+                                            SharedString::from(format!("edit-{i}")),
+                                            IconName::Pencil,
+                                            "编辑并分支",
+                                        )
+                                        .on_click(
+                                            cx.listener(move |app, _, _, cx| {
+                                                app.edit_message(ts, cx)
+                                            }),
+                                        ),
+                                    )
+                                }),
+                        )
+                        .when_some(*detail, |d, index| d.child(self.render_detail(index, cx))),
                 )
                 .into_any_element(),
             Item::Assistant {
+                timestamp,
                 blocks,
                 stop_reason,
                 error_message,
@@ -766,26 +1398,50 @@ impl DesktopApp {
                 let mut col = div().flex().flex_col().gap_2();
                 for (j, b) in blocks.iter().enumerate() {
                     col = col.child(match b {
-                        Block::Text { text, .. } => TextView::markdown(
-                            SharedString::from(format!("md-{}-{i}-{j}", w.id)),
-                            text.clone(),
-                        )
-                        .into_any_element(),
-                        Block::Thinking { text, done } => {
-                            self.render_thinking(format!("th-{}-{i}-{j}", w.id), text, *done, cx)
-                        }
+                        Block::Text { text, done } => w.timeline.markdown(i, j, text, *done, cx),
+                        Block::Thinking { text, done } => self.render_thinking(
+                            format!(
+                                "th-{}-{}-{}-{j}",
+                                w.id,
+                                w.view.history_id,
+                                w.timeline.stable(i)
+                            ),
+                            text,
+                            *done,
+                            cx,
+                        ),
                         Block::Tool { tool_call_id } => match w.view.tools.get(tool_call_id) {
                             Some(t) => self.render_tool(t, cx),
                             None => div().into_any_element(),
                         },
                     });
                 }
+                let body = blocks
+                    .iter()
+                    .filter_map(|b| match b {
+                        Block::Text { text, done: true } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<String>();
+                if !body.is_empty() || error_message.is_some() {
+                    col = col.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_xs()
+                            .text_color(rgb(FAINT))
+                            .child(crate::display::clock(*timestamp))
+                            .when(!body.is_empty(), |d| d.child(copy_button(i, body, cx))),
+                    );
+                }
                 if let Some(e) = error_message {
                     col = col.child(
                         div()
                             .text_xs()
                             .text_color(rgb(DANGER))
-                            .child(format!("出错：{e}")),
+                            .child(format!("出错：{e}"))
+                            .child(copy_error(&format!("assistant-{i}"), e, cx)),
                     );
                 } else if stop_reason.as_deref() == Some("aborted") {
                     col = col.child(div().text_xs().text_color(rgb(MUTED)).child("已中断"));
@@ -811,7 +1467,7 @@ impl DesktopApp {
                     Tone::Warn => WARN,
                     Tone::Error => DANGER,
                 };
-                let key = format!("nt-{}-{i}", w.id);
+                let key = format!("nt-{}-{}-{}", w.id, w.view.history_id, w.timeline.stable(i));
                 let open = self.expanded.contains(&key);
                 let mut row = div()
                     .flex()
@@ -820,6 +1476,9 @@ impl DesktopApp {
                     .text_xs()
                     .text_color(rgb(color))
                     .child(text.clone());
+                if *tone == Tone::Error {
+                    row = row.child(copy_error(&key, text, cx));
+                }
                 if detail.is_some() {
                     let k = key.clone();
                     row = row.child(
@@ -861,8 +1520,13 @@ impl DesktopApp {
                 ms,
                 outcome,
                 wait_ms,
+                tokens,
+                usage,
             } => {
                 let mut t = format!("用时 {}", fmt_ms(*ms));
+                if *tokens > 0 {
+                    t.push_str(&format!(" · {tokens} tokens"));
+                }
                 if let Some(wm) = wait_ms {
                     t.push_str(&format!("（其中等待审批 {}）", fmt_ms(*wm)));
                 }
@@ -875,6 +1539,18 @@ impl DesktopApp {
                     .text_xs()
                     .text_color(rgb(FAINT))
                     .child(t)
+                    .id(SharedString::from(format!("cost-{i}")))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .when(usage.sum() > 0, |d| {
+                        let tip = format!(
+                            "输入 {}   输出 {}\n缓存命中 {}   缓存写入 {}",
+                            usage.input, usage.output, usage.cache_read, usage.cache_write
+                        );
+                        d.child(Icon::new(IconName::Info).with_size(px(15.)))
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    })
                     .into_any_element()
             }
         }
@@ -900,11 +1576,13 @@ impl DesktopApp {
                     .text_xs()
                     .text_color(rgb(MUTED))
                     .cursor_pointer()
-                    .child(format!(
-                        "{} 思考{}",
-                        if open { "▾" } else { "▸" },
-                        if done { "" } else { "中…" }
-                    ))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .min_h(px(26.))
+                    .hover(|s| s.text_color(rgb(TEXT)))
+                    .child(disclosure(open))
+                    .child(if done { "思考" } else { "思考中…" })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle(&k);
                         cx.notify();
@@ -925,8 +1603,52 @@ impl DesktopApp {
     }
 
     /// 工具卡片：标题（名字、摘要、状态），等待审批时内嵌"允许 / 总是允许 / 拒绝"；点标题展开参数和结果。
+    fn render_detail(&self, index: u64, cx: &mut Context<Self>) -> AnyElement {
+        let mut col = div().flex().flex_col().gap_2();
+        if let Some((_, text, images)) = self
+            .current_ws()
+            .and_then(|w| w.detail.as_ref())
+            .filter(|(i, _, _)| *i == index)
+        {
+            if !text.is_empty() {
+                col = col.child(
+                    div()
+                        .font_family("Consolas")
+                        .text_xs()
+                        .child(clip(text, 12000)),
+                );
+            }
+            for image in images {
+                col = col.child(
+                    img(image.clone())
+                        .max_w(relative(1.))
+                        .max_h(px(360.))
+                        .object_fit(ObjectFit::Contain),
+                );
+            }
+            if text.is_empty() && images.is_empty() {
+                col = col.child("没有可显示的内容");
+            }
+        } else {
+            col = col.child(
+                ghost(SharedString::from(format!("detail-{index}")), "加载内容").on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.history(Some(index));
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+        col.into_any_element()
+    }
+
     fn render_tool(&self, t: &ToolView, cx: &mut Context<Self>) -> AnyElement {
-        let key = format!("tool-{}", t.id);
+        let key = format!(
+            "tool-{}-{}-{}",
+            self.current.unwrap_or_default(),
+            self.current_ws().map_or(0, |w| w.view.history_id),
+            t.id
+        );
         let open = self.expanded.contains(&key);
         let (label, color) = match t.status {
             ToolStatus::Pending => ("准备中", FAINT),
@@ -960,11 +1682,7 @@ impl DesktopApp {
                     .py_1p5()
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(PANEL)))
-                    .child(div().text_xs().text_color(rgb(MUTED)).child(if open {
-                        "▾"
-                    } else {
-                        "▸"
-                    }))
+                    .child(disclosure(open))
                     .child(
                         div()
                             .font_family("Consolas")
@@ -987,56 +1705,12 @@ impl DesktopApp {
                         cx.notify();
                     })),
             );
-        if t.approval.as_deref() == Some("pending") {
-            let (a, b, c) = (t.id.clone(), t.id.clone(), t.id.clone());
-            card = card.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(rgb(BORDER))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child("这个工具需要你的允许"),
-                    )
-                    .child(
-                        primary(SharedString::from(format!("ok-{a}")), "允许").on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.approve(&a, "once");
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(
-                        ghost(SharedString::from(format!("al-{b}")), "总是允许").on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.approve(&b, "always");
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(
-                        ghost(SharedString::from(format!("no-{c}")), "拒绝").on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                this.approve(&c, "deny");
-                                cx.notify();
-                            },
-                        )),
-                    ),
-            );
-        }
-        let output = if !t.partial_text.is_empty() {
+        let output = if t.result_text.is_empty() {
             &t.partial_text
         } else {
             &t.result_text
         };
-        if open || t.status == ToolStatus::Waiting {
+        if open {
             card = card.child(
                 div()
                     .px_3()
@@ -1048,6 +1722,20 @@ impl DesktopApp {
                     .text_color(rgb(MUTED))
                     .child(clip(&t.args_text, 4000)),
             );
+        }
+        if open && let Some(index) = t.detail {
+            if t.status == ToolStatus::Error
+                && let Some((_, text, _)) = self
+                    .current_ws()
+                    .and_then(|w| w.detail.as_ref())
+                    .filter(|(i, text, _)| *i == index && !text.is_empty())
+            {
+                card = card.child(copy_error(&t.id, text, cx));
+            }
+            card = card.child(self.render_detail(index, cx));
+        }
+        if open && t.status == ToolStatus::Error && !output.is_empty() {
+            card = card.child(copy_error(&t.id, output, cx));
         }
         if open && !output.is_empty() {
             card = card.child(
@@ -1071,13 +1759,89 @@ impl DesktopApp {
 
     // ---- 输入栏 ----
 
-    fn render_composer(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    // 待审批操作独立于虚拟消息列表，避免后续输出把按钮推到视口外。
+    fn render_approval(&self, t: &ToolView, cx: &mut Context<Self>) -> AnyElement {
+        let (a, b, c) = (t.id.clone(), t.id.clone(), t.id.clone());
+        let name = t.name.clone();
+        let actions = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .child(status_dot(WARN).flex_none())
+            .child(
+                div()
+                    .id("approval-name")
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(WARN))
+                    .child(format!("审批 · {name}"))
+                    .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx)),
+            )
+            .child(
+                primary(SharedString::from(format!("ok-{a}")), "允许").on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.approve(&a, "once");
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                ghost(SharedString::from(format!("al-{b}")), "总是允许").on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.approve(&b, "always");
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                ghost(SharedString::from(format!("no-{c}")), "拒绝").on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.approve(&c, "deny");
+                        cx.notify();
+                    },
+                )),
+            );
+        div()
+            .flex_none()
+            .rounded_lg()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(WARN))
+            .child(
+                div()
+                    .id(SharedString::from(format!("approval-args-{}", t.id)))
+                    .max_h(px(84.))
+                    .overflow_y_scroll()
+                    .px_3()
+                    .py_1()
+                    .font_family("Consolas")
+                    .text_xs()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(t.args_text.clone()),
+            )
+            .child(actions)
+            .into_any_element()
+    }
+
+    fn render_composer(&mut self, layout: ChatLayout, cx: &mut Context<Self>) -> AnyElement {
         let w = self.current_ws().expect("current workspace");
+        let compact = layout.compact;
         let running = w.view.running;
-        let empty = self.input.read(cx).value().trim().is_empty();
+        let empty = w.composer.draft().empty();
         let ready = w.can_submit();
 
-        let mut queue = div().flex().flex_col().gap_0p5();
+        let mut queue = div()
+            .id("message-queue")
+            .max_h(px(68.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_0p5();
         for s in &w.view.queue_steering {
             queue = queue.child(
                 div()
@@ -1108,7 +1872,7 @@ impl DesktopApp {
             .map(|s| (s.context_tokens * 100 / s.context_window).min(100));
         // 右侧各项不收缩、不换行；只有左边的模型名在窄窗口里截断成省略号，
         // 否则模型名一长，发送按钮会被挤出输入框。
-        let send_or_stop = if running && empty {
+        let stop = |cx: &mut Context<Self>| {
             div()
                 .id("stop")
                 .flex_none()
@@ -1127,12 +1891,15 @@ impl DesktopApp {
                     this.abort();
                     cx.notify();
                 }))
+        };
+        let send_or_stop = if running && empty {
+            stop(cx)
         } else {
             primary("send", if running { "插话" } else { "发送" })
                 .flex_none()
                 .whitespace_nowrap()
                 .when(!ready || empty, |d| d.opacity(0.4).cursor_default())
-                .on_click(cx.listener(|this, _, window, cx| this.submit(false, window, cx)))
+                .on_click(cx.listener(|this, _, window, cx| this.enter(false, window, cx)))
         };
         let bottom = div()
             .flex()
@@ -1140,7 +1907,28 @@ impl DesktopApp {
             .gap_1()
             .min_w_0()
             .child(
-                ghost("model", format!("✦ {model}{thinking} ▾"))
+                div()
+                    .id("model")
+                    .flex()
+                    .items_center()
+                    .px_2()
+                    .py_0p5()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(format!("{model}{thinking}")),
+                    )
+                    .child(div().flex_none().flex().child(disclosure(true)))
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(format!("{model}{thinking}")).build(window, cx)
+                    })
                     .flex_shrink(1.)
                     .min_w_0()
                     .truncate()
@@ -1175,12 +1963,14 @@ impl DesktopApp {
                 ghost(
                     "ctx",
                     match ctx {
-                        Some(p) => format!("◔ 上下文 {p}%"),
-                        None => "◔ 上下文".into(),
+                        Some(p) if compact => format!("{p}%"),
+                        Some(p) => format!("上下文 {p}%"),
+                        None => "上下文".into(),
                     },
                 )
                 .flex_none()
                 .whitespace_nowrap()
+                .tooltip(|window, cx| Tooltip::new("上下文用量").build(window, cx))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.menu = if this.menu == Some(Menu::Context) {
                         None
@@ -1190,20 +1980,32 @@ impl DesktopApp {
                     cx.notify();
                 })),
             )
+            .when(running && !empty, |d| d.child(stop(cx)))
             .child(send_or_stop);
 
-        div()
-            .px_6()
+        let owner = cx.weak_entity();
+        let id = w.id;
+        layout
+            .column()
             .pb_4()
             .pt_2()
-            .max_w(px(860.))
-            .w_full()
-            .mx_auto()
             .flex()
             .flex_col()
             .gap_2()
-            .child(queue)
+            .when(w.composer.expanded, |d| d.flex_1().min_h_0())
+            .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                if this.ws(id).is_some_and(|w| w.status == Status::Ready) {
+                    this.attach_paths(id, paths.paths().to_vec(), cx)
+                }
+            }))
+            .when(
+                !w.view.queue_steering.is_empty() || !w.view.queue_follow_up.is_empty(),
+                |d| d.child(queue),
+            )
             .when_some(self.menu, |d, m| d.child(self.render_menu(m, cx)))
+            .when_some(w.view.pending_tool(), |d, t| {
+                d.child(self.render_approval(t, cx))
+            })
             .child(
                 div()
                     .flex()
@@ -1216,23 +2018,32 @@ impl DesktopApp {
                     .border_1()
                     .border_color(rgb(BORDER))
                     .bg(rgb(PANEL))
-                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                        if ev.keystroke.key == "escape" {
-                            if this.menu.take().is_none() {
-                                this.abort();
-                            }
-                            cx.notify();
-                        }
+                    .when(w.composer.expanded, |d| d.flex_1())
+                    .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                        this.composer_key(ev, window, cx)
                     }))
-                    .child(Textarea::new(&self.input).appearance(false))
+                    .when(w.status == Status::Ready, |d| {
+                        d.child(self.composer_tools(w, cx))
+                    })
+                    .child(
+                        Textarea::new(w.input())
+                            .appearance(false)
+                            .disabled(w.status != Status::Ready || w.changing_session())
+                            .when(w.composer.expanded, |t| t.h(relative(1.0)))
+                            .on_paste(move |clip, _, cx| {
+                                owner
+                                    .update(cx, |this, cx| this.paste(id, clip, cx))
+                                    .unwrap_or(false)
+                            }),
+                    )
                     .child(bottom),
             )
-            .when(running, |d| {
+            .when(running && !w.view.approval_pending(), |d| {
                 d.child(
                     div()
                         .text_xs()
                         .text_color(rgb(FAINT))
-                        .child("运行中：Enter 插话 · Ctrl+Enter 追加 · Esc 中断"),
+                        .child("Enter 插话 · Ctrl+Enter 追加 · Esc 中断"),
                 )
             })
             .into_any_element()
@@ -1242,6 +2053,9 @@ impl DesktopApp {
     fn render_menu(&self, m: Menu, cx: &mut Context<Self>) -> AnyElement {
         let w = self.current_ws().expect("current workspace");
         let panel = div()
+            .id("composer-menu")
+            .max_h(px(214.))
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_1()
@@ -1290,7 +2104,7 @@ impl DesktopApp {
                             .when(selected, |d| d.bg(rgb(HOVER)))
                             .when(!has_key, |d| d.text_color(rgb(FAINT)))
                             .when(has_key, |d| d.cursor_pointer().hover(|s| s.bg(rgb(HOVER))))
-                            .child(div().flex_1().child(m.name.clone()))
+                            .child(div().flex_1().min_w_0().truncate().child(m.name.clone()))
                             .when(!has_key, |d| d.child("缺 API key"))
                             .when(selected, |d| d.child("✓"))
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1408,5 +2222,72 @@ impl DesktopApp {
                     .into_any_element()
             }
         }
+    }
+}
+
+fn visible_sessions<'a>(
+    sessions: &'a [SessionInfo],
+    query: &str,
+    pins: &std::collections::BTreeSet<String>,
+    archived: bool,
+) -> Vec<&'a SessionInfo> {
+    let mut rows = sessions
+        .iter()
+        .filter(|s| {
+            s.archived == archived && (query.is_empty() || s.title.to_lowercase().contains(query))
+        })
+        .collect::<Vec<_>>();
+    rows.sort_by_key(|s| !pins.contains(&s.path));
+    rows
+}
+
+fn copy_error(key: &str, text: &str, cx: &mut Context<DesktopApp>) -> impl IntoElement {
+    let text = text.to_owned();
+    ghost(SharedString::from(format!("copy-error-{key}")), "复制错误")
+        .text_xs()
+        .flex_none()
+        .on_click(cx.listener(move |app, _, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            app.flash("已复制错误", cx);
+        }))
+}
+
+fn copy_button(i: usize, text: String, cx: &mut Context<DesktopApp>) -> impl IntoElement {
+    icon_button(
+        SharedString::from(format!("copy-{i}")),
+        IconName::Copy,
+        "复制消息",
+    )
+    .on_click(cx.listener(move |app, _, _, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        app.flash("已复制", cx);
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SessionInfo, visible_sessions};
+    #[test]
+    fn pins_preserve_recency_and_search_all_titles() {
+        let mut sessions = ["Go 1", "其他", "GO 2", "Go 3"].map(|title| SessionInfo {
+            id: title.into(),
+            archived: false,
+            modified: 0,
+            path: title.into(),
+            title: title.into(),
+        });
+        let pins = ["GO 2".to_owned()].into_iter().collect();
+        let results = visible_sessions(&sessions, "go", &pins, false);
+        assert_eq!(
+            results.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(),
+            ["GO 2", "Go 1", "Go 3"]
+        );
+        assert_eq!(visible_sessions(&sessions, "其他", &pins, false).len(), 1);
+        sessions[2].archived = true;
+        assert_eq!(visible_sessions(&sessions, "go", &pins, false).len(), 2);
+        assert_eq!(
+            visible_sessions(&sessions, "go", &pins, true)[0].title,
+            "GO 2"
+        );
     }
 }

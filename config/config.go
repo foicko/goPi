@@ -46,6 +46,7 @@ import (
 	"sync"
 
 	"gopi/ai"
+	"gopi/internal/filelock"
 )
 
 // Settings 是设置文件的内容（JSON 字段名就是文件里的字段名）。
@@ -53,7 +54,7 @@ type Settings struct {
 	DefaultProvider      string           `json:"defaultProvider,omitempty"`
 	DefaultModel         string           `json:"defaultModel,omitempty"`
 	DefaultThinkingLevel ai.ThinkingLevel `json:"defaultThinkingLevel,omitempty"`
-	Providers            Providers        `json:"providers,omitempty"`
+	Providers            Providers        `json:"providers"`
 	// Compaction / Retry 是 pi settings.json 里同名对象的 enabled 开关（pi 的 RPC 命令 set_auto_compaction /
 	// set_auto_retry 改的就是它们）。goPi 只移植开关，阈值和重试次数用 pi 的默认值。不写时都是开启。
 	Compaction *Toggle `json:"compaction,omitempty"`
@@ -87,16 +88,25 @@ func (t *Toggle) on() bool { return t == nil || t.Enabled == nil || *t.Enabled }
 func (s *Store) AutoCompaction() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	_ = s.reloadLocked()
+
 	return s.saved.Compaction.on()
 }
 
 // AutoRetry 报告临时性错误要不要自动重试（pi 的 getRetryEnabled）。
-func (s *Store) AutoRetry() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.saved.Retry.on() }
+func (s *Store) AutoRetry() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = s.reloadLocked()
+	return s.saved.Retry.on()
+}
 
 // SystemPrompt 返回设置里选中的系统提示词预设 ID（空表示默认）。
 func (s *Store) SystemPrompt() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	_ = s.reloadLocked()
+
 	return s.saved.SystemPrompt
 }
 
@@ -104,6 +114,10 @@ func (s *Store) SystemPrompt() string {
 func (s *Store) ApprovalMode() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.reloadLocked(); err != nil {
+		return ApprovalModeDefault
+	}
+
 	return normalizeApprovalMode(s.saved.ApprovalMode)
 }
 
@@ -176,34 +190,11 @@ func Load(path string, ov Overrides) (*Store, error) {
 		}
 	}
 
-	data, err := os.ReadFile(path)
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-	case err != nil:
+	if err := s.reloadLocked(); err != nil {
 		return nil, err
-	default:
-		if s.saved, err = parseFile(data); err != nil {
-			return nil, fmt.Errorf("设置文件 %s 格式不对：%w", path, err)
-		}
 	}
-	// 文件里还没有服务商：用环境变量组成第一个（第一次保存时一起写进文件）。
-	if len(s.saved.Providers) == 0 {
-		p := envProvider()
-		s.saved.Providers = Providers{p}
-		if s.saved.DefaultProvider == "" {
-			s.saved.DefaultProvider, s.saved.DefaultModel = p.ID, p.Models[0].ID
-		}
-	}
-
 	if ov.ThinkingLevel != "" && !validThinking(ov.ThinkingLevel) {
 		return nil, fmt.Errorf("不认识的思考强度 %q", ov.ThinkingLevel)
-	}
-	if ov.API != "" || ov.BaseURL != "" {
-		p, err := s.cliProvider()
-		if err != nil {
-			return nil, err
-		}
-		s.cli = &p
 	}
 	if ov.Model != "" && s.cli == nil {
 		if _, _, ok := s.findLocked(ov.Model); !ok {
@@ -211,6 +202,40 @@ func Load(path string, ov Overrides) (*Store, error) {
 		}
 	}
 	return s, nil
+}
+
+// reloadLocked 在同一次读取中重建磁盘设置和命令行覆盖，失败时不发布半份配置。
+func (s *Store) reloadLocked() error {
+	path := s.path
+	next := Store{ov: s.ov}
+	data, err := os.ReadFile(path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+	case err != nil:
+		return err
+	default:
+		if next.saved, err = parseFile(data); err != nil {
+			return fmt.Errorf("设置文件 %s 格式不对：%w", path, err)
+		}
+	}
+	// 未配置时才引入环境变量。显式空对象表示用户删除了最后一个服务商。
+	if next.saved.Providers == nil {
+		p := envProvider()
+		next.saved.Providers = Providers{p}
+		if next.saved.DefaultProvider == "" {
+			next.saved.DefaultProvider, next.saved.DefaultModel = p.ID, p.Models[0].ID
+		}
+	}
+
+	if s.ov.API != "" || s.ov.BaseURL != "" {
+		p, err := next.cliProvider()
+		if err != nil {
+			return err
+		}
+		next.cli = &p
+	}
+	s.saved, s.cli = next.saved, next.cli
+	return nil
 }
 
 // cliProvider 用 -api / -base-url / -model 临时组成一个服务商。key 借用设置里接口地址相同的服务商的，
@@ -341,6 +366,8 @@ func (s *Store) existsLocked(c Choice) bool {
 func (s *Store) Default() Choice {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	_ = s.reloadLocked()
+
 	return s.defaultLocked()
 }
 
@@ -348,6 +375,8 @@ func (s *Store) Default() Choice {
 func (s *Store) Exists(c Choice) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	_ = s.reloadLocked()
+
 	return s.existsLocked(c)
 }
 
@@ -359,6 +388,10 @@ var ErrNoModel = errors.New("还没有配置任何模型：打开「设置」添
 func (s *Store) Resolve(c Choice) (Resolved, ai.ThinkingLevel, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.reloadLocked(); err != nil {
+		return Resolved{}, "", err
+	}
+
 	def := s.defaultLocked()
 	if !s.existsLocked(c) {
 		c.Provider, c.Model = def.Provider, def.Model
@@ -389,6 +422,10 @@ func (s *Store) Resolve(c Choice) (Resolved, ai.ThinkingLevel, error) {
 func (s *Store) ProviderKey(id string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.reloadLocked(); err != nil {
+		return "", err
+	}
+
 	p, ok := s.providersLocked().Get(id)
 	if !ok {
 		return "", nil
@@ -429,9 +466,13 @@ type PublicProvider struct {
 func (s *Store) Public() Public {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	reloadErr := s.reloadLocked()
 	def := s.defaultLocked()
 	out := Public{Path: s.path, Overrides: s.overrides, DefaultProvider: def.Provider, DefaultModel: def.Model, DefaultThinkingLevel: def.ThinkingLevel,
 		AutoCompaction: s.saved.Compaction.on(), AutoRetry: s.saved.Retry.on(), SystemPrompt: s.saved.SystemPrompt, ApprovalMode: normalizeApprovalMode(s.saved.ApprovalMode)}
+	if reloadErr != nil {
+		out.ApprovalMode = ApprovalModeDefault
+	}
 	for _, p := range s.providersLocked() {
 		pp := PublicProvider{ID: p.ID, Name: p.DisplayName(), API: p.API, BaseURL: p.BaseURL, Transient: p.ID == cliProviderID, APIKeyEnv: envName(p.APIKey)}
 		for _, m := range p.Models {
@@ -578,6 +619,21 @@ func (s *Store) DeleteProvider(id string) error {
 func (s *Store) update(change func(next *Settings) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// 锁住独立文件，替换 settings.json 时锁仍有效。
+	if err := os.MkdirAll(filepath.Dir(s.path), 0700); err != nil {
+		return err
+	}
+	lock, err := os.OpenFile(s.path+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := filelock.Exclusive(lock, true); err != nil {
+		return err
+	}
+	if err := s.reloadLocked(); err != nil {
+		return err
+	}
 	next := s.saved
 	next.Providers = slices.Clone(s.saved.Providers)
 	if err := change(&next); err != nil {
@@ -652,8 +708,14 @@ func writeFile(path string, v Settings) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, append(data, '\n'), 0o600); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(path), ".settings-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	_, err = f.Write(append(data, '\n'))
+	if err := errors.Join(err, f.Close()); err != nil {
 		return err
 	}
 	return os.Rename(tmp, path)

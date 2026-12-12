@@ -61,12 +61,18 @@ type Command struct {
 	BaseURL        string                 `json:"baseUrl,omitempty"`
 	APIKey         string                 `json:"apiKey,omitempty"`
 
+	EditTimestamp int64  `json:"editTimestamp,omitempty"`
+	Before        int    `json:"before,omitempty"`
+	HistoryID     uint64 `json:"historyId,omitempty"`
+	Index         int    `json:"index,omitempty"`
 	// switch_session
 	SessionPath string `json:"sessionPath,omitempty"`
 	// delete_session：list_sessions 返回的会话 ID。
 	SessionID string `json:"sessionId,omitempty"`
 	// fork / branch（goPi）：会话条目 ID，从 get_fork_messages 拿到
 	EntryID string `json:"entryId,omitempty"`
+	// set_session_archived
+	Archived *bool `json:"archived,omitempty"`
 	// set_session_name
 	Name string `json:"name,omitempty"`
 

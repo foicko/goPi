@@ -47,7 +47,10 @@ func newSessionMessageTool(sm *session.Manager) *agent.Tool {
 			if err := session.ValidID(p.ID); err != nil {
 				return agent.ToolResult{}, err
 			}
-			m := sm.BranchMessage(p.ID)
+			m, err := sm.ReadBranchMessage(p.ID)
+			if err != nil {
+				return agent.ToolResult{}, err
+			}
 			if m == nil {
 				return agent.ToolResult{}, fmt.Errorf("No original message %q on the current session branch.", p.ID)
 			}

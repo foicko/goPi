@@ -54,6 +54,7 @@ import (
 	"time"
 
 	"gopi/ai"
+	"gopi/internal/filelock"
 )
 
 // Manager 管理一个会话。所有方法都可以在多个 goroutine 里调用。
@@ -92,7 +93,21 @@ func InMemory(cwd string) *Manager {
 
 // Open 打开一个已有的会话文件（pi 的 SessionManager.open），之后的条目接着追加到这个文件。
 // 文件不存在时报错（pi 会在这个路径上新建一个会话；goPi 只从列表里打开已有的会话，不存在就是出错了）。
-func Open(path string) (*Manager, error) {
+func Open(path string) (*Manager, error) { return OpenForWorkspace(path, "") }
+
+// OpenForWorkspace 在修复尾行之前核对会话归属。
+func OpenForWorkspace(path, cwd string) (*Manager, error) { return openWorkspace(path, cwd, false) }
+
+// OpenPaged 保持当前上下文完整。已压缩的历史工具结果通过 HistoryEntry.FullMessage 读取。
+func OpenPaged(path, cwd string) (*Manager, error) { return openWorkspace(path, cwd, true) }
+
+func openWorkspace(path, cwd string, paged bool) (*Manager, error) {
+	if cwd != "" {
+		h, ok := readHeader(path)
+		if !ok || !samePath(h.Cwd, cwd) {
+			return nil, fmt.Errorf("无法打开会话，文件头无效或不属于当前工作区 %s", cwd)
+		}
+	}
 	// 读文件（以及补尾行的换行）时拿着锁，免得另一个进程正好在追加。pi 没有这把锁，见 lockSession。
 	release, err := lockSession(path)
 	if err != nil {
@@ -100,7 +115,7 @@ func Open(path string) (*Manager, error) {
 	}
 	defer release()
 	var entries []*Entry
-	header, err := scanSessionFile(path, true, func(e *Entry) {
+	header, err := scanWorkspaceFile(path, true, cwd, paged, func(e *Entry) {
 		entries = append(entries, e)
 	})
 	if err != nil {
@@ -113,13 +128,16 @@ func Open(path string) (*Manager, error) {
 	}
 	m.size = st.Size()
 	m.buildIndex()
+	if paged {
+		m.archiveResults()
+	}
 	return m, nil
 }
 
 // ContinueRecent 打开 dir 里最近修改的、属于 cwd 的会话；一个都没有时新建（pi 的 SessionManager.continueRecent，即 -c）。
 func ContinueRecent(cwd, dir string) (*Manager, error) {
 	if path := FindMostRecent(dir, cwd); path != "" {
-		return Open(path)
+		return OpenForWorkspace(path, cwd)
 	}
 	return Create(cwd, dir)
 }
@@ -249,7 +267,7 @@ func lockSession(path string) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := lockFile(f); err != nil {
+	if err := filelock.Exclusive(f, false); err != nil {
 		f.Close()
 		return nil, fmt.Errorf("session is being written by another process: %w", err)
 	}
@@ -423,21 +441,26 @@ func (m *Manager) Entry(id string) *Entry { m.mu.Lock(); defer m.mu.Unlock(); re
 // BranchMessage 是 goPi 对 pi 的 getBranch 的扩展，按 ID 取当前分支的原始消息。
 // 已压缩的消息仍可读取，其他分支和被 context_edit 排除的消息不在读取范围内。
 func (m *Manager) BranchMessage(id string) ai.Message {
+	msg, _ := m.ReadBranchMessage(id)
+	return msg
+}
+
+func (m *Manager) ReadBranchMessage(id string) (ai.Message, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	target := m.byID[id]
 	if target == nil || target.Type != TypeMessage {
-		return nil
+		return nil, nil
 	}
 	for e, remaining := m.byID[m.leafID], len(m.byID); e != nil && remaining > 0; e, remaining = m.byID[e.ParentID], remaining-1 {
 		if e.OmitTargetID == id {
 			break
 		}
 		if e == target {
-			return e.Message
+			return (HistoryEntry{Message: e.Message, source: e}).FullMessage()
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 // Entries 返回全部条目（按写入顺序，不含文件头）。
@@ -467,6 +490,25 @@ func (m *Manager) Branch(id string) error {
 	defer m.mu.Unlock()
 	if m.byID[id] == nil {
 		return fmt.Errorf("Entry %s not found", id)
+	}
+	// 切换到压缩前的分支时，先完整恢复即将进入上下文的记录，再提交新的叶子。
+	replacements := make(map[string]*Entry)
+	for _, e := range ContextEntries(pathTo(m.byID, id)) {
+		if e.archive != nil {
+			full, err := e.fullEntry()
+			if err != nil {
+				return err
+			}
+			replacements[e.ID] = full
+		}
+	}
+	if len(replacements) > 0 {
+		for i, e := range m.entries {
+			if full := replacements[e.ID]; full != nil {
+				m.entries[i] = full
+				m.byID[e.ID] = full
+			}
+		}
 	}
 	m.leafID = id
 	return nil
@@ -509,7 +551,11 @@ func (m *Manager) CreateBranchedSession(leafID string) (*Manager, error) {
 	n.newSession()
 	n.header.ParentSession = parent
 	for _, e := range path {
-		c := *e // 复制条目本身；里面的消息只读，可以共用
+		full, err := e.fullEntry()
+		if err != nil {
+			return nil, err
+		}
+		c := *full // 复制条目本身；里面的消息只读，可以共用
 		n.entries = append(n.entries, &c)
 	}
 	n.buildIndex()
@@ -786,13 +832,12 @@ func (m *Manager) LatestCompaction() *Entry {
 	return nil
 }
 
-// scanSessionFile 逐行读会话文件，把每个条目交给 visit（pi 的 loadEntriesFromFile；列表用它代替 buildSessionInfo
-// 里的整文件读取，大文件不必整个放进内存）。一行一个 JSON，空行和解析不了的行跳过。
-//
-// 第一行必须是文件头，否则不是会话文件。repair 为 true 且最后一行没有换行符（上次写到一半进程被杀了）时，
-// 补一个换行，这样下一次追加的行不会和它粘在一起。半截的那一行解析失败，被跳过，前面的都还在：这就是只追加的好处。
-// （pi 不补换行；goPi 多做这一步，否则下一行会和半截行粘成一行一起丢掉。）
+// scanSessionFile 验证每条记录和父链。只自动修复未换行的末尾记录，拒绝中间损坏。
 func scanSessionFile(path string, repair bool, visit func(*Entry)) (Header, error) {
+	return scanWorkspaceFile(path, repair, "", false, visit)
+}
+
+func scanWorkspaceFile(path string, repair bool, cwd string, paged bool, visit func(*Entry)) (Header, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return Header{}, err
@@ -803,9 +848,14 @@ func scanSessionFile(path string, repair bool, visit func(*Entry)) (Header, erro
 	)
 	defer file.Close()
 	reader := bufio.NewReaderSize(file, 64*1024)
+	seen := make(map[string]bool)
+	var offset int64
+	lineNo := 0
 	pending := false
 	for {
+		lineNo++
 		data, err := reader.ReadBytes('\n')
+		offset += int64(len(data))
 		if err == io.EOF && len(data) == 0 {
 			break
 		}
@@ -824,12 +874,31 @@ func scanSessionFile(path string, repair bool, visit func(*Entry)) (Header, erro
 			if header.Version != CurrentVersion {
 				return Header{}, fmt.Errorf("%s: session version %d is not supported (want %d)", path, header.Version, CurrentVersion)
 			}
+			if cwd != "" && !samePath(header.Cwd, cwd) {
+				return Header{}, fmt.Errorf("会话不属于当前工作区 %s", cwd)
+			}
 			first = false
 			continue
 		}
 		var e Entry
-		if json.Unmarshal(line, &e) != nil || e.ID == "" {
-			continue // 损坏的行：跳过（pi 的 parseSessionEntryLine）
+		if pending && incompleteRecord(line) {
+			if repair {
+				if err := savePartial(path, data, offset-int64(len(data))); err != nil {
+					return Header{}, err
+				}
+			}
+			pending = false
+			break
+		}
+		if err := json.Unmarshal(line, &e); err != nil || e.ID == "" || e.Type == "" || seen[e.ID] {
+			return Header{}, fmt.Errorf("%s 第 %d 行损坏或 ID 重复，请从备份恢复，原文件未修改", path, lineNo)
+		}
+		if e.ParentID != "" && !seen[e.ParentID] {
+			return Header{}, fmt.Errorf("%s 第 %d 行缺少父记录 %q，请从备份恢复，原文件未修改", path, lineNo, e.ParentID)
+		}
+		seen[e.ID] = true
+		if paged {
+			indexResult(path, offset-int64(len(data)), data, &e)
 		}
 		visit(&e)
 	}
@@ -847,6 +916,27 @@ func scanSessionFile(path string, repair bool, visit func(*Entry)) (Header, erro
 		}
 	}
 	return header, nil
+}
+
+func incompleteRecord(line []byte) bool {
+	if len(line) == 0 || line[0] != '{' {
+		return false
+	}
+	err := json.NewDecoder(bytes.NewReader(line)).Decode(new(json.RawMessage))
+	return errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+// 先保留中断的原始字节，再移除不完整尾行。完整记录永不截断。
+func savePartial(path string, data []byte, offset int64) error {
+	backup, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".partial-*")
+	if err != nil {
+		return err
+	}
+	_, err = backup.Write(data)
+	if err = errors.Join(err, backup.Sync(), backup.Close()); err != nil {
+		return err
+	}
+	return os.Truncate(path, offset)
 }
 
 // DefaultRoot 是 goPi 存放会话的根目录：<用户配置目录>/gopi/sessions（pi 是 ~/.pi/agent/sessions）。

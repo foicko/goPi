@@ -7,7 +7,7 @@
 
 ## 0. 现状（2026-12-11）
 
-代码在 [`desktop/`](../desktop/)（分支 `desktop-gpui`）。完成了 M0–M3，包括设置页和一体化标题栏。
+代码在 [`desktop/`](../desktop/)（分支 `desktop-gpui`）。完成了 M0–M3，包括设置页和一体化标题栏。后续的附件、草稿、历史编辑和虚拟列表见[桌面端使用说明](desktop-polish.md)。
 
 **运行**
 
@@ -23,14 +23,14 @@ cargo +stable-x86_64-pc-windows-msvc run --manifest-path desktop/Cargo.toml -- -
   - `desktop.json` 的读写测试；
   - 端到端测试：真的启动 `gopi -rpc -demo`，审批工具，一直跑到 `agent_settled`。找不到 gopi 时跳过。
 
-**依赖**：`gpui-kit` 0.13.0，它固定了 `gpui-pre` 0.3.16（Zed GPUI 的快照）和 `gpui-component`。界面里只用了它的 `Textarea`（输入框，`submit_on_enter`）、`Input`（设置页的单行输入，API key 用 `masked` + `mask_toggle`）、`TitleBar` 和 `TextView::markdown`；其余是 GPUI 的 `div`，照原型的深色、素白强调色自己画。
+**依赖**：`gpui-kit` 0.13.0，它固定了 `gpui-pre` 0.3.16（Zed GPUI 的快照）和 `gpui-component`。界面里只用了它的 `Textarea`（输入框，`submit_on_enter`）、`Input`（设置页的单行输入，API key 用 `masked` + `mask_toggle`）、`TitleBar` 和 `TextViewState::markdown`；其余是 GPUI 的 `div`，照原型的深色、素白强调色自己画。
 
 | 文件 | 内容 |
 |---|---|
-| `rpc.rs` | `RpcClient`：`CREATE_NO_WINDOW` 启动 `gopi -rpc -cwd`。读线程按 `\n` 切行，送进通道。stderr 转到桌面端的 stderr。Drop 时关 stdin，1 秒还不退出就强杀 |
-| `state.rs` | `SessionView::apply(event)`。RPC 事件没有 Envelope，所以不按 id 去重；时间用收到事件的时刻；不做分页历史 |
+| `rpc.rs` | `RpcClient`：`CREATE_NO_WINDOW` 启动 `gopi -rpc -cwd`。读线程按 `\n` 切行，送进通道。stderr 转到桌面端的 stderr。Drop 时关 stdin，在后台等待退出，超过 10 秒才强制清理 |
+| `state.rs` | `SessionView::apply(event)`。RPC 事件没有 Envelope，所以不按 id 去重；时间用收到事件的时刻；历史消息按页向前加载，工具输出和图片按需获取 |
 | `workspaces.rs` | `desktop.json` 读写（先写临时文件再改名）。文件读坏了就在侧栏报错，不覆盖。还存 `idle_minutes`（空闲关闭，默认 10，0 = 从不）和 `restore_last`（启动时回到上次的会话，默认是） |
-| `app.rs` | 工作区和子进程：只启动当前工作区，空闲超过 `idle_minutes` 关掉其他的。合批：一次取完通道里的记录，只 `notify` 一次。回应按 id 对应：记下"回来后做什么"。启动后回到上次的会话 |
+| `app.rs` | 工作区和子进程：只启动当前工作区，空闲超过 `idle_minutes` 关掉其他的。合批：每批最多处理 64 条记录，只 `notify` 一次。回应按 id 对应：记下"回来后做什么"。启动后回到上次的会话 |
 | `settings.rs` | 设置页：模型服务商（卡片、就地编辑、从接口发现模型、两次点击确认删除，默认服务商不能删）、对话（系统提示词预设、Turbo / 自动压缩 / 自动重试）、工作区（列表、移除、空闲关闭时长）、通用（回到上次会话、关于）。前两页通过当前（或任一就绪的）工作区的 gopi 发设置命令，回应走 `Pending::Settings`，错误显示在设置页上；保存服务商后所有运行中的工作区重新取模型列表 |
 | `ui.rs` | 标题栏（自己画：左段和侧栏同宽同色，右段是"工作区 › 会话"和运行状态；整条是拖动区，不放按钮）、侧栏（工作区 ▸ 会话、状态点、箭头单独折叠、悬停才出现的 ✕ 移除、找不到文件夹、底部"设置"）、对话（Markdown、可折叠思考、工具卡片 + 内嵌审批、提示、用时）、输入栏（模型菜单 + 思考强度、审批模式切换、上下文用量和"立即压缩"、发送 / 插话 / 停止） |
 
@@ -46,7 +46,7 @@ cargo +stable-x86_64-pc-windows-msvc run --manifest-path desktop/Cargo.toml -- -
 - 设置命令要借一个工作区的 gopi 进程；一个工作区都没有时，模型和对话两页只显示提示。
 - 追加（follow_up）是 **Ctrl+Enter**，不是 Alt+Enter：输入框的 `PressEnter` 只区分 secondary（Ctrl/Cmd）和 Shift。
 - 模型菜单和上下文详情在输入栏上方就地展开，不是浮层。上下文只显示总量和压缩阈值，没有"指令和工具 / 对话"的拆分（`systemPromptTokens` 还没加）。
-- 对话用普通滚动容器，没有用虚拟列表；工具结果截断显示。长会话的性能留给 M4。
+- 对话已使用虚拟列表，工具结果仍截断显示。
 - 没有 edit/write 的 diff 视图，参数按 JSON 显示。
 - 每个工作区只显示最近 30 个会话；不显示存档的会话。
 - 还没测：中文输入法、真实模型下改文件的完整流程，以及设置页的点击操作（编辑 / 保存服务商、从接口发现模型、切开关）。这些都需要手动操作窗口；设置命令本身有 Go 测试（`rpc/settings_test.go`），各页面的显示截图看过。
@@ -117,7 +117,7 @@ cargo +stable-x86_64-pc-windows-msvc run --manifest-path desktop/Cargo.toml -- -
 - **活动只追加**（`activity-must-be-append-only`）：工具卡片只会从"等待审批 → 运行中 → 完成 / 失败"往前走，失败就在原处标红，不改写之前的条目。
 - **每个视图只有一个主操作**（`single-primary-action`）：输入框的"发送"和审批卡片的"允许"是各自区域里唯一的实心按钮，"总是允许""拒绝""添加文件夹"用次要样式。
 
-原型不做：右侧面板（文件树、活动）、图片、斜杠命令菜单、重新编辑 / 分叉、导出、深色以外的主题、git worktree（Codex 有，以后再说）、多窗口。
+原型仍未实现右侧面板、导出、深色以外的主题、git worktree 和多窗口。
 
 ### 设置页
 
@@ -155,7 +155,7 @@ desktop/
 
 关键做法：
 
-- **事件合批**：读线程只把解析好的事件推进通道；UI 侧一次取完通道里的全部事件再 `reduce`，最后 `cx.notify()` 一次。流式文字一秒几十个 delta 也只触发每帧一次重绘。
+- **事件合批**：读线程只把解析好的事件推进通道；UI 侧每批最多取 64 条事件再 `reduce`，最后 `cx.notify()` 一次。流式文字一秒几十个 delta 也只触发每帧一次重绘。
 - **状态测试不依赖界面**：`state.rs` 用 `protocol/testdata/*.jsonl` 的黄金事件流做单测，验证回放后的会话状态。
 - **长会话**：对话用虚拟列表，只排版可见条目；工具结果默认折叠，展开时才排版全文。
 

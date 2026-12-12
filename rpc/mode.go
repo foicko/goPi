@@ -588,16 +588,25 @@ func (m *mode) state() SessionState {
 		SteeringMode:        "one-at-a-time",
 		FollowUpMode:        "one-at-a-time",
 		PendingMessageCount: int(m.pendingCount.Load()),
-		MessageCount:        len(transcript(r)),
 	}
 	if sel, ok := r.(protocol.ModelSelector); ok {
 		if c := sel.CurrentModel(); c.Model != "" {
 			st.Model, st.ThinkingLevel = &c, c.ThinkingLevel
 		}
 	}
+	var count *int
 	if s, ok := r.(protocol.StatsReporter); ok {
 		stats := s.SessionStats()
+		count = stats.BranchMessages
+		if m.history != nil {
+			st.Stats = &stats
+		}
 		st.SessionFile, st.SessionID, st.AutoCompactionEnabled = stats.SessionFile, stats.SessionID, stats.AutoCompaction
+	}
+	if count != nil {
+		st.MessageCount = *count
+	} else {
+		st.MessageCount = len(transcript(r))
 	}
 	if n, ok := r.(protocol.SessionNamer); ok {
 		st.SessionName = n.SessionName()

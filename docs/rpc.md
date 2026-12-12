@@ -102,6 +102,8 @@ gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
 
 桌面端启动时传入 `-paged-history`。此时 `session_loaded` 只发送最新一页，通常 48 条。页首遇到工具结果时会向前扩展，确保包含对应的工具调用。消息中的图片和工具输出用 `detailIndex` 指向原始内容。默认 RPC 和 `get_messages` 仍返回完整消息。
 
+分页模式下，`get_state` 在 `stats` 字段中一并返回 `get_session_stats` 的结果。桌面端按 `sessionId` 校验后同时更新模型与上下文用量。独立的 `get_session_stats` 命令仍然可用。`messageCount` 统计当前分支中可显示的消息和压缩条目，`stats.totalMessages` 统计整个会话文件中的消息条目。
+
 分页返回的 `messages` 中，压缩条目使用 `{"role":"compaction","summary":"摘要正文"}`。该格式适用于 `session_loaded` 和 `history_page`。普通用户消息即使包含相同的摘要文本也保留 `user` 类型。使用分页的客户端应与后端一起更新。
 
 - `history_page` 接收 `historyId` 和上一页返回的 `before`，按时间顺序返回更早的一页。返回的 `before` 为零时已经到达开头。

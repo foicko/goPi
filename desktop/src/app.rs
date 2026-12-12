@@ -30,7 +30,6 @@ pub(crate) enum Pending {
     Archived(bool),
     ListSessions,
     State,
-    Stats,
     Models,
     SessionChange,
     SessionDeleted(String),
@@ -68,6 +67,20 @@ pub struct Stats {
     pub context_tokens: u64,
     pub context_window: u64,
     pub reserve_tokens: u64,
+}
+
+impl Stats {
+    pub(crate) fn from_state(data: &Value) -> Option<Self> {
+        let stats = data.get("stats")?;
+        if stats["sessionId"] != data["sessionId"] {
+            return None;
+        }
+        Some(Self {
+            context_tokens: stats["contextTokens"].as_u64()?,
+            context_window: stats["contextWindow"].as_u64()?,
+            reserve_tokens: stats["reserveTokens"].as_u64()?,
+        })
+    }
 }
 
 pub struct Workspace {
@@ -195,6 +208,13 @@ impl Workspace {
             }
         }
         self.detail = None;
+    }
+
+    pub(crate) fn discovering(&self, editor: EntityId) -> bool {
+        use crate::settings::SettingsReply;
+        self.pending.values().any(|pending| {
+            matches!(pending, Pending::Settings(SettingsReply::Discovered(id)) if *id == editor)
+        })
     }
 
     pub fn has_process(&self) -> bool {
@@ -646,6 +666,7 @@ impl DesktopApp {
                         w.composer.paths = None;
                         w.session_file = file;
                         w.session_name = None;
+                        w.stats = None;
 
                         let starting = w.status == Status::Starting;
                         w.status = Status::Ready;
@@ -780,6 +801,7 @@ impl DesktopApp {
                         if state_id != w.composer.session {
                             return;
                         }
+                        w.stats = Stats::from_state(&data);
                         if data["sessionFile"].as_str().is_some_and(|s| !s.is_empty())
                             && let Err(e) = w.composer.promote(state_id)
                         {
@@ -807,13 +829,6 @@ impl DesktopApp {
                         if is_current {
                             self.save_config();
                         }
-                    }
-                    Pending::Stats => {
-                        w.stats = Some(Stats {
-                            context_tokens: data["contextTokens"].as_u64().unwrap_or(0),
-                            context_window: data["contextWindow"].as_u64().unwrap_or(0),
-                            reserve_tokens: data["reserveTokens"].as_u64().unwrap_or(0),
-                        });
                     }
                     Pending::Models => {
                         w.models = data["models"]
@@ -923,7 +938,6 @@ impl DesktopApp {
     pub(crate) fn refresh(&mut self, id: u64, models: bool) {
         self.send(id, "list_sessions", Value::Null, Pending::ListSessions);
         self.send(id, "get_state", Value::Null, Pending::State);
-        self.send(id, "get_session_stats", Value::Null, Pending::Stats);
         if models {
             self.send(id, "get_available_models", Value::Null, Pending::Models);
         }
@@ -1133,7 +1147,6 @@ impl DesktopApp {
                 Pending::Plain,
             );
             self.send(id, "get_state", Value::Null, Pending::State);
-            self.send(id, "get_session_stats", Value::Null, Pending::Stats);
         }
     }
 
@@ -1351,5 +1364,28 @@ impl DesktopApp {
             json!({"sessionId":sid,"archived":archived}),
             Pending::Archived(archived),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Stats;
+    use serde_json::json;
+
+    #[test]
+    fn context_stats_belong_to_the_active_session() {
+        let mut data = json!({"sessionId":"a","stats":{"sessionId":"a","contextTokens":25,"contextWindow":100,"reserveTokens":5}});
+        let stats = Stats::from_state(&data).unwrap();
+        assert_eq!(
+            (
+                stats.context_tokens,
+                stats.context_window,
+                stats.reserve_tokens
+            ),
+            (25, 100, 5)
+        );
+        data["sessionId"] = json!("b");
+        assert!(Stats::from_state(&data).is_none());
+        assert!(Stats::from_state(&json!({})).is_none());
     }
 }

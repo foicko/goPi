@@ -126,7 +126,7 @@ func newAgent(o Options, historyTool *agent.Tool) (*agent.Agent, SystemPromptOpt
 		if a == nil {
 			return o.Model
 		}
-		return a.State().Model
+		return a.Model()
 	}
 	toolList, err := tools.Select(tools.AllTools(e, sh, tools.ReadOptions{Model: currentModel}), o.Tools)
 	if err != nil {

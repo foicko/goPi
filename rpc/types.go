@@ -67,19 +67,20 @@ type Response struct {
 var jsonNull = json.RawMessage("null")
 
 type SessionState struct {
-	Model                 *protocol.ModelChoice `json:"model,omitempty"`
-	ThinkingLevel         string                `json:"thinkingLevel"`
-	IsStreaming           bool                  `json:"isStreaming"`
-	IsCompacting          bool                  `json:"isCompacting"`
-	SteeringMode          string                `json:"steeringMode"`
-	FollowUpMode          string                `json:"followUpMode"`
-	SessionFile           string                `json:"sessionFile,omitempty"`
-	SessionID             string                `json:"sessionId"`
-	SessionName           string                `json:"sessionName,omitempty"`
-	AutoCompactionEnabled bool                  `json:"autoCompactionEnabled"`
-	ApprovalMode          string                `json:"approvalMode,omitempty"`
-	MessageCount          int                   `json:"messageCount"`
-	PendingMessageCount   int                   `json:"pendingMessageCount"`
+	Stats                 *protocol.SessionStats `json:"stats,omitempty"`
+	Model                 *protocol.ModelChoice  `json:"model,omitempty"`
+	ThinkingLevel         string                 `json:"thinkingLevel"`
+	IsStreaming           bool                   `json:"isStreaming"`
+	IsCompacting          bool                   `json:"isCompacting"`
+	SteeringMode          string                 `json:"steeringMode"`
+	FollowUpMode          string                 `json:"followUpMode"`
+	SessionFile           string                 `json:"sessionFile,omitempty"`
+	SessionID             string                 `json:"sessionId"`
+	SessionName           string                 `json:"sessionName,omitempty"`
+	AutoCompactionEnabled bool                   `json:"autoCompactionEnabled"`
+	ApprovalMode          string                 `json:"approvalMode,omitempty"`
+	MessageCount          int                    `json:"messageCount"`
+	PendingMessageCount   int                    `json:"pendingMessageCount"`
 }
 
 type ModelInfo struct {

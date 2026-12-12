@@ -57,7 +57,7 @@ pub enum SettingsReply {
     Defaults,
     Saved,
     Deleted,
-    Discovered,
+    Discovered(EntityId),
 }
 
 #[derive(Default)]
@@ -80,7 +80,6 @@ pub struct Editor {
     pub api: String,
     pub key_label: String,
     pub models: Vec<ModelRow>,
-    pub discovering: bool,
     pub discovered: Vec<Value>,
 }
 
@@ -288,8 +287,15 @@ impl DesktopApp {
             });
             return;
         }
-        if let (SettingsReply::Discovered, Some(ed)) = (&reply, self.settings.editor.as_mut()) {
-            ed.discovering = false;
+        if let SettingsReply::Discovered(id) = &reply
+            && self
+                .settings
+                .editor
+                .as_ref()
+                .map(|ed| ed.id_input.entity_id())
+                != Some(*id)
+        {
+            return;
         }
         if !success {
             self.settings.notice = None;
@@ -314,7 +320,7 @@ impl DesktopApp {
                 self.settings.confirm_delete = None;
                 self.refresh_all(true);
             }
-            SettingsReply::Discovered => {
+            SettingsReply::Discovered(_) => {
                 if let Some(ed) = self.settings.editor.as_mut() {
                     ed.discovered = data["models"].as_array().cloned().unwrap_or_default();
                     if ed.discovered.is_empty() {
@@ -386,7 +392,6 @@ impl DesktopApp {
                 .to_string(),
             key_label,
             models,
-            discovering: false,
             discovered: Vec::new(),
         });
     }
@@ -442,10 +447,20 @@ impl DesktopApp {
         );
     }
 
+    fn discovering(&self, ed: &Editor) -> bool {
+        self.workspaces
+            .iter()
+            .any(|w| w.discovering(ed.id_input.entity_id()))
+    }
+
     fn discover(&mut self, cx: &mut Context<Self>) {
         let Some(ed) = self.settings.editor.as_ref() else {
             return;
         };
+        if self.discovering(ed) {
+            return;
+        }
+        let editor = ed.id_input.entity_id();
         let fields = json!({
             "providerId": ed.id.clone().unwrap_or_default(),
             "api": ed.api,
@@ -453,11 +468,7 @@ impl DesktopApp {
             "apiKey": ed.api_key.read(cx).value().trim(),
         });
         self.settings.notice = None;
-        if self.send_settings("discover_models", fields, SettingsReply::Discovered) {
-            if let Some(ed) = self.settings.editor.as_mut() {
-                ed.discovering = true;
-            }
-        }
+        self.send_settings("discover_models", fields, SettingsReply::Discovered(editor));
     }
 
     fn delete_provider(&mut self, id: String) {
@@ -908,16 +919,14 @@ impl DesktopApp {
                 .child(
                     ghost(
                         "discover",
-                        if ed.discovering {
+                        if self.discovering(ed) {
                             "正在查询…"
                         } else {
                             "从接口发现模型"
                         },
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
-                        if !this.settings.editor.as_ref().is_some_and(|e| e.discovering) {
-                            this.discover(cx);
-                        }
+                        this.discover(cx);
                         cx.notify();
                     })),
                 ),

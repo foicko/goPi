@@ -32,10 +32,38 @@ func (e HistoryEntry) UserMessage() (*ai.UserMessage, bool) {
 	return u, ok
 }
 
+// History uses the current branch for display and the entire session for token totals.
+type History struct {
+	SessionID, SessionFile string
+	Entries                []HistoryEntry
+	TaskDurations          map[int64]int64
+	Usage                  *ai.Usage
+	CompactionUsage        []ai.Usage
+}
+
+func (m *Manager) History() History {
+	m.mu.Lock()
+	h := History{SessionID: m.header.ID}
+	if m.flushed {
+		h.SessionFile = m.file
+	}
+	branch := pathTo(m.byID, m.leafID)
+	total, compactions := usage(m.entries)
+	h.Usage, h.CompactionUsage = &total, compactions
+	m.mu.Unlock()
+	h.Entries = historyEntries(branch)
+	h.TaskDurations = taskDurations(branch)
+	return h
+}
+
 func (m *Manager) HistoryEntries() []HistoryEntry {
-	var history []HistoryEntry
-	for _, entry := range m.GetBranch("") {
-		for _, message := range EntryMessages(entry) {
+	return historyEntries(m.GetBranch(""))
+}
+
+func historyEntries(path []*Entry) []HistoryEntry {
+	history := make([]HistoryEntry, 0, len(path))
+	for _, entry := range path {
+		if message := EntryMessage(entry); message != nil {
 			history = append(history, HistoryEntry{ID: entry.ID, Message: message, source: entry})
 		}
 	}

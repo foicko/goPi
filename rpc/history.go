@@ -222,13 +222,6 @@ func userMessageTimestamp(r protocol.Runner, entryID string) (int64, error) {
 	return 0, fmt.Errorf("Entry not found: %s", entryID)
 }
 
-func historyEntries(r protocol.Runner) []session.HistoryEntry {
-	if reader, ok := r.(historyReader); ok {
-		return reader.HistoryEntries()
-	}
-	return entriesFromMessages(transcript(r))
-}
-
 func entriesFromMessages(messages []ai.Message) []session.HistoryEntry {
 	entries := make([]session.HistoryEntry, len(messages))
 	for i, msg := range messages {
@@ -239,14 +232,17 @@ func entriesFromMessages(messages []ai.Message) []session.HistoryEntry {
 
 func exportMessages(r protocol.Runner) []ai.Message {
 	if reader, ok := r.(historyReader); ok {
-		entries := reader.HistoryEntries()
-		out := make([]ai.Message, len(entries))
-		for i, e := range entries {
-			out[i] = e.Message
-		}
-		return out
+		return historyMessages(reader.HistoryEntries())
 	}
 	return transcript(r)
+}
+
+func historyMessages(entries []session.HistoryEntry) []ai.Message {
+	out := make([]ai.Message, len(entries))
+	for i, e := range entries {
+		out[i] = e.Message
+	}
+	return out
 }
 
 func transcript(r protocol.Runner) []ai.Message {
@@ -272,31 +268,49 @@ func lastAssistantText(r protocol.Runner) *string {
 	return nil
 }
 
-func (m *mode) loadedEvent(r protocol.Runner) any {
-	var ev protocol.SessionLoadedEvent
-	var file string
+// A native session supplies one snapshot. Smaller runners can expose individual capabilities.
+func loadHistory(r protocol.Runner) session.History {
+	if loader, ok := r.(interface{ History() session.History }); ok {
+		return loader.History()
+	}
+	var h session.History
 	if s, ok := r.(protocol.StatsReporter); ok {
 		stats := s.SessionStats()
-		ev.SessionID, file = stats.SessionID, stats.SessionFile
+		h.SessionID, h.SessionFile = stats.SessionID, stats.SessionFile
 	}
 	if reporter, ok := r.(protocol.UsageReporter); ok {
-		usage, compactions := reporter.SessionUsage()
-		ev.Usage = &usage
-		ev.CompactionUsage = compactions
+		total, compactions := reporter.SessionUsage()
+		h.Usage, h.CompactionUsage = &total, compactions
 	}
 	if timer, ok := r.(protocol.TaskTimer); ok {
-		ev.TaskDurations = timer.TaskDurations()
+		h.TaskDurations = timer.TaskDurations()
 	}
-	if h := m.history; h != nil {
-		h.id++
-		h.entries, h.durations = historyEntries(r), ev.TaskDurations
-		page := h.page(len(h.entries))
-		page["type"] = protocol.SessionLoaded
-		page["sessionId"] = ev.SessionID
-		page["sessionFile"] = file
-		page["usage"] = ev.Usage
-		return page
+	if reader, ok := r.(historyReader); ok {
+		h.Entries = reader.HistoryEntries()
+	} else {
+		h.Entries = entriesFromMessages(transcript(r))
 	}
-	ev.Messages = transcript(r)
-	return ev
+	return h
+}
+
+func (m *mode) loadedEvent(r protocol.Runner) any {
+	snapshot := loadHistory(r)
+	h := m.history
+	if h == nil {
+		return protocol.SessionLoadedEvent{
+			SessionID:       snapshot.SessionID,
+			Messages:        historyMessages(snapshot.Entries),
+			Usage:           snapshot.Usage,
+			CompactionUsage: snapshot.CompactionUsage,
+			TaskDurations:   snapshot.TaskDurations,
+		}
+	}
+	h.id++
+	h.entries, h.durations = snapshot.Entries, snapshot.TaskDurations
+	page := h.page(len(h.entries))
+	page["type"] = protocol.SessionLoaded
+	page["sessionId"] = snapshot.SessionID
+	page["sessionFile"] = snapshot.SessionFile
+	page["usage"] = snapshot.Usage
+	return page
 }

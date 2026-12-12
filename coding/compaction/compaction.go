@@ -64,10 +64,10 @@ func EstimateContextTokens(messages []ai.Message) ContextUsageEstimate {
 
 func EstimateSessionContextTokens(path []*session.Entry) ContextUsageEstimate {
 	entries := session.ContextEntries(path)
-	var messages []ai.Message
-	var owners []*session.Entry
+	messages := make([]ai.Message, 0, len(entries))
+	owners := make([]*session.Entry, 0, len(entries))
 	for _, e := range entries {
-		for _, m := range session.EntryMessages(e) {
+		if m := session.EntryMessage(e); m != nil {
 			messages = append(messages, m)
 			owners = append(owners, e)
 		}
@@ -142,36 +142,22 @@ func isCutPointMessage(m ai.Message) bool {
 }
 
 func isTurnStartEntry(e *session.Entry) bool {
-	if e.Type == session.TypeCompaction {
-		return false
-	}
-	for _, m := range session.EntryMessages(e) {
-		if m.Role() == ai.RoleUser {
-			return true
-		}
-	}
-	return false
+	return e.Type == session.TypeMessage && e.Message != nil && e.Message.Role() == ai.RoleUser
 }
 
 func entryTokens(e *session.Entry) int {
-	n := 0
-	for _, m := range session.EntryMessages(e) {
-		n += EstimateTokens(m)
+	if m := session.EntryMessage(e); m != nil {
+		return EstimateTokens(m)
 	}
-	return n
+	return 0
 }
 
 func findValidCutPoints(entries []*session.Entry, start, end int) []int {
 	var out []int
 	for i := start; i < end; i++ {
-		if entries[i].Type == session.TypeCompaction {
-			continue
-		}
-		for _, m := range session.EntryMessages(entries[i]) {
-			if isCutPointMessage(m) {
-				out = append(out, i)
-				break
-			}
+		e := entries[i]
+		if e.Type == session.TypeMessage && e.Message != nil && isCutPointMessage(e.Message) {
+			out = append(out, i)
 		}
 	}
 	return out
@@ -218,7 +204,7 @@ func FindCutPoint(entries []*session.Entry, start, end, keepRecentTokens int) Cu
 	}
 	for cut > start {
 		prev := entries[cut-1]
-		if prev.Type == session.TypeCompaction || len(session.EntryMessages(prev)) > 0 {
+		if prev.HasMessage() {
 			break
 		}
 		cut--
@@ -306,8 +292,8 @@ func PrepareCompaction(path []*session.Entry, s Settings) *Preparation {
 	collect := func(from, to int) []ai.Message {
 		var out []ai.Message
 		for _, e := range entries[from:to] {
-			if e.Type != session.TypeCompaction {
-				out = append(out, session.EntryMessages(e)...)
+			if e.Type == session.TypeMessage && e.Message != nil {
+				out = append(out, e.Message)
 			}
 		}
 		return out
@@ -334,7 +320,9 @@ func PrepareCompaction(path []*session.Entry, s Settings) *Preparation {
 		return nil
 	}
 	for _, e := range entries[:cut.FirstKeptEntryIndex] {
-		p.prefix = append(p.prefix, session.EntryMessages(e)...)
+		if msg := session.EntryMessage(e); msg != nil {
+			p.prefix = append(p.prefix, msg)
+		}
 	}
 	p.sources = newSummarySources(path, entries[:cut.FirstKeptEntryIndex], prev)
 	p.PreviousSummary = p.sources.validate(prev)

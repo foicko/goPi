@@ -124,6 +124,12 @@ func (a *Agent) State() State {
 	return s
 }
 
+func (a *Agent) Model() ai.Model {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.state.Model
+}
+
 func (a *Agent) SetModel(m ai.Model) { a.mu.Lock(); a.state.Model = m; a.mu.Unlock() }
 
 func (a *Agent) SetThinkingLevel(l ai.ThinkingLevel) {

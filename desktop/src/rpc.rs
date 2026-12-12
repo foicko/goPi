@@ -294,6 +294,19 @@ mod tests {
             if let Incoming::Event(ev) = first {
                 view.apply(&ev, 0);
             }
+            client.send("get_state", Value::Null).unwrap();
+            let Incoming::Response {
+                command,
+                data,
+                success,
+                ..
+            } = rx.next().await.unwrap()
+            else {
+                panic!("expected a state response");
+            };
+            assert!(success && command == "get_state");
+            let stats = crate::app::Stats::from_state(&data).expect("missing session stats");
+            assert!(stats.context_window > 0);
             client
                 .send("prompt", json!({"message": "看看当前目录有什么"}))
                 .unwrap();

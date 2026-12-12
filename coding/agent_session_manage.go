@@ -57,16 +57,23 @@ func (s *AgentSession) SetArchived(archived bool) error {
 }
 
 func (s *AgentSession) SessionStats() protocol.SessionStats {
-	st := s.session.Stats()
-	est := compaction.EstimateSessionContextTokens(s.session.GetBranch(""))
+	st, path := s.session.StatsWithBranch()
+	count := 0
+	for _, e := range path {
+		if e.HasMessage() {
+			count++
+		}
+	}
+	est := compaction.EstimateSessionContextTokens(path)
 	s.mu.Lock()
 	autoCompaction, autoRetry, reserve := s.compaction.Enabled, s.retry.Enabled, s.compaction.ReserveTokens
 	s.mu.Unlock()
 	return protocol.SessionStats{
-		SessionFile: st.SessionFile, SessionID: st.SessionID,
+		BranchMessages: &count,
+		SessionFile:    st.SessionFile, SessionID: st.SessionID,
 		UserMessages: st.UserMessages, AssistantMessages: st.AssistantMessages,
 		ToolCalls: st.ToolCalls, ToolResults: st.ToolResults, TotalMessages: st.TotalMessages,
-		Tokens: st.Tokens, ContextTokens: est.Tokens, ContextWindow: s.agent.State().Model.ContextWindow,
+		Tokens: st.Tokens, ContextTokens: est.Tokens, ContextWindow: s.agent.Model().ContextWindow,
 		ReserveTokens: reserve, AutoCompaction: autoCompaction, AutoRetry: autoRetry,
 	}
 }

@@ -84,6 +84,8 @@ func (s *AgentSession) Agent() *agent.Agent { return s.agent }
 
 func (s *AgentSession) Session() *session.Manager { return s.session }
 
+func (s *AgentSession) History() session.History { return s.session.History() }
+
 func (s *AgentSession) SessionUsage() (ai.Usage, []ai.Usage) { return s.session.Usage() }
 
 func (s *AgentSession) TaskDurations() map[int64]int64 { return s.session.TaskDurations() }
@@ -298,7 +300,7 @@ func (s *AgentSession) handlePostAgentRun(ctx context.Context, io protocol.RunIO
 }
 
 func (s *AgentSession) isRetryableError(m *ai.AssistantMessage) bool {
-	if ai.IsContextOverflow(m, s.agent.State().Model.ContextWindow) {
+	if ai.IsContextOverflow(m, s.agent.Model().ContextWindow) {
 		return false
 	}
 	return ai.IsRetryableAssistantError(m)

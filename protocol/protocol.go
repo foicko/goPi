@@ -103,6 +103,8 @@ type SessionNamer interface {
 }
 
 type SessionStats struct {
+	// The active branch may include summaries and exclude messages on other branches.
+	BranchMessages    *int     `json:"-"`
 	SessionFile       string   `json:"sessionFile,omitempty"`
 	SessionID         string   `json:"sessionId"`
 	UserMessages      int      `json:"userMessages"`

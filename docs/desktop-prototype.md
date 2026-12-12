@@ -30,7 +30,7 @@ cargo +stable-x86_64-pc-windows-msvc run --manifest-path desktop/Cargo.toml -- -
 | `rpc.rs` | `RpcClient`：`CREATE_NO_WINDOW` 启动 `gopi -rpc -paged-history -cwd`。读线程按 `\n` 切行，送进通道。stderr 转到桌面端的 stderr。Drop 时关 stdin，在后台等待退出，超过 10 秒才强制清理 |
 | `state.rs` | `SessionView::apply(event)`。RPC 事件没有 Envelope，所以不按 id 去重；时间用收到事件的时刻；历史消息按页向前加载，工具输出和图片按需获取 |
 | `workspaces.rs` | `desktop.json` 读写（先写临时文件再改名）。文件读坏了就在侧栏报错，不覆盖。还存 `idle_minutes`（空闲关闭，默认 10，0 = 从不）和 `restore_last`（启动时回到上次的会话，默认是） |
-| `app.rs` | 工作区和子进程：只启动当前工作区，空闲超过 `idle_minutes` 关掉其他的。合批：每批最多处理 64 条记录，只 `notify` 一次。回应按 id 对应：记下"回来后做什么"。启动后回到上次的会话 |
+| `app.rs` | 工作区和子进程：只启动当前工作区，空闲超过 `idle_minutes` 关掉其他的。从 `get_state` 同步模型与上下文统计。每批最多处理 64 条记录，只 `notify` 一次。回应按 id 对应：记下"回来后做什么"。启动后回到上次的会话 |
 | `settings.rs` | 设置页：模型服务商（卡片、就地编辑、从接口发现模型、两次点击确认删除，默认服务商不能删）、对话（系统提示词预设、Turbo / 自动压缩 / 自动重试）、工作区（列表、移除、空闲关闭时长）、通用（回到上次会话、关于）。前两页通过当前（或任一就绪的）工作区的 gopi 发设置命令，回应走 `Pending::Settings`，错误显示在设置页上；保存服务商后所有运行中的工作区重新取模型列表 |
 | `ui.rs` | 顶层布局、标题栏和共用控件 |
 | `ui/sidebar.rs` | 工作区、会话列表、筛选与删除确认 |

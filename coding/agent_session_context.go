@@ -122,7 +122,7 @@ func (s *AgentSession) checkCompaction(ctx context.Context, io protocol.RunIO, m
 	if !c.Enabled || msg.StopReason == ai.StopReasonAborted || ctx.Err() != nil {
 		return false
 	}
-	model := s.agent.State().Model
+	model := s.agent.Model()
 	if msg.Provider != model.Provider || msg.Model != model.ID {
 		return false
 	}

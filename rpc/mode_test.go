@@ -162,7 +162,7 @@ func (c *client) close() {
 	}
 }
 
-func newSession(t *testing.T, p *faux.Provider) *coding.AgentSession {
+func newSession(t testing.TB, p *faux.Provider) *coding.AgentSession {
 	t.Helper()
 	sh := shell.Shell{Kind: shell.Bash, Path: "bash"}
 	s, err := coding.NewSession(coding.Options{
@@ -544,5 +544,66 @@ func TestPagedCompactionUsesStoredEntryType(t *testing.T) {
 	full := (&mode{}).loadedEvent(r).(protocol.SessionLoadedEvent)
 	if sum, ok := session.SummaryOf(full.Messages[1]); !ok || sum != "checkpoint" {
 		t.Fatal("unpaged transcript changed")
+	}
+}
+
+func BenchmarkPagedSessionRestore(b *testing.B) {
+	r := newSession(b, faux.New())
+	sm := r.Session()
+	now := time.Now().UnixMilli()
+	for i := range 5000 {
+		if _, err := sm.AppendMessage(&ai.UserMessage{Timestamp: now + int64(i)*2, Content: []ai.Content{ai.TextContent{Text: "input"}}}); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := sm.AppendMessage(&ai.AssistantMessage{Timestamp: now + int64(i)*2 + 1, Content: []ai.Content{ai.TextContent{Text: "answer"}}, Usage: ai.Usage{Input: 20, Output: 5}}); err != nil {
+			b.Fatal(err)
+		}
+	}
+	m := mode{runner: r, history: &historySnapshot{}}
+	b.ReportAllocs()
+	for b.Loop() {
+		m.loadedEvent(r)
+		if st := m.state(); st.MessageCount != 10000 {
+			b.Fatal(st.MessageCount)
+		}
+	}
+}
+
+func TestPagedStateSeparatesActiveBranchFromSessionTotals(t *testing.T) {
+	r := newSession(t, faux.New())
+	sm := r.Session()
+	root, err := sm.AppendMessage(&ai.UserMessage{Timestamp: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sm.AppendMessage(&ai.AssistantMessage{Usage: ai.Usage{Input: 10}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sm.AppendMessage(&ai.UserMessage{Timestamp: 200}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sm.Branch(root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sm.AppendCompaction("summary", root, 5, nil, &ai.Usage{Output: 2}); err != nil {
+		t.Fatal(err)
+	}
+	m := mode{runner: r, history: &historySnapshot{}}
+	page := m.loadedEvent(r).(map[string]any)
+	state := m.state()
+	if state.MessageCount != 2 || state.Stats == nil || state.Stats.TotalMessages != 3 || state.Stats.Tokens.TotalTokens != 12 || state.Stats.SessionID != state.SessionID {
+		t.Fatalf("invalid paged state: %+v, stats: %+v", state, state.Stats)
+	}
+	if len(page["messages"].([]any)) != 2 || page["usage"].(*ai.Usage).TotalTokens != 12 {
+		t.Fatal(page)
+	}
+	m.history = nil
+	full := m.loadedEvent(r).(protocol.SessionLoadedEvent)
+	if len(full.Messages) != 2 || len(full.CompactionUsage) != 1 || full.Usage.TotalTokens != 12 || len(full.TaskDurations) != 1 {
+		t.Fatal(full)
+	}
+	data, err := json.Marshal(m.state())
+	if err != nil || bytes.Contains(data, []byte(`"stats"`)) {
+		t.Fatalf("unexpected default state: %s, %v", data, err)
 	}
 }

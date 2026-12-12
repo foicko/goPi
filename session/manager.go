@@ -465,9 +465,20 @@ type Stats struct {
 }
 
 func (m *Manager) Stats() Stats {
-	total, _ := m.Usage()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.statsLocked()
+}
+
+// StatsWithBranch keeps file totals and the active branch at the same revision.
+func (m *Manager) StatsWithBranch() (Stats, []*Entry) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.statsLocked(), pathTo(m.byID, m.leafID)
+}
+
+func (m *Manager) statsLocked() Stats {
+	total, _ := usage(m.entries)
 	st := Stats{SessionID: m.header.ID, Tokens: total}
 	if m.flushed {
 		st.SessionFile = m.file
@@ -527,18 +538,28 @@ func (m *Manager) ContextEntries() []*Entry {
 	return ContextEntries(pathTo(m.byID, m.leafID))
 }
 
+func (e *Entry) HasMessage() bool {
+	return e.Type == TypeCompaction || (e.Type == TypeMessage && e.Message != nil)
+}
+
+// Deprecated: use EntryMessage for the single message represented by an entry.
 func EntryMessages(e *Entry) []ai.Message {
+	if msg := EntryMessage(e); msg != nil {
+		return []ai.Message{msg}
+	}
+	return nil
+}
+
+func EntryMessage(e *Entry) ai.Message {
 	switch e.Type {
 	case TypeMessage:
-		if e.Message != nil {
-			return []ai.Message{e.Message}
-		}
+		return e.Message
 	case TypeCompaction:
 		ts := int64(0)
 		if t, err := time.Parse(time.RFC3339Nano, e.Timestamp); err == nil {
 			ts = t.UnixMilli()
 		}
-		return []ai.Message{CompactionSummaryMessage(e.Summary, ts)}
+		return CompactionSummaryMessage(e.Summary, ts)
 	}
 	return nil
 }
@@ -560,12 +581,18 @@ func ContextEntries(path []*Entry) []*Entry {
 func (m *Manager) Transcript() []ai.Message {
 	var messages []ai.Message
 	for _, e := range m.GetBranch("") {
-		messages = append(messages, EntryMessages(e)...)
+		if msg := EntryMessage(e); msg != nil {
+			messages = append(messages, msg)
+		}
 	}
 	return messages
 }
 
 func (m *Manager) TaskDurations() map[int64]int64 {
+	return taskDurations(m.GetBranch(""))
+}
+
+func taskDurations(path []*Entry) map[int64]int64 {
 	out := map[int64]int64{}
 	var start, end int64
 	flush := func() {
@@ -573,7 +600,7 @@ func (m *Manager) TaskDurations() map[int64]int64 {
 			out[start] = max(0, end-start)
 		}
 	}
-	for _, e := range m.GetBranch("") {
+	for _, e := range path {
 		if e.Type != TypeMessage && e.Type != TypeCompaction {
 			continue
 		}
@@ -597,9 +624,13 @@ func (m *Manager) TaskDurations() map[int64]int64 {
 func (m *Manager) Usage() (ai.Usage, []ai.Usage) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return usage(m.entries)
+}
+
+func usage(entries []*Entry) (ai.Usage, []ai.Usage) {
 	var total ai.Usage
 	var compactions []ai.Usage
-	for _, e := range m.entries {
+	for _, e := range entries {
 		u := e.Usage
 		if a, ok := e.Message.(*ai.AssistantMessage); ok {
 			u = &a.Usage
@@ -664,7 +695,9 @@ func BuildSessionContext(path []*Entry) Context {
 		}
 	}
 	for _, e := range ContextEntries(path) {
-		c.Messages = append(c.Messages, EntryMessages(e)...)
+		if msg := EntryMessage(e); msg != nil {
+			c.Messages = append(c.Messages, msg)
+		}
 	}
 	return c
 }

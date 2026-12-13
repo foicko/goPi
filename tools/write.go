@@ -45,14 +45,8 @@ func NewWriteTool(e env.Env) *agent.Tool {
 			}
 			abs := resolveToCwd(e, p.Path)
 			return withFileMutationQueue(abs, func() (agent.ToolResult, error) {
-				if ctx.Err() != nil {
-					return agent.ToolResult{}, errAborted
-				}
-				if err := e.WriteFile(ctx, abs, []byte(p.Content)); err != nil {
+				if err := commitFile(ctx, e, abs, []byte(p.Content)); err != nil {
 					return agent.ToolResult{}, err
-				}
-				if ctx.Err() != nil {
-					return agent.ToolResult{}, errAborted
 				}
 				return agent.ToolResult{Content: []ai.Content{ai.TextContent{Text: fmt.Sprintf("Successfully wrote to %s", p.Path)}}}, nil
 			})

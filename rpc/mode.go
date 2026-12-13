@@ -99,12 +99,16 @@ loop:
 			break loop // Ctrl+C / SIGTERM
 		}
 	}
-	m.shutdown()
-	return err
+	return errors.Join(err, m.prepareClose(true))
 }
 
-func (m *mode) shutdown() {
+// The command reader stays paused until all previously submitted work settles.
+func (m *mode) prepareClose(cancelRunning bool) error {
 	m.mu.Lock()
+	if m.running && !cancelRunning {
+		m.mu.Unlock()
+		return errRunning
+	}
 	m.closing = true
 	cancel, done := m.cancel, m.done
 	m.mu.Unlock()
@@ -113,6 +117,10 @@ func (m *mode) shutdown() {
 		<-done
 	}
 	m.async.Wait()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.closing = false
+	return m.runner.Core().FlushPending()
 }
 
 func (m *mode) line(ctx context.Context, line []byte) {
@@ -151,6 +159,12 @@ func (m *mode) handle(ctx context.Context, cmd Command) (resp Response, ok bool)
 		return m.submit(ctx, cmd, false)
 	case "follow_up":
 		return m.submit(ctx, cmd, true)
+
+	case "prepare_close":
+		if err := m.prepareClose(cmd.CancelRunning); err != nil {
+			return fail(id, t, err), true
+		}
+		return success(id, t, nil), true
 
 	case "abort":
 		m.mu.Lock()

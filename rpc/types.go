@@ -38,6 +38,7 @@ type Command struct {
 	BaseURL        string                 `json:"baseUrl,omitempty"`
 	APIKey         string                 `json:"apiKey,omitempty"`
 
+	CancelRunning bool   `json:"cancelRunning,omitempty"`
 	EditTimestamp int64  `json:"editTimestamp,omitempty"`
 	Before        int    `json:"before,omitempty"`
 	HistoryID     uint64 `json:"historyId,omitempty"`

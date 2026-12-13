@@ -4,12 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"strings"
 	"time"
 
 	"gopi/ai"
+	"gopi/ai/providers/internal/streamhttp"
 )
 
 const (
@@ -39,22 +39,7 @@ func (c *Client) Stream(ctx context.Context, model ai.Model, conv ai.Context, op
 		if err == nil {
 			err = t.finish()
 		}
-		if err == nil && ctx.Err() != nil {
-			err = errors.New("Request was aborted")
-		}
-		if err != nil {
-			if ctx.Err() != nil {
-				out.StopReason = ai.StopReasonAborted
-				out.ErrorMessage = "Request was aborted"
-			} else {
-				out.StopReason = ai.StopReasonError
-				out.ErrorMessage = err.Error()
-			}
-			emit(ai.Event{Type: ai.EventError, Reason: out.StopReason, Message: out})
-			return out
-		}
-		emit(ai.Event{Type: ai.EventDone, Reason: out.StopReason, Message: out})
-		return out
+		return streamhttp.Finish(ctx, out, err, emit)
 	})
 }
 
@@ -74,32 +59,19 @@ func (c *Client) run(ctx context.Context, model ai.Model, conv ai.Context, opts 
 	if baseURL == "" {
 		baseURL = DefaultBaseURL
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/v1/messages", strings.NewReader(string(body)))
-	if err != nil {
-		return err
-	}
 	version := c.Version
 	if version == "" {
 		version = DefaultVersion
 	}
-	req.Header.Set("x-api-key", c.APIKey)
-	req.Header.Set("anthropic-version", version)
-	req.Header.Set("content-type", "application/json")
-	req.Header.Set("accept", "text/event-stream")
-
-	httpClient := c.HTTPClient
-	if httpClient == nil {
-		httpClient = http.DefaultClient
-	}
-	resp, err := httpClient.Do(req)
+	url := strings.TrimRight(baseURL, "/") + "/v1/messages"
+	resp, err := streamhttp.Post(ctx, c.HTTPClient, url, body, http.Header{"X-Api-Key": {c.APIKey}, "Anthropic-Version": {version}})
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		out.RetryAfter = ai.RetryAfterHeader(resp.Header)
-		data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		data := streamhttp.ErrorBody(resp, out)
 		return errors.New(parseErrorBody(resp.StatusCode, data))
 	}
 

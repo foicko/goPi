@@ -343,6 +343,13 @@ mod tests {
         assert!(!view.running);
         assert!(view.items.len() >= 2, "{:?}", view.items);
         assert!(view.history_id > 0);
+        for cancel in [false, true] {
+            let sent = client
+                .send("prepare_close", json!({"cancelRunning":cancel}))
+                .unwrap();
+            assert!(matches!(futures::executor::block_on(rx.next()),
+                Some(Incoming::Response {id:Some(id),command,success:true,..}) if id==sent && command=="prepare_close"));
+        }
         client.close();
         assert!(client.send("get_state", Value::Null).is_err());
         assert!(matches!(

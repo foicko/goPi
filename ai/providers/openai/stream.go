@@ -252,11 +252,13 @@ func (t *translator) finishItem(outputIndex int, item wireItem, raw json.RawMess
 				b.WriteString(p.Refusal)
 			}
 		}
-		s.text.Reset()
-		s.text.WriteString(b.String())
+		if b.Len() > 0 {
+			s.text.Reset()
+			s.text.WriteString(b.String())
+		}
 		s.signature = encodeTextSignature(item.ID, item.Phase)
 		t.flush(s)
-		t.push(ai.Event{Type: ai.EventTextEnd, ContentIndex: s.contentIndex, Content: b.String()})
+		t.push(ai.Event{Type: ai.EventTextEnd, ContentIndex: s.contentIndex, Content: s.text.String()})
 
 	case item.Type == "function_call" && s.kind == "toolCall":
 		if item.Arguments != "" {

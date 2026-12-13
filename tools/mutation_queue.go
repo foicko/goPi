@@ -1,9 +1,13 @@
 package tools
 
 import (
+	"context"
+	"errors"
 	"runtime"
 	"strings"
 	"sync"
+
+	"gopi/tools/env"
 )
 
 type fileLock struct {
@@ -42,4 +46,16 @@ func withFileMutationQueue[T any](absPath string, fn func() (T, error)) (T, erro
 		fileLocksMu.Unlock()
 	}()
 	return fn()
+}
+
+// Successful writes are committed even if cancellation arrives as WriteFile returns.
+func commitFile(ctx context.Context, e env.Env, path string, content []byte) error {
+	if ctx.Err() != nil {
+		return errAborted
+	}
+	err := e.WriteFile(ctx, path, content)
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return errAborted
+	}
+	return err
 }

@@ -300,6 +300,20 @@ impl Composer {
         }
         Ok(())
     }
+    pub fn flush_before_close(&mut self) -> io::Result<()> {
+        if self.loading != 0 {
+            return Err(io::Error::other("附件仍在处理中，请稍后重试"));
+        }
+        if self.blocked && self.dirty {
+            return Err(io::Error::other("无法确认草稿归属，请先保留当前输入"));
+        }
+        self.flush()?;
+        for (key, record) in &self.unsaved {
+            record.save(&self.file(key))?;
+        }
+        self.unsaved.clear();
+        Ok(())
+    }
     pub fn delete(&self, id: &str) -> io::Result<()> {
         if id.is_empty() {
             return Ok(());
@@ -488,6 +502,29 @@ mod tests {
         let _ = fs::remove_dir(config.with_extension("drafts"));
         let _ = fs::remove_dir(root);
     }
+    #[test]
+    fn close_retries_drafts_from_other_sessions() {
+        let root = std::env::temp_dir().join(format!("gopi-close-draft-{}", std::process::id()));
+        let config = root.join("test.json");
+        let mut c = Composer::new(&config, root.clone());
+        c.switch("a".into(), true).unwrap();
+        c.change().text = "pending".into();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&c.dir, b"blocked").unwrap();
+        assert!(c.switch("b".into(), true).is_err());
+        assert!(c.flush_before_close().is_err());
+        fs::remove_file(&c.dir).unwrap();
+        c.flush_before_close().unwrap();
+        let mut restored = Composer::new(&config, root.clone());
+        restored.switch("a".into(), true).unwrap();
+        assert_eq!(restored.draft().text, "pending");
+        restored.loading = 1;
+        assert!(restored.flush_before_close().is_err());
+        restored.delete("a").unwrap();
+        fs::remove_dir(c.dir).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
     #[test]
     fn clipboard_bitmap_becomes_a_real_image() {
         let mut bytes = io::Cursor::new(Vec::new());

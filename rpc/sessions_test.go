@@ -35,7 +35,8 @@ func (h *replacementHost) DeleteSession(context.Context, string) error {
 	return nil
 }
 
-func TestSessionReplacementRequiresSuccessfulFlush(t *testing.T) {
+func pendingSession(t *testing.T) *coding.AgentSession {
+	t.Helper()
 	dir := t.TempDir()
 	sm, err := session.Create(dir, dir)
 	if err != nil {
@@ -57,10 +58,17 @@ func TestSessionReplacementRequiresSuccessfulFlush(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected write failure")
 	}
+	return r
+}
+
+func TestSessionReplacementRequiresSuccessfulFlush(t *testing.T) {
+	r := pendingSession(t)
+	sm := r.Session()
+	path := sm.File()
 	host := &replacementHost{next: newSession(t, faux.New())}
 	m := mode{runner: r, host: host, out: &writer{w: io.Discard}}
 	for _, cmd := range []Command{
-		{Type: "new_session"}, {Type: "switch_session", SessionPath: path}, {Type: "delete_session", SessionID: sm.ID()}, {Type: "clone"},
+		{Type: "new_session"}, {Type: "switch_session", SessionPath: path}, {Type: "delete_session", SessionID: sm.ID()}, {Type: "clone"}, {Type: "prepare_close"}, {Type: "prepare_close", CancelRunning: true},
 	} {
 		resp, _ := m.handle(context.Background(), cmd)
 		if resp.Success || !strings.Contains(resp.Error, "未保存") || m.runner != r || host.calls != 0 {
@@ -114,5 +122,64 @@ func TestBranchByIDWithDuplicateTimestamps(t *testing.T) {
 			}
 			c.close()
 		})
+	}
+}
+
+func TestCloseFlushesAfterStorageRecovery(t *testing.T) {
+	for _, viaRPC := range []bool{true, false} {
+		r := pendingSession(t)
+		path := r.Session().File()
+		if err := os.Rename(path+".offline", path); err != nil {
+			t.Fatal(err)
+		}
+		if viaRPC {
+			m := mode{runner: r}
+			resp, _ := m.handle(context.Background(), Command{Type: "prepare_close"})
+			if !resp.Success {
+				t.Fatal(resp)
+			}
+		} else if err := Run(context.Background(), Options{Runner: r, In: strings.NewReader(""), Out: io.Discard}); err != nil {
+			t.Fatal(err)
+		}
+		onDisk, err := session.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(onDisk.HistoryEntries()) != 3 {
+			t.Fatal("lost messages on close")
+		}
+	}
+}
+
+func TestFailedShutdownReturnsError(t *testing.T) {
+	r := pendingSession(t)
+	if err := Run(context.Background(), Options{Runner: r, In: strings.NewReader(""), Out: io.Discard}); err == nil || !strings.Contains(err.Error(), "未保存") {
+		t.Fatalf("shutdown: %v", err)
+	}
+}
+
+func TestIdleCloseDoesNotAbortActiveRun(t *testing.T) {
+	r := newSession(t, faux.New())
+	m := mode{runner: r, out: &writer{w: io.Discard}}
+	started := make(chan struct{})
+	err := m.start(false, func(ctx context.Context, _ protocol.RunIO, _ coding.Runtime) error {
+		close(started)
+		<-ctx.Done()
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	if resp, _ := m.handle(context.Background(), Command{Type: "prepare_close"}); resp.Success {
+		t.Fatal("idle close accepted")
+	}
+	select {
+	case <-m.done:
+		t.Fatal("idle close cancelled the run")
+	default:
+	}
+	if resp, _ := m.handle(context.Background(), Command{Type: "prepare_close", CancelRunning: true}); !resp.Success || m.running || m.closing {
+		t.Fatal("explicit close did not settle")
 	}
 }

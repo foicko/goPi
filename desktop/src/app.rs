@@ -23,8 +23,16 @@ pub enum Status {
     Failed(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CloseAction {
+    Idle,
+    Remove,
+    Exit,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum Pending {
+    Close(CloseAction),
     Renamed,
     Export(String),
     Archived(bool),
@@ -131,6 +139,7 @@ pub struct DesktopApp {
     pub(crate) metrics: crate::display::Metrics,
     zoom_wheel: crate::display::ZoomWheel,
     window_active: bool,
+    exiting: Option<AnyWindowHandle>,
     pub search: Entity<InputState>,
     pub rename: Option<(u64, String, Entity<InputState>)>,
     pub feedback: Option<String>,
@@ -236,11 +245,29 @@ impl Workspace {
         )
     }
 
+    fn preparing_close(&self) -> bool {
+        self.pending
+            .values()
+            .any(|p| matches!(p, Pending::Close(_)))
+    }
+    fn prepare_close(&mut self, action: CloseAction) -> std::io::Result<()> {
+        if let Some(client) = &self.client {
+            let id = client.send(
+                "prepare_close",
+                json!({"cancelRunning":action==CloseAction::Exit}),
+            )?;
+            self.pending.insert(id, Pending::Close(action));
+        }
+        Ok(())
+    }
     pub fn changing_session(&self) -> bool {
         self.pending.values().any(|k| {
             matches!(
                 k,
-                Pending::SessionChange | Pending::SessionDeleted(_) | Pending::Edit
+                Pending::SessionChange
+                    | Pending::SessionDeleted(_)
+                    | Pending::Edit
+                    | Pending::Close(_)
             )
         })
     }
@@ -279,6 +306,11 @@ impl DesktopApp {
         })
         .detach();
         let app = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            app.update(cx, |app, cx| app.request_exit(window.window_handle(), cx))
+                .unwrap_or(true)
+        });
+        let app = cx.weak_entity();
         cx.intercept_keystrokes(move |ev, window, cx| {
             let dialog = window.has_active_dialog(cx);
             let handled = app.update(cx, |app, cx| {
@@ -309,6 +341,7 @@ impl DesktopApp {
             metrics: crate::display::Metrics::for_window(window),
             zoom_wheel: Default::default(),
             window_active: window.is_window_active(),
+            exiting: None,
             search,
             rename: None,
             feedback: None,
@@ -484,6 +517,9 @@ impl DesktopApp {
     }
 
     pub(crate) fn start(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.exiting.is_some() {
+            return;
+        }
         let args: Vec<String> = self.gopi_args.clone();
         let Some(w) = self.ws_mut(id) else { return };
         if w.client.is_some() || w.status == Status::Missing {
@@ -530,6 +566,76 @@ impl DesktopApp {
         .detach();
     }
 
+    fn close_failed(&mut self, id: u64, error: String, cx: &mut Context<Self>) {
+        if self.exiting.take().is_some() {
+            self.current = Some(id);
+            self.view = View::Chat;
+        }
+        if let Some(w) = self.ws_mut(id) {
+            w.error = Some(format!("已暂停关闭：{error}"));
+        }
+        cx.notify();
+    }
+
+    fn flush_drafts(&mut self, cx: &mut Context<Self>) -> bool {
+        for w in &mut self.workspaces {
+            if let Err(e) = w.composer.flush_before_close() {
+                let id = w.id;
+                self.close_failed(id, e.to_string(), cx);
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn request_exit(&mut self, window: AnyWindowHandle, cx: &mut Context<Self>) -> bool {
+        if self.exiting.is_some() || self.workspaces.iter().any(Workspace::preparing_close) {
+            return false;
+        }
+        self.exiting = Some(window);
+        if !self.flush_drafts(cx) {
+            return false;
+        }
+        for w in &mut self.workspaces {
+            if let Err(e) = w.prepare_close(CloseAction::Exit) {
+                let id = w.id;
+                self.close_failed(id, e.to_string(), cx);
+                return false;
+            }
+        }
+        !self.workspaces.iter().any(Workspace::preparing_close)
+    }
+
+    fn finish_close(&mut self, id: u64, action: CloseAction, cx: &mut Context<Self>) {
+        match action {
+            CloseAction::Exit => {
+                if let Some(window) = self.exiting
+                    && !self.workspaces.iter().any(Workspace::preparing_close)
+                    && self.flush_drafts(cx)
+                {
+                    // The window-closed handler updates this entity again.
+                    cx.defer(move |cx| {
+                        let _ = window.update(cx, |_, window, _| window.remove_window());
+                    });
+                }
+            }
+            CloseAction::Idle | CloseAction::Remove => {
+                if action == CloseAction::Idle && self.current == Some(id) {
+                    return;
+                }
+                let Some(w) = self.ws_mut(id) else { return };
+                if let Err(e) = w.composer.flush_before_close() {
+                    self.close_failed(id, e.to_string(), cx);
+                    return;
+                }
+                self.stop(id);
+                if action == CloseAction::Remove {
+                    self.forget_workspace(id, cx);
+                }
+            }
+        }
+    }
+
     pub fn shutdown(&mut self) {
         for w in &mut self.workspaces {
             w.closing = true;
@@ -567,12 +673,17 @@ impl DesktopApp {
                     let Some(limit) = app.config.idle_limit() else {
                         return;
                     };
+                    if app.exiting.is_some() {
+                        return;
+                    }
                     let idle: Vec<u64> = app
                         .workspaces
                         .iter()
                         .filter(|w| {
                             Some(w.id) != app.current
+                                && w.status == Status::Ready
                                 && w.client.is_some()
+                                && w.composer.loading == 0
                                 && w.pending.is_empty()
                                 && !w.view.running
                                 && w.last_active.elapsed() > limit
@@ -580,7 +691,11 @@ impl DesktopApp {
                         .map(|w| w.id)
                         .collect();
                     for id in idle {
-                        app.stop(id);
+                        if let Some(w) = app.ws_mut(id)
+                            && let Err(e) = w.prepare_close(CloseAction::Idle)
+                        {
+                            w.error = Some(e.to_string());
+                        }
                     }
                 });
                 if alive.is_err() {
@@ -592,7 +707,13 @@ impl DesktopApp {
     }
 
     pub(crate) fn send(&mut self, id: u64, ty: &str, fields: Value, kind: Pending) {
+        if self.exiting.is_some() {
+            return;
+        }
         let Some(w) = self.ws_mut(id) else { return };
+        if w.preparing_close() {
+            return;
+        }
         w.last_active = Instant::now();
         let Some(client) = w.client.clone() else {
             if let Pending::Submission(text) = kind {
@@ -625,12 +746,14 @@ impl DesktopApp {
         match rec {
             Incoming::Event(ev) => {
                 let ty = ev["type"].as_str().unwrap_or("").to_string();
-                if ty == "agent_settled"
-                    && background
-                    && w.view.task_started_at.is_some()
-                    && ev["aborted"] != true
+                let notify =
+                    ty == "agent_settled" && background && w.view.task_started_at.is_some();
+                w.view.apply(&ev, now_ms());
+                if notify
+                    && let Some(settled) = &w.view.last_settled
+                    && !settled.aborted
                 {
-                    let failed = ev["errorMessage"].as_str().is_some_and(|e| !e.is_empty());
+                    let failed = settled.error_message.is_some();
                     cx.show_system_notification(SystemNotification {
                         tag: format!("gopi-task-{id}").into(),
                         title: if failed {
@@ -643,7 +766,6 @@ impl DesktopApp {
                         actions: vec![],
                     });
                 }
-                w.view.apply(&ev, now_ms());
                 w.timeline.event(&w.view, &ty);
                 if matches!(ty.as_str(), "session_loaded" | "agent_settled") {
                     w.stopping = false;
@@ -711,6 +833,14 @@ impl DesktopApp {
                 let kind = cmd_id
                     .and_then(|c| w.pending.remove(&c))
                     .unwrap_or(Pending::Plain);
+                if let Pending::Close(action) = kind {
+                    if success {
+                        self.finish_close(id, action, cx);
+                    } else {
+                        self.close_failed(id, error.unwrap_or_default(), cx);
+                    }
+                    return;
+                }
                 if let Pending::Settings(reply) = kind {
                     self.on_settings_reply(reply, success, data, error);
                     return;
@@ -918,7 +1048,10 @@ impl DesktopApp {
                                 Some((index, crate::state::text_of(&data["content"]), images));
                         }
                     }
-                    Pending::Plain | Pending::SessionChange | Pending::Settings(_) => {}
+                    Pending::Plain
+                    | Pending::SessionChange
+                    | Pending::Settings(_)
+                    | Pending::Close(_) => {}
                 }
             }
             Incoming::Closed => {
@@ -929,6 +1062,7 @@ impl DesktopApp {
                 if w.status != Status::Missing {
                     w.status = Status::Failed("gopi 意外退出".into());
                 }
+                self.exiting = None;
             }
         }
         let _ = cx;
@@ -1070,7 +1204,21 @@ impl DesktopApp {
     }
 
     pub fn remove_workspace(&mut self, id: u64, cx: &mut Context<Self>) {
-        self.stop(id);
+        if self.exiting.is_some() {
+            return;
+        }
+        let Some(w) = self.ws_mut(id) else { return };
+        if w.preparing_close() {
+            return;
+        }
+        if w.client.is_none() {
+            self.finish_close(id, CloseAction::Remove, cx);
+        } else if let Err(e) = w.prepare_close(CloseAction::Remove) {
+            self.close_failed(id, e.to_string(), cx);
+        }
+    }
+
+    fn forget_workspace(&mut self, id: u64, cx: &mut Context<Self>) {
         self.workspaces.retain(|w| w.id != id);
         if self.current == Some(id) {
             self.current = self.workspaces.first().map(|w| w.id);
@@ -1096,6 +1244,9 @@ impl DesktopApp {
     }
 
     pub fn submit(&mut self, follow_up: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.exiting.is_some() {
+            return;
+        }
         let Some(w) = self
             .current_ws()
             .filter(|w| w.can_submit() && w.input.is_some())

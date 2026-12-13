@@ -282,7 +282,7 @@ func TestEditFuzzyOnlyTouchesEditedLines(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c, _ := e.File("q.txt"); c != "keep me  \nsay \"bye\"\nend\n" {
+	if c, _ := e.File("q.txt"); c != "keep me  \nsay \"bye\"  \nend\n" {
 		t.Errorf("file = %q", c)
 	}
 }
@@ -450,5 +450,92 @@ func TestNormalizeWindowsShellPath(t *testing.T) {
 		if got := normalizeWindowsShellPath(in); got != want {
 			t.Errorf("normalizeWindowsShellPath(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestEditFuzzyPreservesUnmatchedBytes(t *testing.T) {
+	original := utf8BOM + "ＡＢＣ ① ㎏ e\u0301 “old” ㎏  \r\nkeep  \nlast “line”\n"
+	e := env.NewMemory("/work", map[string]string{"x": original})
+	_, err := edit(t, e, map[string]any{"path": "x", "edits": []Edit{
+		{OldText: `"old"`, NewText: "new"}, {OldText: "①", NewText: "②"}, {OldText: `"line"`, NewText: "tail"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := utf8BOM + "ＡＢＣ ② ㎏ e\u0301 new ㎏  \r\nkeep  \nlast tail\n"
+	if got, _ := e.File("x"); got != want {
+		t.Fatalf("got %q want %q", got, want)
+	}
+}
+
+func TestEditRejectsAmbiguousMatches(t *testing.T) {
+	for _, tc := range []struct{ text, old string }{
+		{"aaa", "aa"},
+		{"ＡＡＡ", "AA"},
+		{"e\u0301 e\u0301", "e"},
+		{"   ", "  "},
+	} {
+		e := env.NewMemory("/work", map[string]string{"x": tc.text})
+		_, err := edit(t, e, map[string]any{"path": "x", "edits": one(tc.old, "X")})
+		if got, _ := e.File("x"); err == nil || got != tc.text {
+			t.Errorf("ambiguous %q in %q: got %q, err=%v", tc.old, tc.text, got, err)
+		}
+	}
+}
+
+func TestEditRejectsPartialUnicodeExpansion(t *testing.T) {
+	e := env.NewMemory("/work", map[string]string{"x": "5㎏"})
+	if _, err := edit(t, e, map[string]any{"path": "x", "edits": one("k", "X")}); err == nil {
+		t.Fatal("accepted half of a normalized character")
+	}
+	if got, _ := e.File("x"); got != "5㎏" {
+		t.Fatal(got)
+	}
+}
+
+type cancelOnWrite struct {
+	*env.Memory
+	cancel context.CancelFunc
+}
+
+func (e cancelOnWrite) WriteFile(ctx context.Context, path string, data []byte) error {
+	err := e.Memory.WriteFile(ctx, path, data)
+	e.cancel()
+	return err
+}
+
+func TestMutationCancellationBoundary(t *testing.T) {
+	for _, name := range []string{"write", "edit"} {
+		for _, before := range []bool{true, false} {
+			ctx, cancel := context.WithCancel(context.Background())
+			e := cancelOnWrite{env.NewMemory("/work", map[string]string{"x": "before"}), cancel}
+			tool := NewWriteTool(e)
+			args := map[string]any{"path": "x", "content": "after"}
+			if name == "edit" {
+				tool = NewEditTool(e)
+				args = map[string]any{"path": "x", "edits": one("before", "after")}
+			}
+			if before {
+				cancel()
+			}
+			raw, _ := json.Marshal(args)
+			_, err := tool.Execute(ctx, "test", raw, nil)
+			cancel()
+			got, _ := e.File("x")
+			if before && (err == nil || got != "before") || !before && (err != nil || got != "after") {
+				t.Errorf("%s cancelled before=%v: file=%q err=%v", name, before, got, err)
+			}
+		}
+	}
+}
+
+func TestFuzzyMultilineBoundaryKeepsPrefixAndSuffix(t *testing.T) {
+	e := env.NewMemory("/work", map[string]string{"x": "first  \r\n“second”  \r\n"})
+	_, err := edit(t, e, map[string]any{"path": "x", "edits": one("\n\"second\"", "\nthird")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := e.File("x"); got != "first  \r\nthird  \r\n" {
+		t.Fatalf("unexpected text %q", got)
 	}
 }

@@ -142,7 +142,7 @@ impl Render for DesktopApp {
             .text_color(rgb(TEXT))
             .text_body()
             .child(zoom)
-            .child(self.render_title_bar(window))
+            .child(self.render_title_bar(window, cx))
             .child(
                 div()
                     .flex_1()
@@ -157,7 +157,7 @@ impl Render for DesktopApp {
 }
 
 impl DesktopApp {
-    fn render_title_bar(&self, window: &Window) -> AnyElement {
+    fn render_title_bar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let controls = 3. * f32::from(gpui_kit::component::TITLE_BAR_HEIGHT);
         let collapsed = self.view == View::Chat && self.config.sidebar_collapsed;
         let left_w = self.metrics.left(collapsed);
@@ -249,6 +249,11 @@ impl DesktopApp {
             right = right.child(div().flex_1()).children(feedback);
         }
         TitleBar::new()
+            .on_close_window(cx.listener(|app, _, window, cx| {
+                if app.request_exit(window.window_handle(), cx) {
+                    window.remove_window();
+                }
+            }))
             .h(px(40. + self.metrics.extra * 2.))
             .pl(px(0.))
             .bg(rgb(BG))

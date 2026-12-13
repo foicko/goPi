@@ -120,7 +120,10 @@ func normalizeForFuzzyMatch(text string) string {
 	for i, l := range lines {
 		lines[i] = strings.TrimRightFunc(l, unicode.IsSpace)
 	}
-	s := strings.Join(lines, "\n")
+	return foldPunctuation(strings.Join(lines, "\n"))
+}
+
+func foldPunctuation(s string) string {
 	s = fuzzySingleQuotes.ReplaceAllString(s, "'")
 	s = fuzzyDoubleQuotes.ReplaceAllString(s, `"`)
 	s = fuzzyDashes.ReplaceAllString(s, "-")
@@ -128,113 +131,68 @@ func normalizeForFuzzyMatch(text string) string {
 	return s
 }
 
-type lineSpan struct{ start, end int }
-
-func getLineSpans(content string) []lineSpan {
-	var spans []lineSpan
-	for off := 0; off < len(content); {
-		end := len(content)
-		if i := strings.IndexByte(content[off:], '\n'); i >= 0 {
-			end = off + i + 1
-		}
-		spans = append(spans, lineSpan{off, end})
-		off = end
+// Map a normalized byte boundary back to the original line. A single source
+// character may expand to several characters; never split such an expansion.
+func originalOffset(original, folded string, offset int) (int, error) {
+	line := strings.Count(folded[:offset], "\n")
+	start := 0
+	for range line {
+		start += strings.IndexByte(original[start:], '\n') + 1
 	}
-	return spans
-}
-
-func getReplacementLineRange(lines []lineSpan, r textReplacement) (int, int, error) {
-	start, end := r.matchIndex, r.matchIndex+r.matchLength
-	startLine := -1
-	for i, l := range lines {
-		if start >= l.start && start < l.end {
-			startLine = i
+	column := offset - (strings.LastIndexByte(folded[:offset], '\n') + 1)
+	raw, _, _ := strings.Cut(original[start:], "\n")
+	raw = strings.TrimRightFunc(raw, unicode.IsSpace)
+	for column > 0 && len(raw) > 0 {
+		n := norm.NFKC.NextBoundaryInString(raw, true)
+		if n <= 0 {
 			break
 		}
-	}
-	if startLine == -1 {
-		return 0, 0, errors.New("Replacement range is outside the base content.")
-	}
-	endLine := startLine
-	for endLine < len(lines) && lines[endLine].end < end {
-		endLine++
-	}
-	if endLine >= len(lines) {
-		return 0, 0, errors.New("Replacement range is outside the base content.")
-	}
-	return startLine, endLine + 1, nil
-}
-
-func applyReplacements(content string, replacements []textReplacement, offset int) string {
-	result := content
-	for i := len(replacements) - 1; i >= 0; i-- {
-		r := replacements[i]
-		at := r.matchIndex - offset
-		result = result[:at] + r.newText + result[at+r.matchLength:]
-	}
-	return result
-}
-
-func widenReplacementsToLines(original, base string, replacements []textReplacement) ([]textReplacement, error) {
-	origLines, baseLines := getLineSpans(original), getLineSpans(base)
-	if len(origLines) != len(baseLines) {
-		return nil, errors.New("Cannot preserve unchanged lines because the base content has a different line count.")
-	}
-
-	type group struct {
-		startLine, endLine int
-		replacements       []textReplacement
-	}
-	var groups []*group
-	sorted := slices.Clone(replacements)
-	slices.SortFunc(sorted, func(a, b textReplacement) int { return a.matchIndex - b.matchIndex })
-	for _, r := range sorted {
-		start, end, err := getReplacementLineRange(baseLines, r)
-		if err != nil {
-			return nil, err
+		segment := raw[:n]
+		if n == 1 && segment[0] < 128 {
+			column--
+		} else {
+			column -= len(foldPunctuation(norm.NFKC.String(segment)))
 		}
-		if n := len(groups); n > 0 && start < groups[n-1].endLine {
-			groups[n-1].endLine = max(groups[n-1].endLine, end)
-			groups[n-1].replacements = append(groups[n-1].replacements, r)
-			continue
-		}
-		groups = append(groups, &group{start, end, []textReplacement{r}})
+		raw = raw[n:]
+		start += n
 	}
-
-	out := make([]textReplacement, len(groups))
-	for i, g := range groups {
-		groupStart := baseLines[g.startLine].start
-		groupEnd := baseLines[g.endLine-1].end
-		origStart := origLines[g.startLine].start
-		out[i] = textReplacement{
-			matchIndex:  origStart,
-			matchLength: origLines[g.endLine-1].end - origStart,
-			newText:     applyReplacements(base[groupStart:groupEnd], g.replacements, groupStart),
-		}
+	if column != 0 {
+		return 0, errors.New("The match splits a normalized character. Provide the original text.")
 	}
-	return out, nil
+	return start, nil
 }
 
-type fuzzyMatch struct {
-	found          bool
-	index          int
-	matchLength    int
-	usedFuzzyMatch bool
-}
-
-func fuzzyFindText(content, oldText string) fuzzyMatch {
-	if i := strings.Index(content, oldText); i >= 0 {
-		return fuzzyMatch{found: true, index: i, matchLength: len(oldText)}
+func matchEdit(original, folded, old, path string, index, total int) (int, int, error) {
+	key := normalizeForFuzzyMatch(old)
+	i, err := uniqueIndex(folded, key, path, index, total)
+	if err != nil {
+		return -1, -1, err
 	}
-	fc, fo := normalizeForFuzzyMatch(content), normalizeForFuzzyMatch(oldText)
-	if i := strings.Index(fc, fo); i >= 0 {
-		return fuzzyMatch{found: true, index: i, matchLength: len(fo), usedFuzzyMatch: true}
+	if folded == original && key == old {
+		return i, i + len(old), nil
 	}
-	return fuzzyMatch{index: -1}
-}
-
-func countOccurrences(content, oldText string) int {
-	return strings.Count(normalizeForFuzzyMatch(content), normalizeForFuzzyMatch(oldText))
+	exact, err := uniqueIndex(original, old, path, index, total)
+	if err != nil || exact >= 0 {
+		return exact, exact + len(old), err
+	}
+	if i < 0 {
+		return -1, -1, nil
+	}
+	start, err := originalOffset(original, folded, i)
+	if err != nil {
+		return -1, -1, err
+	}
+	if key[0] == '\n' {
+		start += strings.IndexByte(original[start:], '\n')
+	}
+	end, err := originalOffset(original, folded, i+len(key))
+	if err != nil {
+		return -1, -1, err
+	}
+	if end <= start || normalizeForFuzzyMatch(original[start:end]) != key {
+		return -1, -1, nil
+	}
+	return start, end, nil
 }
 
 func notFoundError(path string, i, total int) error {
@@ -244,11 +202,28 @@ func notFoundError(path string, i, total int) error {
 	return fmt.Errorf("Could not find edits[%d] in %s. The oldText must match exactly including all whitespace and newlines.", i, path)
 }
 
-func duplicateError(path string, i, total, occurrences int) error {
-	if total == 1 {
-		return fmt.Errorf("Found %d occurrences of the text in %s. The text must be unique. Please provide more context to make it unique.", occurrences, path)
+func uniqueIndex(text, key, path string, i, total int) (int, error) {
+	if key == "" {
+		return -1, nil
 	}
-	return fmt.Errorf("Found %d occurrences of edits[%d] in %s. Each oldText must be unique. Please provide more context to make it unique.", occurrences, i, path)
+	first := strings.Index(text, key)
+	if first < 0 {
+		return -1, nil
+	}
+	// Searching one byte after the first start also catches overlapping matches.
+	rest := text[first+1:]
+	next := strings.Index(rest, key)
+	if next < 0 {
+		return first, nil
+	}
+	count := "2"
+	if strings.Contains(rest[next+1:], key) {
+		count = "multiple"
+	}
+	if total == 1 {
+		return -1, fmt.Errorf("Found %s occurrences of the text in %s. The text must be unique. Please provide more context to make it unique.", count, path)
+	}
+	return -1, fmt.Errorf("Found %s occurrences of edits[%d] in %s. Each oldText must be unique. Please provide more context to make it unique.", count, i, path)
 }
 
 func emptyOldTextError(path string, i, total int) error {
@@ -272,37 +247,21 @@ type appliedEdits struct {
 }
 
 func applyEditsToNormalizedContent(normalized string, edits []Edit, path string) (appliedEdits, error) {
-	ne := make([]Edit, len(edits))
+	folded := normalizeForFuzzyMatch(normalized)
+	matched := make([]matchedEdit, 0, len(edits))
 	for i, e := range edits {
-		ne[i] = Edit{OldText: normalizeToLF(e.OldText), NewText: normalizeToLF(e.NewText)}
-	}
-	for i, e := range ne {
-		if e.OldText == "" {
-			return appliedEdits{}, emptyOldTextError(path, i, len(ne))
+		old := normalizeToLF(e.OldText)
+		if old == "" {
+			return appliedEdits{}, emptyOldTextError(path, i, len(edits))
 		}
-	}
-
-	usedFuzzy := false
-	for _, e := range ne {
-		if fuzzyFindText(normalized, e.OldText).usedFuzzyMatch {
-			usedFuzzy = true
+		start, end, err := matchEdit(normalized, folded, old, path, i, len(edits))
+		if err != nil {
+			return appliedEdits{}, err
 		}
-	}
-	base := normalized
-	if usedFuzzy {
-		base = normalizeForFuzzyMatch(normalized)
-	}
-
-	matched := make([]matchedEdit, 0, len(ne))
-	for i, e := range ne {
-		m := fuzzyFindText(base, e.OldText)
-		if !m.found {
-			return appliedEdits{}, notFoundError(path, i, len(ne))
+		if start < 0 {
+			return appliedEdits{}, notFoundError(path, i, len(edits))
 		}
-		if n := countOccurrences(base, e.OldText); n > 1 {
-			return appliedEdits{}, duplicateError(path, i, len(ne), n)
-		}
-		matched = append(matched, matchedEdit{editIndex: i, textReplacement: textReplacement{m.index, m.matchLength, e.NewText}})
+		matched = append(matched, matchedEdit{i, textReplacement{start, end - start, normalizeToLF(e.NewText)}})
 	}
 
 	slices.SortFunc(matched, func(a, b matchedEdit) int { return a.matchIndex - b.matchIndex })
@@ -317,16 +276,17 @@ func applyEditsToNormalizedContent(normalized string, edits []Edit, path string)
 	for i, m := range matched {
 		replacements[i] = m.textReplacement
 	}
-	if usedFuzzy {
-		var err error
-		if replacements, err = widenReplacementsToLines(normalized, base, replacements); err != nil {
-			return appliedEdits{}, err
-		}
+	var b strings.Builder
+	pos := 0
+	for _, r := range replacements {
+		b.WriteString(normalized[pos:r.matchIndex])
+		b.WriteString(r.newText)
+		pos = r.matchIndex + r.matchLength
 	}
-
-	newContent := applyReplacements(normalized, replacements, 0)
+	b.WriteString(normalized[pos:])
+	newContent := b.String()
 	if newContent == normalized {
-		return appliedEdits{}, noChangeError(path, len(ne))
+		return appliedEdits{}, noChangeError(path, len(edits))
 	}
 	return appliedEdits{baseContent: normalized, newContent: newContent, replacements: replacements}, nil
 }

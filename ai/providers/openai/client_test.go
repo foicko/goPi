@@ -207,6 +207,15 @@ func TestIncompleteAndTruncatedStreams(t *testing.T) {
 		t.Fatalf("incomplete = %+v", m)
 	}
 
+	for _, content := range []string{"", `,"content":[]`} {
+		srv, _ := serve(t, 200, sse(append(text,
+			`{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_1"`+content+`}}`,
+			`{"type":"response.completed","response":{"status":"completed"}}`)...))
+		if m, _ := stream(t, srv, conv, ai.StreamOptions{}); m.StopReason != ai.StopReasonStop || m.Text() != "半句" {
+			t.Fatalf("missing final content: %+v", m)
+		}
+	}
+
 	srv, _ = serve(t, 200, sse(text...))
 	m, _ := stream(t, srv, conv, ai.StreamOptions{})
 	if m.StopReason != ai.StopReasonError || !strings.Contains(m.ErrorMessage, "before a terminal response event") || m.Text() != "半句" {

@@ -1,18 +1,17 @@
 package openai
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
 	"gopi/ai"
+	"gopi/ai/providers/internal/streamhttp"
 )
 
 const DefaultBaseURL = "https://api.openai.com/v1"
@@ -41,28 +40,13 @@ func (c *Client) Stream(ctx context.Context, model ai.Model, conv ai.Context, op
 		if err == nil {
 			err = t.finish()
 		}
-		if err == nil && ctx.Err() != nil {
-			err = errors.New("Request was aborted")
-		}
-		if err == nil {
+		if err == nil && ctx.Err() == nil {
 			log.stage = "complete"
 		}
 		slog.Info("openai responses request", "provider", model.Provider, "model", model.ID,
 			"request_bytes", log.bytes, "http_status", log.status, "stage", log.stage,
 			"duration_ms", time.Since(start).Milliseconds())
-		if err != nil {
-			if ctx.Err() != nil {
-				out.StopReason = ai.StopReasonAborted
-				out.ErrorMessage = "Request was aborted"
-			} else {
-				out.StopReason = ai.StopReasonError
-				out.ErrorMessage = err.Error()
-			}
-			emit(ai.Event{Type: ai.EventError, Reason: out.StopReason, Message: out})
-			return out
-		}
-		emit(ai.Event{Type: ai.EventDone, Reason: out.StopReason, Message: out})
-		return out
+		return streamhttp.Finish(ctx, out, err, emit)
 	})
 }
 
@@ -84,20 +68,8 @@ func (c *Client) run(ctx context.Context, model ai.Model, conv ai.Context, opts 
 	if opts.OnRequest != nil {
 		opts.OnRequest(body)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, Endpoint(model.BaseURL), bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("authorization", "Bearer "+c.APIKey)
-	req.Header.Set("content-type", "application/json")
-	req.Header.Set("accept", "text/event-stream")
-
-	httpClient := c.HTTPClient
-	if httpClient == nil {
-		httpClient = http.DefaultClient
-	}
 	log.stage = "response_headers"
-	resp, err := httpClient.Do(req)
+	resp, err := streamhttp.Post(ctx, c.HTTPClient, Endpoint(model.BaseURL), body, http.Header{"Authorization": {"Bearer " + c.APIKey}})
 	if err != nil {
 		return err
 	}
@@ -106,8 +78,7 @@ func (c *Client) run(ctx context.Context, model ai.Model, conv ai.Context, opts 
 
 	if resp.StatusCode != http.StatusOK {
 		log.stage = "http_error"
-		out.RetryAfter = ai.RetryAfterHeader(resp.Header)
-		data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		data := streamhttp.ErrorBody(resp, out)
 		if resp.StatusCode == http.StatusRequestEntityTooLarge {
 			return fmt.Errorf("OpenAI Responses HTTP 413: request too large (%d bytes); reduce attachments or compact the conversation", log.bytes)
 		}

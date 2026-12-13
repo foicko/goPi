@@ -111,11 +111,8 @@ func executeEdit(ctx context.Context, e env.Env, path string, edits []Edit) (age
 		if content != normalized {
 			final = applyReplacementsToOriginal(content, applied.replacements)
 		}
-		if err := e.WriteFile(ctx, abs, []byte(bom+final)); err != nil {
+		if err := commitFile(ctx, e, abs, []byte(bom+final)); err != nil {
 			return agent.ToolResult{}, err
-		}
-		if ctx.Err() != nil {
-			return agent.ToolResult{}, errAborted
 		}
 		return agent.ToolResult{
 			Content: []ai.Content{ai.TextContent{Text: fmt.Sprintf("Successfully replaced %d block(s) in %s.", len(edits), path)}},

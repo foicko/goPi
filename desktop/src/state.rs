@@ -102,6 +102,7 @@ pub struct SessionView {
     pending_approvals: Vec<String>,
     pub streaming: Option<&'static str>,
     pub last_settled: Option<Settled>,
+    last_reply: Option<Settled>,
     pub retry: Option<RetryView>,
     pub compacting: Option<String>,
     pub queue_steering: Vec<String>,
@@ -450,6 +451,12 @@ impl SessionView {
                     *entry_id = opt_s(ev, "entryId");
                 }
                 if m["role"] == "assistant" {
+                    self.last_reply = Some(Settled {
+                        aborted: m["stopReason"] == "aborted",
+                        error_message: (m["stopReason"] == "error").then(|| {
+                            opt_s(m, "errorMessage").unwrap_or_else(|| "模型请求失败".into())
+                        }),
+                    });
                     let usage = &m["usage"];
                     let details = TokenDetails::read(usage);
                     self.task_tokens += usage["totalTokens"]
@@ -541,8 +548,15 @@ impl SessionView {
                 self.pending_approvals.clear();
                 self.end_approval_wait(at);
                 let wait = std::mem::take(&mut self.approval_wait_ms);
-                let aborted = ev["aborted"].as_bool().unwrap_or(false);
-                let error_message = opt_s(ev, "errorMessage");
+                let reply = self.last_reply.take();
+                let aborted = ev["aborted"] == true || reply.as_ref().is_some_and(|r| r.aborted);
+                let error_message = opt_s(ev, "errorMessage").or_else(|| {
+                    if aborted {
+                        None
+                    } else {
+                        reply.and_then(|r| r.error_message)
+                    }
+                });
                 self.running = false;
                 self.request_phase = None;
                 self.active_tools = 0;
@@ -649,6 +663,10 @@ impl SessionView {
                 } else {
                     let fin = s(ev, "finalError");
                     let text = if fin == "Retry cancelled" {
+                        self.last_reply = Some(Settled {
+                            aborted: true,
+                            error_message: None,
+                        });
                         "已取消重试".to_string()
                     } else {
                         format!("重试 {attempt} 次后仍然失败：{fin}")
@@ -811,6 +829,55 @@ mod tests {
         );
         assert_eq!(assistants(&v).last().unwrap().1.as_deref(), Some("aborted"));
         assert!(!v.running);
+    }
+
+    #[test]
+    fn settlement_uses_final_reply_and_allows_successful_retry() {
+        let failed = replay_until("errors", |ev| {
+            ev["type"] == "agent_settled" && ev["errorMessage"].is_string()
+        });
+        assert!(
+            failed
+                .last_settled
+                .unwrap()
+                .error_message
+                .unwrap()
+                .contains("429")
+        );
+        assert!(matches!(
+            failed.items.last(),
+            Some(Item::Duration {
+                outcome: Some("error"),
+                ..
+            })
+        ));
+        let retried = replay_until("retry", |ev| {
+            ev["type"] == "agent_settled" && ev["aborted"] == true
+        });
+        assert!(
+            retried
+                .items
+                .iter()
+                .any(|item| matches!(item, Item::Duration { outcome: None, .. }))
+        );
+    }
+
+    #[test]
+    fn cancelled_retry_is_not_a_success_or_a_model_error() {
+        let mut v = SessionView::default();
+        for (i,ev) in [
+            serde_json::json!({"type":"agent_start"}),
+            serde_json::json!({"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"overloaded"}}),
+            serde_json::json!({"type":"auto_retry_end","success":false,"finalError":"Retry cancelled"}),
+            serde_json::json!({"type":"agent_settled","aborted":false})
+        ].iter().enumerate() {v.apply(ev,i as u64);}
+        assert_eq!(
+            v.last_settled,
+            Some(Settled {
+                aborted: true,
+                error_message: None
+            })
+        );
     }
 
     #[test]

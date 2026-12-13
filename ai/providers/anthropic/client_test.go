@@ -217,3 +217,25 @@ func TestClientMissingKey(t *testing.T) {
 		t.Fatalf("final = %+v", m)
 	}
 }
+
+func TestUnclosedToolBlockIsNotExecutable(t *testing.T) {
+	body := `event: message_start
+data: {"type":"message_start","message":{"id":"r"}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"abc","name":"read_file","input":{"path":"test.txt"}}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, body) }))
+	defer srv.Close()
+	m := (&Client{APIKey: "test"}).Stream(context.Background(), modelFor(srv), simpleContext(), ai.StreamOptions{}).Result()
+	if m.StopReason != ai.StopReasonError || !strings.Contains(m.ErrorMessage, "unfinished tool") || len(m.ToolCalls()) != 1 {
+		t.Fatalf("final: %+v", m)
+	}
+}

@@ -37,7 +37,7 @@ gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
 2. `prompt` 的回应只表示"已接受"（`disposition: "started"`），之后事件流式到来；**等到 `agent_settled` 才算做完**（中间可能有自动重试、压缩、插话、追加）。
 3. 一次只能有一个操作（运行或手动压缩）。运行中再发 `prompt` 要写 `streamingBehavior: "steer" | "followUp"`，否则报错。
 4. 工具审批（goPi 增加）：需要审批时发 `tool_approval_request` 事件，客户端回 `approve` 命令；`-yes` 或设置里的 Turbo 模式不问。审批的"总是允许"只在当前会话里有效，换会话后重新问。
-5. 关闭 stdin（或 Ctrl+C / SIGTERM）时：中断正在进行的操作，等它发出 `agent_settled {aborted:true}`、会话文件写完，回完所有未回复的命令，然后进程以 0 退出。
+5. 关闭 stdin 或收到退出信号后，后端中断当前操作，等待运行和未完成命令结束，然后尝试补写会话。补写失败会写入 stderr 并以非零状态退出。需要保留重试机会的客户端应先发送 `prepare_close`，收到成功回应后再关闭 stdin。
 
 ## 命令
 
@@ -46,6 +46,7 @@ gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
 | `prompt` | `message`, `images?`, `streamingBehavior?` | `{disposition}` | 空闲时 `started`；运行中带 `streamingBehavior` 时 `queued` |
 | `steer` / `follow_up` | `message`, `images?` | `{disposition}` | 运行中 `queued`；**空闲时直接开始一次运行，`started`**（pi 会排队） |
 | `abort` | | | 中断，等会话空闲后才回复 |
+| `prepare_close` | `cancelRunning?` | | 等待收尾并补写记录。默认拒绝关闭正在运行的会话。显式传入 `true` 时先中断任务。命令本身不退出进程，失败时保留当前会话 |
 | `clear_queue` | | `{steering, followUp}` | 返回实际撤回的插话和追加消息。准备下一轮上下文时仍可撤回 |
 | `new_session` | | `{cancelled:false}` | 空闲时才行；pi 的 `parentSession` 被忽略 |
 | `get_state` | | `SessionState` | `model` 是 `{provider, model, thinkingLevel, label}`（演示模式没有）；`steeringMode` / `followUpMode` 固定 `one-at-a-time`；goPi 加了 `approvalMode` |

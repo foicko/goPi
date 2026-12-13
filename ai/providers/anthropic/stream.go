@@ -118,6 +118,9 @@ func (t *translator) handle(ev sse.Event) error {
 		}
 
 	case "content_block_start":
+		if t.open[w.Index] != nil {
+			return fmt.Errorf("duplicate Anthropic block index %d", w.Index)
+		}
 		if w.ContentBlock == nil {
 			return nil
 		}
@@ -202,6 +205,11 @@ func (t *translator) handle(ev sse.Event) error {
 
 	case "message_stop":
 		t.sawStop = true
+		for _, block := range t.open {
+			if block.kind == "tool_use" && t.out.StopReason != ai.StopReasonLength {
+				return errors.New("Anthropic stream ended with an unfinished tool call")
+			}
+		}
 	}
 	return nil
 }

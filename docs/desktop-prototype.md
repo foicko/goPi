@@ -83,7 +83,9 @@ cargo +stable-x86_64-pc-windows-msvc run --manifest-path desktop/Cargo.toml -- -
 - **会话只属于创建它的文件夹**，模型不能改变工作目录，只有用户（宿主）能选文件夹。这一点借鉴 dsh 的 `docs/subsystems/working-directory.md`（"A Session works in one directory"），goPi 的会话文件本来就按 cwd 分目录存放。
 - **文件夹不见了**（被删或移走）：侧栏里这个工作区标灰，提示"找不到文件夹"，可以移除或重新定位；不自动删会话文件。
 - 子进程用 `CREATE_NO_WINDOW` 启动，stderr 写到桌面端日志。后端按 `GOPI_BIN`、桌面 exe 同目录、Cargo 构建产物的顺序选择。
-- 关闭窗口：关掉所有子进程的 stdin → gopi 中断运行、写完会话文件后自行退出（RPC 已保证）；3 秒没退出再强杀。
+- 关闭窗口时先保存草稿，再向各工作区发送 `prepare_close` 并允许中断当前任务。写入失败会暂停退出并显示对应工作区的错误。全部确认后才关闭窗口和子进程的 stdin，后台等待子进程退出最多 10 秒。
+- 空闲回收和移除工作区也先请求 `prepare_close`，不允许中断运行中的任务。写入失败时保留进程，用户可在恢复写入后重试。
+- 任务耗时、侧栏和系统通知使用同一份最终状态。最后一次模型回复出错时，即使 RPC 命令本身成功，任务仍显示出错。自动重试成功以后按最后一次回复显示完成。
 - 子进程意外退出：那个工作区显示横幅和"重启"按钮，重启后 `session_loaded` 恢复界面，其他工作区不受影响。
 
 ## 3. 界面（参考 `agent-workspace` 配方）

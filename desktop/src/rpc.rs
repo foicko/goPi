@@ -332,6 +332,30 @@ mod tests {
             assert!(success && command == "get_state");
             let stats = crate::app::Stats::from_state(&data).expect("missing session stats");
             assert!(stats.context_window > 0);
+            let session = &data["sessionId"];
+            for (mode, expected) in [("default", json!("default")), ("inherit", Value::Null)] {
+                client
+                    .send(
+                        "set_session_approval",
+                        json!({"sessionId":session,"mode":mode}),
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    rx.next().await.unwrap(),
+                    Incoming::Response { success: true, .. }
+                ));
+                client.send("get_state", Value::Null).unwrap();
+                let Incoming::Response {
+                    data: state,
+                    success: true,
+                    ..
+                } = rx.next().await.unwrap()
+                else {
+                    panic!("missing approval state")
+                };
+                assert_eq!(state["sessionApproval"], expected);
+                assert_eq!(state["approvalMode"], data["approvalMode"]);
+            }
             client
                 .send("prompt", json!({"message": "看看当前目录有什么"}))
                 .unwrap();

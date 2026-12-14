@@ -52,6 +52,7 @@ gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
 | `history_detail` | `historyId`、`index` | `{content}` | 加载图片或工具结果 |
 | `fork_for_edit` | `entryId` 或 `editTimestamp` | `{text, images}` | 切换到分支并返回待编辑的消息 |
 | `export_markdown` | | `{markdown}` | 导出当前分支 |
+| `manage_session` | `sessionId`、`action` | 导出时返回 `{markdown}` | 按工作区会话 ID 操作，无需切换。支持 rename（传 name）、archive（传 archived）、export。正在运行的当前会话不能操作。 |
 | `set_session_archived` | `sessionId`、`archived` | | 归档或恢复当前会话 |
 | `new_session` | | `{cancelled:false}` | 空闲时才行；pi 的 `parentSession` 被忽略 |
 | `get_state` | | `SessionState` | `model` 是 `{provider, model, thinkingLevel, label}`（演示模式没有）；`steeringMode` / `followUpMode` 固定 `one-at-a-time`；goPi 加了 `approvalMode` |
@@ -77,7 +78,8 @@ gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
 | **`reload_context`**（goPi） | | `{files}` | 空闲时重读 AGENTS.md / CLAUDE.md、技能、模板 |
 | **`list_sessions`**（goPi） | | `{sessions}` | 这个工作目录保存过的会话（`path`、`id`、`title`、`archived`、时间、消息数），最近的在前 |
 | **`delete_session`**（goPi） | `sessionId` | | 删除这个工作目录里保存的会话。删除当前会话时须等运行结束，成功后切到新会话并发出 `session_loaded` |
-| **`set_approval_mode`**（goPi） | `mode` | | `default` / `turbo`；写进 `settings.json` 的 `approvalMode`（演示模式只改内存），下一个工具调用就生效；`get_state` 的 `approvalMode` 是现在生效的值（`-yes` 时是 `turbo`） |
+| **`set_approval_mode`**（goPi） | `mode` | | `default` / `turbo`；写进 `settings.json` 的 `approvalMode`（演示模式只改内存），跟随全局设置的会话在下一次调用时生效。`get_state` 的 `approvalMode` 表示全局模式（`-yes` 时是 `turbo`） |
+| `set_session_approval` | `sessionId`、`mode` | | 仅当前空闲会话。default 或 turbo 覆盖全局值，inherit 恢复跟随。每次选择清除工具许可。切换运行实例后重置。存在覆盖时 `get_state.sessionApproval` 优先于 `approvalMode`。 |
 | **`get_settings`**（goPi） | | 整份设置 | `config.Public`（服务商、默认模型、开关、`path`）。**永远不带 key 本身**，只有 `hasApiKey` / `apiKeyHint` / `apiKeyEnv` / `keyError`。下面的设置命令都在 `rpc/settings.go`，宿主不实现 `rpc.SettingsHost` 时回 `success:false` |
 | **`set_defaults`**（goPi） | `defaults`（`config.DefaultsUpdate`：`defaultProvider`、`defaultModel`、`defaultThinkingLevel`、`autoCompaction`、`autoRetry`、`systemPrompt`、`approvalMode`，只改给了的字段） | 新的整份设置 | 所有工作区共用，其他 gopi 进程下次运行前重新读 |
 | **`put_provider`**（goPi） | `providerId`、`providerUpdate`（`name`、`api`、`baseUrl`、`apiKey`（空 = 保留原来的）、`clearApiKey`、`models[]`） | 新的整份设置 | 新建或整个替换，先校验整份结果再原子写入 |

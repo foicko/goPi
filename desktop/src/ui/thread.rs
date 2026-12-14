@@ -30,19 +30,15 @@ impl DesktopApp {
                 })),
             );
         }
-        if w.opening_path().is_some() && matches!(w.status, Status::Starting | Status::Ready) {
-            col = col.child(
-                div()
-                    .text_label()
-                    .text_color(rgb(MUTED))
-                    .child("正在打开会话…"),
-            );
-        } else if w.view.items.is_empty() {
+        if w.view.items.is_empty() {
             let hint = match w.status {
                 Status::Starting => "正在启动 gopi…",
                 Status::Stopped => "gopi 还没启动，发消息时自动启动。",
                 Status::Missing => "找不到这个文件夹。",
                 Status::Failed(_) => "gopi 已退出，点上面的「重启」。",
+                Status::Ready if w.approval_mode == "turbo" => {
+                    "免审批已开启。执行命令和写入文件前不会询问。"
+                }
                 Status::Ready => {
                     "在下面输入消息开始。gopi 会在这个文件夹里读写文件、运行命令（默认先问你）。"
                 }

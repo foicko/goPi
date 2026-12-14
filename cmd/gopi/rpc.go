@@ -38,7 +38,7 @@ func rpcMode(ctx context.Context, c options, store *config.Store) int {
 		}
 		return coding.NeedsApproval(toolName)
 	}
-	if err := rpc.Run(ctx, rpc.Options{PagedHistory: c.pagedHistory, In: os.Stdin, Out: out, Runner: runner, Host: host, NeedsApproval: needs}); err != nil {
+	if err := rpc.Run(ctx, rpc.Options{AllowSessionApproval: true, PagedHistory: c.pagedHistory, In: os.Stdin, Out: out, Runner: runner, Host: host, NeedsApproval: needs}); err != nil {
 		fmt.Fprintln(os.Stderr, "gopi: rpc:", err)
 		return 1
 	}

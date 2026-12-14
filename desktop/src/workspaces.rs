@@ -115,10 +115,83 @@ impl DesktopConfig {
     }
 }
 
+// The UI queues snapshots. One writer at a time owns the temporary file.
+#[derive(Default)]
+pub(crate) struct ConfigWriter {
+    saved: Option<DesktopConfig>,
+    pending: Option<DesktopConfig>,
+    writer: Option<std::thread::JoinHandle<io::Result<DesktopConfig>>>,
+}
+
+impl ConfigWriter {
+    pub fn queue(&mut self, config: &DesktopConfig) {
+        if self.pending.is_none() && self.saved.as_ref() == Some(config) {
+            return;
+        }
+        if self.pending.as_ref() != Some(config) {
+            self.pending = Some(config.clone());
+        }
+    }
+
+    pub fn save(&mut self, path: &Path, closing: bool) -> io::Result<()> {
+        if !closing && self.writer.as_ref().is_some_and(|w| !w.is_finished()) {
+            return Ok(());
+        }
+        if let Some(writer) = self.writer.take() {
+            self.saved = Some(
+                writer
+                    .join()
+                    .map_err(|_| io::Error::other("配置写入线程退出"))??,
+            );
+        }
+        let Some(next) = self.pending.as_ref() else {
+            return Ok(());
+        };
+        if self.saved.as_ref() == Some(next) {
+            self.pending = None;
+        } else if closing {
+            next.save(path)?;
+            self.saved = self.pending.take();
+        } else {
+            let path = path.to_owned();
+            let snapshot = next.clone();
+            self.writer = Some(
+                std::thread::Builder::new()
+                    .name("gopi-config".into())
+                    .spawn(move || {
+                        snapshot.save(&path)?;
+                        Ok(snapshot)
+                    })?,
+            );
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn config_coalesces_and_flushes_latest_on_exit() {
+        let root = std::env::temp_dir().join(format!("gopi-config-writer-{}", std::process::id()));
+        let path = root.join("desktop.json");
+        let mut writer = ConfigWriter::default();
+        let mut config = DesktopConfig::default();
+        writer.queue(&config);
+        config.font_delta = 1;
+        writer.queue(&config);
+        writer.save(&path, false).unwrap();
+        config.font_delta = 2;
+        writer.queue(&config);
+        writer.save(&path, true).unwrap();
+        assert_eq!(DesktopConfig::load(&path).unwrap(), config);
+        writer.queue(&config);
+        writer.save(&path, false).unwrap();
+        assert!(writer.writer.is_none());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
     #[test]
     fn round_trip_add_remove() {
         let dir = std::env::temp_dir().join(format!("gopi-desktop-test-{}", std::process::id()));

@@ -148,8 +148,8 @@ impl DesktopApp {
                     .pb_2()
                     .child(Input::new(&self.search).small().h(CONTROL).cleanable(true)),
             )
-            .when_some(self.rename.as_ref(), |d, (id, path, input)| {
-                let (id, path, input) = (*id, path.clone(), input.clone());
+            .when_some(self.rename.as_ref(), |d, (id, sid, input)| {
+                let (id, sid, input) = (*id, sid.clone(), input.clone());
                 d.child(
                     div()
                         .px_2()
@@ -169,7 +169,7 @@ impl DesktopApp {
                                     move |app, _, _, cx| {
                                         app.session_action(
                                             id,
-                                            &path,
+                                            &sid,
                                             Some(input.read(cx).value().to_string()),
                                             cx,
                                         );
@@ -515,13 +515,13 @@ impl DesktopApp {
                         if running {
                             return menu;
                         }
-                        let menu = if selected {
+                        let menu = {
                             let archive = owner.clone();
                             let target_id = sid.clone();
                             let rename = owner.clone();
                             let export = owner.clone();
-                            let p = path.clone();
-                            let q = path.clone();
+                            let p = sid.clone();
+                            let q = sid.clone();
                             let title = title.clone();
                             menu.item(PopupMenuItem::new("重命名").on_click(
                                 move |_, window, cx| {
@@ -560,8 +560,6 @@ impl DesktopApp {
                                     });
                                 }),
                             )
-                        } else {
-                            menu
                         };
                         let remove = owner.clone();
                         let target = target.clone();

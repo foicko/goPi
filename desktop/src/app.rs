@@ -1,3 +1,9 @@
+mod events;
+mod lifecycle;
+mod navigation;
+mod session_actions;
+use navigation::Navigation;
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -41,7 +47,7 @@ pub(crate) enum Pending {
     State,
     Models,
     SessionChange,
-    Switch(String),
+    Switch,
     SessionDeleted(String),
     Submission(Draft),
     Edit,
@@ -112,14 +118,17 @@ pub struct Workspace {
     pub sessions: Vec<SessionInfo>,
     pub session_file: Option<String>,
     pub session_name: Option<String>,
-    want_session: Option<String>,
+    navigation: Navigation,
     pub model_label: Option<String>,
     pub model_key: Option<(String, String)>,
     pub thinking: String,
     pub approval_mode: String,
+    pub session_approval: Option<String>,
+    catalog_loaded: bool,
     pub models: Vec<ModelInfo>,
     pub stats: Option<Stats>,
     pub error: Option<String>,
+
     last_active: Instant,
 }
 
@@ -131,8 +140,10 @@ pub enum View {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Menu {
+    Add,
     Model,
     Context,
+    Approval,
 }
 
 pub struct DesktopApp {
@@ -147,6 +158,7 @@ pub struct DesktopApp {
     pub feedback: Option<String>,
     feedback_timer: Option<Task<()>>,
     config_path: PathBuf,
+    config_writer: crate::workspaces::ConfigWriter,
     pub config: DesktopConfig,
     pub workspaces: Vec<Workspace>,
     pub current: Option<u64>,
@@ -192,60 +204,25 @@ impl Workspace {
             sessions: Vec::new(),
             session_file: None,
             session_name: None,
-            want_session: None,
+            navigation: Navigation::default(),
             model_label: None,
             model_key: None,
             thinking: String::new(),
             approval_mode: String::new(),
+            session_approval: None,
+            catalog_loaded: false,
             models: Vec::new(),
             stats: None,
             error: None,
+
             last_active: Instant::now(),
         }
-    }
-    pub fn opening_path(&self) -> Option<&str> {
-        self.want_session.as_deref().or_else(|| {
-            self.pending.values().find_map(|p| {
-                if let Pending::Switch(path) = p {
-                    Some(path.as_str())
-                } else {
-                    None
-                }
-            })
-        })
-    }
-    pub fn slow_open(&self) -> bool {
-        (self.status == Status::Starting
-            || (self.status == Status::Ready
-                && self
-                    .pending
-                    .values()
-                    .any(|p| matches!(p, Pending::Switch(_)))))
-            && !self.view.running
-            && !self.preparing_close()
-            && self.last_active.elapsed() >= Duration::from_secs(15)
     }
     pub fn listing(&self) -> bool {
         self.pending
             .values()
             .any(|p| matches!(p, Pending::ListSessions))
     }
-    // The latest click wins while startup, idle shutdown or a previous switch is pending.
-    fn take_open(&mut self) -> Option<String> {
-        if self.status != Status::Ready || self.changing_session() {
-            return None;
-        }
-        let path = self.want_session.take()?;
-        if self.matches_path(&path) {
-            return None;
-        }
-        if self.view.running {
-            self.error = Some("这个工作区正在运行，等它结束或中断后再切换会话".into());
-            return None;
-        }
-        Some(path)
-    }
-
     pub fn phase(&self) -> Option<&'static str> {
         if self.stopping {
             return Some("正在停止");
@@ -345,7 +322,7 @@ impl Workspace {
             matches!(
                 k,
                 Pending::SessionChange
-                    | Pending::Switch(_)
+                    | Pending::Switch
                     | Pending::SessionDeleted(_)
                     | Pending::Edit
                     | Pending::Close(_)
@@ -428,6 +405,7 @@ impl DesktopApp {
             feedback: None,
             feedback_timer: None,
             config_path,
+            config_writer: Default::default(),
             config: DesktopConfig::default(),
             workspaces: Vec::new(),
             current: None,
@@ -453,7 +431,7 @@ impl DesktopApp {
             let index = find_workspace(app.workspaces.iter().map(|w| &w.entry), &last.workspace)?;
             let w = &mut app.workspaces[index];
             if app.config.restore_last != Some(false) {
-                w.want_session = last.session;
+                w.navigation.restore(last.session);
             }
             Some(w.id)
         });
@@ -511,7 +489,12 @@ impl DesktopApp {
                             w.composer.change().text = text;
                             w.composer.history_pos = None;
                         }
-                        if !editor.read(cx).is_composing() && w.composer.draft().text.contains('@')
+                        if !editor.read(cx).is_composing()
+                            && crate::composer::token(
+                                &w.composer.draft().text,
+                                editor.read(cx).cursor(),
+                            )
+                            .is_some_and(|(_, t)| t.starts_with('@'))
                         {
                             this.index_files(id, cx);
                         }
@@ -554,821 +537,23 @@ impl DesktopApp {
 
     pub(crate) fn save_config(&mut self) {
         self.config.workspaces = self.workspaces.iter().map(|w| w.entry.clone()).collect();
-        self.config.last = self.current_ws().map(|w| Last {
-            workspace: w.entry.path.clone(),
-            session: w
-                .opening_path()
-                .map(str::to_owned)
-                .or_else(|| w.session_file.clone()),
-        });
+        // Keep the last confirmed location while a different session is loading.
+        if self.current_ws().is_none_or(|w| w.opening_path().is_none()) {
+            self.config.last = self.current_ws().map(|w| Last {
+                workspace: w.entry.path.clone(),
+                session: w.session_file.clone(),
+            });
+        }
         if self.config_error.is_some() {
             return;
         }
-        if let Err(e) = self.config.save(&self.config_path) {
+        self.config_writer.queue(&self.config);
+    }
+
+    pub(crate) fn persist_config(&mut self, closing: bool) {
+        if let Err(e) = self.config_writer.save(&self.config_path, closing) {
             eprintln!("保存 {} 失败：{e}", self.config_path.display());
         }
-    }
-
-    pub(crate) fn start(&mut self, id: u64, cx: &mut Context<Self>) {
-        if self.exiting.is_some() {
-            return;
-        }
-        let args: Vec<String> = self.gopi_args.clone();
-        let Some(w) = self.ws_mut(id) else { return };
-        if w.client.is_some() {
-            return;
-        }
-        if !w.entry.path.is_dir() {
-            w.status = Status::Missing;
-            return;
-        }
-        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let (client, mut rx) = match RpcClient::spawn(&gopi_bin(), &w.entry.path, &arg_refs) {
-            Ok(x) => x,
-            Err(e) => {
-                w.status =
-                    Status::Failed(format!("启动 gopi 失败：{e}（请检查配套后端或 GOPI_BIN）"));
-                return;
-            }
-        };
-        w.client = Some(Arc::new(client));
-        w.status = Status::Starting;
-        w.closing = false;
-        w.generation += 1;
-        w.disconnect();
-        w.last_active = Instant::now();
-        let generation = w.generation;
-        cx.spawn(async move |this, cx| {
-            while let Some(first) = rx.next().await {
-                let mut batch = vec![first];
-                while batch.len() < 64 {
-                    let Ok(rec) = rx.try_recv() else { break };
-                    batch.push(rec);
-                }
-                let alive = this.update(cx, |app, cx| {
-                    for rec in batch {
-                        app.handle(id, generation, rec, cx);
-                    }
-                    cx.notify();
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
-    fn close_failed(&mut self, id: u64, error: String, cx: &mut Context<Self>) {
-        if self.exiting.take().is_some() {
-            self.current = Some(id);
-            self.view = View::Chat;
-        }
-        if let Some(w) = self.ws_mut(id) {
-            w.error = Some(format!("已暂停关闭：{error}"));
-        }
-        cx.notify();
-    }
-
-    fn flush_drafts(&mut self, cx: &mut Context<Self>) -> bool {
-        for w in &mut self.workspaces {
-            if let Err(e) = w.composer.flush_before_close() {
-                let id = w.id;
-                self.close_failed(id, e.to_string(), cx);
-                return false;
-            }
-        }
-        true
-    }
-
-    pub(crate) fn request_exit(&mut self, window: AnyWindowHandle, cx: &mut Context<Self>) -> bool {
-        if self.exiting.is_some() {
-            return false;
-        }
-        self.exiting = Some(window);
-        self.advance_exit(CloseAction::Check, cx)
-    }
-
-    pub(crate) fn exiting(&self) -> bool {
-        self.exiting.is_some()
-    }
-
-    fn advance_exit(&mut self, stage: CloseAction, cx: &mut Context<Self>) -> bool {
-        if self.workspaces.iter().any(Workspace::preparing_close) || !self.flush_drafts(cx) {
-            return false;
-        }
-        for w in &mut self.workspaces {
-            if let Err(e) = w.prepare_close(stage) {
-                let id = w.id;
-                self.close_failed(id, e.to_string(), cx);
-                return false;
-            }
-        }
-        !self.workspaces.iter().any(Workspace::preparing_close)
-    }
-
-    fn finish_close(&mut self, id: u64, action: CloseAction, cx: &mut Context<Self>) {
-        match action {
-            CloseAction::Check => {}
-            CloseAction::Exit => {
-                if let Some(window) = self.exiting
-                    && !self.workspaces.iter().any(Workspace::preparing_close)
-                    && self.flush_drafts(cx)
-                {
-                    // The window-closed handler updates this entity again.
-                    cx.defer(move |cx| {
-                        let _ = window.update(cx, |_, window, _| window.remove_window());
-                    });
-                }
-            }
-            CloseAction::Idle | CloseAction::Remove => {
-                if action == CloseAction::Idle
-                    && (self.current == Some(id)
-                        || self.ws(id).is_some_and(|w| w.want_session.is_some()))
-                {
-                    return;
-                }
-                let Some(w) = self.ws_mut(id) else { return };
-                if let Err(e) = w.composer.flush_before_close() {
-                    self.close_failed(id, e.to_string(), cx);
-                    return;
-                }
-                self.stop(id);
-                if action == CloseAction::Remove {
-                    self.forget_workspace(id, cx);
-                }
-            }
-        }
-    }
-
-    pub fn shutdown(&mut self) {
-        for w in &mut self.workspaces {
-            w.closing = true;
-            w.disconnect();
-            w.flush_draft();
-            w.client.take();
-        }
-    }
-
-    fn stop(&mut self, id: u64) {
-        if let Some(w) = self.ws_mut(id) {
-            if let Some(c) = w.client.take() {
-                w.closing = true;
-                c.close();
-            }
-            if w.status != Status::Missing {
-                w.status = Status::Stopped;
-            }
-            w.want_session = w.session_file.clone();
-            w.view = SessionView::default();
-            w.timeline = Default::default();
-            w.disconnect();
-            w.flush_draft();
-        }
-    }
-
-    fn start_idle_timer(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(60))
-                    .await;
-                let alive = this.update(cx, |app, cx| {
-                    cx.notify();
-                    let Some(limit) = app.config.idle_limit() else {
-                        return;
-                    };
-                    if app.exiting.is_some() {
-                        return;
-                    }
-                    let idle: Vec<u64> = app
-                        .workspaces
-                        .iter()
-                        .filter(|w| {
-                            Some(w.id) != app.current
-                                && w.status == Status::Ready
-                                && w.client.is_some()
-                                && w.composer.loading == 0
-                                && w.pending.is_empty()
-                                && !w.view.running
-                                && w.last_active.elapsed() > limit
-                        })
-                        .map(|w| w.id)
-                        .collect();
-                    for id in idle {
-                        if let Some(w) = app.ws_mut(id)
-                            && let Err(e) = w.prepare_close(CloseAction::Idle)
-                        {
-                            w.error = Some(e.to_string());
-                        }
-                    }
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
-    pub(crate) fn send(&mut self, id: u64, ty: &str, fields: Value, kind: Pending) {
-        if self.exiting.is_some() {
-            return;
-        }
-        let Some(w) = self.ws_mut(id) else { return };
-        if w.preparing_close() {
-            return;
-        }
-        if matches!(
-            kind,
-            Pending::SessionChange
-                | Pending::Switch(_)
-                | Pending::Edit
-                | Pending::SessionDeleted(_)
-        ) && let Err(e) = w.composer.flush_before_close()
-        {
-            w.error = Some(format!("暂时不能切换会话：{e}"));
-            return;
-        }
-        w.last_active = Instant::now();
-        let Some(client) = w.client.clone() else {
-            if let Pending::Submission(text) = kind {
-                w.composer.recover(text);
-            }
-            w.error = Some("gopi 没有在运行".into());
-            return;
-        };
-        match client.send(ty, fields) {
-            Ok(cmd_id) => {
-                w.pending.insert(cmd_id, kind);
-            }
-            Err(e) => {
-                if let Pending::Submission(text) = kind {
-                    w.composer.recover(text);
-                }
-                w.error = Some(format!("{ty}：{e}"));
-            }
-        }
-    }
-
-    fn handle(&mut self, id: u64, generation: u64, rec: Incoming, cx: &mut Context<Self>) {
-        let is_current = self.current == Some(id);
-        let background = !self.window_active || !is_current || self.view != View::Chat;
-        let Some(w) = self.ws_mut(id) else { return };
-        if w.generation != generation || w.closing {
-            return;
-        }
-        w.last_active = Instant::now();
-        match rec {
-            Incoming::Event(ev) => {
-                let ty = ev["type"].as_str().unwrap_or("").to_string();
-                let notify =
-                    ty == "agent_settled" && background && w.view.task_started_at.is_some();
-                w.view.apply(&ev, now_ms());
-                if notify
-                    && let Some(settled) = &w.view.last_settled
-                    && !settled.aborted
-                {
-                    let failed = settled.error_message.is_some();
-                    cx.show_system_notification(SystemNotification {
-                        tag: format!("gopi-task-{id}").into(),
-                        title: if failed {
-                            "goPi · 任务出错"
-                        } else {
-                            "goPi · 任务完成"
-                        }
-                        .into(),
-                        body: w.entry.name.clone().into(),
-                        actions: vec![],
-                    });
-                }
-                w.timeline.event(&w.view, &ty);
-                if matches!(ty.as_str(), "session_loaded" | "agent_settled") {
-                    w.stopping = false;
-                }
-                match ty.as_str() {
-                    "prompt_returned" => w.composer.recover(Draft::edited(&ev)),
-                    "session_loaded" => {
-                        w.detail = None;
-                        let session = ev["sessionId"].as_str().unwrap_or_default().to_owned();
-                        let file = ev["sessionFile"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                        if let Err(e) = w.composer.switch(session, file.is_some()) {
-                            w.error = Some(format!("读取草稿失败：{e}"));
-                        } else {
-                            w.error = None;
-                        }
-                        w.input = None;
-                        w.composer.paths = None;
-                        w.session_file = file;
-                        w.session_name = None;
-                        w.stats = None;
-
-                        let starting = w.status == Status::Starting;
-                        w.status = Status::Ready;
-                        let smoke_prompt =
-                            starting && is_current && w.generation == 1 && w.want_session.is_none();
-                        let switching = w.pending.values().any(|p| matches!(p, Pending::Switch(_)));
-                        if !switching && !self.resume_open(id) {
-                            self.refresh_loaded(id);
-                        }
-                        if starting && self.view == View::Settings && self.settings.data.is_none() {
-                            self.load_settings();
-                        }
-                        if smoke_prompt && let Ok(text) = std::env::var("GOPI_DESKTOP_PROMPT") {
-                            self.send(id, "prompt", json!({ "message": text }), Pending::Plain);
-                        }
-                        return;
-                    }
-                    "message_end"
-                        if ev["message"]["role"] == "user" && w.session_file.is_none() =>
-                    {
-                        self.refresh(id, false);
-                    }
-                    "agent_settled" | "compaction_end" => self.refresh(id, false),
-                    _ => {}
-                }
-            }
-            Incoming::Response {
-                id: cmd_id,
-                command,
-                success,
-                data,
-                error,
-            } => {
-                let kind = cmd_id
-                    .and_then(|c| w.pending.remove(&c))
-                    .unwrap_or(Pending::Plain);
-                if let Pending::Switch(path) = kind {
-                    if success && !w.matches_path(&path) {
-                        w.want_session.get_or_insert(path);
-                        w.status = Status::Failed(
-                            "后端已确认切换，但没有收到对应的会话内容。请重启工作区重试。".into(),
-                        );
-                        return;
-                    }
-                    if !success {
-                        w.error = Some(format!("打开会话失败：{}", error.unwrap_or_default()));
-                    }
-                    if !self.resume_open(id) {
-                        self.refresh_loaded(id);
-                    }
-                    return;
-                }
-                if let Pending::Close(action) = kind {
-                    if success {
-                        self.finish_close(id, action, cx);
-                        if action != CloseAction::Exit
-                            && let Some(window) = self.exiting
-                        {
-                            let stage = if action == CloseAction::Check {
-                                CloseAction::Exit
-                            } else {
-                                CloseAction::Check
-                            };
-                            if self.advance_exit(stage, cx) {
-                                cx.defer(move |cx| {
-                                    let _ =
-                                        window.update(cx, |_, window, _| window.remove_window());
-                                });
-                            }
-                        }
-                    } else {
-                        self.close_failed(id, error.unwrap_or_default(), cx);
-                    }
-                    if action == CloseAction::Idle && self.exiting.is_none() {
-                        self.resume_open(id);
-                    }
-                    return;
-                }
-                if let Pending::Settings(reply) = kind {
-                    self.on_settings_reply(reply, success, data, error);
-                    return;
-                }
-                if !success {
-                    if let Pending::Submission(text) = kind {
-                        w.composer.recover(text);
-                    }
-                    w.error = Some(format!("{command}：{}", error.unwrap_or_default()));
-                    self.resume_open(id);
-                    return;
-                }
-                match kind {
-                    Pending::Renamed => self.refresh(id, false),
-                    Pending::Archived(archived) => {
-                        self.show_archived = false;
-                        self.refresh(id, false);
-                        self.flash(
-                            if archived {
-                                "已归档，可在侧栏「归档」中恢复"
-                            } else {
-                                "已恢复会话"
-                            },
-                            cx,
-                        );
-                    }
-                    Pending::Export(filename) => {
-                        let Some(markdown) = data["markdown"].as_str() else {
-                            w.error = Some("导出内容为空".into());
-                            return;
-                        };
-                        let rx = cx.prompt_for_new_path(&w.entry.path, Some(&filename));
-                        let text = markdown.to_owned();
-                        cx.spawn(async move |this, cx| {
-                            let result = match rx.await {
-                                Ok(Ok(Some(mut path))) => {
-                                    if path.extension().is_none() {
-                                        path.set_extension("md");
-                                    }
-                                    cx.background_executor()
-                                        .spawn(async move {
-                                            use std::io::Write;
-                                            let mut file = std::fs::File::create_new(&path)?;
-                                            file.write_all(text.as_bytes())
-                                        })
-                                        .await
-                                        .map_err(|e| e.to_string())
-                                }
-                                Ok(Err(e)) => Err(e.to_string()),
-                                _ => return,
-                            };
-                            let _ = this.update(cx, |app, cx| {
-                                match result {
-                                    Ok(()) => app.flash("已导出 Markdown", cx),
-                                    Err(e) => {
-                                        if let Some(w) = app.ws_mut(id) {
-                                            w.error =
-                                                Some(format!("导出失败，请选择新文件名。{e}"));
-                                        }
-                                    }
-                                }
-                                cx.notify();
-                            });
-                        })
-                        .detach();
-                    }
-                    Pending::ListSessions => {
-                        w.sessions = data["sessions"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .map(|s| SessionInfo {
-                                archived: s["archived"].as_bool().unwrap_or(false),
-                                modified: s["modified"].as_i64().unwrap_or_default(),
-                                id: s["id"].as_str().unwrap_or_default().into(),
-                                path: s["path"].as_str().unwrap_or_default().into(),
-                                title: s["name"]
-                                    .as_str()
-                                    .filter(|n| !n.is_empty())
-                                    .or(s["title"].as_str())
-                                    .unwrap_or("新会话")
-                                    .into(),
-                            })
-                            .collect();
-                    }
-                    Pending::State => {
-                        let state_id = data["sessionId"].as_str().unwrap_or_default();
-                        if state_id != w.composer.session {
-                            return;
-                        }
-                        w.stats = Stats::from_state(&data);
-                        if data["sessionFile"].as_str().is_some_and(|s| !s.is_empty())
-                            && let Err(e) = w.composer.promote(state_id)
-                        {
-                            w.error = Some(format!("迁移草稿失败：{e}"));
-                        }
-                        w.session_file = data["sessionFile"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                        w.session_name = data["sessionName"]
-                            .as_str()
-                            .filter(|s| !s.trim().is_empty())
-                            .map(str::to_string);
-                        w.thinking = data["thinkingLevel"].as_str().unwrap_or_default().into();
-                        w.approval_mode = data["approvalMode"].as_str().unwrap_or_default().into();
-                        let m = &data["model"];
-                        w.model_label = m["label"]
-                            .as_str()
-                            .or(m["model"].as_str())
-                            .map(str::to_string);
-                        w.model_key = m["provider"]
-                            .as_str()
-                            .zip(m["model"].as_str())
-                            .map(|(p, m)| (p.to_string(), m.to_string()));
-                        if is_current {
-                            self.save_config();
-                        }
-                    }
-                    Pending::Models => {
-                        w.models = data["models"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .map(|m| ModelInfo {
-                                provider: m["provider"].as_str().unwrap_or_default().into(),
-                                provider_name: m["providerName"]
-                                    .as_str()
-                                    .unwrap_or_default()
-                                    .into(),
-                                id: m["id"].as_str().unwrap_or_default().into(),
-                                name: m["name"]
-                                    .as_str()
-                                    .filter(|n| !n.is_empty())
-                                    .or(m["id"].as_str())
-                                    .unwrap_or_default()
-                                    .into(),
-                                reasoning: m["reasoning"].as_bool().unwrap_or(false),
-                                has_key: m["hasApiKey"].as_bool().unwrap_or(false),
-                            })
-                            .collect();
-                    }
-                    Pending::SessionDeleted(session) => {
-                        let removed = w
-                            .sessions
-                            .iter()
-                            .find(|s| s.id == session)
-                            .map(|s| s.path.clone());
-                        if let Err(e) = w.composer.delete(&session) {
-                            w.error = Some(e.to_string());
-                        }
-                        if let Some(path) = removed
-                            && self.config.pinned_sessions.remove(&path)
-                        {
-                            self.save_config();
-                        }
-                        self.refresh(id, false);
-                    }
-                    Pending::Edit => {
-                        let edited = Draft::edited(&data);
-                        if !w.composer.draft().empty() {
-                            let prior = std::mem::take(w.composer.change());
-                            w.composer.recover(prior);
-                        }
-                        *w.composer.change() = edited;
-                        w.input = None;
-                    }
-                    Pending::Commands => {
-                        w.composer.commands = data["commands"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|v| {
-                                Some((
-                                    v["name"].as_str()?.into(),
-                                    v["description"].as_str().unwrap_or_default().into(),
-                                ))
-                            })
-                            .collect()
-                    }
-                    Pending::Approval => self.refresh_preferences(false),
-                    Pending::Submission(_) => {}
-                    Pending::Page => {
-                        let old = w.view.items.len();
-                        w.view.prepend(&data);
-                        w.timeline.prepend(&w.view, w.view.items.len() - old);
-                    }
-                    Pending::Detail(history, index) => {
-                        if w.view.history_id == history {
-                            use base64::Engine as _;
-                            let mut images = Vec::new();
-                            for c in data["content"].as_array().into_iter().flatten() {
-                                if let (Some(format), Some(encoded)) = (
-                                    c["mimeType"].as_str().and_then(ImageFormat::from_mime_type),
-                                    c["data"].as_str(),
-                                ) && let Ok(bytes) =
-                                    base64::engine::general_purpose::STANDARD.decode(encoded)
-                                {
-                                    images.push(Arc::new(Image::from_bytes(format, bytes)));
-                                }
-                            }
-                            w.timeline.list.remeasure();
-                            w.detail =
-                                Some((index, crate::state::text_of(&data["content"]), images));
-                        }
-                    }
-                    Pending::Plain
-                    | Pending::Switch(_)
-                    | Pending::SessionChange
-                    | Pending::Settings(_)
-                    | Pending::Close(_) => {}
-                }
-            }
-            Incoming::Closed => {
-                w.want_session = w
-                    .opening_path()
-                    .map(str::to_owned)
-                    .or_else(|| w.session_file.clone());
-                w.client = None;
-                w.disconnect();
-                w.view.disconnected(now_ms());
-                w.timeline.event(&w.view, "agent_settled");
-                w.stopping = false;
-                if w.status != Status::Missing {
-                    w.status = Status::Failed("gopi 意外退出".into());
-                }
-                self.exiting = None;
-            }
-        }
-        self.resume_open(id);
-    }
-
-    pub(crate) fn refresh_preferences(&mut self, models: bool) {
-        let ids: Vec<u64> = self
-            .workspaces
-            .iter()
-            .filter(|w| w.status == Status::Ready && w.has_process())
-            .map(|w| w.id)
-            .collect();
-        for id in ids {
-            self.refresh_state(id, models);
-        }
-    }
-
-    fn refresh(&mut self, id: u64, models: bool) {
-        self.send(id, "list_sessions", Value::Null, Pending::ListSessions);
-        self.refresh_state(id, models);
-    }
-
-    fn refresh_state(&mut self, id: u64, models: bool) {
-        self.send(id, "get_state", Value::Null, Pending::State);
-        if models {
-            self.send(id, "get_available_models", Value::Null, Pending::Models);
-        }
-    }
-
-    fn refresh_loaded(&mut self, id: u64) {
-        self.refresh(id, true);
-        self.send(id, "get_commands", Value::Null, Pending::Commands);
-    }
-
-    fn resume_open(&mut self, id: u64) -> bool {
-        if self.exiting.is_some() {
-            return false;
-        }
-        let Some(path) = self.ws_mut(id).and_then(Workspace::take_open) else {
-            return false;
-        };
-        self.send(
-            id,
-            "switch_session",
-            json!({"sessionPath":path}),
-            Pending::Switch(path),
-        );
-        self.ws(id).is_some_and(|w| w.opening_path().is_some())
-    }
-
-    pub fn select(&mut self, id: u64, cx: &mut Context<Self>) {
-        self.rename = None;
-        self.current = Some(id);
-        self.view = View::Chat;
-        self.menu = None;
-        if let Some(w) = self.ws_mut(id) {
-            w.expanded = true;
-        }
-        self.start(id, cx);
-        if !self.resume_open(id)
-            && self
-                .ws(id)
-                .is_some_and(|w| w.status == Status::Ready && !w.changing_session())
-        {
-            self.send(id, "get_state", Value::Null, Pending::State);
-        }
-
-        self.save_config();
-    }
-
-    pub fn toggle_expanded(&mut self, id: u64, cx: &mut Context<Self>) {
-        let Some(w) = self.ws_mut(id) else {
-            return;
-        };
-        w.expanded = !w.expanded;
-        if w.expanded {
-            if w.status == Status::Ready && !w.listing() {
-                self.send(id, "list_sessions", Value::Null, Pending::ListSessions);
-            } else {
-                self.start(id, cx);
-            }
-        }
-    }
-
-    pub fn open_session(&mut self, id: u64, path: String, cx: &mut Context<Self>) {
-        if let Some(w) = self.ws_mut(id) {
-            w.want_session = Some(path);
-        }
-        self.select(id, cx);
-    }
-
-    pub fn new_session(&mut self, id: u64, cx: &mut Context<Self>) {
-        self.show_archived = false;
-        self.select(id, cx);
-        let Some(w) = self.ws_mut(id) else { return };
-        if w.view.running {
-            w.error = Some("请结束或停止运行，再新建会话。".into());
-            return;
-        }
-        w.expanded = true;
-        w.want_session = None;
-        if w.has_process() {
-            self.send(id, "new_session", Value::Null, Pending::SessionChange);
-        }
-    }
-
-    pub fn delete_session(&mut self, id: u64, session_id: &str, cx: &mut Context<Self>) {
-        self.select(id, cx);
-        let Some(w) = self.ws_mut(id) else { return };
-        if w.sessions
-            .iter()
-            .any(|s| s.id == session_id && w.want_session.as_deref() == Some(s.path.as_str()))
-        {
-            w.want_session = None;
-        }
-        if w.has_process() {
-            self.send(
-                id,
-                "delete_session",
-                json!({ "sessionId": session_id }),
-                Pending::SessionDeleted(session_id.into()),
-            );
-        }
-    }
-
-    pub fn add_folder(&mut self, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("添加为工作区".into()),
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = rx.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            let _ = this.update(cx, |app, cx| {
-                app.open_folder(path, cx);
-            });
-        })
-        .detach();
-    }
-
-    pub fn open_folder(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let id = match find_workspace(self.workspaces.iter().map(|w| &w.entry), &path) {
-            Some(index) => {
-                self.workspaces[index].expanded = true;
-                self.workspaces[index].id
-            }
-            None => self.push_workspace(WorkspaceEntry::new(path)),
-        };
-        self.select(id, cx);
-        cx.notify();
-    }
-
-    pub fn remove_workspace(&mut self, id: u64, cx: &mut Context<Self>) {
-        if self.exiting.is_some() {
-            return;
-        }
-        let Some(w) = self.ws_mut(id) else { return };
-        if w.preparing_close() {
-            return;
-        }
-        if w.client.is_none() {
-            self.finish_close(id, CloseAction::Remove, cx);
-        } else if let Err(e) = w.prepare_close(CloseAction::Remove) {
-            self.close_failed(id, e.to_string(), cx);
-        }
-    }
-
-    fn forget_workspace(&mut self, id: u64, cx: &mut Context<Self>) {
-        self.workspaces.retain(|w| w.id != id);
-        if self.current == Some(id) {
-            self.current = self.workspaces.first().map(|w| w.id);
-            self.menu = None;
-            if let Some(next) = self.current {
-                self.start(next, cx);
-            }
-        }
-        self.save_config();
-    }
-
-    pub fn restart(&mut self, id: u64, cx: &mut Context<Self>) {
-        if let Some(w) = self.ws_mut(id) {
-            w.client = None;
-            w.status = if w.entry.path.is_dir() {
-                Status::Stopped
-            } else {
-                Status::Missing
-            };
-            w.want_session = w
-                .opening_path()
-                .map(str::to_owned)
-                .or_else(|| w.session_file.clone());
-        }
-        self.start(id, cx);
     }
 
     pub fn submit(&mut self, follow_up: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1456,17 +641,18 @@ impl DesktopApp {
         }
     }
 
-    pub fn toggle_approval_mode(&mut self) {
-        let Some(id) = self.current else { return };
-        let next = if self.ws(id).is_some_and(|w| w.approval_mode == "turbo") {
-            "default"
-        } else {
-            "turbo"
+    pub fn set_session_approval(&mut self, mode: &str) {
+        self.menu = None;
+        let Some(w) = self
+            .current_ws()
+            .filter(|w| w.can_submit() && !w.view.running)
+        else {
+            return;
         };
         self.send(
-            id,
-            "set_approval_mode",
-            json!({ "mode": next }),
+            w.id,
+            "set_session_approval",
+            json!({"sessionId":w.composer.session,"mode":mode}),
             Pending::Approval,
         );
     }
@@ -1546,48 +732,6 @@ impl DesktopApp {
         }));
         cx.notify();
     }
-
-    pub fn session_action(
-        &mut self,
-        id: u64,
-        path: &str,
-        name: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.current != Some(id)
-            || !self
-                .ws(id)
-                .is_some_and(|w| w.can_submit() && !w.view.running && w.matches_path(path))
-        {
-            self.flash("会话已切换或正在运行，请重试", cx);
-            return;
-        }
-        if let Some(name) = name {
-            if name.trim().is_empty() {
-                self.flash("会话名称不能为空", cx);
-                return;
-            }
-            self.send(
-                id,
-                "set_session_name",
-                json!({"name":name.trim()}),
-                Pending::Renamed,
-            );
-            self.rename = None;
-        } else {
-            let title = self
-                .ws(id)
-                .and_then(|w| w.sessions.iter().find(|s| s.path == path))
-                .map_or("goPi", |s| s.title.as_str());
-            self.send(
-                id,
-                "export_markdown",
-                Value::Null,
-                Pending::Export(crate::display::export_name(title)),
-            );
-        }
-        cx.notify();
-    }
 }
 
 impl DesktopApp {
@@ -1647,20 +791,6 @@ impl DesktopApp {
             cx.notify();
         }
     }
-    pub fn archive(&mut self, id: u64, sid: &str, archived: bool, cx: &mut Context<Self>) {
-        if !self.current_ws().is_some_and(|w| {
-            w.id == id && w.can_submit() && !w.view.running && w.composer.session == sid
-        }) {
-            self.flash("会话已切换或正在运行，请重试", cx);
-            return;
-        }
-        self.send(
-            id,
-            "set_session_archived",
-            json!({"sessionId":sid,"archived":archived}),
-            Pending::Archived(archived),
-        );
-    }
 }
 
 #[cfg(test)]
@@ -1673,7 +803,7 @@ mod tests {
     #[test]
     fn opening_waits_for_startup_and_idle_close() {
         let mut w = workspace();
-        w.want_session = Some("a".into());
+        w.navigation.request("a".into());
         assert!(w.take_open().is_none());
         w.status = Status::Starting;
         assert!(w.take_open().is_none());
@@ -1688,28 +818,50 @@ mod tests {
     fn rapid_clicks_only_open_last_target() {
         let mut w = workspace();
         w.status = Status::Ready;
-        w.pending
-            .insert("switch".into(), Pending::Switch("a".into()));
-        w.want_session = Some("b".into());
+        w.navigation.begin("a".into());
+        w.pending.insert("switch".into(), Pending::Switch);
+        w.navigation.request("b".into());
         assert!(w.take_open().is_none());
-        w.want_session = Some("c".into());
+        w.navigation.request("c".into());
         w.pending.clear();
+        assert_eq!(w.navigation.finish().as_deref(), Some("a"));
         w.session_file = Some("a".into());
         assert_eq!(w.take_open().as_deref(), Some("c"));
-        w.want_session = Some("a".into());
+        w.navigation.request("a".into());
         assert!(w.take_open().is_none());
         assert!(w.opening_path().is_none());
     }
     use serde_json::json;
 
     #[test]
+    fn retry_and_restart_preserve_only_the_most_recent_destination() {
+        let mut w = workspace();
+        w.status = Status::Ready;
+        w.navigation = super::Navigation::Failed("a".into());
+        assert_eq!(w.failed_open(), Some("a"));
+        assert!(w.opening_path().is_none());
+        w.navigation.request("a".into());
+        assert!(w.failed_open().is_none());
+        w.navigation
+            .begin(w.navigation.queued().unwrap().to_owned());
+        assert!(!w.show_open_hint());
+        w.navigation.request("b".into());
+        w.restore_target();
+        assert_eq!(w.take_open().as_deref(), Some("b"));
+        assert!(w.opening_path().is_none());
+    }
+    #[test]
     fn slow_open_is_only_reported_for_stalled_loads() {
         let mut w = workspace();
         w.status = Status::Ready;
         w.last_active = std::time::Instant::now() - std::time::Duration::from_secs(16);
         assert!(!w.slow_open());
-        w.pending
-            .insert("switch".into(), Pending::Switch("b".into()));
+        w.navigation.begin("b".into());
+        if let super::Navigation::Loading { since, .. } = &mut w.navigation {
+            *since = w.last_active;
+        }
+        w.pending.insert("switch".into(), Pending::Switch);
+        assert!(w.show_open_hint());
         assert!(w.slow_open());
         w.view.running = true;
         assert!(!w.slow_open());

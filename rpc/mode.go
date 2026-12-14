@@ -20,12 +20,13 @@ import (
 )
 
 type Options struct {
-	PagedHistory  bool
-	In            io.Reader
-	Out           io.Writer
-	Runner        coding.Runtime
-	Host          Host
-	NeedsApproval func(toolName string) bool
+	PagedHistory         bool
+	In                   io.Reader
+	Out                  io.Writer
+	Runner               coding.Runtime
+	Host                 Host
+	NeedsApproval        func(toolName string) bool
+	AllowSessionApproval bool
 }
 
 var (
@@ -41,10 +42,12 @@ var unsupported = map[string]bool{
 }
 
 type mode struct {
-	history *historySnapshot
-	out     *writer
-	host    Host
-	needs   func(string) bool
+	history              *historySnapshot
+	out                  *writer
+	host                 Host
+	needs                func(string) bool
+	allowSessionApproval bool
+	sessionApproval      string
 
 	pendingCount atomic.Int64
 
@@ -71,10 +74,11 @@ func Run(ctx context.Context, o Options) error {
 	defer cancel()
 	output := newWriter(o.Out, cancel)
 	m := &mode{
-		out:     output,
-		host:    o.Host,
-		needs:   o.NeedsApproval,
-		pending: map[string]chan protocol.Decision{},
+		out:                  output,
+		host:                 o.Host,
+		needs:                o.NeedsApproval,
+		allowSessionApproval: o.AllowSessionApproval,
+		pending:              map[string]chan protocol.Decision{},
 	}
 	if o.PagedHistory {
 		m.history = &historySnapshot{}
@@ -236,6 +240,13 @@ func (m *mode) handle(ctx context.Context, cmd Command) (resp Response, ok bool)
 		}
 		return success(id, t, nil), true
 
+	case "manage_session":
+		return m.manageSession(ctx, cmd), true
+	case "set_session_approval":
+		if err := m.setSessionApproval(cmd.SessionID, cmd.Mode); err != nil {
+			return fail(id, t, err), true
+		}
+		return success(id, t, nil), true
 	case "set_approval_mode":
 		if cmd.Mode != "default" && cmd.Mode != "turbo" {
 			return fail(id, t, errors.New(`mode must be "default" or "turbo"`)), true
@@ -345,7 +356,7 @@ func (m *mode) session() *coding.AgentSession { return m.current().Core() }
 
 func (m *mode) setRunnerLocked(r coding.Runtime) {
 	m.runner = r
-	m.gate = &protocol.ApprovalGate{Needs: m.needs, Ask: m.ask}
+	m.resetApprovalLocked("")
 	m.pendingCount.Store(0)
 }
 
@@ -554,9 +565,10 @@ func (m *mode) resolve(toolCallID string, d protocol.Decision) error {
 
 func (m *mode) state() SessionState {
 	m.mu.Lock()
-	r, running, compacting := m.runner, m.running, m.compacting
+	r, running, compacting, approval := m.runner, m.running, m.compacting, m.sessionApproval
 	m.mu.Unlock()
 	st := SessionState{
+		SessionApproval:     approval,
 		IsStreaming:         running && !compacting,
 		IsCompacting:        compacting,
 		SteeringMode:        "one-at-a-time",

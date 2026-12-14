@@ -109,11 +109,7 @@ impl DesktopApp {
                     .min_w_0()
                     .truncate()
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.menu = if this.menu == Some(Menu::Model) {
-                            None
-                        } else {
-                            Some(Menu::Model)
-                        };
+                        this.menu = (this.menu != Some(Menu::Model)).then_some(Menu::Model);
                         cx.notify();
                     })),
             )
@@ -121,40 +117,55 @@ impl DesktopApp {
             .child(
                 ghost(
                     "approval",
-                    if w.approval_mode == "turbo" {
-                        "⚡ 不审批"
-                    } else {
-                        "默认审批"
+                    match (w.session_approval.is_some(), w.approval_mode.as_str()) {
+                        (true, "turbo") => "本次免审批",
+                        (false, "turbo") => "全局免审批",
+                        (true, _) => "本次审批",
+                        (false, "default") => "默认审批",
+                        _ => "审批模式",
                     },
                 )
                 .flex_none()
                 .whitespace_nowrap()
                 .when(w.approval_mode == "turbo", |d| d.text_color(rgb(WARN)))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle_approval_mode();
+                    this.menu = (this.menu != Some(Menu::Approval)).then_some(Menu::Approval);
                     cx.notify();
                 })),
             )
             .child(
-                ghost(
-                    "ctx",
-                    match ctx {
-                        Some(p) if compact => format!("{p}%"),
-                        Some(p) => format!("上下文 {p}%"),
-                        None => "上下文".into(),
-                    },
-                )
-                .flex_none()
-                .whitespace_nowrap()
-                .tooltip(|window, cx| Tooltip::new("上下文用量").build(window, cx))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.menu = if this.menu == Some(Menu::Context) {
-                        None
-                    } else {
-                        Some(Menu::Context)
-                    };
-                    cx.notify();
-                })),
+                div()
+                    .id("ctx")
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(CONTROL)
+                    .cursor_pointer()
+                    .rounded_md()
+                    .hover(|d| d.bg(rgb(HOVER)))
+                    .child(
+                        gpui_kit::component::progress::ProgressCircle::new("context-usage")
+                            .small()
+                            .value(ctx.unwrap_or_default() as f32)
+                            .color(rgb(if ctx.is_some_and(|p| p >= 85) {
+                                WARN
+                            } else {
+                                MUTED
+                            }))
+                            .accessibility_label("上下文用量"),
+                    )
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(ctx.map_or_else(
+                            || "暂无上下文用量".to_owned(),
+                            |p| format!("上下文已用 {p}% · 点击查看详情"),
+                        ))
+                        .build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.menu = (this.menu != Some(Menu::Context)).then_some(Menu::Context);
+                        cx.notify();
+                    })),
             )
             .when(running && !empty, |d| d.child(stop(cx)))
             .child(send_or_stop);
@@ -178,7 +189,9 @@ impl DesktopApp {
                 !w.view.queue_steering.is_empty() || !w.view.queue_follow_up.is_empty(),
                 |d| d.child(queue),
             )
-            .when_some(self.menu, |d, m| d.child(self.render_menu(m, cx)))
+            .when_some(self.menu.filter(|m| *m != Menu::Add), |d, m| {
+                d.child(self.render_menu(m, cx))
+            })
             .when_some(w.view.pending_tool(), |d, t| {
                 d.child(self.render_approval(t, cx))
             })
@@ -214,12 +227,33 @@ impl DesktopApp {
                     )
                     .child(bottom),
             )
-            .when(running && !w.view.approval_pending(), |d| {
+            .when(running && !empty, |d| {
                 d.child(
                     div()
-                        .text_meta()
-                        .text_color(rgb(FAINT))
-                        .child("Enter 插话 · Ctrl+Enter 追加 · Esc 中断"),
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap_2()
+                        .when(!compact, |d| {
+                            d.child(
+                                div()
+                                    .text_meta()
+                                    .text_color(rgb(FAINT))
+                                    .child("Enter 插话 · Esc 中断"),
+                            )
+                        })
+                        .child(
+                            ghost("follow-up", "完成后追加  Ctrl+Enter")
+                                .when(!ready, |d| d.opacity(0.4))
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    if app
+                                        .current_ws()
+                                        .is_some_and(|w| w.view.running && w.can_submit())
+                                    {
+                                        app.enter(true, window, cx);
+                                    }
+                                })),
+                        ),
                 )
             })
             .into_any_element()
@@ -247,7 +281,7 @@ impl DesktopApp {
                     .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx)),
             )
             .child(
-                primary(SharedString::from(format!("ok-{a}")), "允许").on_click(cx.listener(
+                primary(SharedString::from(format!("ok-{a}")), "允许一次").on_click(cx.listener(
                     move |this, _, _, cx| {
                         this.approve(&a, "once");
                         cx.notify();
@@ -255,12 +289,12 @@ impl DesktopApp {
                 )),
             )
             .child(
-                ghost(SharedString::from(format!("al-{b}")), "总是允许").on_click(cx.listener(
-                    move |this, _, _, cx| {
+                ghost(SharedString::from(format!("al-{b}")), "本会话允许此工具").on_click(
+                    cx.listener(move |this, _, _, cx| {
                         this.approve(&b, "always");
                         cx.notify();
-                    },
-                )),
+                    }),
+                ),
             )
             .child(
                 ghost(SharedString::from(format!("no-{c}")), "拒绝").on_click(cx.listener(
@@ -308,6 +342,36 @@ impl DesktopApp {
             .border_color(rgb(BORDER))
             .bg(rgb(SIDEBAR));
         match m {
+            Menu::Add => div().into_any_element(),
+            Menu::Approval => {
+                let mut panel = panel.child(div().text_label().text_color(rgb(MUTED)).child(
+                    "仅本次打开有效，切换会话或重启后恢复全局设置。重新选择会清除本次工具授权。",
+                ));
+                if w.view.running || !w.can_submit() {
+                    return panel
+                        .child(div().text_label().child("请在任务结束后修改审批模式"))
+                        .into_any_element();
+                }
+                for (mode, label) in [
+                    ("inherit", "跟随全局设置"),
+                    ("default", "执行命令和写入前询问"),
+                    ("turbo", "允许所有工具，包括执行命令和写入"),
+                ] {
+                    panel = panel.child(
+                        ghost(mode, label)
+                            .when(
+                                w.session_approval.as_deref().unwrap_or("inherit") == mode,
+                                |d| d.bg(rgb(HOVER)),
+                            )
+                            .when(mode == "turbo", |d| d.text_color(rgb(WARN)))
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.set_session_approval(mode);
+                                cx.notify();
+                            })),
+                    );
+                }
+                panel.into_any_element()
+            }
             Menu::Model => {
                 let mut panel = panel;
                 let mut last_provider = String::new();

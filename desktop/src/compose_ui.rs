@@ -20,6 +20,7 @@ impl DesktopApp {
                     .await;
                 if this
                     .update(cx, |app, cx| {
+                        app.persist_config(false);
                         let mut redraw = false;
                         for w in &mut app.workspaces {
                             if let Err(err) = w.composer.autosave() {
@@ -44,19 +45,21 @@ impl DesktopApp {
 
     pub(crate) fn index_files(&mut self, id: u64, cx: &mut Context<Self>) {
         let Some(w) = self.ws_mut(id) else { return };
-        if w.composer.paths.is_some() || w.composer.scanning {
+        if !w.composer.needs_index() {
             return;
         }
         w.composer.scanning = true;
         let root = w.entry.path.clone();
+        let previous = w.composer.index.clone();
         let scan = cx
             .background_executor()
-            .spawn(async move { composer::project_paths(&root) });
+            .spawn(async move { crate::file_index::FileIndex::refresh(&root, previous) });
         cx.spawn(async move |this, cx| {
             let paths = scan.await;
             let _ = this.update(cx, |app, cx| {
                 if let Some(w) = app.ws_mut(id) {
-                    w.composer.paths = Some(paths);
+                    w.composer.index = Some(paths);
+                    w.composer.checked_at = Some(std::time::Instant::now());
                     w.composer.scanning = false;
                     cx.notify();
                 }
@@ -200,6 +203,7 @@ impl DesktopApp {
         let text = w.input().read(cx).value();
         if !secondary {
             if w.composer.scanning
+                && w.composer.index.is_none()
                 && composer::token(&text, w.input().read(cx).cursor())
                     .is_some_and(|(_, s)| s.starts_with('@'))
                 && !w.composer.dismissed
@@ -244,7 +248,7 @@ impl DesktopApp {
             return false;
         }
         let key = keystroke.key.as_str();
-        if let Some((id, path, input)) = self.rename.clone()
+        if let Some((id, sid, input)) = self.rename.clone()
             && input.focus_handle(cx).is_focused(window)
             && !input.read(cx).is_composing()
             && matches!(key, "enter" | "escape")
@@ -252,7 +256,7 @@ impl DesktopApp {
             if key == "escape" {
                 self.rename = None;
             } else {
-                self.session_action(id, &path, Some(input.read(cx).value().to_string()), cx);
+                self.session_action(id, &sid, Some(input.read(cx).value().to_string()), cx);
             }
             cx.notify();
             return true;
@@ -400,47 +404,70 @@ impl DesktopApp {
         let id = w.id;
         let c = &w.composer;
         let mut col = div().flex().flex_col().gap_1().text_label();
-        let mut bar = div()
+        if self.menu == Some(Menu::Add) {
+            let mut menu = div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .rounded_md()
+                .bg(rgb(HOVER))
+                .p_1()
+                .child(ghost("attach", "添加图片或文件").on_click(cx.listener(
+                    move |app, _, _, cx| {
+                        app.menu = None;
+                        app.choose_files(id, cx);
+                        cx.notify();
+                    },
+                )));
+            for (label, value, icon) in [
+                ("引用文件", "@", IconName::AtSign),
+                ("选择命令", "/", IconName::Slash),
+            ] {
+                menu = menu.child(
+                    ghost(label, label)
+                        .child(crate::scale::icon_sm(icon))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.menu = None;
+                            if let Some(w) = this.ws_mut(id) {
+                                let draft = w.composer.change();
+                                if value == "/" {
+                                    draft.text.insert_str(0, "/ ");
+                                } else {
+                                    if !draft.text.is_empty() {
+                                        draft.text.push(' ')
+                                    }
+                                    draft.text.push('@');
+                                }
+                            }
+                            this.sync_editor(window, cx);
+                            if value == "@" {
+                                this.index_files(id, cx);
+                            } else if let Some(w) = this.ws(id).filter(|w| w.input.is_some()) {
+                                w.input()
+                                    .update(cx, |s, cx| s.set_selections(vec![(1..1, false)], cx));
+                            }
+                        })),
+                );
+            }
+
+            col = col.child(menu);
+        }
+        let bar = div()
             .flex()
             .items_center()
             .gap_1()
-            .pl(rems(0.1875))
             .text_color(rgb(MUTED))
             .child(
-                icon_button("attach", IconName::Paperclip, "添加图片或文件")
-                    .on_click(cx.listener(move |this, _, _, cx| this.choose_files(id, cx))),
-            );
-        for (label, value, icon) in [
-            ("引用文件", "@", IconName::AtSign),
-            ("选择命令", "/", IconName::Slash),
-        ] {
-            bar = bar.child(icon_button(label, icon, label).on_click(cx.listener(
-                move |this, _, window, cx| {
-                    if let Some(w) = this.ws_mut(id) {
-                        let draft = w.composer.change();
-                        if value == "/" {
-                            draft.text.insert_str(0, "/ ");
-                        } else {
-                            if !draft.text.is_empty() {
-                                draft.text.push(' ')
-                            }
-                            draft.text.push('@');
-                        }
-                    }
-                    this.sync_editor(window, cx);
-                    if value == "@" {
-                        this.index_files(id, cx);
-                    } else if let Some(w) = this.ws(id).filter(|w| w.input.is_some()) {
-                        w.input()
-                            .update(cx, |s, cx| s.set_selections(vec![(1..1, false)], cx));
-                    }
-                },
-            )));
-        }
-        bar = bar
+                icon_button("add-menu", IconName::Plus, "添加附件、引用文件或选择命令").on_click(
+                    cx.listener(|app, _, _, cx| {
+                        app.menu = (app.menu != Some(Menu::Add)).then_some(Menu::Add);
+                        cx.notify();
+                    }),
+                ),
+            )
             .child(div().flex_1())
             .when(c.loading > 0, |d| d.child("正在处理附件…"))
-            .when(c.scanning, |d| d.child("索引文件中…"))
+            .when(c.scanning && c.index.is_none(), |d| d.child("索引文件中…"))
             .child(
                 icon_button(
                     "expand",

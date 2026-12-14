@@ -329,21 +329,6 @@ impl DesktopApp {
                 < f32::from(window.rem_size()) * 32.,
         };
         let mut banners = layout.column().flex().flex_col();
-        if let Some(s) = w.sessions.iter().find(|s| s.archived && w.is_open(s)) {
-            let sid = s.id.clone();
-            banners = banners.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .px_3()
-                    .text_label()
-                    .text_color(rgb(MUTED))
-                    .child("当前会话已归档")
-                    .child(ghost("restore-session", "恢复会话").on_click(
-                        cx.listener(move |app, _, _, cx| app.archive(id, &sid, false, cx)),
-                    )),
-            );
-        }
         if w.slow_open() {
             banners = banners.child(
                 layout
@@ -362,6 +347,50 @@ impl DesktopApp {
                             },
                         )),
                     ),
+            );
+        }
+        if let Some(path) = w
+            .opening_path()
+            .filter(|_| matches!(w.status, Status::Starting | Status::Ready))
+        {
+            let title = w
+                .sessions
+                .iter()
+                .find(|s| s.path == path)
+                .map(|s| clip(&s.title, 48))
+                .unwrap_or_default();
+            return div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .when(w.show_open_hint(), |d| {
+                    d.child(
+                        div()
+                            .text_label()
+                            .text_color(rgb(MUTED))
+                            .child(format!("正在打开会话… {title}")),
+                    )
+                })
+                .child(banners)
+                .into_any_element();
+        }
+        if let Some(s) = w.sessions.iter().find(|s| s.archived && w.is_open(s)) {
+            let sid = s.id.clone();
+            banners = banners.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .px_3()
+                    .text_label()
+                    .text_color(rgb(MUTED))
+                    .child("当前会话已归档")
+                    .child(ghost("restore-session", "恢复会话").on_click(
+                        cx.listener(move |app, _, _, cx| app.archive(id, &sid, false, cx)),
+                    )),
             );
         }
         if let Status::Failed(msg) = &w.status {
@@ -413,11 +442,20 @@ impl DesktopApp {
                             .overflow_y_scroll()
                             .child(err.clone()),
                     )
+                    .when_some(w.failed_open().map(str::to_owned), |d, path| {
+                        d.child(ghost("retry-open", "重试打开").on_click(cx.listener(
+                            move |app, _, _, cx| {
+                                app.open_session(id, path.clone(), cx);
+                                cx.notify();
+                            },
+                        )))
+                    })
                     .child(copy_error("request", err, cx))
                     .child(ghost("dismiss", "关闭").on_click(cx.listener(
                         move |this, _, _, cx| {
                             if let Some(w) = this.workspaces.iter_mut().find(|w| w.id == id) {
                                 w.error = None;
+                                w.dismiss_open_error();
                             }
                             cx.notify();
                         },

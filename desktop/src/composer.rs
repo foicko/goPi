@@ -154,8 +154,10 @@ pub struct Composer {
     pub dismissed: bool,
     pub history_pos: Option<usize>,
     pub commands: Vec<(String, String)>,
-    pub paths: Option<Vec<String>>,
+    pub index: Option<std::sync::Arc<crate::file_index::FileIndex>>,
     pub scanning: bool,
+    pub checked_at: Option<std::time::Instant>,
+
     pub loading: usize,
 }
 impl Composer {
@@ -380,32 +382,6 @@ fn remove(path: &Path) -> io::Result<()> {
     }
 }
 
-pub fn project_paths(root: &Path) -> Vec<String> {
-    let mut paths = Vec::new();
-    for entry in ignore::WalkBuilder::new(root)
-        .require_git(false)
-        .follow_links(false)
-        .filter_entry(|e| {
-            !matches!(
-                e.file_name().to_str(),
-                Some("node_modules" | "target" | "dist" | "vendor" | "__pycache__" | ".git")
-            )
-        })
-        .build()
-        .flatten()
-        .take(50000)
-    {
-        if entry.depth() == 0 {
-            continue;
-        }
-        if let Ok(path) = entry.path().strip_prefix(root) {
-            paths.push(path.to_string_lossy().replace('\\', "/"));
-        }
-    }
-    paths.sort_unstable();
-    paths
-}
-
 pub const BUILTINS: [(&str, &str); 5] = [
     ("new", "新建会话"),
     ("compact", "压缩上下文"),
@@ -440,6 +416,13 @@ pub fn token(text: &str, cursor: usize) -> Option<(usize, &str)> {
     (token.starts_with('@') || start == 0 && token.starts_with('/')).then_some((start, token))
 }
 impl Composer {
+    pub fn needs_index(&self) -> bool {
+        !self.scanning
+            && self
+                .checked_at
+                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(3))
+    }
+
     pub fn suggestions(&self, text: &str, cursor: usize) -> Vec<Suggestion> {
         if self.dismissed {
             return vec![];
@@ -465,9 +448,9 @@ impl Composer {
                 .map(|(name, hint)| make(format!("/{name}"), hint.to_string(), true))
                 .collect()
         } else {
-            self.paths
+            self.index
                 .iter()
-                .flatten()
+                .flat_map(|i| i.paths.iter())
                 .filter(|p| p.to_lowercase().contains(&needle))
                 .take(6)
                 .map(|p| make(p.clone(), String::new(), false))
@@ -595,7 +578,7 @@ mod tests {
     #[test]
     fn unicode_completions_respect_token_boundaries() {
         let c = Composer {
-            paths: Some(vec!["项目/src/main.rs".into()]),
+            index: Some(crate::file_index::FileIndex::fixture("项目/src/main.rs")),
             commands: vec![("skill:docs".into(), "文档".into())],
             ..Default::default()
         };
@@ -609,6 +592,20 @@ mod tests {
         assert!(c.suggestions("hi /ski", 7).is_empty());
     }
     #[test]
+    fn file_cache_survives_session_switch_and_expires() {
+        let mut c = Composer::new(&std::env::temp_dir().join("index-test.json"), "proj".into());
+        c.index = Some(crate::file_index::FileIndex::fixture("src/main.rs"));
+        c.checked_at = Some(std::time::Instant::now());
+        c.switch("b".into(), true).unwrap();
+        assert!(!c.needs_index());
+        c.checked_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(4));
+        assert!(c.needs_index());
+        c.scanning = true;
+        assert!(!c.needs_index());
+        assert_eq!(c.suggestions("@main", 5)[0].value, "src/main.rs");
+    }
+
+    #[test]
     fn file_index_ignores_artifacts() {
         let root = std::env::temp_dir().join(format!("gopi-index-test-{}", std::process::id()));
         fs::create_dir_all(root.join("target")).unwrap();
@@ -616,7 +613,10 @@ mod tests {
         fs::write(root.join("secret.log"), "").unwrap();
         fs::write(root.join("target/out"), "").unwrap();
         fs::write(root.join("main.go"), "").unwrap();
-        assert_eq!(project_paths(&root), vec!["main.go"]);
+        assert_eq!(
+            crate::file_index::FileIndex::refresh(&root, None).paths,
+            vec!["main.go"]
+        );
         for path in [".gitignore", "secret.log", "target/out", "main.go"] {
             fs::remove_file(root.join(path)).unwrap();
         }

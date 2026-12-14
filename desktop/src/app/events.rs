@@ -1,0 +1,488 @@
+use super::*;
+impl DesktopApp {
+    pub(crate) fn send(&mut self, id: u64, ty: &str, fields: Value, kind: Pending) {
+        if self.exiting.is_some() {
+            return;
+        }
+        let Some(w) = self.ws_mut(id) else { return };
+        if w.preparing_close() {
+            return;
+        }
+        if matches!(
+            kind,
+            Pending::SessionChange | Pending::Switch | Pending::Edit | Pending::SessionDeleted(_)
+        ) && let Err(e) = w.composer.flush_before_close()
+        {
+            w.error = Some(format!("暂时不能切换会话：{e}"));
+            return;
+        }
+        w.last_active = Instant::now();
+        let Some(client) = w.client.clone() else {
+            if let Pending::Submission(text) = kind {
+                w.composer.recover(text);
+            }
+            w.error = Some("gopi 没有在运行".into());
+            return;
+        };
+        match client.send(ty, fields) {
+            Ok(cmd_id) => {
+                w.pending.insert(cmd_id, kind);
+            }
+            Err(e) => {
+                if let Pending::Submission(text) = kind {
+                    w.composer.recover(text);
+                }
+                w.error = Some(format!("{ty}：{e}"));
+            }
+        }
+    }
+
+    pub(super) fn handle(
+        &mut self,
+        id: u64,
+        generation: u64,
+        rec: Incoming,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(w) = self.ws_mut(id) else { return };
+        if w.generation != generation || w.closing {
+            return;
+        }
+        w.last_active = Instant::now();
+        match rec {
+            Incoming::Event(ev) => return self.handle_event(id, ev, cx),
+            response @ Incoming::Response { .. } => return self.handle_response(id, response, cx),
+            Incoming::Closed => {
+                w.restore_target();
+                w.client = None;
+                w.disconnect();
+                w.view.disconnected(now_ms());
+                w.timeline.event(&w.view, "agent_settled");
+                w.stopping = false;
+                if w.status != Status::Missing {
+                    w.status = Status::Failed("gopi 意外退出".into());
+                }
+                self.exiting = None;
+            }
+        }
+        self.resume_open(id);
+    }
+
+    fn handle_event(&mut self, id: u64, ev: Value, cx: &mut Context<Self>) {
+        let is_current = self.current == Some(id);
+        let background = !self.window_active || !is_current || self.view != View::Chat;
+        let Some(w) = self.ws_mut(id) else { return };
+
+        let ty = ev["type"].as_str().unwrap_or("").to_string();
+        let notify = ty == "agent_settled" && background && w.view.task_started_at.is_some();
+        w.view.apply(&ev, now_ms());
+        if notify
+            && let Some(settled) = &w.view.last_settled
+            && !settled.aborted
+        {
+            let failed = settled.error_message.is_some();
+            cx.show_system_notification(SystemNotification {
+                tag: format!("gopi-task-{id}").into(),
+                title: if failed {
+                    "goPi · 任务出错"
+                } else {
+                    "goPi · 任务完成"
+                }
+                .into(),
+                body: w.entry.name.clone().into(),
+                actions: vec![],
+            });
+        }
+        w.timeline.event(&w.view, &ty);
+        if matches!(ty.as_str(), "session_loaded" | "agent_settled") {
+            w.stopping = false;
+        }
+        match ty.as_str() {
+            "prompt_returned" => w.composer.recover(Draft::edited(&ev)),
+            "session_loaded" => {
+                w.detail = None;
+                w.navigation.dismiss_failure();
+                let session = ev["sessionId"].as_str().unwrap_or_default().to_owned();
+                let file = ev["sessionFile"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if let Err(e) = w.composer.switch(session, file.is_some()) {
+                    w.error = Some(format!("读取草稿失败：{e}"));
+                } else {
+                    w.error = None;
+                }
+                w.input = None;
+                w.session_approval = None;
+                w.approval_mode.clear();
+                w.model_key = None;
+                w.model_label = None;
+                w.thinking.clear();
+                w.session_file = file;
+                w.session_name = None;
+                w.stats = None;
+
+                let starting = w.status == Status::Starting;
+                w.status = Status::Ready;
+                let smoke_prompt =
+                    starting && is_current && w.generation == 1 && w.navigation.queued().is_none();
+                let switching = w.navigation.loading();
+                if !switching && !self.resume_open(id) {
+                    self.refresh_loaded(id);
+                }
+                if starting && self.view == View::Settings && self.settings.data.is_none() {
+                    self.load_settings();
+                }
+                if smoke_prompt && let Ok(text) = std::env::var("GOPI_DESKTOP_PROMPT") {
+                    self.send(id, "prompt", json!({ "message": text }), Pending::Plain);
+                }
+                return;
+            }
+            "message_end" if ev["message"]["role"] == "user" && w.session_file.is_none() => {
+                self.refresh(id, false);
+            }
+            "agent_settled" | "compaction_end" => self.refresh(id, false),
+            _ => {}
+        }
+        self.resume_open(id);
+    }
+    fn handle_response(&mut self, id: u64, response: Incoming, cx: &mut Context<Self>) {
+        let Incoming::Response {
+            id: cmd_id,
+            command,
+            success,
+            data,
+            error,
+        } = response
+        else {
+            return;
+        };
+        let is_current = self.current == Some(id);
+        let Some(w) = self.ws_mut(id) else { return };
+
+        let kind = cmd_id
+            .and_then(|c| w.pending.remove(&c))
+            .unwrap_or(Pending::Plain);
+        if let Pending::Switch = kind {
+            let Some(path) = w.navigation.finish() else {
+                return;
+            };
+            if success && !w.matches_path(&path) {
+                if w.navigation.queued().is_none() {
+                    w.navigation.request(path);
+                }
+                w.status = Status::Failed(
+                    "后端已确认切换，但没有收到对应的会话内容。请重启工作区重试。".into(),
+                );
+                return;
+            }
+            if !success && w.navigation.queued().is_none() {
+                w.navigation = Navigation::Failed(path);
+                w.error = Some(format!("打开会话失败：{}", error.unwrap_or_default()));
+            }
+            if !self.resume_open(id) {
+                self.refresh_loaded(id);
+            }
+            return;
+        }
+        if let Pending::Close(action) = kind {
+            if success {
+                self.finish_close(id, action, cx);
+                if action != CloseAction::Exit
+                    && let Some(window) = self.exiting
+                {
+                    let stage = if action == CloseAction::Check {
+                        CloseAction::Exit
+                    } else {
+                        CloseAction::Check
+                    };
+                    if self.advance_exit(stage, cx) {
+                        cx.defer(move |cx| {
+                            let _ = window.update(cx, |_, window, _| window.remove_window());
+                        });
+                    }
+                }
+            } else {
+                self.close_failed(id, error.unwrap_or_default(), cx);
+            }
+            if action == CloseAction::Idle && self.exiting.is_none() {
+                self.resume_open(id);
+            }
+            return;
+        }
+        if let Pending::Settings(reply) = kind {
+            self.on_settings_reply(reply, success, data, error);
+            return;
+        }
+        if !success {
+            if matches!(kind, Pending::Models | Pending::Commands) {
+                w.catalog_loaded = false;
+            }
+            if !is_current
+                && matches!(
+                    kind,
+                    Pending::Archived(_)
+                        | Pending::Renamed
+                        | Pending::Export(_)
+                        | Pending::SessionDeleted(_)
+                )
+            {
+                self.flash(&error.unwrap_or_else(|| "会话操作失败".into()), cx);
+                return;
+            }
+            if let Pending::Submission(text) = kind {
+                w.composer.recover(text);
+            }
+            w.error = Some(format!("{command}：{}", error.unwrap_or_default()));
+            self.resume_open(id);
+            return;
+        }
+        self.apply_result(id, kind, data, cx);
+        self.resume_open(id);
+    }
+    fn apply_result(&mut self, id: u64, kind: Pending, data: Value, cx: &mut Context<Self>) {
+        let Some(w) = self.ws_mut(id) else { return };
+        match kind {
+            Pending::Renamed => self.refresh(id, false),
+            Pending::Archived(archived) => {
+                self.send(id, "list_sessions", Value::Null, Pending::ListSessions);
+                self.flash(
+                    if archived {
+                        "已归档，可在侧栏「归档」中恢复"
+                    } else {
+                        "已恢复会话"
+                    },
+                    cx,
+                );
+            }
+            Pending::Export(filename) => self.export_markdown(id, filename, data, cx),
+            Pending::ListSessions => {
+                w.sessions = data["sessions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|s| SessionInfo {
+                        archived: s["archived"].as_bool().unwrap_or(false),
+                        modified: s["modified"].as_i64().unwrap_or_default(),
+                        id: s["id"].as_str().unwrap_or_default().into(),
+                        path: s["path"].as_str().unwrap_or_default().into(),
+                        title: s["name"]
+                            .as_str()
+                            .filter(|n| !n.is_empty())
+                            .or(s["title"].as_str())
+                            .unwrap_or("新会话")
+                            .into(),
+                    })
+                    .collect();
+            }
+            Pending::State => self.apply_state(id, data),
+            Pending::Models => {
+                w.models = data["models"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|m| ModelInfo {
+                        provider: m["provider"].as_str().unwrap_or_default().into(),
+                        provider_name: m["providerName"].as_str().unwrap_or_default().into(),
+                        id: m["id"].as_str().unwrap_or_default().into(),
+                        name: m["name"]
+                            .as_str()
+                            .filter(|n| !n.is_empty())
+                            .or(m["id"].as_str())
+                            .unwrap_or_default()
+                            .into(),
+                        reasoning: m["reasoning"].as_bool().unwrap_or(false),
+                        has_key: m["hasApiKey"].as_bool().unwrap_or(false),
+                    })
+                    .collect();
+            }
+            Pending::SessionDeleted(session) => {
+                let removed = w
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == session)
+                    .map(|s| s.path.clone());
+                if let Err(e) = w.composer.delete(&session) {
+                    w.error = Some(e.to_string());
+                }
+                if let Some(path) = removed
+                    && self.config.pinned_sessions.remove(&path)
+                {
+                    self.save_config();
+                }
+                self.refresh(id, false);
+            }
+            Pending::Edit => {
+                let edited = Draft::edited(&data);
+                if !w.composer.draft().empty() {
+                    let prior = std::mem::take(w.composer.change());
+                    w.composer.recover(prior);
+                }
+                *w.composer.change() = edited;
+                w.input = None;
+            }
+            Pending::Commands => {
+                w.composer.commands = data["commands"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| {
+                        Some((
+                            v["name"].as_str()?.into(),
+                            v["description"].as_str().unwrap_or_default().into(),
+                        ))
+                    })
+                    .collect()
+            }
+            Pending::Approval => self.refresh_state(id, false),
+            Pending::Submission(_) => {}
+            Pending::Page => {
+                let old = w.view.items.len();
+                w.view.prepend(&data);
+                w.timeline.prepend(&w.view, w.view.items.len() - old);
+            }
+            Pending::Detail(history, index) => {
+                if w.view.history_id == history {
+                    use base64::Engine as _;
+                    let mut images = Vec::new();
+                    for c in data["content"].as_array().into_iter().flatten() {
+                        if let (Some(format), Some(encoded)) = (
+                            c["mimeType"].as_str().and_then(ImageFormat::from_mime_type),
+                            c["data"].as_str(),
+                        ) && let Ok(bytes) =
+                            base64::engine::general_purpose::STANDARD.decode(encoded)
+                        {
+                            images.push(Arc::new(Image::from_bytes(format, bytes)));
+                        }
+                    }
+                    w.timeline.list.remeasure();
+                    w.detail = Some((index, crate::state::text_of(&data["content"]), images));
+                }
+            }
+            Pending::Plain
+            | Pending::Switch
+            | Pending::SessionChange
+            | Pending::Settings(_)
+            | Pending::Close(_) => {}
+        }
+    }
+    fn export_markdown(&mut self, id: u64, filename: String, data: Value, cx: &mut Context<Self>) {
+        let Some(w) = self.ws_mut(id) else { return };
+        let Some(markdown) = data["markdown"].as_str() else {
+            w.error = Some("导出内容为空".into());
+            return;
+        };
+        let rx = cx.prompt_for_new_path(&w.entry.path, Some(&filename));
+        let text = markdown.to_owned();
+        cx.spawn(async move |this, cx| {
+            let result = match rx.await {
+                Ok(Ok(Some(mut path))) => {
+                    if path.extension().is_none() {
+                        path.set_extension("md");
+                    }
+                    cx.background_executor()
+                        .spawn(async move {
+                            use std::io::Write;
+                            let mut file = std::fs::File::create_new(&path)?;
+                            file.write_all(text.as_bytes())
+                        })
+                        .await
+                        .map_err(|e| e.to_string())
+                }
+                Ok(Err(e)) => Err(e.to_string()),
+                _ => return,
+            };
+            let _ = this.update(cx, |app, cx| {
+                match result {
+                    Ok(()) => app.flash("已导出 Markdown", cx),
+                    Err(e) => {
+                        if let Some(w) = app.ws_mut(id) {
+                            w.error = Some(format!("导出失败，请选择新文件名。{e}"));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn apply_state(&mut self, id: u64, data: Value) {
+        let is_current = self.current == Some(id);
+        let Some(w) = self.ws_mut(id) else { return };
+        let state_id = data["sessionId"].as_str().unwrap_or_default();
+        if state_id != w.composer.session {
+            return;
+        }
+        w.stats = Stats::from_state(&data);
+        if data["sessionFile"].as_str().is_some_and(|s| !s.is_empty())
+            && let Err(e) = w.composer.promote(state_id)
+        {
+            w.error = Some(format!("迁移草稿失败：{e}"));
+        }
+        w.session_file = data["sessionFile"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        w.session_name = data["sessionName"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string);
+        w.thinking = data["thinkingLevel"].as_str().unwrap_or_default().into();
+        w.session_approval = data["sessionApproval"].as_str().map(str::to_owned);
+        w.approval_mode = w
+            .session_approval
+            .as_deref()
+            .or_else(|| data["approvalMode"].as_str())
+            .unwrap_or_default()
+            .into();
+        let m = &data["model"];
+        w.model_label = m["label"]
+            .as_str()
+            .or(m["model"].as_str())
+            .map(str::to_string);
+        w.model_key = m["provider"]
+            .as_str()
+            .zip(m["model"].as_str())
+            .map(|(p, m)| (p.to_string(), m.to_string()));
+        if is_current {
+            self.save_config();
+        }
+    }
+    pub(crate) fn refresh_preferences(&mut self, models: bool) {
+        let ids: Vec<u64> = self
+            .workspaces
+            .iter()
+            .filter(|w| w.status == Status::Ready && w.has_process())
+            .map(|w| w.id)
+            .collect();
+        for id in ids {
+            self.refresh_state(id, models);
+        }
+    }
+
+    pub(super) fn refresh(&mut self, id: u64, models: bool) {
+        self.send(id, "list_sessions", Value::Null, Pending::ListSessions);
+        self.refresh_state(id, models);
+    }
+
+    pub(super) fn refresh_state(&mut self, id: u64, models: bool) {
+        self.send(id, "get_state", Value::Null, Pending::State);
+        if models {
+            self.send(id, "get_available_models", Value::Null, Pending::Models);
+        }
+    }
+
+    pub(super) fn refresh_loaded(&mut self, id: u64) {
+        let Some(w) = self.ws_mut(id) else { return };
+        let load_catalog = !w.catalog_loaded;
+        w.catalog_loaded = true;
+        if load_catalog {
+            self.refresh(id, true);
+            self.send(id, "get_commands", Value::Null, Pending::Commands);
+        } else if w.session_file.is_some() && w.sessions.iter().any(|s| w.is_open(s)) {
+            self.refresh_state(id, false);
+        } else {
+            self.refresh(id, false);
+        }
+    }
+}

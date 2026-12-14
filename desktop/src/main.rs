@@ -5,6 +5,7 @@ mod assets;
 mod compose_ui;
 mod composer;
 mod display;
+mod file_index;
 #[cfg(windows)]
 mod instance;
 mod rpc;

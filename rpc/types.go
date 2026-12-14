@@ -45,6 +45,7 @@ type Command struct {
 	HistoryID     uint64 `json:"historyId,omitempty"`
 	Index         int    `json:"index,omitempty"`
 	// switch_session
+	Action      string `json:"action,omitempty"`
 	SessionPath string `json:"sessionPath,omitempty"`
 	SessionID   string `json:"sessionId,omitempty"`
 	EntryID     string `json:"entryId,omitempty"`
@@ -81,6 +82,7 @@ type SessionState struct {
 	SessionID             string                 `json:"sessionId"`
 	SessionName           string                 `json:"sessionName,omitempty"`
 	AutoCompactionEnabled bool                   `json:"autoCompactionEnabled"`
+	SessionApproval       string                 `json:"sessionApproval,omitempty"`
 	ApprovalMode          string                 `json:"approvalMode,omitempty"`
 	MessageCount          int                    `json:"messageCount"`
 	PendingMessageCount   int                    `json:"pendingMessageCount"`

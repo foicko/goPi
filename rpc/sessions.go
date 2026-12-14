@@ -7,6 +7,8 @@ import (
 
 	"gopi/ai"
 	"gopi/coding"
+	"gopi/protocol"
+	"gopi/session"
 )
 
 func (m *mode) replaceSession(cmd Command) Response {
@@ -120,4 +122,108 @@ func (m *mode) deleteSession(ctx context.Context, id, t, sessionID string) Respo
 		m.loadSessionLocked(replacement)
 	}
 	return success(id, t, nil)
+}
+
+// Resolve IDs through the workspace inventory. Never accept a client-supplied
+// file path for a background edit, or replace the active runner and its drafts.
+func (m *mode) manageSession(ctx context.Context, cmd Command) Response {
+	id, t := cmd.ID, cmd.Type
+	if cmd.SessionID == "" {
+		return fail(id, t, errors.New("sessionId is required"))
+	}
+	current := m.session().Session()
+	target := current
+	if cmd.SessionID != current.ID() {
+		if m.host == nil {
+			return fail(id, t, errNoHost)
+		}
+		list, err := m.host.ListSessions(ctx)
+		if err != nil {
+			return fail(id, t, err)
+		}
+		var path string
+		for _, s := range list {
+			if s.ID == cmd.SessionID {
+				if path != "" {
+					return fail(id, t, errors.New("会话 ID 重复"))
+				}
+				path = s.Path
+			}
+		}
+		if path == "" {
+			return fail(id, t, errors.New("找不到该工作区中的会话"))
+		}
+		target, err = session.OpenPaged(path, current.Cwd())
+		if err != nil {
+			return fail(id, t, err)
+		}
+		if target.ID() != cmd.SessionID {
+			return fail(id, t, errors.New("会话文件已变化，请刷新后重试"))
+		}
+	} else {
+		m.mu.Lock()
+		running := m.running
+		m.mu.Unlock()
+		if running {
+			return fail(id, t, errRunning)
+		}
+	}
+	var err error
+	switch cmd.Action {
+	case "rename":
+		if strings.TrimSpace(cmd.Name) == "" {
+			return fail(id, t, errors.New("会话名称不能为空"))
+		}
+		_, err = target.AppendSessionInfo(cmd.Name)
+	case "archive":
+		if cmd.Archived == nil {
+			return fail(id, t, errors.New("archived is required"))
+		}
+		_, err = target.AppendArchived(*cmd.Archived)
+	case "export":
+		// Markdown includes user and assistant text only. Keep tool results paged.
+		return success(id, t, map[string]string{"markdown": conversationMarkdown(target.Transcript())})
+	default:
+		return fail(id, t, errors.New("unknown session action"))
+	}
+	if err != nil {
+		return fail(id, t, err)
+	}
+	return success(id, t, nil)
+}
+
+// A fresh gate also clears all per-tool grants. Overrides never touch settings.
+func (m *mode) resetApprovalLocked(mode string) {
+	needs := m.needs
+	switch mode {
+	case "default":
+		needs = coding.NeedsApproval
+	case "turbo":
+		needs = func(string) bool { return false }
+	}
+	m.sessionApproval = mode
+	m.gate = &protocol.ApprovalGate{Needs: needs, Ask: m.ask}
+}
+
+func (m *mode) setSessionApproval(id, mode string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.allowSessionApproval {
+		return errNoHost
+	}
+	if m.running {
+		return errRunning
+	}
+	if id == "" || m.runner.Core().Session().ID() != id {
+		return errors.New("会话已切换，请重试")
+	}
+	switch mode {
+	case "inherit":
+		mode = ""
+	case "default", "turbo":
+	default:
+		return errors.New("unknown approval mode")
+	}
+	m.resetApprovalLocked(mode)
+	return nil
 }

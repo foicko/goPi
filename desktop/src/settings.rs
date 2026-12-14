@@ -1097,8 +1097,8 @@ impl DesktopApp {
         let retry = data["autoRetry"].as_bool().unwrap_or(true);
         let run = section("运行")
             .child(switch_row(
-                "Turbo 审批",
-                "所有工具调用自动允许，不再询问（包括 bash、write、edit）。输入栏的审批按钮也是这个开关。",
+                "全局免审批",
+                "所有工具调用自动允许，不再询问（包括 bash、write、edit）。应用于所有跟随全局设置的工作区。",
                 switch("sw-turbo", turbo).on_click(cx.listener(move |this, _, _, cx| {
                     this.set_defaults(json!({ "approvalMode": if turbo { "default" } else { "turbo" } }));
                     cx.notify();

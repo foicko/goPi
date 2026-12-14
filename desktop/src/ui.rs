@@ -344,6 +344,26 @@ impl DesktopApp {
                     )),
             );
         }
+        if w.slow_open() {
+            banners = banners.child(
+                layout
+                    .column()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child("会话加载已超过 15 秒，可继续等待或重启工作区重试。")
+                    .child(
+                        ghost("retry-slow-session", "重启工作区").on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                if this.ws(id).is_some_and(|w| w.slow_open()) {
+                                    this.restart(id, cx);
+                                    cx.notify();
+                                }
+                            },
+                        )),
+                    ),
+            );
+        }
         if let Status::Failed(msg) = &w.status {
             banners = banners.child(
                 div()

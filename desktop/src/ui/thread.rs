@@ -30,7 +30,14 @@ impl DesktopApp {
                 })),
             );
         }
-        if w.view.items.is_empty() {
+        if w.opening_path().is_some() && matches!(w.status, Status::Starting | Status::Ready) {
+            col = col.child(
+                div()
+                    .text_label()
+                    .text_color(rgb(MUTED))
+                    .child("正在打开会话…"),
+            );
+        } else if w.view.items.is_empty() {
             let hint = match w.status {
                 Status::Starting => "正在启动 gopi…",
                 Status::Stopped => "gopi 还没启动，发消息时自动启动。",

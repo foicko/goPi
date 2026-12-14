@@ -41,6 +41,7 @@ pub(crate) enum Pending {
     State,
     Models,
     SessionChange,
+    Switch(String),
     SessionDeleted(String),
     Submission(Draft),
     Edit,
@@ -167,6 +168,84 @@ pub fn now_ms() -> u64 {
 }
 
 impl Workspace {
+    fn new(id: u64, entry: WorkspaceEntry, config: &std::path::Path) -> Self {
+        let status = if entry.path.is_dir() {
+            Status::Stopped
+        } else {
+            Status::Missing
+        };
+        Self {
+            input: None,
+            timeline: Default::default(),
+            stopping: false,
+            composer: Composer::new(config, entry.path.clone()),
+            detail: None,
+            id,
+            entry,
+            status,
+            expanded: false,
+            client: None,
+            generation: 0,
+            closing: false,
+            pending: HashMap::new(),
+            view: SessionView::default(),
+            sessions: Vec::new(),
+            session_file: None,
+            session_name: None,
+            want_session: None,
+            model_label: None,
+            model_key: None,
+            thinking: String::new(),
+            approval_mode: String::new(),
+            models: Vec::new(),
+            stats: None,
+            error: None,
+            last_active: Instant::now(),
+        }
+    }
+    pub fn opening_path(&self) -> Option<&str> {
+        self.want_session.as_deref().or_else(|| {
+            self.pending.values().find_map(|p| {
+                if let Pending::Switch(path) = p {
+                    Some(path.as_str())
+                } else {
+                    None
+                }
+            })
+        })
+    }
+    pub fn slow_open(&self) -> bool {
+        (self.status == Status::Starting
+            || (self.status == Status::Ready
+                && self
+                    .pending
+                    .values()
+                    .any(|p| matches!(p, Pending::Switch(_)))))
+            && !self.view.running
+            && !self.preparing_close()
+            && self.last_active.elapsed() >= Duration::from_secs(15)
+    }
+    pub fn listing(&self) -> bool {
+        self.pending
+            .values()
+            .any(|p| matches!(p, Pending::ListSessions))
+    }
+    // The latest click wins while startup, idle shutdown or a previous switch is pending.
+    fn take_open(&mut self) -> Option<String> {
+        if self.status != Status::Ready || self.changing_session() {
+            return None;
+        }
+        let path = self.want_session.take()?;
+        if self.matches_path(&path) {
+            return None;
+        }
+        if self.view.running {
+            self.error = Some("这个工作区正在运行，等它结束或中断后再切换会话".into());
+            return None;
+        }
+        Some(path)
+    }
+
     pub fn phase(&self) -> Option<&'static str> {
         if self.stopping {
             return Some("正在停止");
@@ -266,6 +345,7 @@ impl Workspace {
             matches!(
                 k,
                 Pending::SessionChange
+                    | Pending::Switch(_)
                     | Pending::SessionDeleted(_)
                     | Pending::Edit
                     | Pending::Close(_)
@@ -451,39 +531,8 @@ impl DesktopApp {
     fn push_workspace(&mut self, entry: WorkspaceEntry) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        let status = if entry.path.is_dir() {
-            Status::Stopped
-        } else {
-            Status::Missing
-        };
-        self.workspaces.push(Workspace {
-            input: None,
-            timeline: Default::default(),
-            stopping: false,
-            composer: Composer::new(&self.config_path, entry.path.clone()),
-            detail: None,
-            id,
-            entry,
-            status,
-            expanded: true,
-            client: None,
-            generation: 0,
-            closing: false,
-            pending: HashMap::new(),
-            view: SessionView::default(),
-            sessions: Vec::new(),
-            session_file: None,
-            session_name: None,
-            want_session: None,
-            model_label: None,
-            model_key: None,
-            thinking: String::new(),
-            approval_mode: String::new(),
-            models: Vec::new(),
-            stats: None,
-            error: None,
-            last_active: Instant::now(),
-        });
+        self.workspaces
+            .push(Workspace::new(id, entry, &self.config_path));
         id
     }
 
@@ -507,7 +556,10 @@ impl DesktopApp {
         self.config.workspaces = self.workspaces.iter().map(|w| w.entry.clone()).collect();
         self.config.last = self.current_ws().map(|w| Last {
             workspace: w.entry.path.clone(),
-            session: w.session_file.clone().or_else(|| w.want_session.clone()),
+            session: w
+                .opening_path()
+                .map(str::to_owned)
+                .or_else(|| w.session_file.clone()),
         });
         if self.config_error.is_some() {
             return;
@@ -523,7 +575,7 @@ impl DesktopApp {
         }
         let args: Vec<String> = self.gopi_args.clone();
         let Some(w) = self.ws_mut(id) else { return };
-        if w.client.is_some() || w.status == Status::Missing {
+        if w.client.is_some() {
             return;
         }
         if !w.entry.path.is_dir() {
@@ -630,7 +682,10 @@ impl DesktopApp {
                 }
             }
             CloseAction::Idle | CloseAction::Remove => {
-                if action == CloseAction::Idle && self.current == Some(id) {
+                if action == CloseAction::Idle
+                    && (self.current == Some(id)
+                        || self.ws(id).is_some_and(|w| w.want_session.is_some()))
+                {
                     return;
                 }
                 let Some(w) = self.ws_mut(id) else { return };
@@ -726,7 +781,10 @@ impl DesktopApp {
         }
         if matches!(
             kind,
-            Pending::SessionChange | Pending::Edit | Pending::SessionDeleted(_)
+            Pending::SessionChange
+                | Pending::Switch(_)
+                | Pending::Edit
+                | Pending::SessionDeleted(_)
         ) && let Err(e) = w.composer.flush_before_close()
         {
             w.error = Some(format!("暂时不能切换会话：{e}"));
@@ -812,16 +870,10 @@ impl DesktopApp {
                         w.status = Status::Ready;
                         let smoke_prompt =
                             starting && is_current && w.generation == 1 && w.want_session.is_none();
-                        if let Some(path) = w.want_session.take() {
-                            self.send(
-                                id,
-                                "switch_session",
-                                json!({ "sessionPath": path }),
-                                Pending::SessionChange,
-                            );
+                        let switching = w.pending.values().any(|p| matches!(p, Pending::Switch(_)));
+                        if !switching && !self.resume_open(id) {
+                            self.refresh_loaded(id);
                         }
-                        self.refresh(id, true);
-                        self.send(id, "get_commands", Value::Null, Pending::Commands);
                         if starting && self.view == View::Settings && self.settings.data.is_none() {
                             self.load_settings();
                         }
@@ -849,6 +901,22 @@ impl DesktopApp {
                 let kind = cmd_id
                     .and_then(|c| w.pending.remove(&c))
                     .unwrap_or(Pending::Plain);
+                if let Pending::Switch(path) = kind {
+                    if success && !w.matches_path(&path) {
+                        w.want_session.get_or_insert(path);
+                        w.status = Status::Failed(
+                            "后端已确认切换，但没有收到对应的会话内容。请重启工作区重试。".into(),
+                        );
+                        return;
+                    }
+                    if !success {
+                        w.error = Some(format!("打开会话失败：{}", error.unwrap_or_default()));
+                    }
+                    if !self.resume_open(id) {
+                        self.refresh_loaded(id);
+                    }
+                    return;
+                }
                 if let Pending::Close(action) = kind {
                     if success {
                         self.finish_close(id, action, cx);
@@ -870,6 +938,9 @@ impl DesktopApp {
                     } else {
                         self.close_failed(id, error.unwrap_or_default(), cx);
                     }
+                    if action == CloseAction::Idle && self.exiting.is_none() {
+                        self.resume_open(id);
+                    }
                     return;
                 }
                 if let Pending::Settings(reply) = kind {
@@ -881,6 +952,7 @@ impl DesktopApp {
                         w.composer.recover(text);
                     }
                     w.error = Some(format!("{command}：{}", error.unwrap_or_default()));
+                    self.resume_open(id);
                     return;
                 }
                 match kind {
@@ -1078,12 +1150,17 @@ impl DesktopApp {
                         }
                     }
                     Pending::Plain
+                    | Pending::Switch(_)
                     | Pending::SessionChange
                     | Pending::Settings(_)
                     | Pending::Close(_) => {}
                 }
             }
             Incoming::Closed => {
+                w.want_session = w
+                    .opening_path()
+                    .map(str::to_owned)
+                    .or_else(|| w.session_file.clone());
                 w.client = None;
                 w.disconnect();
                 w.view.disconnected(now_ms());
@@ -1095,7 +1172,7 @@ impl DesktopApp {
                 self.exiting = None;
             }
         }
-        let _ = cx;
+        self.resume_open(id);
     }
 
     pub(crate) fn refresh_preferences(&mut self, models: bool) {
@@ -1122,48 +1199,66 @@ impl DesktopApp {
         }
     }
 
+    fn refresh_loaded(&mut self, id: u64) {
+        self.refresh(id, true);
+        self.send(id, "get_commands", Value::Null, Pending::Commands);
+    }
+
+    fn resume_open(&mut self, id: u64) -> bool {
+        if self.exiting.is_some() {
+            return false;
+        }
+        let Some(path) = self.ws_mut(id).and_then(Workspace::take_open) else {
+            return false;
+        };
+        self.send(
+            id,
+            "switch_session",
+            json!({"sessionPath":path}),
+            Pending::Switch(path),
+        );
+        self.ws(id).is_some_and(|w| w.opening_path().is_some())
+    }
+
     pub fn select(&mut self, id: u64, cx: &mut Context<Self>) {
         self.rename = None;
         self.current = Some(id);
         self.view = View::Chat;
         self.menu = None;
+        if let Some(w) = self.ws_mut(id) {
+            w.expanded = true;
+        }
         self.start(id, cx);
-        if self.ws(id).is_some_and(|w| w.status == Status::Ready) {
+        if !self.resume_open(id)
+            && self
+                .ws(id)
+                .is_some_and(|w| w.status == Status::Ready && !w.changing_session())
+        {
             self.send(id, "get_state", Value::Null, Pending::State);
         }
 
         self.save_config();
     }
 
-    pub fn toggle_expanded(&mut self, id: u64) {
-        if let Some(w) = self.ws_mut(id) {
-            w.expanded = !w.expanded;
+    pub fn toggle_expanded(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(w) = self.ws_mut(id) else {
+            return;
+        };
+        w.expanded = !w.expanded;
+        if w.expanded {
+            if w.status == Status::Ready && !w.listing() {
+                self.send(id, "list_sessions", Value::Null, Pending::ListSessions);
+            } else {
+                self.start(id, cx);
+            }
         }
     }
 
     pub fn open_session(&mut self, id: u64, path: String, cx: &mut Context<Self>) {
-        if self.ws(id).is_some_and(|w| w.status != Status::Ready) {
-            if let Some(w) = self.ws_mut(id) {
-                w.want_session = Some(path);
-            }
-            self.select(id, cx);
-            return;
+        if let Some(w) = self.ws_mut(id) {
+            w.want_session = Some(path);
         }
         self.select(id, cx);
-        let Some(w) = self.ws_mut(id) else { return };
-        if w.matches_path(&path) && w.can_submit() {
-            return;
-        }
-        if w.view.running {
-            w.error = Some("这个工作区正在运行，等它结束或中断后再切换会话".into());
-            return;
-        }
-        self.send(
-            id,
-            "switch_session",
-            json!({ "sessionPath": path }),
-            Pending::SessionChange,
-        );
     }
 
     pub fn new_session(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -1268,7 +1363,10 @@ impl DesktopApp {
             } else {
                 Status::Missing
             };
-            w.want_session = w.session_file.clone();
+            w.want_session = w
+                .opening_path()
+                .map(str::to_owned)
+                .or_else(|| w.session_file.clone());
         }
         self.start(id, cx);
     }
@@ -1567,9 +1665,55 @@ impl DesktopApp {
 
 #[cfg(test)]
 mod tests {
-    use super::Stats;
+    use super::{CloseAction, Pending, Stats, Status, Workspace, WorkspaceEntry};
+    fn workspace() -> Workspace {
+        let dir = std::env::temp_dir();
+        Workspace::new(1, WorkspaceEntry::new(dir.clone()), &dir.join("test.json"))
+    }
+    #[test]
+    fn opening_waits_for_startup_and_idle_close() {
+        let mut w = workspace();
+        w.want_session = Some("a".into());
+        assert!(w.take_open().is_none());
+        w.status = Status::Starting;
+        assert!(w.take_open().is_none());
+        w.status = Status::Ready;
+        w.pending
+            .insert("idle".into(), Pending::Close(CloseAction::Idle));
+        assert!(w.take_open().is_none());
+        w.pending.clear();
+        assert_eq!(w.take_open().as_deref(), Some("a"));
+    }
+    #[test]
+    fn rapid_clicks_only_open_last_target() {
+        let mut w = workspace();
+        w.status = Status::Ready;
+        w.pending
+            .insert("switch".into(), Pending::Switch("a".into()));
+        w.want_session = Some("b".into());
+        assert!(w.take_open().is_none());
+        w.want_session = Some("c".into());
+        w.pending.clear();
+        w.session_file = Some("a".into());
+        assert_eq!(w.take_open().as_deref(), Some("c"));
+        w.want_session = Some("a".into());
+        assert!(w.take_open().is_none());
+        assert!(w.opening_path().is_none());
+    }
     use serde_json::json;
 
+    #[test]
+    fn slow_open_is_only_reported_for_stalled_loads() {
+        let mut w = workspace();
+        w.status = Status::Ready;
+        w.last_active = std::time::Instant::now() - std::time::Duration::from_secs(16);
+        assert!(!w.slow_open());
+        w.pending
+            .insert("switch".into(), Pending::Switch("b".into()));
+        assert!(w.slow_open());
+        w.view.running = true;
+        assert!(!w.slow_open());
+    }
     #[test]
     fn context_stats_belong_to_the_active_session() {
         let mut data = json!({"sessionId":"a","stats":{"sessionId":"a","contextTokens":25,"contextWindow":100,"reserveTokens":5}});

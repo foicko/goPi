@@ -26,7 +26,8 @@ impl DesktopApp {
                                 w.error = Some(format!("草稿保存失败：{err}"));
                                 redraw = true;
                             }
-                            redraw |= w.view.running && Some(w.id) == app.current;
+                            redraw |=
+                                (w.view.running || w.slow_open()) && Some(w.id) == app.current;
                         }
                         if redraw {
                             cx.notify();

@@ -285,7 +285,7 @@ impl DesktopApp {
                     },
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.toggle_expanded(id);
+                    this.toggle_expanded(id, cx);
                     cx.notify();
                 })),
             )
@@ -354,7 +354,14 @@ impl DesktopApp {
                 &self.config.pinned_sessions,
                 self.show_archived,
             );
-            if visible.is_empty() && (!query.is_empty() || self.show_archived) {
+            if visible.is_empty() && (w.status == Status::Starting || w.listing()) {
+                sessions = sessions.child(
+                    div()
+                        .text_label()
+                        .text_color(rgb(MUTED))
+                        .child("正在加载会话…"),
+                );
+            } else if visible.is_empty() && (!query.is_empty() || self.show_archived) {
                 sessions = sessions.child(div().text_label().text_color(rgb(FAINT)).child(
                     if query.is_empty() {
                         "暂无归档会话"
@@ -381,7 +388,9 @@ impl DesktopApp {
     ) -> impl IntoElement {
         let ws = workspace.id;
         let running = active && workspace.phase().is_some();
-        let selected = active && self.current == Some(ws);
+        let opening = session.is_some_and(|s| workspace.opening_path() == Some(s.path.as_str()));
+        let selected =
+            self.current == Some(ws) && (opening || active && workspace.opening_path().is_none());
         let pinned = session.is_some_and(|s| self.config.pinned_sessions.contains(&s.path));
         let mut title = session.map_or("新会话", |s| s.title.as_str()).to_owned();
         if pinned {
@@ -429,6 +438,9 @@ impl DesktopApp {
                     .px_2()
                     .py_1()
                     .cursor_pointer()
+                    .when(opening, |d| {
+                        d.child(div().text_color(rgb(MUTED)).child("打开中…"))
+                    })
                     .when(running, |d| {
                         d.child(
                             status_dot(if workspace.view.approval_pending() {

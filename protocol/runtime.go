@@ -110,7 +110,15 @@ func (e SessionLoadedEvent) MarshalJSON() ([]byte, error) {
 	}{SessionLoaded, e.SessionID, msgs, e.Usage, e.CompactionUsage, e.TaskDurations})
 }
 
+const RequestPhase = "request_phase"
+const PromptReturned = "prompt_returned"
+
+type ReturnedPrompt struct {
+	Text   string            `json:"text"`
+	Images []ai.ImageContent `json:"images,omitempty"`
+}
 type QueueUpdateEvent struct {
+	Returned  []ReturnedPrompt
 	Steering  []string
 	FollowUp  []string
 	Discarded []string

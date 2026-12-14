@@ -11,6 +11,8 @@ import (
 	"image/jpeg"
 	"image/png"
 	"strings"
+
+	"golang.org/x/image/bmp"
 )
 
 type ImageResizeOptions struct {
@@ -70,6 +72,21 @@ func normalizeImageMimeType(mime string) string {
 }
 
 func ProcessImage(data []byte, mime string, opts ImageResizeOptions) ProcessedImage {
+	if mime == "image/bmp" {
+		cfg, err := bmp.DecodeConfig(bytes.NewReader(data))
+		if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 32_000_000/cfg.Height {
+			return ProcessedImage{Message: "[Image omitted: could not be converted to a supported inline image format.]"}
+		}
+		img, err := bmp.Decode(bytes.NewReader(data))
+		if err != nil {
+			return ProcessedImage{Message: "[Image omitted: invalid bitmap.]"}
+		}
+		var buf bytes.Buffer
+		if err = png.Encode(&buf, img); err != nil {
+			return ProcessedImage{Message: "[Image omitted: bitmap conversion failed.]"}
+		}
+		data, mime = buf.Bytes(), "image/png"
+	}
 	normalized := normalizeImageMimeType(mime)
 	if normalized == "" {
 		return ProcessedImage{Message: "[Image omitted: could not be converted to a supported inline image format.]"}

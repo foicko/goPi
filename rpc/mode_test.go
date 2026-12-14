@@ -635,3 +635,24 @@ func TestPagedStateSeparatesActiveBranchFromSessionTotals(t *testing.T) {
 		t.Fatalf("unexpected default state: %s, %v", data, err)
 	}
 }
+
+func TestWriterReportsBrokenPipe(t *testing.T) {
+	r, w := io.Pipe()
+	r.Close()
+	defer w.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	output := newWriter(w, cancel)
+	output.write(map[string]string{"type": "test"})
+	if err := output.finish(); err == nil || ctx.Err() == nil {
+		t.Fatal(err, ctx.Err())
+	}
+}
+func TestPagedQueueRestoresImages(t *testing.T) {
+	var buf bytes.Buffer
+	m := mode{out: &writer{w: &buf}, history: &historySnapshot{}}
+	m.emit(protocol.QueueUpdateEvent{Discarded: []string{"placeholder"}, Returned: []protocol.ReturnedPrompt{{Text: "draft", Images: []ai.ImageContent{{Data: "YWJj", MimeType: "image/png"}}}}})
+	if got := buf.String(); strings.Contains(got, "placeholder") || !strings.Contains(got, "YWJj") || !strings.Contains(got, protocol.PromptReturned) {
+		t.Fatal(got)
+	}
+}

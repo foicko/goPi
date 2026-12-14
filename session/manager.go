@@ -21,6 +21,8 @@ import (
 	"gopi/internal/filelock"
 )
 
+var ErrChanged = errors.New("session changed in another process; reopen it before continuing")
+
 type Manager struct {
 	mu         sync.Mutex
 	cwd        string
@@ -148,9 +150,12 @@ func (m *Manager) persist(e *Entry) error {
 		return err
 	}
 	if end != m.size {
-		return errors.New("session changed in another process; reopen it before continuing")
+		return ErrChanged
 	}
-	if _, err := f.Write(buf.Bytes()); err != nil {
+	if _, err = f.Write(buf.Bytes()); err == nil {
+		err = f.Sync()
+	}
+	if err != nil {
 		return errors.Join(err, f.Truncate(m.size))
 	}
 	m.size += int64(buf.Len())
@@ -178,7 +183,7 @@ func (m *Manager) flushLocked() error {
 	}
 	defer os.Remove(f.Name())
 	_, writeErr := f.Write(buf.Bytes())
-	if err := errors.Join(writeErr, f.Close()); err != nil {
+	if err := errors.Join(writeErr, f.Sync(), f.Close()); err != nil {
 		return err
 	}
 	if err := os.Link(f.Name(), m.file); err != nil {

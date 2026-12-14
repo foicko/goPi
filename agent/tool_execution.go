@@ -124,14 +124,24 @@ func executeToolCallsParallel(ctx context.Context, cur *Context, msg *ai.Assista
 	}
 
 	var wg sync.WaitGroup
+	var panics sync.Once
+	var failure any
 	for _, run := range runs {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer func() {
+				if v := recover(); v != nil {
+					panics.Do(func() { failure = v })
+				}
+			}()
 			run()
 		}()
 	}
 	wg.Wait()
+	if failure != nil {
+		panic(failure)
+	}
 
 	messages := make([]*ai.ToolResultMessage, len(finals))
 	for i, fin := range finals {

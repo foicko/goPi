@@ -367,3 +367,51 @@ func TestRunSettingsSnapshot(t *testing.T) {
 		t.Fatal("run settings did not follow the selected snapshot")
 	}
 }
+
+func TestResponsesOverrides(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	if _, err := Load(path, Overrides{API: ai.APIOpenAIResponses}); err == nil {
+		t.Fatal("must not guess an Anthropic model")
+	}
+	s, err := Load(path, Overrides{API: ai.APIOpenAIResponses, Model: "test-model"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.cli.APIKey != "$OPENAI_API_KEY" {
+		t.Fatal("incorrect responses key variable")
+	}
+}
+
+func TestSettingsReadersAllowReplacement(t *testing.T) {
+	writer, path := load(t, twoProviders, Overrides{})
+	reader, err := Load(path, Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				done <- nil
+				return
+			default:
+				if err := reader.reloadLocked(); err != nil {
+					done <- err
+					return
+				}
+			}
+		}
+	}()
+	for i := 0; i < 30; i++ {
+		if err := writer.SetDefaults(DefaultsUpdate{AutoRetry: ptr(i%2 == 0)}); err != nil {
+			t.Error(err)
+			break
+		}
+	}
+	close(stop)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

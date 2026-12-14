@@ -33,15 +33,17 @@ type AgentSession struct {
 	recordedThinking          string
 	persistErr                error
 	unsaved                   []sessionMessage
+	conflictFile              string
 	overflowRecoveryAttempted bool
 	// Only the active Run or Compact accesses the last ordinary model request.
 	lastModelRequest *compaction.RequestSnapshot
 	retryCancel      chan struct{}
 	busy             bool
 
-	queueMu     sync.Mutex
-	runIO       *protocol.RunIO
-	queueLabels map[*ai.UserMessage]string
+	queueMu       sync.Mutex
+	runIO         *protocol.RunIO
+	queueLabels   map[*ai.UserMessage]string
+	queueOriginal map[*ai.UserMessage]protocol.ReturnedPrompt
 }
 
 // Runtime contains the operations affected by per-session model settings.
@@ -106,9 +108,12 @@ func (s *AgentSession) ReloadContextFiles() ([]string, error) {
 		s.prompt.ContextFiles, s.prompt.Skills = r.ContextFiles, r.Skills
 		s.prompt.Preamble, s.prompt.CustomPrompt, s.prompt.AppendSystemPrompt = r.Preamble, r.SystemPrompt, r.AppendSystemPrompt
 		s.skills, s.templates = r.Skills, r.PromptTemplates
+		opts := s.prompt
 		s.mu.Unlock()
-		s.agent.SetSystemPrompt(BuildSystemPrompt(s.prompt))
+		s.agent.SetSystemPrompt(BuildSystemPrompt(opts))
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	paths := make([]string, 0, len(s.prompt.ContextFiles))
 	for _, file := range s.prompt.ContextFiles {
 		paths = append(paths, file.Path)
@@ -138,6 +143,9 @@ func (s *AgentSession) FlushPending() error {
 func (s *AgentSession) flushPending() error {
 	for len(s.unsaved) > 0 {
 		if _, err := s.unsaved[0].appendTo(s.session); err != nil {
+			if errors.Is(err, session.ErrChanged) {
+				return s.saveConflict()
+			}
 			return fmt.Errorf("仍有会话记录未保存，已保留当前会话。请检查文件权限或其他进程的写入冲突：%w", err)
 		}
 		s.unsaved[0] = sessionMessage{}
@@ -145,6 +153,23 @@ func (s *AgentSession) flushPending() error {
 	}
 	s.unsaved = nil
 	return nil
+}
+
+// Keep the live session identity stable until the host explicitly switches.
+func (s *AgentSession) saveConflict() error {
+	branch, err := s.session.CreateBranchedSession(s.session.LeafID())
+	if err != nil {
+		return fmt.Errorf("无法保存冲突副本，已保留待写记录：%w", err)
+	}
+	for _, record := range s.unsaved {
+		if _, err = record.appendTo(branch); err != nil {
+			return fmt.Errorf("冲突副本不完整，已保留待写记录：%w", err)
+		}
+	}
+	s.unsaved = nil
+	s.conflictFile = branch.File()
+	_, _ = branch.AppendSessionInfo("冲突恢复 · " + s.session.SessionName())
+	return fmt.Errorf("会话已被其他进程修改，未保存消息已另存至 %s。请从会话列表打开该副本或切换会话", s.conflictFile)
 }
 
 func (s *AgentSession) Run(ctx context.Context, req protocol.RunRequest, io protocol.RunIO) error {
@@ -157,6 +182,9 @@ func (s *AgentSession) Run(ctx context.Context, req protocol.RunRequest, io prot
 	s.mu.Unlock()
 	if err := s.flushPending(); err != nil {
 		return err
+	}
+	if s.conflictFile != "" {
+		return fmt.Errorf("请打开冲突副本 %s 或切换会话", s.conflictFile)
 	}
 	if err := s.recordSettings(); err != nil {
 		return err
@@ -211,6 +239,9 @@ func (s *AgentSession) Run(ctx context.Context, req protocol.RunRequest, io prot
 	defer s.closeQueue(ctx, true)
 
 	s.checkBeforePrompt(ctx, io)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	if err := s.agent.Run(ctx, req, io); err != nil {
 		return err
@@ -231,6 +262,9 @@ func (s *AgentSession) Run(ctx context.Context, req protocol.RunRequest, io prot
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if errors.Is(s.persistErr, session.ErrChanged) {
+		return s.saveConflict()
+	}
 	if s.persistErr != nil {
 		return fmt.Errorf("本轮会话未完整保存。已有的工具操作可能已生效，继续发送时会先尝试补写记录：%w", s.persistErr)
 	}

@@ -162,7 +162,7 @@ func formatShellOutput(ctx context.Context, e env.Env, cfg shellToolConfig, res 
 		return text, nil
 	}
 
-	fullPath := saveFullOutput(ctx, e, cfg, output)
+	fullPath := saveFullOutput(context.WithoutCancel(ctx), e, cfg, output)
 	startLine := tr.TotalLines - tr.OutputLines + 1
 	endLine := tr.TotalLines
 	switch {

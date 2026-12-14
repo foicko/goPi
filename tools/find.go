@@ -106,6 +106,9 @@ func executeFind(ctx context.Context, e env.Env, pattern, searchDir string, limi
 	}
 
 	m := newFindMatcher(pattern)
+	if expandBraces(m.pattern) == nil {
+		return agent.ToolResult{}, errors.New("glob pattern too complex")
+	}
 	root := strings.TrimRight(strings.ReplaceAll(searchPath, `\`, "/"), "/")
 	var results []string
 	resultLimitReached := false

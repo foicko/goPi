@@ -35,7 +35,7 @@ var grepSchema = json.RawMessage(`{
     "glob": {"type": "string", "description": "Filter files by glob pattern relative to path, e.g. 'src/**/*.ts'. Without '/', e.g. '*.ts', it matches file names at any depth"},
     "ignoreCase": {"type": "boolean", "description": "Case-insensitive search (default: false)"},
     "literal": {"type": "boolean", "description": "Treat pattern as literal string instead of regex (default: false)"},
-    "context": {"type": "number", "description": "Number of lines to show before and after each match (default: 0)"},
+    "context": {"type": "number", "description": "Number of lines to show before and after each match (default: 0, maximum: 1000)"},
     "limit": {"type": "number", "description": "Maximum number of matches to return (default: 100)"}
   },
   "required": ["pattern"]
@@ -264,7 +264,10 @@ func executeGrep(ctx context.Context, e env.Env, p grepParams) (agent.ToolResult
 
 	contextLines := 0
 	if p.Context != nil && *p.Context > 0 {
-		contextLines = int(math.Min(math.Floor(*p.Context), 1e9))
+		if *p.Context > 1000 {
+			return agent.ToolResult{}, errors.New("context cannot exceed 1000 lines")
+		}
+		contextLines = int(math.Floor(*p.Context))
 	}
 	g := &grepState{limit: effectiveLimit(p.Limit, grepDefaultLimit), context: contextLines}
 
@@ -273,6 +276,9 @@ func executeGrep(ctx context.Context, e env.Env, p grepParams) (agent.ToolResult
 		g.searchFile(ctx, e, searchPath, name[strings.LastIndex(name, "/")+1:], re)
 	} else {
 		filter := newGrepGlob(p.Glob)
+		if filter != nil && len(filter.patterns) == 0 {
+			return agent.ToolResult{}, errors.New("glob pattern too complex")
+		}
 		err := walkTree(ctx, e, searchPath, walkOptions{}, func(rel string, d fs.DirEntry) error {
 			if d.IsDir() {
 				if filter != nil && filter.negate && filter.matches(rel) {

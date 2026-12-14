@@ -1,7 +1,10 @@
 package env
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"errors"
 	"io"
 	"io/fs"
 	"os"
@@ -59,18 +62,65 @@ func (l *Local) Open(ctx context.Context, path string) (io.ReadCloser, error) {
 }
 
 func (l *Local) WriteFile(ctx context.Context, path string, data []byte) error {
+	return l.replace(ctx, path, data, nil, false)
+}
+
+func (l *Local) ReplaceIfUnchanged(ctx context.Context, path string, data, original []byte) error {
+	return l.replace(ctx, path, data, original, true)
+}
+
+func (l *Local) replace(ctx context.Context, path string, data, original []byte, check bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	p := l.Abs(path)
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+	info, err := os.Lstat(p)
+	if err == nil && info.Mode()&fs.ModeSymlink != 0 {
+		p, err = filepath.EvalSymlinks(p)
+		if err != nil {
+			return err
+		}
+		info, err = os.Stat(p)
+	}
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	mode := fs.FileMode(0o644)
-	if info, err := os.Stat(p); err == nil {
-		mode = info.Mode().Perm()
+	if info != nil && (!info.Mode().IsRegular() || info.Mode().Perm()&0222 == 0) {
+		return errors.New("cannot replace a read-only or non-regular file")
 	}
-	return os.WriteFile(p, data, mode)
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	// Use the normal creation mode for new files so the process umask applies.
+	mode := fs.FileMode(0644)
+	if info != nil {
+		mode = 0600
+	}
+	f, err := os.OpenFile(filepath.Join(dir, ".gopi-write-"+rand.Text()), os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.Write(data); err == nil && info != nil {
+		err = f.Chmod(info.Mode().Perm())
+	}
+	if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
+		return err
+	}
+	if check {
+		current, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(current, original) {
+			return errors.New("file changed during edit; read it again before retrying")
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), p)
 }
 
 func (l *Local) Stat(ctx context.Context, path string) (fs.FileInfo, error) {

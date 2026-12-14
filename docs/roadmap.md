@@ -32,6 +32,6 @@ goPi 是 pi 的 Go 移植，界面是 `desktop/` 的原生桌面端（GPUI），
 - OpenAI Chat Completions（各厂商兼容差异大）、OpenAI 独占扩展字段。
 - 内置模型目录与价格表（因此不算费用）、`branch_summary` 与会话树浏览器。
 
-## 下一步
+## 桌面端现状
 
-桌面端：一体化标题栏、设置页（服务商 / 对话 / 工作区 / 通用）、UI 打磨，见 [desktop-prototype.md](desktop-prototype.md)。
+一体化标题栏、设置页、活动折叠、草稿恢复、会话归档和 Markdown 导出均已实现。详见 [桌面端说明](desktop-prototype.md)。

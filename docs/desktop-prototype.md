@@ -27,6 +27,8 @@ cargo +stable-x86_64-pc-windows-msvc run --manifest-path desktop/Cargo.toml -- -
 
 | 文件 | 内容 |
 |---|---|
+| `assets.rs`、`display.rs`、`scale.rs` | 图标资源、窗口布局和界面缩放 |
+| `instance.rs` | Windows 单实例管道。窗口接收请求后才确认，退出过程中启动的新实例会重试 |
 | `rpc.rs` | `RpcClient`：`CREATE_NO_WINDOW` 启动 `gopi -rpc -paged-history -cwd`。读线程按 `\n` 切行，送进通道。stderr 转到桌面端的 stderr。Drop 时关 stdin，在后台等待退出，超过 10 秒才强制清理 |
 | `state.rs` | `SessionView::apply(event)`。RPC 事件没有 Envelope，所以不按 id 去重；时间用收到事件的时刻；历史消息按页向前加载，工具输出和图片按需获取 |
 | `workspaces.rs` | `desktop.json` 读写（先写临时文件再改名）。文件读坏了就在侧栏报错，不覆盖。还存 `idle_minutes`（空闲关闭，默认 10，0 = 从不）和 `restore_last`（启动时回到上次的会话，默认是） |
@@ -59,7 +61,7 @@ cargo +stable-x86_64-pc-windows-msvc run --manifest-path desktop/Cargo.toml -- -
 - **交互通过 RPC**。桌面端通过 `gopi -rpc` 调用 Go agent。
 - **多个文件夹作为工作区**：像 Codex、Claude 的桌面端那样，侧栏可以添加多个项目文件夹，每个文件夹下面列出自己的会话。
 - **界面 = reduce(事件)**。`session_loaded` 重置视图，之后每个事件只追加或更新条目。
-- **原型只做"能用来写代码"的最小闭环**：管理工作区、看会话、发消息、看流式输出和工具调用、审批、中断、换会话，加一个设置页（服务商和模型、对话选项、工作区、通用）。文件树、会话导出和图片交互仍待实现。
+- **原型只做"能用来写代码"的最小闭环**：管理工作区、看会话、发消息、看流式输出和工具调用、审批、中断、换会话，加一个设置页（服务商和模型、对话选项、工作区、通用）。支持归档和恢复会话、导出 Markdown、粘贴图片以及恢复带图片的消息。文件树仍待实现。
 
 ## 2. 工作区和进程结构
 
@@ -83,7 +85,7 @@ cargo +stable-x86_64-pc-windows-msvc run --manifest-path desktop/Cargo.toml -- -
 - **会话只属于创建它的文件夹**，模型不能改变工作目录，只有用户（宿主）能选文件夹。这一点借鉴 dsh 的 `docs/subsystems/working-directory.md`（"A Session works in one directory"），goPi 的会话文件本来就按 cwd 分目录存放。
 - **文件夹不见了**（被删或移走）：侧栏里这个工作区标灰，提示"找不到文件夹"，可以移除或重新定位；不自动删会话文件。
 - 子进程用 `CREATE_NO_WINDOW` 启动，stderr 写到桌面端日志。后端按 `GOPI_BIN`、桌面 exe 同目录、Cargo 构建产物的顺序选择。
-- 关闭窗口时先保存草稿，再向各工作区发送 `prepare_close` 并允许中断当前任务。写入失败会暂停退出并显示对应工作区的错误。全部确认后才关闭窗口和子进程的 stdin，后台等待子进程退出最多 10 秒。
+- 关闭窗口时等待空闲回收结束，保存草稿并向各工作区发送 `prepare_close`（`checkOnly: true`）。全部通过后，再允许中断当前任务并补写会话。写入失败会暂停退出并显示对应工作区的错误。全部确认后才关闭窗口和子进程的 stdin，后台等待子进程退出最多 10 秒。
 - 空闲回收和移除工作区也先请求 `prepare_close`，不允许中断运行中的任务。写入失败时保留进程，用户可在恢复写入后重试。
 - 任务耗时、侧栏和系统通知使用同一份最终状态。最后一次模型回复出错时，即使 RPC 命令本身成功，任务仍显示出错。自动重试成功以后按最后一次回复显示完成。
 - 子进程意外退出：那个工作区显示横幅和"重启"按钮，重启后 `session_loaded` 恢复界面，其他工作区不受影响。
@@ -112,9 +114,9 @@ cargo +stable-x86_64-pc-windows-msvc run --manifest-path desktop/Cargo.toml -- -
 |---|---|---|---|
 | 侧栏 | `nav.projects` | 每个工作区都有新建入口。展开后可打开保存过的会话，删除会话须二次确认 | `list_sessions`、`new_session`、`switch_session`、`delete_session` |
 | 对话 | `main.activity` + `main.artifact` | 用户消息、助手文字（Markdown）、可折叠的思考、工具调用卡片（参数 + 结果，edit/write 显示 diff）、重试/压缩提示、"用时" | 事件流 |
-| 审批 | `approval.approve` | **内嵌在工具卡片里**（不弹窗）：允许一次 / 总是允许 / 拒绝 | `approve` |
-| 输入框 | 配方 `agent-chat` 的 `footer.composer` | 空闲时发送；运行中发送 = 插话（`steer`），Alt+Enter = 追加（`follow_up`）；Esc 中断 | `prompt`、`steer`、`follow_up`、`abort` |
-| 输入栏底部 | — | 左：模型菜单（按服务商分组，没 key 的灰掉；下方一排思考强度）。右：审批模式菜单（默认审批 / Turbo）、上下文圆环（点开：已用百分比、"指令和工具 / 对话 / 剩余"三段、自动压缩阈值线、"立即压缩"）、发送 / 停止 | `get_available_models`、`set_model`、`set_thinking_level`、`set_approval_mode`、`get_session_stats`、`compact` |
+| 审批 | `approval.approve` | 固定在输入框上方：允许一次 / 总是允许 / 拒绝 | `approve` |
+| 输入框 | 配方 `agent-chat` 的 `footer.composer` | 空闲时发送；运行中发送 = 插话（`steer`），Ctrl+Enter = 追加（`follow_up`）；Esc 中断 | `prompt`、`steer`、`follow_up`、`abort` |
+| 输入栏底部 | — | 左：模型菜单（按服务商分组，没 key 的灰掉；下方一排思考强度）。右：审批模式菜单（默认审批 / Turbo）、上下文圆环（点开：已用百分比、"指令和工具 / 对话 / 剩余"三段、自动压缩阈值线、"立即压缩"）、发送 / 停止 | `get_available_models`、`set_model`、`set_thinking_level`、`set_approval_mode`、`get_state`、`compact` |
 | 标题栏 | — | 工作区名 › 会话名、运行状态 | `get_state` |
 
 遵守配方里的两条约束：
@@ -122,7 +124,7 @@ cargo +stable-x86_64-pc-windows-msvc run --manifest-path desktop/Cargo.toml -- -
 - **活动只追加**（`activity-must-be-append-only`）：工具卡片只会从"等待审批 → 运行中 → 完成 / 失败"往前走，失败就在原处标红，不改写之前的条目。
 - **每个视图只有一个主操作**（`single-primary-action`）：输入框的"发送"和审批卡片的"允许"是各自区域里唯一的实心按钮，"总是允许""拒绝""添加文件夹"用次要样式。
 
-原型仍未实现右侧面板、导出、深色以外的主题、git worktree 和多窗口。
+原型仍未实现右侧面板、深色以外的主题、git worktree 和多窗口。
 
 ### 设置页
 
@@ -147,6 +149,10 @@ desktop/
   build.rs            构建配套的 Go 后端和 Windows 图标资源
   src/
     main.rs           窗口与应用入口
+    assets.rs         图标与内置资源
+    display.rs        窗口布局尺寸
+    instance.rs       Windows 单实例请求转发
+    scale.rs          字号和界面缩放
     app.rs            工作区生命周期、请求匹配、事件分发
     workspaces.rs     desktop.json 读写
     rpc.rs            子进程生命周期、JSONL 收发
@@ -185,7 +191,7 @@ desktop/
 |---|---|---|
 | M0 探路 | 定工具链和 GPUI 版本；空窗口 + 启动 `gopi -rpc -demo`，把事件打印到日志 | Windows 上编译运行通过，测出空窗口的启动时间和内存 |
 | M1 只读 | `state.rs` + 对话视图：启动后显示 `session_loaded` 的历史，demo 模式下流式显示 | 黄金流单测通过；demo 回复流畅 |
-| M2 交互 | 输入框、中断、内嵌审批 | 用桌面端驱动真实模型改一个文件 |
+| M2 交互 | 输入框、中断、输入框上方审批 | 用桌面端驱动真实模型改一个文件 |
 | M3 工作区 | `desktop.json`、添加 / 移除文件夹、按需启动和空闲关闭、侧栏分组、会话新建和切换 | 两个工作区同时运行互不影响；重启桌面端后回到上次的会话 |
 | M4 收尾 | 测性能表；子进程崩溃恢复；打包（exe + gopi.exe 放一起） | 第 5 节的指标达标或写明差距 |
 

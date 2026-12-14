@@ -416,7 +416,11 @@ impl DesktopApp {
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if let Some(w) = this.ws_mut(id) {
-                        w.composer.restore();
+                        if let Err(e) = w.composer.restore() {
+                            w.error = Some(e);
+                            cx.notify();
+                            return;
+                        }
                         this.sync_editor(window, cx);
                     }
                     cx.notify();

@@ -58,15 +58,20 @@ type mode struct {
 	pending    map[string]chan protocol.Decision
 	closing    bool
 
-	async sync.WaitGroup
+	async         sync.WaitGroup
+	discovery     context.Context
+	stopDiscovery context.CancelFunc
 }
 
 func Run(ctx context.Context, o Options) error {
 	if o.Runner == nil {
 		return errors.New("RPC requires a session")
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	output := newWriter(o.Out, cancel)
 	m := &mode{
-		out:     &writer{w: o.Out},
+		out:     output,
 		host:    o.Host,
 		needs:   o.NeedsApproval,
 		pending: map[string]chan protocol.Decision{},
@@ -99,7 +104,7 @@ loop:
 			break loop // Ctrl+C / SIGTERM
 		}
 	}
-	return errors.Join(err, m.prepareClose(true))
+	return errors.Join(err, m.prepareClose(true), output.finish())
 }
 
 // The command reader stays paused until all previously submitted work settles.
@@ -115,6 +120,11 @@ func (m *mode) prepareClose(cancelRunning bool) error {
 	if cancel != nil {
 		cancel()
 		<-done
+	}
+	if m.stopDiscovery != nil {
+		m.stopDiscovery()
+		m.stopDiscovery = nil
+		m.discovery = nil
 	}
 	m.async.Wait()
 	m.mu.Lock()
@@ -161,6 +171,16 @@ func (m *mode) handle(ctx context.Context, cmd Command) (resp Response, ok bool)
 		return m.submit(ctx, cmd, true)
 
 	case "prepare_close":
+		if cmd.CheckOnly {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			if !m.running {
+				if err := m.runner.Core().FlushPending(); err != nil {
+					return fail(id, t, err), true
+				}
+			}
+			return success(id, t, nil), true
+		}
 		if err := m.prepareClose(cmd.CancelRunning); err != nil {
 			return fail(id, t, err), true
 		}
@@ -331,7 +351,7 @@ func (m *mode) setRunnerLocked(r coding.Runtime) {
 
 func (m *mode) startPrompt(text string, images []ai.ImageContent) error {
 	prompt := userMessage(text, images)
-	return m.start(false, func(ctx context.Context, io protocol.RunIO, r coding.Runtime) error {
+	_, err := m.start(false, func(ctx context.Context, io protocol.RunIO, r coding.Runtime) error {
 		var delivered atomic.Bool
 		emit := io.Emit
 		io.Emit = func(ev any) {
@@ -343,7 +363,7 @@ func (m *mode) startPrompt(text string, images []ai.ImageContent) error {
 		if m.history != nil {
 			phase := func(name string) {
 				if ctx.Err() == nil {
-					emit(map[string]string{"type": "request_phase", "phase": name})
+					emit(map[string]string{"type": protocol.RequestPhase, "phase": name})
 				}
 			}
 			ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
@@ -358,34 +378,36 @@ func (m *mode) startPrompt(text string, images []ai.ImageContent) error {
 		err := r.Run(ctx, protocol.RunRequest{Prompt: prompt}, io)
 		if err != nil && !delivered.Load() {
 			if m.history != nil {
-				emit(map[string]any{"type": "prompt_returned", "text": text, "images": images})
+				emit(map[string]any{"type": protocol.PromptReturned, "text": text, "images": images})
 			} else if text != "" {
 				emit(protocol.QueueUpdateEvent{Discarded: []string{text}})
 			}
 		}
 		return err
 	})
+	return err
 }
 
-func (m *mode) start(compacting bool, op func(context.Context, protocol.RunIO, coding.Runtime) error) error {
+func (m *mode) start(compacting bool, op func(context.Context, protocol.RunIO, coding.Runtime) error) (<-chan struct{}, error) {
 	m.mu.Lock()
 	if m.closing {
 		m.mu.Unlock()
-		return errShutdown
+		return nil, errShutdown
 	}
 	if m.running {
 		m.mu.Unlock()
-		return errRunning
+		return nil, errRunning
 	}
 	m.running, m.compacting = true, compacting
-	m.done = make(chan struct{})
+	done := make(chan struct{})
+	m.done = done
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
 	runner, gate := m.runner, m.gate
 	m.mu.Unlock()
 
 	go m.operate(ctx, cancel, runner, gate, op)
-	return nil
+	return done, nil
 }
 
 func (m *mode) operate(ctx context.Context, cancel context.CancelFunc, r coding.Runtime, gate *protocol.ApprovalGate,
@@ -458,7 +480,7 @@ func (m *mode) trySubmit(text string, images []ai.ImageContent, followUp bool) (
 func (m *mode) compact(id, t, instructions string) (Response, bool) {
 	var result protocol.CompactionEndEvent
 	var opErr error
-	err := m.start(true, func(ctx context.Context, io protocol.RunIO, c coding.Runtime) error {
+	done, err := m.start(true, func(ctx context.Context, io protocol.RunIO, c coding.Runtime) error {
 		emit := io.Emit
 		io.Emit = func(ev any) {
 			if end, ok := ev.(protocol.CompactionEndEvent); ok {
@@ -472,9 +494,6 @@ func (m *mode) compact(id, t, instructions string) (Response, bool) {
 	if err != nil {
 		return fail(id, t, err), true
 	}
-	m.mu.Lock()
-	done := m.done
-	m.mu.Unlock()
 	m.later(func() Response {
 		<-done
 		switch {
@@ -604,15 +623,66 @@ func (m *mode) modelCommand(cmd Command) Response {
 func (m *mode) emit(ev any) {
 	if q, ok := ev.(protocol.QueueUpdateEvent); ok {
 		m.pendingCount.Store(int64(len(q.Steering) + len(q.FollowUp)))
+		if m.history != nil && len(q.Returned) > 0 {
+			for _, draft := range q.Returned {
+				m.out.write(map[string]any{"type": protocol.PromptReturned, "text": draft.Text, "images": draft.Images})
+			}
+			q.Discarded = nil
+			ev = q
+		}
 	}
 	m.out.write(ev)
 }
 
 func (m *mode) reply(r Response) { m.out.write(r) }
 
+// A stalled peer must not hold the session lock. Bound queued bytes and
+// fail the connection on overflow rather than silently dropping events.
+func newWriter(out io.Writer, cancel context.CancelFunc) *writer {
+	w := &writer{w: out, lines: make(chan []byte, 4096), done: make(chan struct{}), cancel: cancel}
+	go func() {
+		defer close(w.done)
+		for line := range w.lines {
+			n, err := out.Write(line)
+			w.pending.Add(-int64(len(line)))
+			if err == nil && n != len(line) {
+				err = io.ErrShortWrite
+			}
+			if err != nil {
+				w.fail(err)
+				return
+			}
+		}
+	}()
+	return w
+}
+
+func (w *writer) fail(err error) {
+	w.once.Do(func() { w.err = err; w.cancel() })
+}
+func (w *writer) finish() error {
+	w.mu.Lock()
+	w.closed = true
+	close(w.lines)
+	w.mu.Unlock()
+	select {
+	case <-w.done:
+		return w.err
+	case <-time.After(5 * time.Second):
+		return errors.New("RPC output did not drain")
+	}
+}
+
 type writer struct {
-	mu sync.Mutex
-	w  io.Writer
+	closed  bool
+	lines   chan []byte
+	done    chan struct{}
+	pending atomic.Int64
+	cancel  context.CancelFunc
+	once    sync.Once
+	err     error
+	mu      sync.Mutex
+	w       io.Writer
 }
 
 func (w *writer) write(v any) {
@@ -622,7 +692,22 @@ func (w *writer) write(v any) {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.w.Write(line)
+	if w.closed {
+		return
+	}
+	if w.lines == nil {
+		_, w.err = w.w.Write(line)
+		return
+	}
+	if w.pending.Add(int64(len(line))) <= 128<<20 {
+		select {
+		case w.lines <- line:
+			return
+		default:
+		}
+	}
+	w.pending.Add(-int64(len(line)))
+	w.fail(errors.New("RPC output queue full"))
 }
 
 func success(id, command string, data any) Response {

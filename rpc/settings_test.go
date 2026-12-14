@@ -112,3 +112,23 @@ func TestSettingsCommandsWithoutSettingsHost(t *testing.T) {
 	}
 	c.close()
 }
+
+type waitingDiscovery struct {
+	*fakeSettingsHost
+	started chan struct{}
+}
+
+func (h *waitingDiscovery) DiscoverModels(ctx context.Context, _ DiscoverRequest) ([]config.Model, error) {
+	close(h.started)
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+func TestCloseCancelsDiscovery(t *testing.T) {
+	h := &waitingDiscovery{&fakeSettingsHost{}, make(chan struct{})}
+	m := mode{host: h, runner: newSession(t, faux.New()), out: &writer{w: io.Discard}}
+	m.handle(t.Context(), Command{Type: "discover_models"})
+	<-h.started
+	if err := m.prepareClose(true); err != nil {
+		t.Fatal(err)
+	}
+}

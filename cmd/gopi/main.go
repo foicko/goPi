@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 
 	"gopi/ai"
 	"gopi/config"
@@ -100,7 +101,7 @@ func run() int {
 		fmt.Fprintln(os.Stderr, "gopi:", err)
 		return 2
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	return rpcMode(ctx, c, store)

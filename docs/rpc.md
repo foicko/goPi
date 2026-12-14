@@ -46,8 +46,13 @@ gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
 | `prompt` | `message`, `images?`, `streamingBehavior?` | `{disposition}` | 空闲时 `started`；运行中带 `streamingBehavior` 时 `queued` |
 | `steer` / `follow_up` | `message`, `images?` | `{disposition}` | 运行中 `queued`；**空闲时直接开始一次运行，`started`**（pi 会排队） |
 | `abort` | | | 中断，等会话空闲后才回复 |
-| `prepare_close` | `cancelRunning?` | | 等待收尾并补写记录。默认拒绝关闭正在运行的会话。显式传入 `true` 时先中断任务。命令本身不退出进程，失败时保留当前会话 |
+| `prepare_close` | `cancelRunning?`、`checkOnly?` | | `checkOnly: true` 优先，仅检查空闲会话能否补写，不中断任务。 等待收尾并补写记录。默认拒绝关闭正在运行的会话。显式传入 `true` 时先中断任务。命令本身不退出进程，失败时保留当前会话 |
 | `clear_queue` | | `{steering, followUp}` | 返回实际撤回的插话和追加消息。准备下一轮上下文时仍可撤回 |
+| `history_page` | `historyId`、`before` | 历史页 | 读取更早的消息 |
+| `history_detail` | `historyId`、`index` | `{content}` | 加载图片或工具结果 |
+| `fork_for_edit` | `entryId` 或 `editTimestamp` | `{text, images}` | 切换到分支并返回待编辑的消息 |
+| `export_markdown` | | `{markdown}` | 导出当前分支 |
+| `set_session_archived` | `sessionId`、`archived` | | 归档或恢复当前会话 |
 | `new_session` | | `{cancelled:false}` | 空闲时才行；pi 的 `parentSession` 被忽略 |
 | `get_state` | | `SessionState` | `model` 是 `{provider, model, thinkingLevel, label}`（演示模式没有）；`steeringMode` / `followUpMode` 固定 `one-at-a-time`；goPi 加了 `approvalMode` |
 | `set_model` | `provider`, `modelId` | 新的 `model` | 同时成为新会话的默认模型（pi 的 persist） |
@@ -76,7 +81,7 @@ gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
 | **`get_settings`**（goPi） | | 整份设置 | `config.Public`（服务商、默认模型、开关、`path`）。**永远不带 key 本身**，只有 `hasApiKey` / `apiKeyHint` / `apiKeyEnv` / `keyError`。下面的设置命令都在 `rpc/settings.go`，宿主不实现 `rpc.SettingsHost` 时回 `success:false` |
 | **`set_defaults`**（goPi） | `defaults`（`config.DefaultsUpdate`：`defaultProvider`、`defaultModel`、`defaultThinkingLevel`、`autoCompaction`、`autoRetry`、`systemPrompt`、`approvalMode`，只改给了的字段） | 新的整份设置 | 所有工作区共用，其他 gopi 进程下次运行前重新读 |
 | **`put_provider`**（goPi） | `providerId`、`providerUpdate`（`name`、`api`、`baseUrl`、`apiKey`（空 = 保留原来的）、`clearApiKey`、`models[]`） | 新的整份设置 | 新建或整个替换，先校验整份结果再原子写入 |
-| **`delete_provider`**（goPi） | `providerId` | 新的整份设置 | 默认模型所在的服务商不能删 |
+| **`delete_provider`**（goPi） | `providerId` | 新的整份设置 | 删除默认服务商时改选首个可用模型。如果没有可用模型，则清空默认选择。桌面端隐藏默认服务商的删除按钮 |
 | **`discover_models`**（goPi） | `providerId`、`api`、`baseUrl`、`apiKey`（空时用 `providerId` 已保存的 key） | `{models}` | 去服务商的 `/v1/models` 或 `/models` 查；等网络回来才回复，期间可以发别的命令 |
 | **`list_system_prompts`**（goPi） | | `{active, overridden, dirs, presets}` | 系统提示词预设（每次重新扫描），选哪个用 `set_defaults` 的 `systemPrompt` |
 
@@ -117,10 +122,16 @@ gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
 
 如果上一轮有消息写入失败，新建、切换、删除当前会话、分支、克隆和压缩前会先尝试补写。补写仍失败时，命令返回错误并保留当前会话。待补写的消息只保存在当前进程内，退出前请先恢复写入。
 
-分页模式的 `request_phase` 事件有 `connecting` 和 `waiting` 两个阶段，分别表示开始获取连接和请求写入完成。预检失败且用户消息尚未进入对话时，`prompt_returned` 将原文和图片退回桌面端。
+分页模式的 `request_phase` 事件有 `connecting` 和 `waiting` 两个阶段，分别表示开始获取连接和请求写入完成。预检失败且用户消息尚未进入对话时，`prompt_returned` 将原文和图片退回桌面端。分页模式中，任务中断或出错时，每条未送出的队列消息也会单独触发该事件，随后清空队列。非分页模式继续使用 `queue_update.discarded`。
 
 - 桌面分页中的任务起始用户消息带有 taskTokens，按完整任务汇总模型返回的用量，跨页也只计一次。
 - export_markdown 返回 data.markdown 字符串，包含当前分支的用户和助手正文。客户端负责保存文件。
 
 - set_session_archived 接收当前会话的 sessionId 和布尔值 archived。传 true 归档，传 false 恢复。会话 ID 不匹配或未传布尔值时拒绝操作。list_sessions 同时返回普通和归档会话。
 - taskUsage 与 taskTokens 使用同一任务范围，包含 input、output、cacheRead、cacheWrite 和 totalTokens。输出已包含推理用量。
+
+## 异常恢复
+
+- 其他进程已追加会话记录时，后端把未保存消息与当前分支一起另存为冲突副本。请从会话列表打开副本继续，或重新加载原会话。副本保存失败时保留内存记录，修复写入条件后重试。
+- 服务商模型发现请求最多等待 30 秒。关闭时取消模型发现。流式请求等待响应头或单次读取超过 3 分钟时取消，不限制整次生成时长。
+- stdout 写入失败或积压超过队列容量（4096 条或 128 MiB）会终止 RPC 连接并报告错误。客户端应持续读取 stdout。

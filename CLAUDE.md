@@ -47,7 +47,7 @@ go test ./ai/providers/anthropic -run Golden -update
 GOPI_LIVE_TEST=1 go test ./ai/providers/anthropic -run Live -v   # real call, skipped by default
 cargo +stable-x86_64-pc-windows-msvc build --manifest-path desktop/Cargo.toml
 cargo +stable-x86_64-pc-windows-msvc test --manifest-path desktop/Cargo.toml   # reducer on golden streams + end-to-end against GOPI_BIN
-GOPI_BIN=desktop/target/gopi.exe GOPI_DESKTOP_CONFIG=<scratch>/desktop.json desktop/target/debug/gopi-desktop.exe -demo   # args after the exe go to every gopi child; GOPI_DESKTOP_PROMPT=... sends one message on start
+GOPI_DESKTOP_CONFIG=<scratch>/desktop.json desktop/target/debug/gopi-desktop.exe -demo   # args after the exe go to every gopi child; GOPI_DESKTOP_PROMPT=... sends one message on start
 ```
 
 When testing, use `-settings` / `GOPI_DESKTOP_CONFIG` on scratch files, never the user's real ones. Offline provider tests replay recorded SSE in `ai/providers/*/testdata/`.
@@ -63,7 +63,7 @@ When testing, use `-settings` / `GOPI_DESKTOP_CONFIG` on scratch files, never th
 - `protocol/`: event names, `Runner` and optional `ModelSelector`, `Envelope`, `Check`/`CheckStream`, `ApprovalGate`, golden streams in `testdata/`. Rules in `docs/event-contract.md`; change doc, `check.go` and goldens together.
 - `rpc/`: pi's `--mode rpc` (jsonl.go, types.go, mode.go, sessions.go, history.go) plus goPi's approve, branch, reload_context, list_sessions, set_approval_mode and settings commands (`SettingsHost`, settings.go). `rpc.Options.Runner` requires `coding.Runtime`. One operation at a time, `agent_settled` under the lock that clears `running`, approvals parked until `approve`. Must not import `net/http`. Keep `docs/rpc.md` in sync.
 - `cmd/gopi`: main.go (desktop launcher and RPC flags), rpc.go (`rpcHost`; swaps `os.Stdout` for stderr so only protocol records reach stdout), settings.go (`settingsRunner` resolves the session's model before every run, `rpcHost.DiscoverModels`), sessions.go, sysprompts.go, demo.go.
-- `desktop/`: `rpc.rs` (child process per workspace, reader thread → channel), `state.rs` (UI = reduce(events), tested on `protocol/testdata/*.jsonl`), `workspaces.rs` (`desktop.json`), `app.rs` (workspaces, lazy start, idle stop, response matching), `ui.rs` (layout), `ui/` (sidebar, thread, composer).
+- `desktop/`: `build.rs` (bundled backend in Cargo OUT_DIR), `instance.rs` (Windows single instance), `assets.rs`, `display.rs`, `scale.rs` (resources and sizing), `timeline.rs` (virtual list), `composer.rs`, `compose_ui.rs` (drafts and editor), `settings.rs` (settings), `rpc.rs` (child process per workspace, reader thread → channel), `state.rs` (UI = reduce(events), tested on `protocol/testdata/*.jsonl`), `workspaces.rs` (`desktop.json`), `app.rs` (workspaces, lazy start, idle stop, response matching), `ui.rs` (layout), `ui/` (sidebar, thread, composer).
 
 ## Invariants
 

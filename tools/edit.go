@@ -111,7 +111,19 @@ func executeEdit(ctx context.Context, e env.Env, path string, edits []Edit) (age
 		if content != normalized {
 			final = applyReplacementsToOriginal(content, applied.replacements)
 		}
-		if err := commitFile(ctx, e, abs, []byte(bom+final)); err != nil {
+		if local, ok := e.(*env.Local); ok {
+			err = local.ReplaceIfUnchanged(ctx, abs, []byte(bom+final), raw)
+		} else {
+			var current []byte
+			current, err = e.ReadFile(ctx, abs)
+			if err == nil && string(current) != string(raw) {
+				err = errors.New("file changed during edit; read it again before retrying")
+			}
+			if err == nil {
+				err = commitFile(ctx, e, abs, []byte(bom+final))
+			}
+		}
+		if err != nil {
 			return agent.ToolResult{}, err
 		}
 		return agent.ToolResult{

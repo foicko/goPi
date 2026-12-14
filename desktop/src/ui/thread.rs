@@ -137,11 +137,7 @@ impl DesktopApp {
                 ));
             }
             status = status
-                .child(status_dot(if w.view.approval_pending() {
-                    WARN
-                } else {
-                    OK
-                }))
+                .child(status_dot(if w.view.retry.is_some() { WARN } else { OK }))
                 .child(div().min_w_0().truncate().child(label));
         }
         if !state.is_following_tail() && !w.view.items.is_empty() {
@@ -638,7 +634,7 @@ impl DesktopApp {
             }
             card = card.child(self.render_detail(index, cx));
         }
-        if open && t.status == ToolStatus::Error && !output.is_empty() {
+        if open && t.detail.is_none() && t.status == ToolStatus::Error && !output.is_empty() {
             card = card.child(copy_error(&t.id, output, cx));
         }
         if open && !output.is_empty() {

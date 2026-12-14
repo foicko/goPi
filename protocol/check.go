@@ -60,7 +60,7 @@ func CheckStream(r io.Reader) error {
 		}
 		typ := TypeOf(env.Event)
 		switch {
-		case env.ID < 1:
+		case env.ID < 1 || prevID == 0 && env.ID != 1:
 			return fail(env.ID, typ, "id must start at 1")
 		case prevID != 0 && env.ID != prevID+1:
 			return fail(env.ID, typ, "id must follow %d", prevID)
@@ -74,6 +74,18 @@ func CheckStream(r io.Reader) error {
 		prevOKEnd = false
 
 		switch typ {
+		case RequestPhase:
+			var ev struct{ Phase string }
+			if json.Unmarshal(env.Event, &ev) != nil || (ev.Phase != "connecting" && ev.Phase != "waiting") {
+				return fail(env.ID, typ, "invalid request phase")
+			}
+			continue
+		case PromptReturned:
+			var ev ReturnedPrompt
+			if json.Unmarshal(env.Event, &ev) != nil || ev.Text == "" && len(ev.Images) == 0 {
+				return fail(env.ID, typ, "empty returned prompt")
+			}
+			continue
 		case SessionLoaded:
 			var ev struct {
 				Messages []json.RawMessage `json:"messages"`
@@ -256,7 +268,7 @@ func CheckStream(r io.Reader) error {
 	if err := sc.Err(); err != nil {
 		return err
 	}
-	if run != nil {
+	if run != nil || compacting || retrying || opActive {
 		return fmt.Errorf("stream ends inside a run (missing agent_end or agent_settled)")
 	}
 	return nil

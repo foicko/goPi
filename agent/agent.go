@@ -181,45 +181,34 @@ func (a *Agent) Run(ctx context.Context, req protocol.RunRequest, io protocol.Ru
 	if prompt.Timestamp == 0 {
 		prompt.Timestamp = time.Now().UnixMilli()
 	}
-	return a.runPromptMessages(ctx, io, []ai.Message{&prompt}, false)
-}
-
-func (a *Agent) runPromptMessages(ctx context.Context, io protocol.RunIO, msgs []ai.Message, skipInitialSteeringPoll bool) error {
-	return a.runWithLifecycle(ctx, io, skipInitialSteeringPoll, func(ctx context.Context, c Context, cfg LoopConfig, emit EmitFunc) error {
-		RunAgentLoop(ctx, msgs, c, cfg, emit)
-		return nil
-	})
+	return a.runWithLifecycle(ctx, io, []ai.Message{&prompt})
 }
 
 func (a *Agent) Continue(ctx context.Context, io protocol.RunIO) error {
-	a.mu.Lock()
-	msgs := a.state.Messages
-	lastIsAssistant := len(msgs) > 0 && msgs[len(msgs)-1].Role() == ai.RoleAssistant
-	a.mu.Unlock()
-	if lastIsAssistant {
-		if queued := a.drain(false); len(queued) > 0 {
-			return a.runPromptMessages(ctx, io, queued, true)
-		}
-		if queued := a.drain(true); len(queued) > 0 {
-			return a.runPromptMessages(ctx, io, queued, false)
-		}
-		return ErrNoQueuedMessages
-	}
-	return a.runWithLifecycle(ctx, io, false, func(ctx context.Context, c Context, cfg LoopConfig, emit EmitFunc) error {
-		_, err := RunAgentLoopContinue(ctx, c, cfg, emit)
-		return err
-	})
+	return a.runWithLifecycle(ctx, io, nil)
 }
 
 type runRecord struct {
 	started, ended bool
 }
 
-func (a *Agent) runWithLifecycle(ctx context.Context, io protocol.RunIO, skipInitialSteeringPoll bool, run func(context.Context, Context, LoopConfig, EmitFunc) error) (err error) {
+func (a *Agent) runWithLifecycle(ctx context.Context, io protocol.RunIO, prompts []ai.Message) (err error) {
 	a.mu.Lock()
 	if a.running {
 		a.mu.Unlock()
 		return ErrAlreadyRunning
+	}
+	skipInitialSteeringPoll := false
+	if msgs := a.state.Messages; prompts == nil && len(msgs) > 0 && msgs[len(msgs)-1].Role() == ai.RoleAssistant {
+		prompts = a.drain(false)
+		skipInitialSteeringPoll = len(prompts) > 0
+		if !skipInitialSteeringPoll {
+			prompts = a.drain(true)
+		}
+		if len(prompts) == 0 {
+			a.mu.Unlock()
+			return ErrNoQueuedMessages
+		}
 	}
 	a.running = true
 	a.state.IsStreaming = true
@@ -243,7 +232,12 @@ func (a *Agent) runWithLifecycle(ctx context.Context, io protocol.RunIO, skipIni
 		}
 	}()
 
-	return run(ctx, snapshot, cfg, emit)
+	if prompts != nil {
+		RunAgentLoop(ctx, prompts, snapshot, cfg, emit)
+		return nil
+	}
+	_, err = RunAgentLoopContinue(ctx, snapshot, cfg, emit)
+	return err
 }
 
 func (a *Agent) createLoopConfig(io protocol.RunIO, skipInitialSteeringPoll bool) LoopConfig {

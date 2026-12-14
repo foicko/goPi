@@ -170,3 +170,20 @@ func TestAgentSessionQueueWhenIdle(t *testing.T) {
 		t.Fatalf("FollowUp = %v", err)
 	}
 }
+
+func TestDiscardReturnsOriginalImage(t *testing.T) {
+	s := newTestSession(t, faux.New(), nil, ai.RetryPolicy{})
+	var returned []protocol.ReturnedPrompt
+	s.openQueue(protocol.RunIO{Emit: func(ev any) {
+		if q, ok := ev.(protocol.QueueUpdateEvent); ok {
+			returned = append(returned, q.Returned...)
+		}
+	}})
+	if err := s.FollowUp("screenshot", []ai.ImageContent{{Data: "YWJj", MimeType: "image/png"}}); err != nil {
+		t.Fatal(err)
+	}
+	s.closeQueue(t.Context(), true)
+	if len(returned) != 1 || returned[0].Text != "screenshot" || len(returned[0].Images) != 1 || returned[0].Images[0].Data != "YWJj" {
+		t.Fatalf("lost draft: %+v", returned)
+	}
+}

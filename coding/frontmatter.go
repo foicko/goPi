@@ -15,7 +15,7 @@ func parseFrontmatter(content string) (map[string]any, string) {
 		return map[string]any{}, normalized
 	}
 	end += 3
-	yaml := normalized[min(4, len(normalized)):end]
+	yaml := normalized[min(4, end):end]
 	body := strings.TrimSpace(normalized[min(end+4, len(normalized)):])
 	return parseSimpleYAML(yaml), body
 }

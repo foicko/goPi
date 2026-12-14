@@ -183,10 +183,14 @@ impl Composer {
     pub fn recoveries(&self) -> usize {
         self.record.recovered.len()
     }
-    pub fn restore(&mut self) {
+    pub fn restore(&mut self) -> Result<(), String> {
+        if let Some(d) = self.record.recovered.last() {
+            self.check_images(&d.files)?;
+        }
         if let Some(d) = self.record.recovered.pop() {
             self.change().merge(d);
         }
+        Ok(())
     }
     fn file(&self, key: &str) -> PathBuf {
         let id = self
@@ -209,6 +213,12 @@ impl Composer {
         };
         if self.session == session && self.record.key == key {
             return Ok(());
+        }
+        if self.blocked
+            && self.dirty
+            && (!self.record.draft.empty() || !self.record.recovered.is_empty())
+        {
+            return Err(io::Error::other("草稿读取失败，请先保留输入后再切换会话"));
         }
         let previous_error = self.flush().err();
         if previous_error.is_some() && self.dirty {
@@ -294,7 +304,13 @@ impl Composer {
     }
     pub fn flush(&mut self) -> io::Result<()> {
         self.finish_write()?;
-        if self.dirty && !self.blocked && !self.session.is_empty() {
+        if self.blocked {
+            if self.dirty && (!self.record.draft.empty() || !self.record.recovered.is_empty()) {
+                return Err(io::Error::other("无法确认草稿归属，请先保留当前输入"));
+            }
+            return Ok(());
+        }
+        if self.dirty && !self.session.is_empty() {
             self.record.save(&self.file(&self.record.key))?;
             self.dirty = false;
         }
@@ -303,9 +319,6 @@ impl Composer {
     pub fn flush_before_close(&mut self) -> io::Result<()> {
         if self.loading != 0 {
             return Err(io::Error::other("附件仍在处理中，请稍后重试"));
-        }
-        if self.blocked && self.dirty {
-            return Err(io::Error::other("无法确认草稿归属，请先保留当前输入"));
         }
         self.flush()?;
         for (key, record) in &self.unsaved {
@@ -325,10 +338,16 @@ impl Composer {
         if draft.files.contains(&f) {
             return Ok(());
         }
-        let total = draft
+        self.check_images(std::slice::from_ref(&f))?;
+        self.change().files.push(f);
+        Ok(())
+    }
+    fn check_images(&self, extra: &[Attachment]) -> Result<(), String> {
+        let total = self
+            .draft()
             .files
             .iter()
-            .chain([&f])
+            .chain(extra)
             .map(|a| match a {
                 Attachment::Picture { data, .. } => data.len(),
                 _ => 0,
@@ -337,7 +356,6 @@ impl Composer {
         if total > 16 * 1024 * 1024 {
             return Err("图片编码后合计不能超过 16 MiB，请减少图片数量".into());
         }
-        self.change().files.push(f);
         Ok(())
     }
 }
@@ -484,7 +502,7 @@ mod tests {
         c.switch("b".into(), true).unwrap();
         assert_eq!(c.recoveries(), 1);
         c.change().text = "后续输入".into();
-        c.restore();
+        c.restore().unwrap();
         assert_eq!(c.draft().text, "后续输入\n恢复");
         c.switch("a".into(), true).unwrap();
         assert_eq!(
@@ -525,6 +543,37 @@ mod tests {
         fs::remove_dir(root).unwrap();
     }
 
+    #[test]
+    fn blocked_draft_survives_switch() {
+        let mut c = Composer {
+            session: "old".into(),
+            blocked: true,
+            ..Composer::default()
+        };
+        c.change().text = "unsaved".into();
+        assert!(c.switch("new".into(), true).is_err());
+        assert_eq!(c.session, "old");
+        assert_eq!(c.draft().text, "unsaved");
+        assert!(c.flush_before_close().is_err());
+    }
+    #[test]
+    fn restoring_images_respects_budget() {
+        let mut c = Composer::default();
+        let f = Attachment::Picture {
+            name: "a".into(),
+            mime: "image/png".into(),
+            data: "x".repeat(9 * 1024 * 1024).into(),
+        };
+        c.add(f.clone()).unwrap();
+        c.recover(Draft {
+            text: "pending".into(),
+            files: vec![f],
+        });
+        assert!(c.restore().is_err());
+        assert_eq!(c.recoveries(), 1);
+        assert_eq!(c.draft().files.len(), 1);
+        assert!(c.draft().text.is_empty());
+    }
     #[test]
     fn clipboard_bitmap_becomes_a_real_image() {
         let mut bytes = io::Cursor::new(Vec::new());

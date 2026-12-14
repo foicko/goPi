@@ -573,3 +573,14 @@ func TestContinue(t *testing.T) {
 		t.Errorf("Continue after assistant = %v with %d events", err, len(rec2.Events()))
 	}
 }
+
+func TestContinueWhileBusyPreservesQueue(t *testing.T) {
+	a := New(Options{})
+	a.running = true
+	a.state.Messages = []ai.Message{&ai.AssistantMessage{}}
+	a.Steer(&ai.UserMessage{})
+	a.FollowUp(&ai.UserMessage{})
+	if err := a.Continue(t.Context(), protocol.RunIO{}); !errors.Is(err, ErrAlreadyRunning) || len(a.QueuedMessages()) != 2 {
+		t.Fatal(err, a.QueuedMessages())
+	}
+}

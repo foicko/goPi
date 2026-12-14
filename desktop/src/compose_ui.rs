@@ -156,6 +156,9 @@ impl DesktopApp {
     fn pick(&mut self, s: Suggestion, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.current else { return };
         let Some(w) = self.ws_mut(id) else { return };
+        if w.input.is_none() {
+            return;
+        }
         let mut text = w.input().read(cx).value().to_string();
         if text.get(s.start..s.end).is_none() {
             return;
@@ -177,6 +180,9 @@ impl DesktopApp {
         }
     }
     fn choices(w: &Workspace, cx: &App) -> Vec<Suggestion> {
+        if w.input.is_none() {
+            return vec![];
+        }
         let editor = w.input().read(cx);
         if editor.is_composing() {
             return vec![];
@@ -187,6 +193,9 @@ impl DesktopApp {
     pub(crate) fn enter(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(w) = self.current_ws() else { return };
         let id = w.id;
+        if w.input.is_none() {
+            return;
+        }
         let text = w.input().read(cx).value();
         if !secondary {
             if w.composer.scanning
@@ -286,6 +295,9 @@ impl DesktopApp {
         if let Some(id) = self.current
             && let Some(w) = self.ws_mut(id)
         {
+            if w.input.is_none() {
+                return;
+            }
             w.composer.expanded = !w.composer.expanded;
             let big = w.composer.expanded;
             w.input().update(cx, |s, cx| {
@@ -303,7 +315,8 @@ impl DesktopApp {
     ) {
         let Some(id) = self.current else { return };
         let Some(w) = self.ws_mut(id) else { return };
-        let editor = w.input().read(cx);
+        let Some((input, _)) = &w.input else { return };
+        let editor = input.read(cx);
         if editor.is_composing() || ev.keystroke.modifiers.shift || ev.keystroke.modifiers.control {
             return;
         }
@@ -416,7 +429,7 @@ impl DesktopApp {
                     this.sync_editor(window, cx);
                     if value == "@" {
                         this.index_files(id, cx);
-                    } else if let Some(w) = this.ws(id) {
+                    } else if let Some(w) = this.ws(id).filter(|w| w.input.is_some()) {
                         w.input()
                             .update(cx, |s, cx| s.set_selections(vec![(1..1, false)], cx));
                     }
@@ -488,6 +501,10 @@ impl DesktopApp {
                     chip = chip.child(ghost(("paste", i), "展开").on_click(cx.listener(
                         move |this, _, window, cx| {
                             if let Some(w) = this.ws_mut(id)
+                                && matches!(
+                                    w.composer.draft().files.get(i),
+                                    Some(Attachment::Paste(_))
+                                )
                                 && let Attachment::Paste(text) = w.composer.change().files.remove(i)
                             {
                                 let draft = w.composer.change();
@@ -503,7 +520,9 @@ impl DesktopApp {
                 files = files.child(chip.child(
                     icon_button(("remove", i), IconName::Close, "移除附件").on_click(cx.listener(
                         move |this, _, _, cx| {
-                            if let Some(w) = this.ws_mut(id) {
+                            if let Some(w) = this.ws_mut(id)
+                                && i < w.composer.draft().files.len()
+                            {
                                 w.composer.change().files.remove(i);
                             }
                             cx.notify();

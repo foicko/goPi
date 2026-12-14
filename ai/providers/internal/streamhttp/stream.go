@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"time"
 
 	"gopi/ai"
 )
@@ -20,7 +21,7 @@ func Post(ctx context.Context, client *http.Client, url string, body []byte, hea
 	if client == nil {
 		client = http.DefaultClient
 	}
-	return client.Do(req)
+	return doStream(client, req, 3*time.Minute)
 }
 
 func ErrorBody(resp *http.Response, out *ai.AssistantMessage) []byte {
@@ -44,3 +45,30 @@ func Finish(ctx context.Context, out *ai.AssistantMessage, err error, emit func(
 	emit(ai.Event{Type: kind, Reason: out.StopReason, Message: out})
 	return out
 }
+
+// Limit waits for headers and each individual body read, not total generation time.
+func doStream(client *http.Client, req *http.Request, timeout time.Duration) (*http.Response, error) {
+	ctx, cancel := context.WithCancel(req.Context())
+	timer := time.AfterFunc(timeout, cancel)
+	resp, err := client.Do(req.WithContext(ctx))
+	timer.Stop()
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	resp.Body = &idleReader{ReadCloser: resp.Body, cancel: cancel, timeout: timeout}
+	return resp, nil
+}
+
+type idleReader struct {
+	io.ReadCloser
+	cancel  context.CancelFunc
+	timeout time.Duration
+}
+
+func (r *idleReader) Read(p []byte) (int, error) {
+	timer := time.AfterFunc(r.timeout, r.cancel)
+	defer timer.Stop()
+	return r.ReadCloser.Read(p)
+}
+func (r *idleReader) Close() error { r.cancel(); return r.ReadCloser.Close() }

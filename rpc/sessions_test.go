@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -162,7 +163,7 @@ func TestIdleCloseDoesNotAbortActiveRun(t *testing.T) {
 	r := newSession(t, faux.New())
 	m := mode{runner: r, out: &writer{w: io.Discard}}
 	started := make(chan struct{})
-	err := m.start(false, func(ctx context.Context, _ protocol.RunIO, _ coding.Runtime) error {
+	_, err := m.start(false, func(ctx context.Context, _ protocol.RunIO, _ coding.Runtime) error {
 		close(started)
 		<-ctx.Done()
 		return nil
@@ -171,6 +172,9 @@ func TestIdleCloseDoesNotAbortActiveRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	<-started
+	if resp, _ := m.handle(context.Background(), Command{Type: "prepare_close", CheckOnly: true, CancelRunning: true}); !resp.Success {
+		t.Fatal(resp)
+	}
 	if resp, _ := m.handle(context.Background(), Command{Type: "prepare_close"}); resp.Success {
 		t.Fatal("idle close accepted")
 	}
@@ -181,5 +185,44 @@ func TestIdleCloseDoesNotAbortActiveRun(t *testing.T) {
 	}
 	if resp, _ := m.handle(context.Background(), Command{Type: "prepare_close", CancelRunning: true}); !resp.Success || m.running || m.closing {
 		t.Fatal("explicit close did not settle")
+	}
+}
+
+func TestConflictingSessionCanBeRecovered(t *testing.T) {
+	r := pendingSession(t)
+	sm := r.Session()
+	path := sm.File()
+	if err := os.Rename(path+".offline", path); err != nil {
+		t.Fatal(err)
+	}
+	other, err := session.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = other.AppendSessionInfo("other process"); err != nil {
+		t.Fatal(err)
+	}
+	if err = r.FlushPending(); err == nil || !strings.Contains(err.Error(), "另存") {
+		t.Fatal(err)
+	}
+	if err = r.FlushPending(); err != nil {
+		t.Fatal(err)
+	}
+	files, err := filepath.Glob(filepath.Join(filepath.Dir(path), "*.jsonl"))
+	if err != nil || len(files) != 2 {
+		t.Fatal(files, err)
+	}
+	for _, file := range files {
+		b, err := session.Open(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if file == path {
+			if b.SessionName() != "other process" || len(b.HistoryEntries()) != 1 {
+				t.Fatal("original overwritten")
+			}
+		} else if len(b.HistoryEntries()) != 3 || b.Header().ParentSession != path {
+			t.Fatal("incomplete recovery")
+		}
 	}
 }

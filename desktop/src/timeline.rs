@@ -217,7 +217,17 @@ impl Timeline {
                 self.rows.pop();
             }
         }
-        let dirty = self.rows.len().saturating_sub(1);
+        let mut dirty = self.rows.len().saturating_sub(1);
+        if ty == "tool_execution_update" && start > 0 {
+            while dirty > 0
+                && self.rows[dirty - 1]
+                    .parts
+                    .last()
+                    .is_some_and(|(i, _)| *i == start - 1)
+            {
+                dirty -= 1;
+            }
+        }
         append_rows(&mut self.rows, view, start..view.items.len());
         let n = self.rows.len();
         if old != n {

@@ -444,6 +444,9 @@ func (s Summarizer) complete(ctx context.Context, prompt string) *ai.AssistantMe
 }
 
 func (s Summarizer) completeContext(ctx context.Context, conv ai.Context, opts ai.StreamOptions) *ai.AssistantMessage {
+	if s.Provider == nil {
+		return &ai.AssistantMessage{StopReason: ai.StopReasonError, ErrorMessage: "no provider configured for compaction"}
+	}
 	return ai.RetryAssistantCall(ctx, func() *ai.AssistantMessage {
 		return s.Provider.Stream(ctx, s.Model, conv, opts).Result()
 	}, s.Retry, ai.RetryCallbacks{})

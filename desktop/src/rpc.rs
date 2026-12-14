@@ -154,6 +154,23 @@ impl RpcClient {
 }
 
 #[cfg(windows)]
+fn set_kill_on_close(job: &std::os::windows::io::OwnedHandle, enabled: bool) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::JobObjects::*;
+    unsafe {
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        if enabled {
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        }
+        SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            std::mem::size_of_val(&limits) as u32,
+        ) != 0
+    }
+}
+#[cfg(windows)]
 fn attach_job(child: &Child) -> Option<std::os::windows::io::OwnedHandle> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
@@ -163,7 +180,9 @@ fn attach_job(child: &Child) -> Option<std::os::windows::io::OwnedHandle> {
             return None;
         }
         let handle = OwnedHandle::from_raw_handle(job);
-        (AssignProcessToJobObject(job, child.as_raw_handle()) != 0).then_some(handle)
+        (set_kill_on_close(&handle, true)
+            && AssignProcessToJobObject(job, child.as_raw_handle()) != 0)
+            .then_some(handle)
     }
 }
 
@@ -187,7 +206,13 @@ impl Drop for RpcClient {
         let worker = std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while std::time::Instant::now() < deadline {
-                if matches!(child.try_wait(), Ok(Some(_))) {
+                if let Ok(Some(status)) = child.try_wait() {
+                    #[cfg(windows)]
+                    if status.success()
+                        && let Some(job) = &job
+                    {
+                        set_kill_on_close(job, false);
+                    }
                     return;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
@@ -220,10 +245,10 @@ fn read_stdout(stdout: impl io::Read, mut tx: Sender<Incoming>) {
             Ok(0) | Err(_) => break,
             Ok(_) => {
                 let line = String::from_utf8_lossy(&buf);
-                if let Some(rec) = Incoming::parse(line.trim_end_matches('\n')) {
-                    if futures::executor::block_on(tx.send(rec)).is_err() {
-                        return;
-                    }
+                if let Some(rec) = Incoming::parse(line.trim_end_matches('\n'))
+                    && futures::executor::block_on(tx.send(rec)).is_err()
+                {
+                    return;
                 }
                 if buf.capacity() > 1024 * 1024 {
                     buf = Vec::new();

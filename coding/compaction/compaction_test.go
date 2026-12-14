@@ -146,3 +146,10 @@ func TestEstimateUsesUsageAfterCompactionOnly(t *testing.T) {
 		t.Fatalf("after compaction the stale usage was trusted: %d", got)
 	}
 }
+
+func TestMissingProviderReturnsFailure(t *testing.T) {
+	result := Summarizer{}.complete(t.Context(), "summarize")
+	if result.StopReason != ai.StopReasonError || result.ErrorMessage == "" {
+		t.Fatal(result)
+	}
+}

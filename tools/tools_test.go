@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/image/bmp"
+
 	"gopi/agent"
 	"gopi/ai"
 	"gopi/tools/env"
@@ -537,5 +539,49 @@ func TestFuzzyMultilineBoundaryKeepsPrefixAndSuffix(t *testing.T) {
 	}
 	if got, _ := e.File("x"); got != "first  \r\nthird  \r\n" {
 		t.Fatalf("unexpected text %q", got)
+	}
+}
+
+func TestBoundedSearch(t *testing.T) {
+	e, err := env.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	huge := 1e9
+	if _, err := executeGrep(t.Context(), e, grepParams{Pattern: "foo", Context: &huge}); err == nil {
+		t.Fatal("accepted excessive context")
+	}
+	pattern := strings.Repeat("{x,y}", 30)
+	if _, err := executeFind(t.Context(), e, pattern, "", nil); err == nil {
+		t.Fatal("accepted excessive brace expansion")
+	}
+	if got := expandBraces("{x,y}{a,b}"); len(got) != 4 {
+		t.Fatal(got)
+	}
+}
+func TestSaveCancelledOutput(t *testing.T) {
+	e := env.NewMemory("/work", nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	output := strings.Repeat("x", DefaultMaxBytes+1)
+	_, d := formatShellOutput(ctx, e, shellToolConfig{}, shell.Result{Cancelled: true, Output: output}, "")
+	data, err := e.ReadFile(t.Context(), d.FullOutputPath)
+	if err != nil || string(data) != output {
+		t.Fatal(err, d.FullOutputPath)
+	}
+}
+
+func TestReadBitmapConvertsToPNG(t *testing.T) {
+	var b bytes.Buffer
+	if err := bmp.Encode(&b, image.NewRGBA(image.Rect(0, 0, 4, 3))); err != nil {
+		t.Fatal(err)
+	}
+	e := env.NewMemory("/work", map[string]string{"shot.bmp": b.String()})
+	r, err := call(t, NewReadTool(e), map[string]any{"path": "shot.bmp"})
+	if err != nil || len(r.Content) != 2 {
+		t.Fatal(err, r)
+	}
+	if img, ok := r.Content[1].(ai.ImageContent); !ok || img.MimeType != "image/png" || img.Data == "" {
+		t.Fatal(r)
 	}
 }

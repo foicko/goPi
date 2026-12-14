@@ -31,6 +31,7 @@ func (s *AgentSession) enqueue(followUp bool, text string, images []ai.ImageCont
 		shown = strings.TrimSpace(text + " [图片 ×" + strconv.Itoa(len(images)) + "]")
 	}
 	s.queueLabels[msg] = shown
+	s.queueOriginal[msg] = protocol.ReturnedPrompt{Text: text, Images: images}
 	if followUp {
 		s.agent.FollowUp(msg)
 	} else {
@@ -49,6 +50,7 @@ func (s *AgentSession) dequeue(m ai.Message, io protocol.RunIO) {
 	defer s.queueMu.Unlock()
 	if _, ok := s.queueLabels[u]; ok {
 		delete(s.queueLabels, u)
+		delete(s.queueOriginal, u)
 		emit(io, s.queueEvent(s.agent.QueuedMessages()))
 	}
 }
@@ -76,6 +78,7 @@ func (s *AgentSession) openQueue(io protocol.RunIO) {
 	defer s.queueMu.Unlock()
 	s.runIO = &io
 	s.queueLabels = make(map[*ai.UserMessage]string)
+	s.queueOriginal = make(map[*ai.UserMessage]protocol.ReturnedPrompt)
 }
 
 func (s *AgentSession) closeQueue(ctx context.Context, force bool) bool {
@@ -94,9 +97,11 @@ func (s *AgentSession) closeQueue(ctx context.Context, force bool) bool {
 		u, _ := q.Message.(*ai.UserMessage)
 		if text, ok := s.queueLabels[u]; ok {
 			ev.Discarded = append(ev.Discarded, text)
+			ev.Returned = append(ev.Returned, s.queueOriginal[u])
 		}
 	}
 	s.queueLabels = nil
+	s.queueOriginal = nil
 	if len(ev.Discarded) > 0 {
 		emit(io, ev)
 	}
@@ -111,6 +116,7 @@ func (s *AgentSession) ClearQueue() (steering, followUp []string) {
 	}
 	removed := s.queueEvent(s.agent.ClearAllQueues())
 	clear(s.queueLabels)
+	clear(s.queueOriginal)
 	emit(*s.runIO, s.queueEvent(nil))
 	return removed.Steering, removed.FollowUp
 }

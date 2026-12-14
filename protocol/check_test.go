@@ -286,3 +286,15 @@ func TestRecorder(t *testing.T) {
 		t.Fatal("expected marshal error")
 	}
 }
+
+func TestCheckStreamBoundaries(t *testing.T) {
+	for _, raw := range []string{`{"id":5,"event":{"type":"session_loaded","messages":[]}}`, `{"id":1,"event":{"type":"compaction_start","reason":"manual"}}`} {
+		if CheckStream(strings.NewReader(raw)) == nil {
+			t.Fatal(raw)
+		}
+	}
+	if err := CheckStream(strings.NewReader(`{"id":1,"event":{"type":"request_phase","phase":"waiting"}}
+{"id":2,"event":{"type":"prompt_returned","text":"draft"}}`)); err != nil {
+		t.Fatal(err)
+	}
+}

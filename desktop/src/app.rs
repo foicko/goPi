@@ -27,6 +27,7 @@ pub enum Status {
 pub(crate) enum CloseAction {
     Idle,
     Remove,
+    Check,
     Exit,
 }
 
@@ -254,7 +255,7 @@ impl Workspace {
         if let Some(client) = &self.client {
             let id = client.send(
                 "prepare_close",
-                json!({"cancelRunning":action==CloseAction::Exit}),
+                json!({"cancelRunning":action==CloseAction::Exit,"checkOnly":action==CloseAction::Check}),
             )?;
             self.pending.insert(id, Pending::Close(action));
         }
@@ -589,15 +590,23 @@ impl DesktopApp {
     }
 
     pub(crate) fn request_exit(&mut self, window: AnyWindowHandle, cx: &mut Context<Self>) -> bool {
-        if self.exiting.is_some() || self.workspaces.iter().any(Workspace::preparing_close) {
+        if self.exiting.is_some() {
             return false;
         }
         self.exiting = Some(window);
-        if !self.flush_drafts(cx) {
+        self.advance_exit(CloseAction::Check, cx)
+    }
+
+    pub(crate) fn exiting(&self) -> bool {
+        self.exiting.is_some()
+    }
+
+    fn advance_exit(&mut self, stage: CloseAction, cx: &mut Context<Self>) -> bool {
+        if self.workspaces.iter().any(Workspace::preparing_close) || !self.flush_drafts(cx) {
             return false;
         }
         for w in &mut self.workspaces {
-            if let Err(e) = w.prepare_close(CloseAction::Exit) {
+            if let Err(e) = w.prepare_close(stage) {
                 let id = w.id;
                 self.close_failed(id, e.to_string(), cx);
                 return false;
@@ -608,6 +617,7 @@ impl DesktopApp {
 
     fn finish_close(&mut self, id: u64, action: CloseAction, cx: &mut Context<Self>) {
         match action {
+            CloseAction::Check => {}
             CloseAction::Exit => {
                 if let Some(window) = self.exiting
                     && !self.workspaces.iter().any(Workspace::preparing_close)
@@ -714,6 +724,14 @@ impl DesktopApp {
         if w.preparing_close() {
             return;
         }
+        if matches!(
+            kind,
+            Pending::SessionChange | Pending::Edit | Pending::SessionDeleted(_)
+        ) && let Err(e) = w.composer.flush_before_close()
+        {
+            w.error = Some(format!("暂时不能切换会话：{e}"));
+            return;
+        }
         w.last_active = Instant::now();
         let Some(client) = w.client.clone() else {
             if let Pending::Submission(text) = kind {
@@ -807,10 +825,8 @@ impl DesktopApp {
                         if starting && self.view == View::Settings && self.settings.data.is_none() {
                             self.load_settings();
                         }
-                        if smoke_prompt {
-                            if let Ok(text) = std::env::var("GOPI_DESKTOP_PROMPT") {
-                                self.send(id, "prompt", json!({ "message": text }), Pending::Plain);
-                            }
+                        if smoke_prompt && let Ok(text) = std::env::var("GOPI_DESKTOP_PROMPT") {
+                            self.send(id, "prompt", json!({ "message": text }), Pending::Plain);
                         }
                         return;
                     }
@@ -836,6 +852,21 @@ impl DesktopApp {
                 if let Pending::Close(action) = kind {
                     if success {
                         self.finish_close(id, action, cx);
+                        if action != CloseAction::Exit
+                            && let Some(window) = self.exiting
+                        {
+                            let stage = if action == CloseAction::Check {
+                                CloseAction::Exit
+                            } else {
+                                CloseAction::Check
+                            };
+                            if self.advance_exit(stage, cx) {
+                                cx.defer(move |cx| {
+                                    let _ =
+                                        window.update(cx, |_, window, _| window.remove_window());
+                                });
+                            }
+                        }
                     } else {
                         self.close_failed(id, error.unwrap_or_default(), cx);
                     }
@@ -1035,12 +1066,10 @@ impl DesktopApp {
                                 if let (Some(format), Some(encoded)) = (
                                     c["mimeType"].as_str().and_then(ImageFormat::from_mime_type),
                                     c["data"].as_str(),
-                                ) {
-                                    if let Ok(bytes) =
-                                        base64::engine::general_purpose::STANDARD.decode(encoded)
-                                    {
-                                        images.push(Arc::new(Image::from_bytes(format, bytes)));
-                                    }
+                                ) && let Ok(bytes) =
+                                    base64::engine::general_purpose::STANDARD.decode(encoded)
+                                {
+                                    images.push(Arc::new(Image::from_bytes(format, bytes)));
                                 }
                             }
                             w.timeline.list.remeasure();
@@ -1057,7 +1086,8 @@ impl DesktopApp {
             Incoming::Closed => {
                 w.client = None;
                 w.disconnect();
-                w.view.running = false;
+                w.view.disconnected(now_ms());
+                w.timeline.event(&w.view, "agent_settled");
                 w.stopping = false;
                 if w.status != Status::Missing {
                     w.status = Status::Failed("gopi 意外退出".into());
@@ -1379,7 +1409,9 @@ impl DesktopApp {
 
     pub fn restore_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(w) = self.current_ws() else { return };
-        let input = w.input().clone();
+        let Some((input, _)) = w.input.as_ref() else {
+            return;
+        };
         let existing = input.read(cx).value().to_string();
         let text = if existing.is_empty() {
             text.to_owned()

@@ -132,6 +132,18 @@ func matchClass(pat string, r rune, fold bool) (matched bool, width int, valid b
 }
 
 func expandBraces(p string) []string {
+	if len(p) > 8192 {
+		return nil
+	}
+	remaining := 1024
+	return expandBounded(p, 0, &remaining)
+}
+
+func expandBounded(p string, level int, remaining *int) []string {
+	if level > 32 || *remaining == 0 {
+		return nil
+	}
+	*remaining--
 	if !strings.ContainsRune(p, '{') {
 		return []string{p}
 	}
@@ -159,7 +171,11 @@ func expandBraces(p string) []string {
 			}
 			var out []string
 			for _, a := range alts {
-				out = append(out, expandBraces(p[:start]+a+p[i+1:])...)
+				items := expandBounded(p[:start]+a+p[i+1:], level+1, remaining)
+				if items == nil {
+					return nil
+				}
+				out = append(out, items...)
 			}
 			return out
 		}

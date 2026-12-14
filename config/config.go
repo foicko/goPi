@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -156,10 +157,38 @@ func Load(path string, ov Overrides) (*Store, error) {
 	return s, nil
 }
 
+func lockSettings(path string) (*os.File, error) {
+	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err = filelock.Exclusive(lock, true); err != nil {
+		lock.Close()
+		return nil, err
+	}
+	return lock, nil
+}
+
+// On Windows even a short-lived reader can prevent atomic replacement.
+// The writer already holds the same lock across its read-modify-write.
 func (s *Store) reloadLocked() error {
+	if runtime.GOOS == "windows" {
+		if _, err := os.Stat(s.path); errors.Is(err, fs.ErrNotExist) {
+			return s.loadSnapshot(nil, err)
+		}
+		lock, err := lockSettings(s.path)
+		if err == nil {
+			defer lock.Close()
+		} else if !errors.Is(err, fs.ErrPermission) {
+			return err
+		}
+	}
+	return s.loadSnapshot(os.ReadFile(s.path))
+}
+
+func (s *Store) loadSnapshot(data []byte, err error) error {
 	path := s.path
 	next := Store{ov: s.ov}
-	data, err := os.ReadFile(path)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 	case err != nil:
@@ -198,18 +227,27 @@ func (s *Store) cliProvider() (Provider, error) {
 		base = defaultBaseURL(api)
 	}
 	p := Provider{ID: cliProviderID, Name: "命令行参数", API: api, BaseURL: base, APIKey: "$ANTHROPIC_API_KEY"}
+	if api == ai.APIOpenAIResponses {
+		p.APIKey = "$OPENAI_API_KEY"
+	}
 	model := Model{ID: s.ov.Model, Reasoning: true}
 	for _, q := range s.saved.Providers {
 		if strings.TrimRight(q.BaseURL, "/") != base {
 			continue
 		}
 		p.APIKey = q.APIKey
+		if model.ID == "" && api == ai.APIOpenAIResponses && len(q.Models) > 0 {
+			model.ID = q.Models[0].ID
+		}
 		if m, ok := q.Model(model.ID); ok {
 			model = m
 		}
 		break
 	}
 	if model.ID == "" {
+		if api == ai.APIOpenAIResponses {
+			return Provider{}, errors.New("使用 openai-responses 时请用 -model 指定模型")
+		}
 		model.ID = s.saved.DefaultModel
 	}
 	if model.ID == "" {
@@ -535,15 +573,12 @@ func (s *Store) update(change func(next *Settings) error) error {
 	if err := os.MkdirAll(filepath.Dir(s.path), 0700); err != nil {
 		return err
 	}
-	lock, err := os.OpenFile(s.path+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	lock, err := lockSettings(s.path)
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
-	if err := filelock.Exclusive(lock, true); err != nil {
-		return err
-	}
-	if err := s.reloadLocked(); err != nil {
+	if err := s.loadSnapshot(os.ReadFile(s.path)); err != nil {
 		return err
 	}
 	next := s.saved
@@ -623,7 +658,7 @@ func writeFile(path string, v Settings) error {
 	tmp := f.Name()
 	defer os.Remove(tmp)
 	_, err = f.Write(append(data, '\n'))
-	if err := errors.Join(err, f.Close()); err != nil {
+	if err := errors.Join(err, f.Sync(), f.Close()); err != nil {
 		return err
 	}
 	return os.Rename(tmp, path)

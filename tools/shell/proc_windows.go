@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"syscall"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -26,6 +27,12 @@ func attachTree(p *os.Process) *processTree {
 	t := &processTree{proc: p}
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
+		return t
+	}
+	var limits windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	limits.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits))); err != nil {
+		windows.CloseHandle(job)
 		return t
 	}
 	h, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(p.Pid))
@@ -53,6 +60,9 @@ func (t *processTree) kill() {
 
 func (t *processTree) close() {
 	if t.job != 0 {
+		// A completed command may have intentionally left background work.
+		var limits windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+		_, _ = windows.SetInformationJobObject(t.job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits)))
 		windows.CloseHandle(t.job)
 		t.job = 0
 	}

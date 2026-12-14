@@ -128,3 +128,39 @@ func TestLocalExecUsesCwd(t *testing.T) {
 		t.Fatalf("res=%+v err=%v", res, err)
 	}
 }
+
+func TestLocalReplaceConflictAndLink(t *testing.T) {
+	dir := t.TempDir()
+	e, err := NewLocal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = e.WriteFile(t.Context(), "target", []byte("external")); err != nil {
+		t.Fatal(err)
+	}
+	if err = e.ReplaceIfUnchanged(t.Context(), "target", []byte("replacement"), []byte("old")); err == nil {
+		t.Fatal("overwrote external changes")
+	}
+	b, err := e.ReadFile(t.Context(), "target")
+	if err != nil || string(b) != "external" {
+		t.Fatal(err, string(b))
+	}
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 1 {
+		t.Fatal(entries)
+	}
+	link := filepath.Join(dir, "link")
+	if err = os.Symlink("target", link); err != nil {
+		t.Skip(err)
+	}
+	if err = e.ReplaceIfUnchanged(t.Context(), link, []byte("new"), b); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = os.Readlink(link); err != nil {
+		t.Fatal(err)
+	}
+	b, err = e.ReadFile(t.Context(), "target")
+	if err != nil || string(b) != "new" {
+		t.Fatal(err, string(b))
+	}
+}

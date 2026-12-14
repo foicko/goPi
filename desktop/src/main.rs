@@ -39,7 +39,8 @@ fn main() {
         }
     };
     #[cfg(not(windows))]
-    let mut requests = futures::stream::empty::<Option<std::path::PathBuf>>();
+    let mut requests =
+        futures::stream::empty::<(Option<std::path::PathBuf>, std::sync::mpsc::Sender<bool>)>();
     let started = std::time::Instant::now();
     gpui_kit::application()
         .with_quit_mode(QuitMode::Explicit)
@@ -65,7 +66,7 @@ fn main() {
                             .spawn(async { rpc::finish_shutdown() });
                         cx.spawn(async move |cx| {
                             finished.await;
-                            let _ = cx.update(|cx| cx.quit());
+                            cx.update(|cx| cx.quit());
                         })
                         .detach();
                     }
@@ -76,19 +77,22 @@ fn main() {
             });
             cx.spawn(async move |cx| {
                 let Ok((window, view)) = opening.await else {
-                    let _ = cx.update(|cx| cx.quit());
+                    cx.update(|cx| cx.quit());
                     return;
                 };
-                while let Some(folder) = requests.next().await {
-                    if window
-                        .update(cx, |_, window, cx| {
-                            if let Some(path) = folder {
-                                view.update(cx, |app, cx| app.open_folder(path, cx));
-                            }
-                            window.activate_window();
-                        })
-                        .is_err()
-                    {
+                while let Some((folder, reply)) = requests.next().await {
+                    let accepted = window.update(cx, |_, window, cx| {
+                        if view.read(cx).exiting() {
+                            return false;
+                        }
+                        if let Some(path) = folder {
+                            view.update(cx, |app, cx| app.open_folder(path, cx));
+                        }
+                        window.activate_window();
+                        true
+                    });
+                    let _ = reply.send(matches!(accepted, Ok(true)));
+                    if accepted.is_err() {
                         break;
                     }
                 }

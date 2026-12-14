@@ -144,7 +144,7 @@ fn pretty(v: &Value) -> String {
 }
 
 fn seconds(ms: u64) -> String {
-    if ms % 1000 == 0 {
+    if ms.is_multiple_of(1000) {
         format!("{}", ms / 1000)
     } else {
         format!("{:.1}", ms as f64 / 1000.0)
@@ -365,6 +365,24 @@ impl SessionView {
         }
     }
 
+    pub fn disconnected(&mut self, at: u64) {
+        for t in self.tools.values_mut() {
+            if matches!(
+                t.status,
+                ToolStatus::Waiting | ToolStatus::Running | ToolStatus::Pending
+            ) {
+                t.status = ToolStatus::Error;
+                t.approval = Some("aborted".into());
+                t.result_text = "后端连接已断开".into();
+            }
+        }
+        self.queue_follow_up.clear();
+        self.queue_steering.clear();
+        self.apply(
+            &serde_json::json!({"type":"agent_settled","aborted":true}),
+            at,
+        );
+    }
     pub fn pending_tool(&self) -> Option<&ToolView> {
         self.pending_approvals
             .first()
@@ -1031,6 +1049,23 @@ mod tests {
 mod pagination_tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn disconnect_clears_transient_state() {
+        let mut v = SessionView::default();
+        v.apply(&json!({"type":"agent_start"}), 1);
+        v.apply(
+            &json!({"type":"tool_approval_request","toolCallId":"t","toolName":"write"}),
+            2,
+        );
+        v.apply(&json!({"type":"compaction_start","reason":"manual"}), 3);
+        v.streaming = Some("text");
+        v.active_tools = 1;
+        v.disconnected(4);
+        assert!(!v.running && !v.approval_pending());
+        assert!(v.pending_tool().is_none() && v.compacting.is_none() && v.streaming.is_none());
+        assert_eq!(v.active_tools, 0);
+        assert_eq!(v.tools["t"].status, ToolStatus::Error);
+    }
     #[test]
     fn pending_tool_stays_available_after_new_messages() {
         let mut v = SessionView::default();

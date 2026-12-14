@@ -251,10 +251,10 @@ impl DesktopApp {
         self.view = View::Settings;
         self.menu = None;
         self.settings.notice = None;
-        if self.settings_ws().is_none() {
-            if let Some(id) = self.current {
-                self.start(id, cx);
-            }
+        if self.settings_ws().is_none()
+            && let Some(id) = self.current
+        {
+            self.start(id, cx);
         }
         self.load_settings();
     }
@@ -413,8 +413,14 @@ impl DesktopApp {
                 Ok(n) if n > 0 => {
                     m.insert("contextWindow".into(), json!(n));
                 }
-                _ => {
+                _ if row.window.read(cx).value().trim().is_empty() => {
                     m.remove("contextWindow");
+                }
+                _ => {
+                    self.settings.error = Some(format!(
+                        "模型 {mid} 的上下文窗口必须是正整数，或留空使用默认值。"
+                    ));
+                    return;
                 }
             }
             m.insert("reasoning".into(), json!(row.reasoning));
@@ -472,25 +478,25 @@ impl DesktopApp {
     }
 
     pub fn render_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        if let Some(ed) = self.settings.editor.as_mut() {
-            if !ed.discovered.is_empty() {
-                let found = std::mem::take(&mut ed.discovered);
-                let have: Vec<String> = ed
-                    .models
-                    .iter()
-                    .map(|r| r.id.read(cx).value().to_string())
-                    .collect();
-                let mut added = 0;
-                for m in found {
-                    let mid = m["id"].as_str().unwrap_or("");
-                    if mid.is_empty() || have.iter().any(|h| h == mid) {
-                        continue;
-                    }
-                    ed.models.push(ModelRow::new(window, cx, &m));
-                    added += 1;
+        if let Some(ed) = self.settings.editor.as_mut()
+            && !ed.discovered.is_empty()
+        {
+            let found = std::mem::take(&mut ed.discovered);
+            let have: Vec<String> = ed
+                .models
+                .iter()
+                .map(|r| r.id.read(cx).value().to_string())
+                .collect();
+            let mut added = 0;
+            for m in found {
+                let mid = m["id"].as_str().unwrap_or("");
+                if mid.is_empty() || have.iter().any(|h| h == mid) {
+                    continue;
                 }
-                self.settings.notice = Some(format!("从接口找到 {added} 个新模型，保存后生效。"));
+                ed.models.push(ModelRow::new(window, cx, &m));
+                added += 1;
             }
+            self.settings.notice = Some(format!("从接口找到 {added} 个新模型，保存后生效。"));
         }
 
         let tab = self.settings.tab;
@@ -871,10 +877,10 @@ impl DesktopApp {
                             .child(
                                 ghost(SharedString::from(format!("rmm-{i}")), "删除").on_click(
                                     cx.listener(move |this, _, _, cx| {
-                                        if let Some(e) = this.settings.editor.as_mut() {
-                                            if i < e.models.len() {
-                                                e.models.remove(i);
-                                            }
+                                        if let Some(e) = this.settings.editor.as_mut()
+                                            && i < e.models.len()
+                                        {
+                                            e.models.remove(i);
                                         }
                                         cx.notify();
                                     }),

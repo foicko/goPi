@@ -259,3 +259,12 @@ func TestAgentSessionManage(t *testing.T) {
 		t.Fatalf("fork wrote to the wrong file or changed the original")
 	}
 }
+
+func TestEmptyFrontmatter(t *testing.T) {
+	for _, raw := range []string{"---\n---\nbody", "\ufeff---\r\n---\r\nbody"} {
+		fm, body := parseFrontmatter(raw)
+		if len(fm) != 0 || body != "body" {
+			t.Fatal(fm, body)
+		}
+	}
+}

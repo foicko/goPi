@@ -4,11 +4,14 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"time"
 
 	"gopi/ai"
 )
 
 func ListModels(ctx context.Context, baseURL, apiKey string) ([]ai.ModelInfo, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	if baseURL == "" {
 		baseURL = DefaultBaseURL
 	}

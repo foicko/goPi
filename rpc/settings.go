@@ -59,6 +59,10 @@ func (m *mode) settings(ctx context.Context, cmd Command) (Response, bool) {
 		}
 		return success(id, t, h.Settings()), true
 	case "discover_models":
+		if m.discovery == nil {
+			m.discovery, m.stopDiscovery = context.WithCancel(ctx)
+		}
+		ctx := m.discovery
 		req := DiscoverRequest{ProviderID: cmd.ProviderID, API: cmd.API, BaseURL: cmd.BaseURL, APIKey: cmd.APIKey}
 		m.later(func() Response {
 			models, err := h.DiscoverModels(ctx, req)

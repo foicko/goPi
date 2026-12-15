@@ -366,3 +366,38 @@ func TestPagedToolOutputRestoration(t *testing.T) {
 		t.Fatal("stale offset accepted")
 	}
 }
+
+func TestAppendMetaToFileAndPersistedInfo(t *testing.T) {
+	dir := t.TempDir()
+	cwd := filepath.Join(dir, "work")
+	sm, err := Create(cwd, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := sm.PersistedInfo(); ok {
+		t.Fatal("unflushed session reported persisted info")
+	}
+	if _, err := sm.AppendMessage(user("hello", 1000)); err != nil {
+		t.Fatal(err)
+	}
+	info, ok := sm.PersistedInfo()
+	if !ok || info.ID != sm.ID() || info.Title() != "hello" {
+		t.Fatalf("unexpected persisted info: %+v ok=%v", info, ok)
+	}
+	if err := AppendSessionInfoToFile(sm.File(), cwd, "wrong-id", "bad"); err == nil {
+		t.Fatal("accepted mismatched session id")
+	}
+	if err := AppendSessionInfoToFile(sm.File(), cwd, sm.ID(), "line1\n\nline2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := AppendArchivedToFile(sm.File(), cwd, sm.ID(), true); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenForWorkspace(sm.File(), cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopened.SessionName() != "line1 line2" || !reopened.Archived() {
+		t.Fatalf("unexpected metadata: name=%q archived=%v", reopened.SessionName(), reopened.Archived())
+	}
+}

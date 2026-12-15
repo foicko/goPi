@@ -100,11 +100,15 @@ fn disclosure(open: bool) -> Icon {
 }
 
 fn clip(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
+    if s.len() <= max {
         return s.to_string();
     }
-    let head: String = s.chars().take(max).collect();
-    format!("{head}\n…（还有 {} 个字符）", s.chars().count() - max)
+    let mut indices = s.char_indices();
+    let Some((cut, _)) = indices.nth(max) else {
+        return s.to_string();
+    };
+    let rest = 1 + indices.count();
+    format!("{}\n…（还有 {rest} 个字符）", &s[..cut])
 }
 
 impl Render for DesktopApp {
@@ -359,24 +363,39 @@ impl DesktopApp {
                 .find(|s| s.path == path)
                 .map(|s| clip(&s.title, 48))
                 .unwrap_or_default();
-            return div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .when(w.show_open_hint(), |d| {
-                    d.child(
-                        div()
-                            .text_label()
-                            .text_color(rgb(MUTED))
-                            .child(format!("正在打开会话… {title}")),
-                    )
-                })
-                .child(banners)
-                .into_any_element();
+            if w.view.items.is_empty() && (w.show_open_hint() || w.slow_open()) {
+                return div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .when(w.show_open_hint(), |d| {
+                        d.child(
+                            div()
+                                .text_label()
+                                .text_color(rgb(MUTED))
+                                .child(format!("正在打开会话… {title}")),
+                        )
+                    })
+                    .child(banners)
+                    .into_any_element();
+            }
+            if w.show_open_hint() {
+                banners = banners.child(
+                    div()
+                        .mt_2()
+                        .px_3()
+                        .py_1p5()
+                        .rounded_md()
+                        .bg(rgb(PANEL))
+                        .text_label()
+                        .text_color(rgb(MUTED))
+                        .child(format!("正在打开会话… {title}")),
+                );
+            }
         }
         if let Some(s) = w.sessions.iter().find(|s| s.archived && w.is_open(s)) {
             let sid = s.id.clone();

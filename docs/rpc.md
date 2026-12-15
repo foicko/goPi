@@ -27,7 +27,7 @@ gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
 |---|---|---|
 | stdin | 命令 `{"id"?: string, "type": "...", ...}` | `id` 可选，回应里原样带回 |
 | stdout | 回应 `{"id"?, "type":"response", "command", "success", "data"?, "error"?}` | 命令是异步处理的，按 `id` 对应，不要按顺序对 |
-| stdout | 事件 `{"type":"agent_start", ...}` | 和 [event-contract.md](event-contract.md) 是同一套事件（[event-contract.md](event-contract.md)），**但没有 Envelope 外层**（和 pi 一样直接是事件对象） |
+| stdout | 事件 `{"type":"agent_start", ...}` | 和 [event-contract.md](event-contract.md) 是同一套事件，**但没有 Envelope 外层**（和 pi 一样直接是事件对象） |
 
 解析失败的行回 `{"type":"response","command":"parse","success":false,"error":"Failed to parse command: …"}`。
 
@@ -52,7 +52,7 @@ gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
 | `history_detail` | `historyId`、`index` | `{content}` | 加载图片或工具结果 |
 | `fork_for_edit` | `entryId` 或 `editTimestamp` | `{text, images}` | 切换到分支并返回待编辑的消息 |
 | `export_markdown` | | `{markdown}` | 导出当前分支 |
-| `manage_session` | `sessionId`、`action` | 导出时返回 `{markdown}` | 按工作区会话 ID 操作，无需切换。支持 rename（传 name）、archive（传 archived）、export。正在运行的当前会话不能操作。 |
+| `manage_session` | `sessionId`、`action` | 导出时返回 `{markdown}` | 按工作区会话 ID 操作，无需切换。支持 rename（传 name）、archive（传 archived）、export。非当前会话的 rename / archive 直接校验头链并追加元数据行，不解码历史消息体；正在运行的当前会话不能操作。 |
 | `set_session_archived` | `sessionId`、`archived` | | 归档或恢复当前会话 |
 | `new_session` | | `{cancelled:false}` | 空闲时才行；pi 的 `parentSession` 被忽略 |
 | `get_state` | | `SessionState` | `model` 是 `{provider, model, thinkingLevel, label}`（演示模式没有）；`steeringMode` / `followUpMode` 固定 `one-at-a-time`；goPi 加了 `approvalMode` |
@@ -76,7 +76,7 @@ gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
 | **`approve`**（goPi） | `toolCallId`, `decision` | | `once` / `always` / `deny` |
 | **`branch`**（goPi） | `entryId` | `{text}` | 同一个会话文件里从那条消息重新开始，之后发 `session_loaded` |
 | **`reload_context`**（goPi） | | `{files}` | 空闲时重读 AGENTS.md / CLAUDE.md、技能、模板 |
-| **`list_sessions`**（goPi） | | `{sessions}` | 这个工作目录保存过的会话（`path`、`id`、`title`、`archived`、时间、消息数），最近的在前 |
+| **`list_sessions`**（goPi） | | `{sessions}` | 这个工作目录保存过的会话（`path`、`id`、`title`、`archived`、时间、消息数），最近的在前；已落盘的当前会话直接复用内存摘要 |
 | **`delete_session`**（goPi） | `sessionId` | | 删除这个工作目录里保存的会话。删除当前会话时须等运行结束，成功后切到新会话并发出 `session_loaded` |
 | **`set_approval_mode`**（goPi） | `mode` | | `default` / `turbo`；写进 `settings.json` 的 `approvalMode`（演示模式只改内存），跟随全局设置的会话在下一次调用时生效。`get_state` 的 `approvalMode` 表示全局模式（`-yes` 时是 `turbo`） |
 | `set_session_approval` | `sessionId`、`mode` | | 仅当前空闲会话。default 或 turbo 覆盖全局值，inherit 恢复跟随。每次选择清除工具许可。切换运行实例后重置。存在覆盖时 `get_state.sessionApproval` 优先于 `approvalMode`。 |

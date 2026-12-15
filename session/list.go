@@ -95,6 +95,20 @@ func buildInfo(path string) (info Info, ok bool) {
 func (m *Manager) Info() Info {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.infoLocked()
+}
+
+// PersistedInfo describes an opened session that has already been written to disk.
+func (m *Manager) PersistedInfo() (Info, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.flushed || m.file == "" {
+		return Info{}, false
+	}
+	return m.infoLocked(), true
+}
+
+func (m *Manager) infoLocked() Info {
 	var summary infoSummary
 	for _, entry := range m.entries {
 		summary.add(entry)

@@ -1,8 +1,8 @@
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use futures::{
     SinkExt,
@@ -55,14 +55,19 @@ pub fn gopi_bin() -> PathBuf {
     if let Some(bin) = std::env::var_os("GOPI_BIN") {
         return PathBuf::from(bin);
     }
-    let bundled = PathBuf::from(env!("GOPI_BUILD_BIN"));
-    if let Ok(exe) = std::env::current_exe() {
-        let sibling = exe.with_file_name(bundled.file_name().unwrap());
-        if sibling.is_file() {
-            return sibling;
-        }
-    }
-    bundled
+    static DEFAULT_BIN: OnceLock<PathBuf> = OnceLock::new();
+    DEFAULT_BIN
+        .get_or_init(|| {
+            let bundled = PathBuf::from(env!("GOPI_BUILD_BIN"));
+            if let Ok(exe) = std::env::current_exe() {
+                let sibling = exe.with_file_name(bundled.file_name().unwrap());
+                if sibling.is_file() {
+                    return sibling;
+                }
+            }
+            bundled
+        })
+        .clone()
 }
 
 impl RpcClient {

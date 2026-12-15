@@ -1,13 +1,23 @@
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use time::{OffsetDateTime, UtcOffset};
+
+fn local_offset() -> UtcOffset {
+    static OFFSET: OnceLock<UtcOffset> = OnceLock::new();
+    *OFFSET.get_or_init(|| UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC))
+}
 
 fn local(ms: i64) -> Option<OffsetDateTime> {
     if ms <= 0 {
         return None;
     }
     let at = OffsetDateTime::from_unix_timestamp_nanos(ms as i128 * 1_000_000).ok()?;
-    Some(at.to_offset(UtcOffset::local_offset_at(at).unwrap_or(UtcOffset::UTC)))
+    Some(at.to_offset(local_offset()))
+}
+
+pub fn now_local() -> OffsetDateTime {
+    OffsetDateTime::now_utc().to_offset(local_offset())
 }
 
 pub fn clock(ms: i64) -> String {
@@ -16,11 +26,10 @@ pub fn clock(ms: i64) -> String {
         .unwrap_or_default()
 }
 
-pub fn modified(ms: i64) -> String {
+pub fn modified_at(ms: i64, now: OffsetDateTime) -> String {
     let Some(at) = local(ms) else {
         return String::new();
     };
-    let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
     relative(at, now)
 }
 

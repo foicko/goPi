@@ -7,26 +7,34 @@ impl DesktopApp {
         let Some(w) = self.ws_mut(id) else {
             return false;
         };
-        let Some(path) = w.take_open() else {
+        let Some(target) = w.take_open_target() else {
             return false;
         };
 
         w.error = None;
-        self.send(
-            id,
-            "switch_session",
-            json!({"sessionPath":path}),
-            Pending::Switch,
-        );
-        let Some(w) = self.ws_mut(id) else {
-            return false;
-        };
-        if w.pending.values().any(|p| matches!(p, Pending::Switch)) {
-            w.navigation.begin(path);
-            true
-        } else {
-            w.navigation = Navigation::Failed(path);
-            false
+        match target {
+            Target::New => {
+                self.send(id, "new_session", Value::Null, Pending::SessionChange);
+                true
+            }
+            Target::Path(path) => {
+                self.send(
+                    id,
+                    "switch_session",
+                    json!({"sessionPath":path}),
+                    Pending::Switch,
+                );
+                let Some(w) = self.ws_mut(id) else {
+                    return false;
+                };
+                if w.pending.values().any(|p| matches!(p, Pending::Switch)) {
+                    w.navigation.begin(path);
+                    true
+                } else {
+                    w.navigation = Navigation::Failed(path);
+                    false
+                }
+            }
         }
     }
 
@@ -37,6 +45,7 @@ impl DesktopApp {
         self.menu = None;
         if let Some(w) = self.ws_mut(id) {
             w.expanded = true;
+            w.focus_input = true;
         }
         self.start(id, cx);
         if !self.resume_open(id)
@@ -65,14 +74,20 @@ impl DesktopApp {
 
 pub(super) const HINT_DELAY: Duration = Duration::from_millis(200);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Target {
+    Path(String),
+    New,
+}
+
 #[derive(Default)]
 pub(super) enum Navigation {
     #[default]
     Idle,
-    Queued(String),
+    Queued(Target),
     Loading {
         path: String,
-        next: Option<String>,
+        next: Option<Target>,
         since: Instant,
     },
     Failed(String),
@@ -81,20 +96,33 @@ pub(super) enum Navigation {
 impl Navigation {
     pub(super) fn request(&mut self, path: String) {
         if let Self::Loading { next, .. } = self {
-            *next = Some(path)
+            *next = Some(Target::Path(path))
         } else {
-            *self = Self::Queued(path)
+            *self = Self::Queued(Target::Path(path))
+        }
+    }
+    pub(super) fn request_new(&mut self) {
+        if let Self::Loading { next, .. } = self {
+            *next = Some(Target::New);
+        } else {
+            *self = Self::Idle;
         }
     }
     pub(super) fn restore(&mut self, path: Option<String>) {
-        *self = path.map(Self::Queued).unwrap_or_default();
+        *self = path.map(|p| Self::Queued(Target::Path(p))).unwrap_or_default();
     }
     pub(super) fn queued(&self) -> Option<&str> {
         match self {
-            Self::Queued(path) => Some(path),
-            Self::Loading { next, .. } => next.as_deref(),
+            Self::Queued(Target::Path(path)) => Some(path),
+            Self::Loading {
+                next: Some(Target::Path(path)),
+                ..
+            } => Some(path),
             _ => None,
         }
+    }
+    pub(super) fn has_queued(&self) -> bool {
+        matches!(self, Self::Queued(_) | Self::Loading { next: Some(_), .. })
     }
     pub(super) fn cancel_queued(&mut self) {
         match self {
@@ -103,12 +131,12 @@ impl Navigation {
             _ => {}
         }
     }
-    fn take_queued(&mut self) -> Option<String> {
+    fn take_queued(&mut self) -> Option<Target> {
         if !matches!(self, Self::Queued(_)) {
             return None;
         }
         match std::mem::take(self) {
-            Self::Queued(p) => Some(p),
+            Self::Queued(target) => Some(target),
             _ => None,
         }
     }
@@ -124,7 +152,7 @@ impl Navigation {
     }
     pub(super) fn finish(&mut self) -> Option<String> {
         if let Self::Loading { path, next, .. } = std::mem::take(self) {
-            self.restore(next);
+            *self = next.map(Self::Queued).unwrap_or_default();
             Some(path)
         } else {
             None
@@ -150,8 +178,12 @@ impl Workspace {
     }
     pub fn opening_path(&self) -> Option<&str> {
         match &self.navigation {
-            Navigation::Loading { path, next, .. } => Some(next.as_ref().unwrap_or(path)),
-            Navigation::Queued(path) => Some(path),
+            Navigation::Loading { path, next, .. } => match next {
+                Some(Target::Path(p)) => Some(p),
+                Some(Target::New) => None,
+                None => Some(path),
+            },
+            Navigation::Queued(Target::Path(path)) => Some(path),
             _ => None,
         }
     }
@@ -179,18 +211,27 @@ impl Workspace {
             && self.open_elapsed() >= Duration::from_secs(15)
     }
     // The latest click wins while startup, idle shutdown or a previous switch is pending.
-    pub(super) fn take_open(&mut self) -> Option<String> {
+    pub(super) fn take_open_target(&mut self) -> Option<Target> {
         if self.status != Status::Ready || self.changing_session() {
             return None;
         }
-        let path = self.navigation.take_queued()?;
-        if self.matches_path(&path) {
+        let target = self.navigation.take_queued()?;
+        if let Target::Path(ref path) = target
+            && self.matches_path(path)
+        {
             return None;
         }
         if self.view.running {
             self.error = Some("这个工作区正在运行，等它结束或中断后再切换会话".into());
             return None;
         }
-        Some(path)
+        Some(target)
+    }
+    #[cfg(test)]
+    pub(super) fn take_open(&mut self) -> Option<String> {
+        match self.take_open_target()? {
+            Target::Path(path) => Some(path),
+            Target::New => None,
+        }
     }
 }

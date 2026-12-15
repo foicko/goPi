@@ -17,7 +17,12 @@ import (
 	"gopi/ai"
 	"gopi/coding"
 	"gopi/protocol"
+	"gopi/session"
 )
+
+type residentListHost interface {
+	ListSessionsWithResident(ctx context.Context, active *session.Manager) ([]SessionSummary, error)
+}
 
 type Options struct {
 	PagedHistory         bool
@@ -331,7 +336,7 @@ func (m *mode) handle(ctx context.Context, cmd Command) (resp Response, ok bool)
 		if m.host == nil {
 			return fail(id, t, errNoHost), true
 		}
-		list, err := m.host.ListSessions(ctx)
+		list, err := m.listSessions(ctx)
 		if err != nil {
 			return fail(id, t, err), true
 		}
@@ -353,6 +358,13 @@ func (m *mode) current() coding.Runtime {
 }
 
 func (m *mode) session() *coding.AgentSession { return m.current().Core() }
+
+func (m *mode) listSessions(ctx context.Context) ([]SessionSummary, error) {
+	if rh, ok := m.host.(residentListHost); ok {
+		return rh.ListSessionsWithResident(ctx, m.session().Session())
+	}
+	return m.host.ListSessions(ctx)
+}
 
 func (m *mode) setRunnerLocked(r coding.Runtime) {
 	m.runner = r

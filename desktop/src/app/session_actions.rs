@@ -10,15 +10,19 @@ impl DesktopApp {
 
     pub fn new_session(&mut self, id: u64, cx: &mut Context<Self>) {
         self.show_archived = false;
-        self.select(id, cx);
         let Some(w) = self.ws_mut(id) else { return };
         if w.view.running {
             w.error = Some("请结束或停止运行，再新建会话。".into());
             return;
         }
+        let was_ready = w.status == Status::Ready && w.client.is_some();
+        let was_loading = w.navigation.loading();
+        // Cancel any queued session switch before select() so resume_open() cannot race with new_session.
+        w.navigation.request_new();
         w.expanded = true;
-        w.navigation.cancel_queued();
-        if w.has_process() {
+        w.focus_input = true;
+        self.select(id, cx);
+        if was_ready && !was_loading {
             self.send(id, "new_session", Value::Null, Pending::SessionChange);
         }
     }

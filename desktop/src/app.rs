@@ -4,7 +4,7 @@ mod navigation;
 mod session_actions;
 use navigation::Navigation;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -54,9 +54,15 @@ pub(crate) enum Pending {
     Commands,
     Approval,
     Page,
-    Detail(u64, u64),
+    Detail(u64, usize, u64),
     Plain,
     Settings(crate::settings::SettingsReply),
+}
+
+pub struct DetailEntry {
+    pub index: u64,
+    pub text: String,
+    pub images: Vec<Arc<Image>>,
 }
 
 #[derive(Clone, Debug)]
@@ -101,16 +107,21 @@ impl Stats {
 
 pub struct Workspace {
     pub(crate) input: Option<(Entity<TextareaState>, Subscription)>,
+    pub(crate) sync_input: bool,
+    pub(crate) focus_input: bool,
     pub composer: Composer,
     pub timeline: crate::timeline::Timeline,
     pub stopping: bool,
-    pub detail: Option<(u64, String, Vec<Arc<Image>>)>,
+    pub details: VecDeque<DetailEntry>,
+    pub expanded_items: HashSet<String>,
 
     pub id: u64,
     pub entry: WorkspaceEntry,
     pub status: Status,
     pub expanded: bool,
     client: Option<Arc<RpcClient>>,
+    spawning: bool,
+    queued_sends: Vec<(String, Value, Pending)>,
     generation: u64,
     closing: bool,
     pending: HashMap<String, Pending>,
@@ -166,7 +177,6 @@ pub struct DesktopApp {
     gopi_args: Vec<String>,
 
     pub menu: Option<Menu>,
-    pub expanded: HashSet<String>,
     pub config_error: Option<String>,
     pub view: View,
     pub settings: crate::settings::SettingsState,
@@ -188,15 +198,20 @@ impl Workspace {
         };
         Self {
             input: None,
+            sync_input: false,
+            focus_input: false,
             timeline: Default::default(),
             stopping: false,
             composer: Composer::new(config, entry.path.clone()),
-            detail: None,
+            details: VecDeque::new(),
+            expanded_items: HashSet::new(),
             id,
             entry,
             status,
             expanded: false,
             client: None,
+            spawning: false,
+            queued_sends: Vec::new(),
             generation: 0,
             closing: false,
             pending: HashMap::new(),
@@ -221,6 +236,7 @@ impl Workspace {
     pub fn listing(&self) -> bool {
         self.pending
             .values()
+            .chain(self.queued_sends.iter().map(|(_, _, k)| k))
             .any(|p| matches!(p, Pending::ListSessions))
     }
     pub fn phase(&self) -> Option<&'static str> {
@@ -262,6 +278,21 @@ impl Workspace {
     pub fn loading_page(&self) -> bool {
         self.pending.values().any(|k| matches!(k, Pending::Page))
     }
+    pub fn detail(&self, index: u64) -> Option<&DetailEntry> {
+        self.details.iter().find(|d| d.index == index)
+    }
+    pub fn loading_detail(&self, index: u64) -> bool {
+        self.pending
+            .values()
+            .any(|k| matches!(k, Pending::Detail(_, _, idx) if *idx == index))
+    }
+    pub(crate) fn store_detail(&mut self, entry: DetailEntry) {
+        if let Some(pos) = self.details.iter().position(|d| d.index == entry.index) {
+            self.details.remove(pos);
+        }
+        self.details.push_front(entry);
+        self.details.truncate(16);
+    }
     pub fn flush_draft(&mut self) {
         if let Err(e) = self.composer.flush() {
             self.error = Some(format!("草稿保存失败：{e}"));
@@ -273,7 +304,12 @@ impl Workspace {
                 self.composer.recover(text);
             }
         }
-        self.detail = None;
+        for (_, _, kind) in self.queued_sends.drain(..) {
+            if let Pending::Submission(text) = kind {
+                self.composer.recover(text);
+            }
+        }
+        self.details.clear();
     }
 
     pub(crate) fn discovering(&self, editor: EntityId) -> bool {
@@ -284,7 +320,7 @@ impl Workspace {
     }
 
     pub fn has_process(&self) -> bool {
-        self.client.is_some()
+        self.client.is_some() || self.spawning
     }
 
     pub fn is_open(&self, s: &SessionInfo) -> bool {
@@ -318,16 +354,19 @@ impl Workspace {
         Ok(())
     }
     pub fn changing_session(&self) -> bool {
-        self.pending.values().any(|k| {
-            matches!(
-                k,
-                Pending::SessionChange
-                    | Pending::Switch
-                    | Pending::SessionDeleted(_)
-                    | Pending::Edit
-                    | Pending::Close(_)
-            )
-        })
+        self.pending
+            .values()
+            .chain(self.queued_sends.iter().map(|(_, _, k)| k))
+            .any(|k| {
+                matches!(
+                    k,
+                    Pending::SessionChange
+                        | Pending::Switch
+                        | Pending::SessionDeleted(_)
+                        | Pending::Edit
+                        | Pending::Close(_)
+                )
+            })
     }
     pub fn can_submit(&self) -> bool {
         self.status == Status::Ready
@@ -412,7 +451,6 @@ impl DesktopApp {
             next_id: 1,
             gopi_args,
             menu: None,
-            expanded: HashSet::new(),
             config_error: load_error,
             view: View::Chat,
             settings: Default::default(),
@@ -451,10 +489,32 @@ impl DesktopApp {
 
     pub fn ensure_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.current else { return };
+        let can_focus =
+            self.view == View::Chat && self.rename.is_none() && !window.has_active_dialog(cx);
         let Some(w) = self.ws_mut(id) else { return };
-        if w.input.is_some() {
+        if let Some((input, _)) = &w.input {
+            let input = input.clone();
+            let sync = std::mem::take(&mut w.sync_input);
+            let focus = can_focus && std::mem::take(&mut w.focus_input);
+            let text = sync.then(|| w.composer.draft().text.clone());
+            let expanded = w.composer.expanded;
+            let index = sync && w.composer.draft().text.contains('@');
+            if let Some(text) = text {
+                input.update(cx, |s, cx| {
+                    s.set_value(text, window, cx);
+                    s.set_auto_grow(1, if expanded { 100 } else { 8 }, cx);
+                });
+            }
+            if focus {
+                input.update(cx, |s, cx| s.focus(window, cx));
+            }
+            if index {
+                self.index_files(id, cx);
+            }
             return;
         }
+        w.sync_input = false;
+        let focus = can_focus && std::mem::take(&mut w.focus_input);
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .default_value(w.composer.draft().text.clone())
@@ -505,6 +565,9 @@ impl DesktopApp {
             },
         );
         let index = w.composer.draft().text.contains('@');
+        if focus {
+            input.update(cx, |s, cx| s.focus(window, cx));
+        }
         w.input = Some((input, sub));
         if index {
             self.index_files(id, cx);
@@ -657,24 +720,11 @@ impl DesktopApp {
         );
     }
 
-    pub fn history(&mut self, index: Option<u64>) {
+    pub fn load_older_history(&mut self) {
         let Some(w) = self.current_ws() else { return };
         let id = w.id;
         let history = w.view.history_id;
-        if let Some(index) = index {
-            if w.pending
-                .values()
-                .any(|kind| matches!(kind, Pending::Detail(..)))
-            {
-                return;
-            }
-            self.send(
-                id,
-                "history_detail",
-                json!({"historyId":history,"index":index}),
-                Pending::Detail(history, index),
-            );
-        } else if !w.loading_page() && w.view.before > 0 {
+        if !w.loading_page() && w.view.before > 0 {
             self.send(
                 id,
                 "history_page",
@@ -682,6 +732,21 @@ impl DesktopApp {
                 Pending::Page,
             );
         }
+    }
+
+    pub fn load_detail(&mut self, row: usize, index: u64) {
+        let Some(w) = self.current_ws() else { return };
+        if w.detail(index).is_some() || w.loading_detail(index) {
+            return;
+        }
+        let id = w.id;
+        let history = w.view.history_id;
+        self.send(
+            id,
+            "history_detail",
+            json!({"historyId":history,"index":index}),
+            Pending::Detail(history, row, index),
+        );
     }
 
     pub fn compact(&mut self) {
@@ -710,12 +775,25 @@ impl DesktopApp {
         self.sync_editor(window, cx);
     }
 
-    pub fn toggle(&mut self, key: &str) {
-        if let Some(w) = self.current_ws() {
-            w.timeline.list.remeasure();
+    pub fn toggle(&mut self, row: usize, key: &str) {
+        let Some(id) = self.current else { return };
+        let Some(w) = self.ws_mut(id) else { return };
+        w.timeline.list.remeasure_items(row..row + 1);
+        if !w.expanded_items.remove(key) {
+            w.expanded_items.insert(key.to_string());
         }
-        if !self.expanded.remove(key) {
-            self.expanded.insert(key.to_string());
+    }
+
+    pub fn toggle_tool(&mut self, row: usize, key: &str, detail: Option<u64>, grouped: bool) {
+        let Some(id) = self.current else { return };
+        let Some(w) = self.ws_mut(id) else { return };
+        w.timeline.list.remeasure_items(row..row + 1);
+        if !w.expanded_items.remove(key) {
+            w.expanded_items.insert(key.to_string());
+        }
+        let open = grouped != w.expanded_items.contains(key);
+        if open && let Some(index) = detail {
+            self.load_detail(row, index);
         }
     }
 }
@@ -881,5 +959,38 @@ mod tests {
         data["sessionId"] = json!("b");
         assert!(Stats::from_state(&data).is_none());
         assert!(Stats::from_state(&json!({})).is_none());
+    }
+    #[test]
+    fn new_session_cancels_queued_and_queues_behind_loading() {
+        let mut w = workspace();
+        w.status = Status::Ready;
+        w.navigation.request("old.jsonl".into());
+        w.navigation.request_new();
+        assert!(w.opening_path().is_none());
+        assert!(w.take_open_target().is_none());
+
+        w.navigation.begin("slow.jsonl".into());
+        w.pending.insert("sw".into(), Pending::Switch);
+        w.navigation.request_new();
+        assert!(w.opening_path().is_none());
+        assert!(w.navigation.has_queued());
+        w.pending.clear();
+        assert_eq!(w.navigation.finish().as_deref(), Some("slow.jsonl"));
+        assert_eq!(w.take_open_target(), Some(super::navigation::Target::New));
+    }
+    #[test]
+    fn detail_cache_keeps_multiple_entries_with_lru_cap() {
+        let mut w = workspace();
+        for i in 0..20 {
+            w.store_detail(super::DetailEntry {
+                index: i,
+                text: format!("entry-{i}"),
+                images: vec![],
+            });
+        }
+        assert_eq!(w.details.len(), 16);
+        assert!(w.detail(0).is_none());
+        assert_eq!(w.detail(19).unwrap().text, "entry-19");
+        assert_eq!(w.detail(4).unwrap().text, "entry-4");
     }
 }

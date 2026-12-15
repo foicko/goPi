@@ -276,14 +276,138 @@ func (m *Manager) AppendThinkingLevelChange(level string) (string, error) {
 	return m.appendEntry(&Entry{Type: TypeThinkingLevelChange, ThinkingLevel: level})
 }
 
+var lineBreaks = regexp.MustCompile(`[\r\n]+`)
+
+func normalizeSessionName(name string) string {
+	return strings.TrimSpace(lineBreaks.ReplaceAllString(name, " "))
+}
+
 func (m *Manager) AppendSessionInfo(name string) (string, error) {
-	name = strings.TrimSpace(regexp.MustCompile(`[\r\n]+`).ReplaceAllString(name, " "))
-	return m.appendEntry(&Entry{Type: TypeSessionInfo, Name: name, HasName: true})
+	return m.appendEntry(&Entry{Type: TypeSessionInfo, Name: normalizeSessionName(name), HasName: true})
 }
 
 func (m *Manager) AppendArchived(archived bool) (string, error) {
 	v := archived
 	return m.appendEntry(&Entry{Type: TypeSessionInfo, Archived: &v})
+}
+
+// AppendSessionInfoToFile appends a rename entry to a closed session without decoding message payloads.
+func AppendSessionInfoToFile(path, cwd, expectedID, name string) error {
+	return appendMetaToFile(path, cwd, expectedID, &Entry{Type: TypeSessionInfo, Name: normalizeSessionName(name), HasName: true})
+}
+
+// AppendArchivedToFile appends an archive flag to a closed session without decoding message payloads.
+func AppendArchivedToFile(path, cwd, expectedID string, archived bool) error {
+	v := archived
+	return appendMetaToFile(path, cwd, expectedID, &Entry{Type: TypeSessionInfo, Archived: &v})
+}
+
+func appendMetaToFile(path, cwd, expectedID string, entry *Entry) error {
+	if cwd != "" {
+		h, ok := readHeader(path)
+		if !ok || !samePath(h.Cwd, cwd) {
+			return fmt.Errorf("无法打开会话，文件头无效或不属于当前工作区 %s", cwd)
+		}
+	}
+	release, err := lockSession(path)
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	f, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	reader := bufio.NewReaderSize(f, 64*1024)
+	seen := make(map[string]bool)
+	var (
+		header  Header
+		first   = true
+		lastID  string
+		offset  int64
+		lineNo  int
+		pending bool
+	)
+	for {
+		lineNo++
+		data, readErr := reader.ReadBytes('\n')
+		offset += int64(len(data))
+		if readErr == io.EOF && len(data) == 0 {
+			break
+		}
+		if readErr != nil && readErr != io.EOF {
+			return readErr
+		}
+		pending = readErr == io.EOF
+		line := bytes.TrimSpace(data)
+		if len(line) == 0 {
+			continue
+		}
+		if first {
+			if json.Unmarshal(line, &header) != nil || header.Type != TypeSession || header.ID == "" {
+				return fmt.Errorf("%s is not a goPi/pi session file", path)
+			}
+			if header.Version != CurrentVersion {
+				return fmt.Errorf("%s: session version %d is not supported (want %d)", path, header.Version, CurrentVersion)
+			}
+			if cwd != "" && !samePath(header.Cwd, cwd) {
+				return fmt.Errorf("会话不属于当前工作区 %s", cwd)
+			}
+			if expectedID != "" && header.ID != expectedID {
+				return errors.New("会话文件已变化，请刷新后重试")
+			}
+			first = false
+			continue
+		}
+		if pending && incompleteRecord(line) {
+			if err := savePartial(path, data, offset-int64(len(data))); err != nil {
+				return err
+			}
+			offset -= int64(len(data))
+			pending = false
+			break
+		}
+		var meta struct {
+			Type     string  `json:"type"`
+			ID       string  `json:"id"`
+			ParentID *string `json:"parentId"`
+		}
+		if err := json.Unmarshal(line, &meta); err != nil || meta.ID == "" || meta.Type == "" || seen[meta.ID] {
+			return fmt.Errorf("%s 第 %d 行损坏或 ID 重复，请从备份恢复，原文件未修改", path, lineNo)
+		}
+		if meta.ParentID != nil && *meta.ParentID != "" && !seen[*meta.ParentID] {
+			return fmt.Errorf("%s 第 %d 行缺少父记录 %q，请从备份恢复，原文件未修改", path, lineNo, *meta.ParentID)
+		}
+		seen[meta.ID] = true
+		lastID = meta.ID
+	}
+	if first {
+		return fmt.Errorf("%s is empty", path)
+	}
+
+	entry.ID = generateIDFromSet(seen)
+	entry.ParentID = lastID
+	entry.Timestamp = isoTime(time.Now())
+	var buf bytes.Buffer
+	if pending {
+		buf.WriteByte('\n')
+	}
+	if err := writeLine(&buf, entry); err != nil {
+		return err
+	}
+	if _, err := f.Seek(0, io.SeekEnd); err != nil {
+		return err
+	}
+	if _, err = f.Write(buf.Bytes()); err == nil {
+		err = f.Sync()
+	}
+	if err != nil {
+		return errors.Join(err, f.Truncate(offset))
+	}
+	return nil
 }
 
 func (m *Manager) AppendCompaction(summary, firstKeptEntryID string, tokensBefore int, details *CompactionDetails, usage *ai.Usage) (string, error) {
@@ -883,6 +1007,19 @@ func generateID(byID map[string]*Entry) string {
 			panic(err)
 		}
 		if id := hex.EncodeToString(b[:]); byID[id] == nil {
+			return id
+		}
+	}
+	return newSessionID(time.Now())
+}
+
+func generateIDFromSet(seen map[string]bool) string {
+	for i := 0; i < 100; i++ {
+		var b [4]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			panic(err)
+		}
+		if id := hex.EncodeToString(b[:]); !seen[id] {
 			return id
 		}
 	}

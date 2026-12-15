@@ -14,6 +14,7 @@ const REBUILD: Duration = Duration::from_secs(30);
 #[derive(Clone)]
 pub struct FileIndex {
     pub paths: Vec<String>,
+    pub lower: Vec<String>,
     dirs: BTreeMap<PathBuf, SystemTime>,
     built: Instant,
 }
@@ -59,17 +60,24 @@ impl FileIndex {
                     }
                 }
                 next.paths.sort_unstable();
+                next.rebuild_lower();
                 return Arc::new(next);
             }
         }
         let mut index = Self {
             paths: vec![],
+            lower: vec![],
             dirs: BTreeMap::new(),
             built: now,
         };
         index.scan(root, root);
         index.paths.sort_unstable();
+        index.rebuild_lower();
         Arc::new(index)
+    }
+
+    fn rebuild_lower(&mut self) {
+        self.lower = self.paths.iter().map(|p| p.to_lowercase()).collect();
     }
 
     fn scan(&mut self, root: &Path, subtree: &Path) {
@@ -106,9 +114,22 @@ impl FileIndex {
     pub fn fixture(path: &str) -> Arc<Self> {
         Arc::new(Self {
             paths: vec![path.into()],
+            lower: vec![path.to_lowercase()],
             dirs: Default::default(),
             built: Instant::now(),
         })
+    }
+
+    #[cfg(test)]
+    pub fn fixture_many(paths: &[&str]) -> Arc<Self> {
+        let mut index = Self {
+            paths: paths.iter().map(|p| (*p).into()).collect(),
+            lower: vec![],
+            dirs: Default::default(),
+            built: Instant::now(),
+        };
+        index.rebuild_lower();
+        Arc::new(index)
     }
 }
 

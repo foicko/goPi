@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-goPi is a Go port of the Pi coding agent (badlogic/pi-mono). The UI is a native desktop app (`desktop/`, Rust + GPUI) that drives `gopi -rpc` child processes, one per workspace folder. Status and what is not ported: `docs/roadmap.md`. Desktop design, status and gaps: `docs/desktop-prototype.md`.
+goPi is a Go port of the Pi coding agent (badlogic/pi-mono). The UI is a native desktop app (`desktop/`, Rust + GPUI) that drives `gopi -rpc` child processes, one per workspace folder. Status and what is not ported: `docs/roadmap.md`. Desktop architecture, usage and gaps: `docs/desktop.md`.
 
 The Web UI (`web/`, `server/`, `-web`), the tutorial, lessons, `study/`, `awesome-learning/`, `docs/notes/`, `cmd/eventcheck` and `-json` were removed on 2026-12-11 and live on in the tag `archive/web-and-tutorials`. Do not restore them unless asked.
 
@@ -63,7 +63,7 @@ When testing, use `-settings` / `GOPI_DESKTOP_CONFIG` on scratch files, never th
 - `protocol/`: event names, `Runner` and optional `ModelSelector`, `Envelope`, `Check`/`CheckStream`, `ApprovalGate`, golden streams in `testdata/`. Rules in `docs/event-contract.md`; change doc, `check.go` and goldens together.
 - `rpc/`: pi's `--mode rpc` (jsonl.go, types.go, mode.go, sessions.go, history.go) plus goPi's approve, branch, reload_context, list_sessions, set_approval_mode and settings commands (`SettingsHost`, settings.go). `rpc.Options.Runner` requires `coding.Runtime`. One operation at a time, `agent_settled` under the lock that clears `running`, approvals parked until `approve`. Must not import `net/http`. Keep `docs/rpc.md` in sync.
 - `cmd/gopi`: main.go (desktop launcher and RPC flags), rpc.go (`rpcHost`; swaps `os.Stdout` for stderr so only protocol records reach stdout), settings.go (`settingsRunner` resolves the session's model before every run, `rpcHost.DiscoverModels`), sessions.go, sysprompts.go, demo.go.
-- `desktop/`: `build.rs` (bundled backend in Cargo OUT_DIR), `instance.rs` (Windows single instance), `assets.rs`, `display.rs`, `scale.rs` (resources and sizing), `timeline.rs` (virtual list), `composer.rs`, `compose_ui.rs` (drafts and editor), `settings.rs` (settings), `rpc.rs` (child process per workspace, reader thread → channel), `state.rs` (UI = reduce(events), tested on `protocol/testdata/*.jsonl`), `workspaces.rs` (`desktop.json`), `app.rs` (workspaces, lazy start, idle stop, response matching), `ui.rs` (layout), `ui/` (sidebar, thread, composer).
+- `desktop/`: `build.rs` (bundled backend in Cargo OUT_DIR), `instance.rs` (Windows single instance), `assets.rs`, `display.rs`, `scale.rs` (resources, cached local time, sizing), `timeline.rs` (virtual list, activity grouping, revision-cached markdown), `file_index.rs` (incremental file index with pre-lowercased paths), `composer.rs`, `compose_ui.rs` (drafts, completions, shortcuts, global Esc), `settings.rs` (settings), `rpc.rs` (child process per workspace, cached `gopi_bin`, reader thread → channel), `state.rs` (UI = reduce(events), tested on `protocol/testdata/*.jsonl`), `workspaces.rs` (`desktop.json`), `app.rs` + `app/{events,lifecycle,navigation,session_actions}.rs` (async spawn, 60fps delta coalescing, idle stop, navigation queue, background detail decode), `ui.rs` + `ui/{sidebar,thread,composer}.rs`.
 
 ## Invariants
 

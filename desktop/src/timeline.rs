@@ -7,7 +7,7 @@ use std::{cell::RefCell, collections::VecDeque, ops::Range};
 struct CachedBlock {
     key: (i64, usize),
     state: Entity<TextViewState>,
-    done: bool,
+    revision: u64,
 }
 pub struct Timeline {
     pub list: ListState,
@@ -123,7 +123,7 @@ fn append_rows(result: &mut Vec<Row>, view: &SessionView, range: Range<usize>) {
                 t.status == ToolStatus::Success
                     && !matches!(t.approval.as_deref(), Some("pending" | "deny" | "aborted"))
             }),
-            Block::Text { text, done } => *done && text.trim().is_empty(),
+            Block::Text { text, done, .. } => *done && text.trim().is_empty(),
         };
         let mut start = 0;
         while start < blocks.len() {
@@ -180,14 +180,6 @@ impl Timeline {
             self.list.set_follow_mode(FollowMode::Tail);
             return;
         }
-        if ty == "message_end"
-            && let Some(i) = view.items.len().checked_sub(1)
-        {
-            let key = self.stable(i);
-            for block in self.cache.get_mut().iter_mut().filter(|b| b.key.0 == key) {
-                block.done = false;
-            }
-        }
         let old = self.rows.len();
         let mut start = self
             .rows
@@ -237,21 +229,28 @@ impl Timeline {
             self.list.remeasure_items(dirty..n);
         }
     }
-    pub fn markdown(&self, i: usize, j: usize, text: &str, done: bool, cx: &mut App) -> AnyElement {
+    pub fn markdown(
+        &self,
+        i: usize,
+        j: usize,
+        text: &str,
+        revision: u64,
+        cx: &mut App,
+    ) -> AnyElement {
         let key = (self.stable(i), j);
         let mut cache = self.cache.borrow_mut();
         let block = if let Some(index) = cache.iter().position(|b| b.key == key) {
             let mut b = cache.remove(index).unwrap();
-            if !b.done || !done {
+            if b.revision != revision {
                 b.state.update(cx, |state, cx| state.set_text(text, cx));
-                b.done = done;
+                b.revision = revision;
             }
             b
         } else {
             CachedBlock {
                 key,
                 state: cx.new(|cx| TextViewState::markdown(text, cx)),
-                done,
+                revision,
             }
         };
         let element = TextView::new(&block.state)

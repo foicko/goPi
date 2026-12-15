@@ -1,4 +1,15 @@
 use super::*;
+fn is_stream_delta(rec: &Incoming) -> bool {
+    matches!(
+        rec,
+        Incoming::Event(ev)
+            if matches!(
+                ev["type"].as_str(),
+                Some("message_update" | "tool_execution_update")
+            )
+    )
+}
+
 impl DesktopApp {
     pub(crate) fn start(&mut self, id: u64, cx: &mut Context<Self>) {
         if self.exiting.is_some() {
@@ -6,23 +17,14 @@ impl DesktopApp {
         }
         let args: Vec<String> = self.gopi_args.clone();
         let Some(w) = self.ws_mut(id) else { return };
-        if w.client.is_some() {
+        if w.client.is_some() || w.spawning {
             return;
         }
         if !w.entry.path.is_dir() {
             w.status = Status::Missing;
             return;
         }
-        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let (client, mut rx) = match RpcClient::spawn(&gopi_bin(), &w.entry.path, &arg_refs) {
-            Ok(x) => x,
-            Err(e) => {
-                w.status =
-                    Status::Failed(format!("启动 gopi 失败：{e}（请检查配套后端或 GOPI_BIN）"));
-                return;
-            }
-        };
-        w.client = Some(Arc::new(client));
+        w.spawning = true;
         w.status = Status::Starting;
         w.catalog_loaded = false;
         w.closing = false;
@@ -30,21 +32,91 @@ impl DesktopApp {
         w.disconnect();
         w.last_active = Instant::now();
         let generation = w.generation;
+        let bin = gopi_bin();
+        let cwd = w.entry.path.clone();
+        let spawned = cx.background_executor().spawn(async move {
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            RpcClient::spawn(&bin, &cwd, &arg_refs)
+        });
         cx.spawn(async move |this, cx| {
+            let result = spawned.await;
+            let mut rx = match result {
+                Ok((client, rx)) => {
+                    let attached = this.update(cx, |app, cx| {
+                        let exiting = app.exiting.is_some();
+                        let Some(w) = app.ws_mut(id) else {
+                            client.close();
+                            return false;
+                        };
+                        if w.generation != generation || w.closing || exiting {
+                            client.close();
+                            return false;
+                        }
+                        w.spawning = false;
+                        w.client = Some(Arc::new(client));
+                        let queued = std::mem::take(&mut w.queued_sends);
+                        for (ty, fields, kind) in queued {
+                            app.send(id, &ty, fields, kind);
+                        }
+                        cx.notify();
+                        true
+                    });
+                    if !matches!(attached, Ok(true)) {
+                        return;
+                    }
+                    rx
+                }
+                Err(e) => {
+                    let _ = this.update(cx, |app, cx| {
+                        if let Some(w) = app.ws_mut(id)
+                            && w.generation == generation
+                            && !w.closing
+                        {
+                            w.spawning = false;
+                            w.disconnect();
+                            w.status = Status::Failed(format!(
+                                "启动 gopi 失败：{e}（请检查配套后端或 GOPI_BIN）"
+                            ));
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
+            };
+
+            // Pace high-frequency streaming deltas to ~60 fps while keeping the first token and control events immediate.
+            const FRAME_BUDGET: Duration = Duration::from_millis(16);
+            let mut last_notify = Instant::now() - FRAME_BUDGET;
             while let Some(first) = rx.next().await {
+                let first_is_delta = is_stream_delta(&first);
+                if first_is_delta {
+                    let elapsed = last_notify.elapsed();
+                    if elapsed < FRAME_BUDGET {
+                        cx.background_executor().timer(FRAME_BUDGET - elapsed).await;
+                    }
+                }
                 let mut batch = vec![first];
-                while batch.len() < 64 {
+                let mut all_deltas = first_is_delta;
+                while batch.len() < 256 {
                     let Ok(rec) = rx.try_recv() else { break };
+                    all_deltas &= is_stream_delta(&rec);
                     batch.push(rec);
                 }
                 let alive = this.update(cx, |app, cx| {
                     for rec in batch {
                         app.handle(id, generation, rec, cx);
                     }
-                    cx.notify();
+                    if app.current == Some(id) || !all_deltas {
+                        cx.notify();
+                        true
+                    } else {
+                        false
+                    }
                 });
-                if alive.is_err() {
-                    break;
+                match alive {
+                    Ok(true) => last_notify = Instant::now(),
+                    Ok(false) => {}
+                    Err(_) => break,
                 }
             }
         })
@@ -117,7 +189,7 @@ impl DesktopApp {
             CloseAction::Idle | CloseAction::Remove => {
                 if action == CloseAction::Idle
                     && (self.current == Some(id)
-                        || self.ws(id).is_some_and(|w| w.navigation.queued().is_some()))
+                        || self.ws(id).is_some_and(|w| w.navigation.has_queued()))
                 {
                     return;
                 }
@@ -138,6 +210,8 @@ impl DesktopApp {
         self.persist_config(true);
         for w in &mut self.workspaces {
             w.closing = true;
+            w.spawning = false;
+            w.generation += 1;
             w.disconnect();
             w.flush_draft();
             w.client.take();
@@ -146,6 +220,8 @@ impl DesktopApp {
 
     fn stop(&mut self, id: u64) {
         if let Some(w) = self.ws_mut(id) {
+            w.spawning = false;
+            w.generation += 1;
             if let Some(c) = w.client.take() {
                 w.closing = true;
                 c.close();
@@ -156,6 +232,7 @@ impl DesktopApp {
             w.navigation.restore(w.session_file.clone());
             w.view = SessionView::default();
             w.timeline = Default::default();
+            w.expanded_items.clear();
             w.disconnect();
             w.flush_draft();
         }
@@ -269,11 +346,15 @@ impl DesktopApp {
 
     fn forget_workspace(&mut self, id: u64, cx: &mut Context<Self>) {
         self.workspaces.retain(|w| w.id != id);
+        if self.rename.as_ref().is_some_and(|(ws, _, _)| *ws == id) {
+            self.rename = None;
+        }
         if self.current == Some(id) {
-            self.current = self.workspaces.first().map(|w| w.id);
+            self.current = None;
             self.menu = None;
-            if let Some(next) = self.current {
-                self.start(next, cx);
+            if let Some(next) = self.workspaces.first().map(|w| w.id) {
+                self.select(next, cx);
+                return;
             }
         }
         self.save_config();
@@ -281,7 +362,12 @@ impl DesktopApp {
 
     pub fn restart(&mut self, id: u64, cx: &mut Context<Self>) {
         if let Some(w) = self.ws_mut(id) {
-            w.client = None;
+            w.spawning = false;
+            w.generation += 1;
+            if let Some(c) = w.client.take() {
+                c.close();
+            }
+            w.disconnect();
             w.status = if w.entry.path.is_dir() {
                 Status::Stopped
             } else {

@@ -210,7 +210,9 @@ impl DesktopApp {
             {
                 return;
             }
-            if let Some(choice) = Self::choices(w, cx).get(w.composer.selected).cloned()
+            let choices = Self::choices(w, cx);
+            if !choices.is_empty()
+                && let Some(choice) = choices.get(w.composer.selected % choices.len()).cloned()
                 && choice.value != text.trim()
             {
                 self.pick(choice, window, cx);
@@ -244,10 +246,35 @@ impl DesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.view != View::Chat {
+        let key = keystroke.key.as_str();
+        let plain = !keystroke.modifiers.control
+            && !keystroke.modifiers.shift
+            && !keystroke.modifiers.alt
+            && !keystroke.modifiers.platform;
+        if self.view == View::Settings {
+            if plain && key == "escape" {
+                if let Some(ed) = &self.settings.editor {
+                    let composing = ed.id_input.read(cx).is_composing()
+                        || ed.name.read(cx).is_composing()
+                        || ed.base_url.read(cx).is_composing()
+                        || ed.api_key.read(cx).is_composing()
+                        || ed
+                            .models
+                            .iter()
+                            .any(|m| m.id.read(cx).is_composing() || m.window.read(cx).is_composing());
+                    if composing {
+                        return false;
+                    }
+                    self.settings.editor = None;
+                    self.settings.error = None;
+                } else {
+                    self.view = View::Chat;
+                }
+                cx.notify();
+                return true;
+            }
             return false;
         }
-        let key = keystroke.key.as_str();
         if let Some((id, sid, input)) = self.rename.clone()
             && input.focus_handle(cx).is_focused(window)
             && !input.read(cx).is_composing()
@@ -260,6 +287,48 @@ impl DesktopApp {
             }
             cx.notify();
             return true;
+        }
+        if plain && key == "escape" {
+            if self.search.read(cx).is_composing() {
+                return false;
+            }
+            if let Some(w) = self.current_ws() {
+                if w.input
+                    .as_ref()
+                    .is_some_and(|(input, _)| input.read(cx).is_composing())
+                {
+                    return false;
+                }
+                let has_suggestions = !Self::choices(w, cx).is_empty() || w.composer.scanning;
+                let expanded = w.composer.expanded;
+                let running = w.view.running;
+                if has_suggestions {
+                    if let Some(id) = self.current
+                        && let Some(w) = self.ws_mut(id)
+                    {
+                        w.composer.dismissed = true;
+                    }
+                    cx.notify();
+                    return true;
+                }
+                if self.menu.take().is_some() {
+                    cx.notify();
+                    return true;
+                }
+                if expanded {
+                    self.expand_editor(window, cx);
+                    return true;
+                }
+                if running {
+                    self.abort();
+                    cx.notify();
+                    return true;
+                }
+            } else if self.menu.take().is_some() {
+                cx.notify();
+                return true;
+            }
+            return false;
         }
         if !keystroke.modifiers.control {
             return false;
@@ -344,7 +413,21 @@ impl DesktopApp {
                 w.composer.selected =
                     (w.composer.selected + if key == "up" { n - 1 } else { 1 }) % n
             }
-            "up" | "down" if editor.value().is_empty() || w.composer.history_pos.is_some() => {
+            "up" | "down" if {
+                let value = editor.value();
+                if value.is_empty() {
+                    key == "up"
+                } else if w.composer.history_pos.is_some() {
+                    let cursor = editor.cursor().min(value.len());
+                    if key == "up" {
+                        value.get(..cursor).is_some_and(|before| !before.contains('\n'))
+                    } else {
+                        value.get(cursor..).is_some_and(|after| !after.contains('\n'))
+                    }
+                } else {
+                    false
+                }
+            } => {
                 let pos = match (w.composer.history_pos, key) {
                     (Some(0), "down") => None,
                     (Some(i), "down") => Some(i - 1),
@@ -486,6 +569,7 @@ impl DesktopApp {
             );
         let choices = Self::choices(w, cx);
         if !choices.is_empty() {
+            let selected = c.selected % choices.len();
             let mut menu = div().rounded_md().bg(rgb(HOVER)).p_1();
             for (i, s) in choices.into_iter().enumerate() {
                 menu =
@@ -494,7 +578,9 @@ impl DesktopApp {
                             .truncate()
                             .flex()
                             .items_center()
-                            .when(i == c.selected, |d| d.bg(rgb(HOVER)).text_color(rgb(OK)))
+                            .when(i == selected, |d| {
+                                d.bg(rgb(crate::ui::BORDER)).text_color(rgb(OK))
+                            })
                             .child(
                                 div()
                                     .ml_2()

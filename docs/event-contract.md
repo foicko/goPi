@@ -135,7 +135,7 @@ type RunIO struct {
 
 ### 保留了名字、没有实现的
 
-`context_usage`、`model_change`、`thinking_level_change`。名字取自 pi 的 `AgentSessionEvent`。目前未作为线上事件发出：模型和思考强度的变化只作为条目写进会话文件（`coding.AgentSession` 在运行前记录），界面上也没有上下文用量的圆环。要加时先改本文和 `protocol`，`Check` 会拒绝未登记的事件类型。
+`context_usage`、`model_change`、`thinking_level_change`。名字取自 pi 的 `AgentSessionEvent`。目前未作为线上事件发出：模型、思考强度和上下文用量通过 `get_state`（含 `stats`）同步，变更记录直接写入会话文件（`coding.AgentSession` 在运行前记录）。要加为事件时先改本文和 `protocol`，`Check` 会拒绝未登记的事件类型。
 
 ## 顺序规则
 

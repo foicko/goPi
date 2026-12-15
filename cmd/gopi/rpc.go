@@ -83,12 +83,36 @@ func (h *rpcHost) SwitchSession(path string) (coding.Runtime, error) {
 }
 
 func (h *rpcHost) ListSessions(ctx context.Context) ([]rpc.SessionSummary, error) {
+	return h.ListSessionsWithResident(ctx, nil)
+}
+
+func (h *rpcHost) ListSessionsWithResident(ctx context.Context, active *session.Manager) ([]rpc.SessionSummary, error) {
 	if h.dir == "" {
 		return nil, nil
 	}
-	infos, err := session.ListIndexed(ctx, h.dir, h.c.cwd, nil)
+	var (
+		resident map[string]struct{}
+		inMemory *session.Info
+	)
+	if active != nil {
+		if info, ok := active.PersistedInfo(); ok {
+			if _, err := os.Stat(info.Path); err == nil {
+				resident = map[string]struct{}{info.ID: {}}
+				inMemory = &info
+			}
+		}
+	}
+	infos, err := session.ListIndexed(ctx, h.dir, h.c.cwd, resident)
 	if err != nil {
 		return nil, err
+	}
+	if inMemory != nil {
+		if idx := slices.IndexFunc(infos, func(x session.Info) bool { return x.ID == inMemory.ID }); idx >= 0 {
+			infos[idx] = *inMemory
+		} else {
+			infos = append(infos, *inMemory)
+		}
+		slices.SortFunc(infos, func(a, b session.Info) int { return b.Modified.Compare(a.Modified) })
 	}
 	out := make([]rpc.SessionSummary, len(infos))
 	for i, in := range infos {

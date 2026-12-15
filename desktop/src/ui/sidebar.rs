@@ -57,6 +57,8 @@ impl DesktopApp {
                 )
                 .into_any_element();
         }
+        let query = self.search.read(cx).value().trim().to_lowercase();
+        let now = crate::display::now_local();
         let mut list = div()
             .id("ws-list")
             .flex()
@@ -66,7 +68,7 @@ impl DesktopApp {
             .px_2()
             .gap_1();
         for w in &self.workspaces {
-            list = list.child(self.render_workspace(w, current == Some(w.id), cx));
+            list = list.child(self.render_workspace(w, current == Some(w.id), &query, now, cx));
         }
         if let Some(e) = &self.config_error {
             list = list.child(
@@ -212,6 +214,8 @@ impl DesktopApp {
         &self,
         w: &Workspace,
         is_current: bool,
+        query: &str,
+        now: time::OffsetDateTime,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let id = w.id;
@@ -330,7 +334,6 @@ impl DesktopApp {
                     .child(actions),
             );
         let mut group = div().flex().flex_col().gap_1().child(header);
-        let query = self.search.read(cx).value().trim().to_lowercase();
         if (w.expanded || !query.is_empty()) && !missing {
             let mut sessions = div()
                 .flex()
@@ -346,11 +349,11 @@ impl DesktopApp {
                 && w.session_file.is_none()
                 && !w.sessions.iter().any(|s| w.is_open(s))
             {
-                sessions = sessions.child(self.session_row(w, None, true, cx));
+                sessions = sessions.child(self.session_row(w, None, true, now, cx));
             }
             let visible = visible_sessions(
                 &w.sessions,
-                &query,
+                query,
                 &self.config.pinned_sessions,
                 self.show_archived,
             );
@@ -372,7 +375,7 @@ impl DesktopApp {
             }
             for s in visible {
                 let active = w.is_open(s);
-                sessions = sessions.child(self.session_row(w, Some(s), active, cx));
+                sessions = sessions.child(self.session_row(w, Some(s), active, now, cx));
             }
             group = group.child(sessions);
         }
@@ -384,6 +387,7 @@ impl DesktopApp {
         workspace: &Workspace,
         session: Option<&SessionInfo>,
         active: bool,
+        now: time::OffsetDateTime,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let ws = workspace.id;
@@ -476,7 +480,7 @@ impl DesktopApp {
                                 .flex_none()
                                 .text_color(rgb(FAINT))
                                 .text_meta()
-                                .child(crate::display::modified(s.modified)),
+                                .child(crate::display::modified_at(s.modified, now)),
                         )
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {

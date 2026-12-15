@@ -18,6 +18,10 @@ impl DesktopApp {
         }
         w.last_active = Instant::now();
         let Some(client) = w.client.clone() else {
+            if w.spawning {
+                w.queued_sends.push((ty.to_owned(), fields, kind));
+                return;
+            }
             if let Pending::Submission(text) = kind {
                 w.composer.recover(text);
             }
@@ -93,6 +97,15 @@ impl DesktopApp {
                 actions: vec![],
             });
         }
+        if ty == "tool_approval_request" && background {
+            let tool = ev["toolName"].as_str().unwrap_or("工具");
+            cx.show_system_notification(SystemNotification {
+                tag: format!("gopi-approval-{id}").into(),
+                title: "goPi · 等待工具审批".into(),
+                body: format!("{} · {tool}", w.entry.name).into(),
+                actions: vec![],
+            });
+        }
         w.timeline.event(&w.view, &ty);
         if matches!(ty.as_str(), "session_loaded" | "agent_settled") {
             w.stopping = false;
@@ -100,7 +113,8 @@ impl DesktopApp {
         match ty.as_str() {
             "prompt_returned" => w.composer.recover(Draft::edited(&ev)),
             "session_loaded" => {
-                w.detail = None;
+                w.details.clear();
+                w.expanded_items.clear();
                 w.navigation.dismiss_failure();
                 let session = ev["sessionId"].as_str().unwrap_or_default().to_owned();
                 let file = ev["sessionFile"]
@@ -112,7 +126,7 @@ impl DesktopApp {
                 } else {
                     w.error = None;
                 }
-                w.input = None;
+                w.sync_input = true;
                 w.session_approval = None;
                 w.approval_mode.clear();
                 w.model_key = None;
@@ -125,7 +139,7 @@ impl DesktopApp {
                 let starting = w.status == Status::Starting;
                 w.status = Status::Ready;
                 let smoke_prompt =
-                    starting && is_current && w.generation == 1 && w.navigation.queued().is_none();
+                    starting && is_current && w.generation == 1 && !w.navigation.has_queued();
                 let switching = w.navigation.loading();
                 if !switching && !self.resume_open(id) {
                     self.refresh_loaded(id);
@@ -168,7 +182,7 @@ impl DesktopApp {
                 return;
             };
             if success && !w.matches_path(&path) {
-                if w.navigation.queued().is_none() {
+                if !w.navigation.has_queued() {
                     w.navigation.request(path);
                 }
                 w.status = Status::Failed(
@@ -176,7 +190,7 @@ impl DesktopApp {
                 );
                 return;
             }
-            if !success && w.navigation.queued().is_none() {
+            if !success && !w.navigation.has_queued() {
                 w.navigation = Navigation::Failed(path);
                 w.error = Some(format!("打开会话失败：{}", error.unwrap_or_default()));
             }
@@ -319,7 +333,8 @@ impl DesktopApp {
                     w.composer.recover(prior);
                 }
                 *w.composer.change() = edited;
-                w.input = None;
+                w.sync_input = true;
+                w.focus_input = true;
             }
             Pending::Commands => {
                 w.composer.commands = data["commands"]
@@ -341,22 +356,59 @@ impl DesktopApp {
                 w.view.prepend(&data);
                 w.timeline.prepend(&w.view, w.view.items.len() - old);
             }
-            Pending::Detail(history, index) => {
+            Pending::Detail(history, row, index) => {
                 if w.view.history_id == history {
-                    use base64::Engine as _;
-                    let mut images = Vec::new();
-                    for c in data["content"].as_array().into_iter().flatten() {
-                        if let (Some(format), Some(encoded)) = (
-                            c["mimeType"].as_str().and_then(ImageFormat::from_mime_type),
-                            c["data"].as_str(),
-                        ) && let Ok(bytes) =
-                            base64::engine::general_purpose::STANDARD.decode(encoded)
-                        {
-                            images.push(Arc::new(Image::from_bytes(format, bytes)));
-                        }
+                    let text = crate::state::text_of(&data["content"]);
+                    let encoded_images: Vec<(ImageFormat, String)> = data["content"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|c| {
+                            let format = c["mimeType"]
+                                .as_str()
+                                .and_then(ImageFormat::from_mime_type)?;
+                            let encoded = c["data"].as_str()?;
+                            Some((format, encoded.to_owned()))
+                        })
+                        .collect();
+                    if encoded_images.is_empty() {
+                        w.store_detail(DetailEntry {
+                            index,
+                            text,
+                            images: Vec::new(),
+                        });
+                        w.timeline.list.remeasure_items(row..row + 1);
+                    } else {
+                        let decoded = cx.background_executor().spawn(async move {
+                            use base64::Engine as _;
+                            encoded_images
+                                .into_iter()
+                                .filter_map(|(format, encoded)| {
+                                    base64::engine::general_purpose::STANDARD
+                                        .decode(encoded)
+                                        .ok()
+                                        .map(|bytes| Arc::new(Image::from_bytes(format, bytes)))
+                                })
+                                .collect::<Vec<_>>()
+                        });
+                        cx.spawn(async move |this, cx| {
+                            let images = decoded.await;
+                            let _ = this.update(cx, |app, cx| {
+                                if let Some(w) = app.ws_mut(id)
+                                    && w.view.history_id == history
+                                {
+                                    w.store_detail(DetailEntry {
+                                        index,
+                                        text,
+                                        images,
+                                    });
+                                    w.timeline.list.remeasure_items(row..row + 1);
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
                     }
-                    w.timeline.list.remeasure();
-                    w.detail = Some((index, crate::state::text_of(&data["content"]), images));
                 }
             }
             Pending::Plain
@@ -461,8 +513,9 @@ impl DesktopApp {
     }
 
     pub(super) fn refresh(&mut self, id: u64, models: bool) {
-        self.send(id, "list_sessions", Value::Null, Pending::ListSessions);
+        // Request state/models before list_sessions so header and composer controls update before directory scanning.
         self.refresh_state(id, models);
+        self.send(id, "list_sessions", Value::Null, Pending::ListSessions);
     }
 
     pub(super) fn refresh_state(&mut self, id: u64, models: bool) {
@@ -477,8 +530,9 @@ impl DesktopApp {
         let load_catalog = !w.catalog_loaded;
         w.catalog_loaded = true;
         if load_catalog {
-            self.refresh(id, true);
+            self.refresh_state(id, true);
             self.send(id, "get_commands", Value::Null, Pending::Commands);
+            self.send(id, "list_sessions", Value::Null, Pending::ListSessions);
         } else if w.session_file.is_some() && w.sessions.iter().any(|s| w.is_open(s)) {
             self.refresh_state(id, false);
         } else {

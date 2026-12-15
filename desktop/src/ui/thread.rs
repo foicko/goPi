@@ -7,6 +7,13 @@ impl DesktopApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let w = self.current_ws().expect("current workspace");
+        let id = w.id;
+        let owner = cx.weak_entity();
+        let state = w.timeline.list.clone();
+        let show_older = w.view.before > 0
+            && (w.view.items.is_empty()
+                || w.loading_page()
+                || state.logical_scroll_top().item_ix <= 2);
         let mut col = layout
             .column()
             .flex()
@@ -14,7 +21,7 @@ impl DesktopApp {
             .items_center()
             .gap_2()
             .py_1();
-        if w.view.before > 0 {
+        if show_older {
             col = col.child(
                 ghost(
                     "history-page",
@@ -25,7 +32,7 @@ impl DesktopApp {
                     },
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.history(None);
+                    this.load_older_history();
                     cx.notify();
                 })),
             );
@@ -67,11 +74,17 @@ impl DesktopApp {
                     .child(div().pt_2().text_color(rgb(MUTED)).child(hint)),
             );
         }
-        let id = w.id;
-        let owner = cx.weak_entity();
-        let state = w.timeline.list.clone();
-        let mut panel = div().flex_1().min_h_0().flex().flex_col();
-        if w.view.before > 0 || w.view.items.is_empty() {
+        let mut panel = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, cx.listener(|app, _, _, cx| {
+                if app.menu.take().is_some() {
+                    cx.notify();
+                }
+            }));
+        if show_older || w.view.items.is_empty() {
             panel = panel.child(col.when(w.view.items.is_empty(), |d| {
                 d.flex_1().min_h_0().justify_center().overflow_hidden()
             }));
@@ -159,14 +172,14 @@ impl DesktopApp {
     fn render_timeline_row(
         &self,
         id: u64,
-        row: usize,
+        row_ix: usize,
         layout: ChatLayout,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(w) = self.ws(id) else {
             return div().into_any_element();
         };
-        let Some(row) = w.timeline.rows.get(row) else {
+        let Some(row) = w.timeline.rows.get(row_ix) else {
             return div().into_any_element();
         };
         let summary = row.summary(&w.view);
@@ -186,7 +199,7 @@ impl DesktopApp {
                 w.timeline.stable(*first),
                 range.start
             );
-            let open = self.expanded.contains(&key);
+            let open = w.expanded_items.contains(&key);
             line = line.child(
                 div()
                     .id(SharedString::from(key.clone()))
@@ -201,7 +214,7 @@ impl DesktopApp {
                     .child(disclosure(open))
                     .child(summary)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle(&key);
+                        this.toggle(row_ix, &key);
                         cx.notify();
                     })),
             );
@@ -210,7 +223,7 @@ impl DesktopApp {
             }
         }
         for (i, range) in &row.parts {
-            line = line.child(self.render_item(w, *i, range.clone(), grouped, cx));
+            line = line.child(self.render_item(w, row_ix, *i, range.clone(), grouped, cx));
         }
         row_root.child(line).into_any_element()
     }
@@ -218,6 +231,7 @@ impl DesktopApp {
     fn render_item(
         &self,
         w: &Workspace,
+        row_ix: usize,
         i: usize,
         range: std::ops::Range<usize>,
         grouped: bool,
@@ -279,7 +293,9 @@ impl DesktopApp {
                                         },
                                     ),
                             )
-                            .when_some(*detail, |d, index| d.child(self.render_detail(index, cx))),
+                            .when_some(*detail, |d, index| {
+                                d.child(self.render_detail(w, row_ix, index, cx))
+                            }),
                     )
                     .into_any_element()
             }
@@ -294,9 +310,15 @@ impl DesktopApp {
                 for j in range.clone() {
                     let b = &blocks[j];
                     let child = match b {
-                        Block::Text { text, done: true } if text.trim().is_empty() => continue,
-                        Block::Text { text, done } => w.timeline.markdown(i, j, text, *done, cx),
-                        Block::Thinking { text, done } => self.render_thinking(
+                        Block::Text {
+                            text, done: true, ..
+                        } if text.trim().is_empty() => continue,
+                        Block::Text { text, revision, .. } => {
+                            w.timeline.markdown(i, j, text, *revision, cx)
+                        }
+                        Block::Thinking { text, done } => render_thinking(
+                            w,
+                            row_ix,
                             format!(
                                 "th-{}-{}-{}-{j}",
                                 w.id,
@@ -309,7 +331,7 @@ impl DesktopApp {
                             cx,
                         ),
                         Block::Tool { tool_call_id } => match w.view.tools.get(tool_call_id) {
-                            Some(t) => self.render_tool(t, grouped, cx),
+                            Some(t) => self.render_tool(w, row_ix, t, grouped, cx),
                             None => div().into_any_element(),
                         },
                     };
@@ -318,9 +340,9 @@ impl DesktopApp {
                 let body = blocks[range.clone()]
                     .iter()
                     .filter_map(|b| match b {
-                        Block::Text { text, done: true } if !text.trim().is_empty() => {
-                            Some(text.as_str())
-                        }
+                        Block::Text {
+                            text, done: true, ..
+                        } if !text.trim().is_empty() => Some(text.as_str()),
                         _ => None,
                     })
                     .collect::<String>();
@@ -371,7 +393,7 @@ impl DesktopApp {
                     Tone::Error => DANGER,
                 };
                 let key = format!("nt-{}-{}-{}", w.id, w.view.history_id, w.timeline.stable(i));
-                let open = self.expanded.contains(&key);
+                let open = w.expanded_items.contains(&key);
                 let mut row = div()
                     .flex()
                     .items_center()
@@ -390,7 +412,7 @@ impl DesktopApp {
                             if open { "收起" } else { "查看摘要" },
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle(&k);
+                            this.toggle(row_ix, &k);
                             cx.notify();
                         })),
                     );
@@ -459,69 +481,24 @@ impl DesktopApp {
         }
     }
 
-    fn render_thinking(
+    fn render_detail(
         &self,
-        key: String,
-        text: &str,
-        done: bool,
-        grouped: bool,
+        w: &Workspace,
+        row_ix: usize,
+        index: u64,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let key = if grouped { format!("group-{key}") } else { key };
-        let open = !done || (grouped != self.expanded.contains(&key));
-        let k = key.clone();
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .id(SharedString::from(key))
-                    .text_label()
-                    .text_color(rgb(MUTED))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .min_h(CONTROL_SM)
-                    .hover(|s| s.text_color(rgb(TEXT)))
-                    .child(disclosure(open))
-                    .child(if done { "思考" } else { "思考中…" })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle(&k);
-                        cx.notify();
-                    })),
-            )
-            .when(open, |d| {
-                d.child(
-                    div()
-                        .pl_3()
-                        .border_l_2()
-                        .border_color(rgb(BORDER))
-                        .text_label()
-                        .text_color(rgb(MUTED))
-                        .child(clip(text, 20000)),
-                )
-            })
-            .into_any_element()
-    }
-
-    fn render_detail(&self, index: u64, cx: &mut Context<Self>) -> AnyElement {
         let mut col = div().flex().flex_col().gap_2();
-        if let Some((_, text, images)) = self
-            .current_ws()
-            .and_then(|w| w.detail.as_ref())
-            .filter(|(i, _, _)| *i == index)
-        {
-            if !text.is_empty() {
+        if let Some(entry) = w.detail(index) {
+            if !entry.text.is_empty() {
                 col = col.child(
                     div()
                         .font_family("Consolas")
                         .text_label()
-                        .child(clip(text, 12000)),
+                        .child(clip(&entry.text, 12000)),
                 );
             }
-            for image in images {
+            for image in &entry.images {
                 col = col.child(
                     img(image.clone())
                         .max_w(relative(1.))
@@ -529,14 +506,23 @@ impl DesktopApp {
                         .object_fit(ObjectFit::Contain),
                 );
             }
-            if text.is_empty() && images.is_empty() {
+            if entry.text.is_empty() && entry.images.is_empty() {
                 col = col.child("没有可显示的内容");
             }
+        } else if w.loading_detail(index) {
+            col = col.child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_label()
+                    .text_color(rgb(MUTED))
+                    .child("正在加载内容…"),
+            );
         } else {
             col = col.child(
                 ghost(SharedString::from(format!("detail-{index}")), "加载内容").on_click(
                     cx.listener(move |this, _, _, cx| {
-                        this.history(Some(index));
+                        this.load_detail(row_ix, index);
                         cx.notify();
                     }),
                 ),
@@ -545,14 +531,16 @@ impl DesktopApp {
         col.into_any_element()
     }
 
-    fn render_tool(&self, t: &ToolView, grouped: bool, cx: &mut Context<Self>) -> AnyElement {
-        let key = format!(
-            "tool-{grouped}-{}-{}-{}",
-            self.current.unwrap_or_default(),
-            self.current_ws().map_or(0, |w| w.view.history_id),
-            t.id
-        );
-        let open = grouped != self.expanded.contains(&key);
+    fn render_tool(
+        &self,
+        w: &Workspace,
+        row_ix: usize,
+        t: &ToolView,
+        grouped: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = format!("tool-{grouped}-{}-{}-{}", w.id, w.view.history_id, t.id);
+        let open = grouped != w.expanded_items.contains(&key);
         let (label, color) = match t.status {
             ToolStatus::Pending => ("准备中", FAINT),
             ToolStatus::Waiting => ("等待审批", WARN),
@@ -565,6 +553,7 @@ impl DesktopApp {
             status.push_str(&format!(" · {}", fmt_ms(ms)));
         }
         let k = key.clone();
+        let detail_index = t.detail;
         let mut card = div()
             .flex()
             .flex_col()
@@ -604,7 +593,7 @@ impl DesktopApp {
                     )
                     .child(div().text_label().text_color(rgb(color)).child(status))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle(&k);
+                        this.toggle_tool(row_ix, &k, detail_index, grouped);
                         cx.notify();
                     })),
             );
@@ -628,14 +617,11 @@ impl DesktopApp {
         }
         if open && let Some(index) = t.detail {
             if t.status == ToolStatus::Error
-                && let Some((_, text, _)) = self
-                    .current_ws()
-                    .and_then(|w| w.detail.as_ref())
-                    .filter(|(i, text, _)| *i == index && !text.is_empty())
+                && let Some(entry) = w.detail(index).filter(|e| !e.text.is_empty())
             {
-                card = card.child(copy_error(&t.id, text, cx));
+                card = card.child(copy_error(&t.id, &entry.text, cx));
             }
-            card = card.child(self.render_detail(index, cx));
+            card = card.child(self.render_detail(w, row_ix, index, cx));
         }
         if open && t.detail.is_none() && t.status == ToolStatus::Error && !output.is_empty() {
             card = card.child(copy_error(&t.id, output, cx));
@@ -659,6 +645,54 @@ impl DesktopApp {
         }
         card.into_any_element()
     }
+}
+
+fn render_thinking(
+    w: &Workspace,
+    row_ix: usize,
+    key: String,
+    text: &str,
+    done: bool,
+    grouped: bool,
+    cx: &mut Context<DesktopApp>,
+) -> AnyElement {
+    let key = if grouped { format!("group-{key}") } else { key };
+    let open = !done || (grouped != w.expanded_items.contains(&key));
+    let k = key.clone();
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .id(SharedString::from(key))
+                .text_label()
+                .text_color(rgb(MUTED))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap_1()
+                .min_h(CONTROL_SM)
+                .hover(|s| s.text_color(rgb(TEXT)))
+                .child(disclosure(open))
+                .child(if done { "思考" } else { "思考中…" })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle(row_ix, &k);
+                    cx.notify();
+                })),
+        )
+        .when(open, |d| {
+            d.child(
+                div()
+                    .pl_3()
+                    .border_l_2()
+                    .border_color(rgb(BORDER))
+                    .text_label()
+                    .text_color(rgb(MUTED))
+                    .child(clip(text, 20000)),
+            )
+        })
+        .into_any_element()
 }
 
 fn copy_button(

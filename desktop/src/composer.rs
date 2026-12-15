@@ -448,11 +448,41 @@ impl Composer {
                 .map(|(name, hint)| make(format!("/{name}"), hint.to_string(), true))
                 .collect()
         } else {
-            self.index
-                .iter()
-                .flat_map(|i| i.paths.iter())
-                .filter(|p| p.to_lowercase().contains(&needle))
-                .take(6)
+            let Some(index) = self.index.as_ref() else {
+                return vec![];
+            };
+            const MAX: usize = 6;
+            if needle.is_empty() {
+                return index
+                    .paths
+                    .iter()
+                    .take(MAX)
+                    .map(|p| make(p.clone(), String::new(), false))
+                    .collect();
+            }
+            let mut prefix_hits = Vec::with_capacity(MAX);
+            let mut name_hits = Vec::with_capacity(MAX);
+            let mut path_hits = Vec::with_capacity(MAX);
+            for (path, lower) in index.paths.iter().zip(index.lower.iter()) {
+                let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
+                if base.starts_with(&needle) {
+                    prefix_hits.push(path);
+                    if prefix_hits.len() == MAX {
+                        break;
+                    }
+                } else if base.contains(&needle) {
+                    if name_hits.len() < MAX {
+                        name_hits.push(path);
+                    }
+                } else if path_hits.len() < MAX && lower.contains(&needle) {
+                    path_hits.push(path);
+                }
+            }
+            prefix_hits
+                .into_iter()
+                .chain(name_hits)
+                .chain(path_hits)
+                .take(MAX)
                 .map(|p| make(p.clone(), String::new(), false))
                 .collect()
         }
@@ -590,6 +620,23 @@ mod tests {
         assert_eq!(c.suggestions("查看@main", "查看@main".len()).len(), 1);
         assert_eq!(c.suggestions("/ski", 4)[0].value, "/skill:docs");
         assert!(c.suggestions("hi /ski", 7).is_empty());
+    }
+    #[test]
+    fn file_suggestions_rank_filename_matches_first() {
+        let c = Composer {
+            index: Some(crate::file_index::FileIndex::fixture_many(&[
+                "a/domain/foo.ts",
+                "b/my_main_helper.rs",
+                "src/main.rs",
+            ])),
+            ..Default::default()
+        };
+        let values: Vec<String> = c
+            .suggestions("@main", 5)
+            .into_iter()
+            .map(|s| s.value)
+            .collect();
+        assert_eq!(values, ["src/main.rs", "b/my_main_helper.rs", "a/domain/foo.ts"]);
     }
     #[test]
     fn file_cache_survives_session_switch_and_expires() {

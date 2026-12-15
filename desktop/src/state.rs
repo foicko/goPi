@@ -27,9 +27,18 @@ pub struct ToolView {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Block {
-    Text { text: String, done: bool },
-    Thinking { text: String, done: bool },
-    Tool { tool_call_id: String },
+    Text {
+        text: String,
+        done: bool,
+        revision: u64,
+    },
+    Thinking {
+        text: String,
+        done: bool,
+    },
+    Tool {
+        tool_call_id: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,6 +168,7 @@ impl SessionView {
                 Some("text") => blocks.push(Block::Text {
                     text: s(c, "text"),
                     done: true,
+                    revision: 1,
                 }),
                 Some("thinking") => blocks.push(Block::Thinking {
                     text: s(c, "thinking"),
@@ -170,8 +180,7 @@ impl SessionView {
                         .tools
                         .entry(id.clone())
                         .or_insert_with(|| ToolView::new(&id, &s(c, "name")));
-                    t.args = c["arguments"].clone();
-                    t.args_text = pretty(&t.args);
+                    t.set_args(&c["arguments"]);
                     blocks.push(Block::Tool { tool_call_id: id });
                 }
                 _ => {}
@@ -282,6 +291,7 @@ impl SessionView {
                     Block::Text {
                         text: String::new(),
                         done: true,
+                        revision: 0,
                     },
                 );
             }
@@ -299,6 +309,7 @@ impl SessionView {
                     Block::Text {
                         text: String::new(),
                         done: false,
+                        revision: 1,
                     },
                 );
                 self.streaming = Some("text");
@@ -313,21 +324,53 @@ impl SessionView {
                 );
                 self.streaming = Some("thinking");
             }
-            "text_delta" | "thinking_delta" => {
-                let delta = s(ev, "delta");
-                if let Some(Block::Text { text, .. } | Block::Thinking { text, .. }) =
-                    self.last_assistant().and_then(|b| b.get_mut(i))
+            "text_delta" => {
+                let delta = ev.get("delta").and_then(Value::as_str).unwrap_or("");
+                if !delta.is_empty()
+                    && let Some(Block::Text { text, revision, .. }) =
+                        self.last_assistant().and_then(|b| b.get_mut(i))
                 {
-                    text.push_str(&delta);
+                    text.push_str(delta);
+                    *revision += 1;
                 }
             }
-            "text_end" | "thinking_end" => {
-                let content = opt_s(ev, "content");
-                if let Some(Block::Text { text, done } | Block::Thinking { text, done }) =
+            "thinking_delta" => {
+                let delta = ev.get("delta").and_then(Value::as_str).unwrap_or("");
+                if !delta.is_empty()
+                    && let Some(Block::Thinking { text, .. }) =
+                        self.last_assistant().and_then(|b| b.get_mut(i))
+                {
+                    text.push_str(delta);
+                }
+            }
+            "text_end" => {
+                let content = ev.get("content").and_then(Value::as_str).filter(|x| !x.is_empty());
+                if let Some(Block::Text {
+                    text,
+                    done,
+                    revision,
+                }) = self.last_assistant().and_then(|b| b.get_mut(i))
+                {
+                    if let Some(c) = content
+                        && text != c
+                    {
+                        text.clear();
+                        text.push_str(c);
+                        *revision += 1;
+                    }
+                    *done = true;
+                }
+            }
+            "thinking_end" => {
+                let content = ev.get("content").and_then(Value::as_str).filter(|x| !x.is_empty());
+                if let Some(Block::Thinking { text, done }) =
                     self.last_assistant().and_then(|b| b.get_mut(i))
                 {
-                    if let Some(c) = content {
-                        *text = c;
+                    if let Some(c) = content
+                        && text != c
+                    {
+                        text.clear();
+                        text.push_str(c);
                     }
                     *done = true;
                 }
@@ -346,19 +389,25 @@ impl SessionView {
                 self.tools.insert(id.clone(), ToolView::new(&id, &name));
             }
             "toolcall_delta" => {
-                let id = match self.last_assistant().and_then(|b| b.get(i)) {
-                    Some(Block::Tool { tool_call_id }) => tool_call_id.clone(),
+                let delta = ev.get("delta").and_then(Value::as_str).unwrap_or("");
+                if delta.is_empty() {
+                    return;
+                }
+                let id = match self.items.last() {
+                    Some(Item::Assistant { blocks, .. }) => match blocks.get(i) {
+                        Some(Block::Tool { tool_call_id }) => tool_call_id.as_str(),
+                        _ => return,
+                    },
                     _ => return,
                 };
-                if let Some(t) = self.tools.get_mut(&id) {
-                    t.args_text.push_str(&s(ev, "delta"));
+                if let Some(t) = self.tools.get_mut(id) {
+                    t.args_text.push_str(delta);
                 }
             }
             "toolcall_end" => {
                 let tc = &ev["toolCall"];
                 if let Some(t) = self.tools.get_mut(tc["id"].as_str().unwrap_or("")) {
-                    t.args = tc["arguments"].clone();
-                    t.args_text = pretty(&t.args);
+                    t.set_args(&tc["arguments"]);
                 }
             }
             _ => {}
@@ -482,7 +531,7 @@ impl SessionView {
                         .filter(|n| *n > 0)
                         .unwrap_or_else(|| details.sum());
                     self.task_usage.add(details);
-                    let final_blocks = self.blocks_of(m);
+                    let mut final_blocks = self.blocks_of(m);
                     if let Some(Item::Assistant {
                         timestamp,
                         blocks,
@@ -493,6 +542,24 @@ impl SessionView {
                     {
                         if let Some(ts) = m["timestamp"].as_i64().filter(|ts| *ts > 0) {
                             *timestamp = ts;
+                        }
+                        // Keep markdown block revisions unchanged when final text matches streamed text.
+                        for (j, block) in final_blocks.iter_mut().enumerate() {
+                            if let (
+                                Block::Text { text, revision, .. },
+                                Some(Block::Text {
+                                    text: prev_text,
+                                    revision: prev_rev,
+                                    ..
+                                }),
+                            ) = (block, blocks.get(j))
+                            {
+                                *revision = if text == prev_text {
+                                    *prev_rev
+                                } else {
+                                    prev_rev + 1
+                                };
+                            }
                         }
                         *blocks = final_blocks;
                         *stop_reason = opt_s(m, "stopReason");
@@ -506,8 +573,7 @@ impl SessionView {
                 self.tool_count += 1;
                 if let Some(t) = self.tools.get_mut(ev["toolCallId"].as_str().unwrap_or("")) {
                     t.status = ToolStatus::Running;
-                    t.args = ev["args"].clone();
-                    t.args_text = pretty(&t.args);
+                    t.set_args(&ev["args"]);
                 }
             }
             "tool_approval_request" => {
@@ -524,8 +590,7 @@ impl SessionView {
                     .entry(id.clone())
                     .or_insert_with(|| ToolView::new(&id, &s(ev, "toolName")));
                 if let Some(args) = ev.get("args") {
-                    t.args = args.clone();
-                    t.args_text = pretty(args);
+                    t.set_args(args);
                 }
                 t.status = ToolStatus::Waiting;
                 t.approval = Some("pending".into());
@@ -733,6 +798,14 @@ impl ToolView {
             partial_text: String::new(),
             duration_ms: None,
         }
+    }
+
+    fn set_args(&mut self, args: &Value) {
+        if self.args == *args && !self.args_text.is_empty() {
+            return;
+        }
+        self.args = args.clone();
+        self.args_text = pretty(&self.args);
     }
 }
 
@@ -1164,6 +1237,48 @@ mod pagination_tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn text_revision_only_changes_when_content_changes() {
+        let mut view = SessionView::default();
+        view.apply(&json!({"type":"message_start","message":{"role":"assistant"}}), 1);
+        view.apply(
+            &json!({"type":"message_update","assistantMessageEvent":{"type":"text_start","contentIndex":0}}),
+            2,
+        );
+        view.apply(
+            &json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"hi"}}),
+            3,
+        );
+        let rev_after_delta = match &view.items[0] {
+            Item::Assistant { blocks, .. } => match &blocks[0] {
+                Block::Text { revision, .. } => *revision,
+                _ => panic!("expected text block"),
+            },
+            _ => panic!("expected assistant"),
+        };
+        // Empty delta and matching text_end/message_end keep revision stable.
+        view.apply(
+            &json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":""}}),
+            4,
+        );
+        view.apply(
+            &json!({"type":"message_update","assistantMessageEvent":{"type":"text_end","contentIndex":0,"content":"hi"}}),
+            5,
+        );
+        view.apply(
+            &json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"hi"}]}}),
+            6,
+        );
+        let rev_after_end = match &view.items[0] {
+            Item::Assistant { blocks, .. } => match &blocks[0] {
+                Block::Text { revision, .. } => *revision,
+                _ => panic!("expected text block"),
+            },
+            _ => panic!("expected assistant"),
+        };
+        assert_eq!(rev_after_delta, rev_after_end);
     }
 }
 

@@ -13,8 +13,8 @@ goPi 是 pi 的 Go 移植，界面是 `desktop/` 的原生桌面端（GPUI），
 | `tools/` | read / write / edit / bash（PowerShell 兜底），可选 grep / find / ls，截断，图片缩放 |
 | `coding/` | system prompt、`AGENTS.md` / `CLAUDE.md`、skills、提示词模板、系统提示词预设、压缩（含前缀复用）、`AgentSession` |
 | `session/` | pi v3 JSONL 会话树、分支、fork / clone、存档、列表索引、跨进程文件锁 |
-| `rpc/` | pi 的 `--mode rpc`+ goPi 的 approve / branch / reload_context / list_sessions / set_approval_mode / 设置命令，见 [rpc.md](rpc.md) |
-| `desktop/` | 多工作区、流式对话、内嵌审批、模型 / 审批模式 / 上下文菜单；现状和缺口见 [desktop-prototype.md 第 0 节](desktop-prototype.md#0-现状2026-12-11) |
+| `rpc/` | pi 的 `--mode rpc` + goPi 的 approve / branch / reload_context / list_sessions / manage_session / set_approval_mode / set_session_approval / 设置命令，见 [rpc.md](rpc.md) |
+| `desktop/` | 多工作区、流式对话、内嵌审批、模型 / 审批模式 / 上下文菜单、设置页与草稿恢复，见 [desktop.md](desktop.md) |
 
 ## goPi 自己加的（pi 没有）
 
@@ -34,4 +34,4 @@ goPi 是 pi 的 Go 移植，界面是 `desktop/` 的原生桌面端（GPUI），
 
 ## 桌面端现状
 
-一体化标题栏、设置页、活动折叠、草稿恢复、会话归档和 Markdown 导出均已实现。详见 [桌面端说明](desktop-prototype.md)。
+一体化标题栏、设置页、活动折叠、草稿恢复、会话归档、Markdown 导出、后台异步进程启动与流式增量渲染均已实现。详见 [桌面端说明](desktop.md)。

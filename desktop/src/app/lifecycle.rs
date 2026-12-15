@@ -103,10 +103,12 @@ impl DesktopApp {
                     batch.push(rec);
                 }
                 let alive = this.update(cx, |app, cx| {
+                    let phase_before = app.ws(id).and_then(Workspace::phase);
                     for rec in batch {
                         app.handle(id, generation, rec, cx);
                     }
-                    if app.current == Some(id) || !all_deltas {
+                    let phase_changed = app.ws(id).and_then(Workspace::phase) != phase_before;
+                    if app.current == Some(id) || !all_deltas || phase_changed {
                         cx.notify();
                         true
                     } else {

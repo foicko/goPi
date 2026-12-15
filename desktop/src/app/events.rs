@@ -69,7 +69,7 @@ impl DesktopApp {
                 self.exiting = None;
             }
         }
-        self.resume_open(id);
+        self.resume_open(id, cx);
     }
 
     fn handle_event(&mut self, id: u64, ev: Value, cx: &mut Context<Self>) {
@@ -127,11 +127,9 @@ impl DesktopApp {
                     w.error = None;
                 }
                 w.sync_input = true;
-                w.session_approval = None;
-                w.approval_mode.clear();
-                w.model_key = None;
-                w.model_label = None;
-                w.thinking.clear();
+                if w.session_approval.take().is_some() {
+                    w.approval_mode.clear();
+                }
                 w.session_file = file;
                 w.session_name = None;
                 w.stats = None;
@@ -141,7 +139,7 @@ impl DesktopApp {
                 let smoke_prompt =
                     starting && is_current && w.generation == 1 && !w.navigation.has_queued();
                 let switching = w.navigation.loading();
-                if !switching && !self.resume_open(id) {
+                if !switching && !self.resume_open(id, cx) {
                     self.refresh_loaded(id);
                 }
                 if starting && self.view == View::Settings && self.settings.data.is_none() {
@@ -158,7 +156,7 @@ impl DesktopApp {
             "agent_settled" | "compaction_end" => self.refresh(id, false),
             _ => {}
         }
-        self.resume_open(id);
+        self.resume_open(id, cx);
     }
     fn handle_response(&mut self, id: u64, response: Incoming, cx: &mut Context<Self>) {
         let Incoming::Response {
@@ -194,7 +192,7 @@ impl DesktopApp {
                 w.navigation = Navigation::Failed(path);
                 w.error = Some(format!("打开会话失败：{}", error.unwrap_or_default()));
             }
-            if !self.resume_open(id) {
+            if !self.resume_open(id, cx) {
                 self.refresh_loaded(id);
             }
             return;
@@ -220,7 +218,7 @@ impl DesktopApp {
                 self.close_failed(id, error.unwrap_or_default(), cx);
             }
             if action == CloseAction::Idle && self.exiting.is_none() {
-                self.resume_open(id);
+                self.resume_open(id, cx);
             }
             return;
         }
@@ -248,11 +246,11 @@ impl DesktopApp {
                 w.composer.recover(text);
             }
             w.error = Some(format!("{command}：{}", error.unwrap_or_default()));
-            self.resume_open(id);
+            self.resume_open(id, cx);
             return;
         }
         self.apply_result(id, kind, data, cx);
-        self.resume_open(id);
+        self.resume_open(id, cx);
     }
     fn apply_result(&mut self, id: u64, kind: Pending, data: Value, cx: &mut Context<Self>) {
         let Some(w) = self.ws_mut(id) else { return };
@@ -356,7 +354,7 @@ impl DesktopApp {
                 w.view.prepend(&data);
                 w.timeline.prepend(&w.view, w.view.items.len() - old);
             }
-            Pending::Detail(history, row, index) => {
+            Pending::Detail(history, index) => {
                 if w.view.history_id == history {
                     let text = crate::state::text_of(&data["content"]);
                     let encoded_images: Vec<(ImageFormat, String)> = data["content"]
@@ -377,7 +375,9 @@ impl DesktopApp {
                             text,
                             images: Vec::new(),
                         });
-                        w.timeline.list.remeasure_items(row..row + 1);
+                        if let Some(row) = w.timeline.row_for_detail(&w.view, index) {
+                            w.timeline.list.remeasure_items(row..row + 1);
+                        }
                     } else {
                         let decoded = cx.background_executor().spawn(async move {
                             use base64::Engine as _;
@@ -402,7 +402,9 @@ impl DesktopApp {
                                         text,
                                         images,
                                     });
-                                    w.timeline.list.remeasure_items(row..row + 1);
+                                    if let Some(row) = w.timeline.row_for_detail(&w.view, index) {
+                                        w.timeline.list.remeasure_items(row..row + 1);
+                                    }
                                     cx.notify();
                                 }
                             });

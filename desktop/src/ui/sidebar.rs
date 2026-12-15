@@ -224,7 +224,11 @@ impl DesktopApp {
             Status::Starting => Some((WARN, "正在启动")),
             Status::Missing => Some((DANGER, "文件夹不存在")),
             Status::Failed(_) => Some((DANGER, "进程已退出")),
-            Status::Ready if !w.expanded && w.view.running => Some((OK, "运行中")),
+            Status::Ready
+                if w.view.running && (!w.expanded || !w.sessions.iter().any(|s| w.is_open(s))) =>
+            {
+                Some((OK, "运行中"))
+            }
             _ => None,
         };
         let path = w.entry.path.display().to_string();
@@ -343,16 +347,6 @@ impl DesktopApp {
                 .border_l_1()
                 .border_color(rgb(BORDER))
                 .gap_0p5();
-            if !self.show_archived
-                && query.is_empty()
-                && is_current
-                && w.status == Status::Ready
-                && w.session_file.is_none()
-                && w.opening_path().is_none()
-                && !w.sessions.iter().any(|s| w.is_open(s))
-            {
-                sessions = sessions.child(self.session_row(w, None, true, now, cx));
-            }
             let visible = visible_sessions(
                 &w.sessions,
                 query,
@@ -377,7 +371,7 @@ impl DesktopApp {
             }
             for s in visible {
                 let active = w.is_open(s);
-                sessions = sessions.child(self.session_row(w, Some(s), active, now, cx));
+                sessions = sessions.child(self.session_row(w, s, active, now, cx));
             }
             group = group.child(sessions);
         }
@@ -387,19 +381,19 @@ impl DesktopApp {
     fn session_row(
         &self,
         workspace: &Workspace,
-        session: Option<&SessionInfo>,
+        session: &SessionInfo,
         active: bool,
         now: time::OffsetDateTime,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let ws = workspace.id;
         let running = active && workspace.phase().is_some();
-        let opening = session.is_some_and(|s| workspace.opening_path() == Some(s.path.as_str()));
+        let opening = workspace.opening_path() == Some(session.path.as_str());
         let show_opening = opening && workspace.show_open_hint();
         let selected =
             self.current == Some(ws) && (opening || active && workspace.opening_path().is_none());
-        let pinned = session.is_some_and(|s| self.config.pinned_sessions.contains(&s.path));
-        let mut title = session.map_or("新会话", |s| s.title.as_str()).to_owned();
+        let pinned = self.config.pinned_sessions.contains(&session.path);
+        let mut title = session.title.clone();
         if pinned {
             title.insert_str(0, "★ ");
         }
@@ -417,11 +411,90 @@ impl DesktopApp {
                     ("已完成", OK)
                 }
             });
-        let path = session.map(|s| s.path.clone());
-        let key = SharedString::from(format!(
-            "s-{ws}-{}",
-            session.map_or("new", |s| s.id.as_str())
-        ));
+        let open_path = session.path.clone();
+        let key = SharedString::from(format!("s-{ws}-{}", session.id));
+        let target = Removal::Session(ws, session.id.clone());
+        let action_path = session.path.clone();
+        let action_title = session.title.clone();
+        let sid = session.id.clone();
+        let archived = session.archived;
+        let owner = cx.weak_entity();
+        let actions = icon_button("session-actions", IconName::Ellipsis, "会话操作")
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                let pin = owner.clone();
+                let p = action_path.clone();
+                let menu = menu.item(
+                    PopupMenuItem::new(if pinned { "取消置顶" } else { "置顶" }).on_click(
+                        move |_, _, cx| {
+                            let _ = pin.update(cx, |app, cx| {
+                                if !app.config.pinned_sessions.remove(&p) {
+                                    app.config.pinned_sessions.insert(p.clone());
+                                }
+                                app.save_config();
+                                cx.notify();
+                            });
+                        },
+                    ),
+                );
+                if running {
+                    return menu;
+                }
+                let menu = {
+                    let archive = owner.clone();
+                    let target_id = sid.clone();
+                    let rename = owner.clone();
+                    let export = owner.clone();
+                    let p = sid.clone();
+                    let q = sid.clone();
+                    let title = action_title.clone();
+                    menu.item(PopupMenuItem::new("重命名").on_click(
+                        move |_, window, cx| {
+                            let _ = rename.update(cx, |app, cx| {
+                                let input = cx.new(|cx| {
+                                    InputState::new(window, cx).default_value(title.clone())
+                                });
+                                app.rename = Some((ws, p.clone(), input));
+                                cx.on_next_frame(window, |app, window, cx| {
+                                    if let Some((_, _, input)) = &app.rename {
+                                        input.update(cx, |s, cx| {
+                                            s.focus(window, cx);
+                                            s.select_all(window, cx);
+                                        });
+                                    }
+                                });
+                                cx.notify();
+                            });
+                        },
+                    ))
+                    .item(
+                        PopupMenuItem::new("导出 Markdown").on_click(move |_, _, cx| {
+                            let _ = export
+                                .update(cx, |app, cx| app.session_action(ws, &q, None, cx));
+                        }),
+                    )
+                    .item(
+                        PopupMenuItem::new(if archived {
+                            "恢复会话"
+                        } else {
+                            "归档会话"
+                        })
+                        .on_click(move |_, _, cx| {
+                            let _ = archive.update(cx, |app, cx| {
+                                app.archive(ws, &target_id, !archived, cx)
+                            });
+                        }),
+                    )
+                };
+                let remove = owner.clone();
+                let target = target.clone();
+                menu.item(PopupMenuItem::new("删除会话").danger().on_click(
+                    move |_, window, cx| {
+                        let _ = remove.update(cx, |app, cx| {
+                            app.confirm_removal(target.clone(), window, cx)
+                        });
+                    },
+                ))
+            });
         div()
             .id(key.clone())
             .group(key.clone())
@@ -484,119 +557,28 @@ impl DesktopApp {
                                 .child("打开中…"),
                         )
                     })
-                    .when_some(
-                        session.filter(|s| !show_opening && !running && s.modified > 0),
-                        |d, s| {
-                            d.child(
-                                div()
-                                    .flex_none()
-                                    .text_color(rgb(FAINT))
-                                    .text_meta()
-                                    .child(crate::display::modified_at(s.modified, now)),
-                            )
-                        },
-                    )
+                    .when(!show_opening && !running && session.modified > 0, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_color(rgb(FAINT))
+                                .text_meta()
+                                .child(crate::display::modified_at(session.modified, now)),
+                        )
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(path) = &path {
-                            this.open_session(ws, path.clone(), cx);
-                        } else {
-                            this.select(ws, cx);
-                        }
+                        this.open_session(ws, open_path.clone(), cx);
                         cx.notify();
                     })),
             )
-            .when_some(session, |row, s| {
-                let target = Removal::Session(ws, s.id.clone());
-                let path = s.path.clone();
-                let title = s.title.clone();
-                let sid = s.id.clone();
-                let archived = s.archived;
-                let owner = cx.weak_entity();
-                let actions = icon_button("session-actions", IconName::Ellipsis, "会话操作")
-                    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                        let pin = owner.clone();
-                        let p = path.clone();
-                        let menu = menu.item(
-                            PopupMenuItem::new(if pinned { "取消置顶" } else { "置顶" }).on_click(
-                                move |_, _, cx| {
-                                    let _ = pin.update(cx, |app, cx| {
-                                        if !app.config.pinned_sessions.remove(&p) {
-                                            app.config.pinned_sessions.insert(p.clone());
-                                        }
-                                        app.save_config();
-                                        cx.notify();
-                                    });
-                                },
-                            ),
-                        );
-                        if running {
-                            return menu;
-                        }
-                        let menu = {
-                            let archive = owner.clone();
-                            let target_id = sid.clone();
-                            let rename = owner.clone();
-                            let export = owner.clone();
-                            let p = sid.clone();
-                            let q = sid.clone();
-                            let title = title.clone();
-                            menu.item(PopupMenuItem::new("重命名").on_click(
-                                move |_, window, cx| {
-                                    let _ = rename.update(cx, |app, cx| {
-                                        let input = cx.new(|cx| {
-                                            InputState::new(window, cx).default_value(title.clone())
-                                        });
-                                        app.rename = Some((ws, p.clone(), input));
-                                        cx.on_next_frame(window, |app, window, cx| {
-                                            if let Some((_, _, input)) = &app.rename {
-                                                input.update(cx, |s, cx| {
-                                                    s.focus(window, cx);
-                                                    s.select_all(window, cx);
-                                                });
-                                            }
-                                        });
-                                        cx.notify();
-                                    });
-                                },
-                            ))
-                            .item(
-                                PopupMenuItem::new("导出 Markdown").on_click(move |_, _, cx| {
-                                    let _ = export
-                                        .update(cx, |app, cx| app.session_action(ws, &q, None, cx));
-                                }),
-                            )
-                            .item(
-                                PopupMenuItem::new(if archived {
-                                    "恢复会话"
-                                } else {
-                                    "归档会话"
-                                })
-                                .on_click(move |_, _, cx| {
-                                    let _ = archive.update(cx, |app, cx| {
-                                        app.archive(ws, &target_id, !archived, cx)
-                                    });
-                                }),
-                            )
-                        };
-                        let remove = owner.clone();
-                        let target = target.clone();
-                        menu.item(PopupMenuItem::new("删除会话").danger().on_click(
-                            move |_, window, cx| {
-                                let _ = remove.update(cx, |app, cx| {
-                                    app.confirm_removal(target.clone(), window, cx)
-                                });
-                            },
-                        ))
-                    });
-                row.child(
-                    div()
-                        .flex_shrink_0()
-                        .when(!selected, |d| {
-                            d.invisible().group_hover(key, |s| s.visible())
-                        })
-                        .child(actions),
-                )
-            })
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .when(!selected, |d| {
+                        d.invisible().group_hover(key, |s| s.visible())
+                    })
+                    .child(actions),
+            )
     }
 
     pub(crate) fn confirm_removal(

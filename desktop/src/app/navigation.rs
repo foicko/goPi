@@ -1,6 +1,6 @@
 use super::*;
 impl DesktopApp {
-    pub(super) fn resume_open(&mut self, id: u64) -> bool {
+    pub(super) fn resume_open(&mut self, id: u64, cx: &mut Context<Self>) -> bool {
         if self.exiting.is_some() {
             return false;
         }
@@ -29,6 +29,7 @@ impl DesktopApp {
                 };
                 if w.pending.values().any(|p| matches!(p, Pending::Switch)) {
                     w.navigation.begin(path);
+                    self.schedule_open_hint(id, cx);
                     true
                 } else {
                     w.navigation = Navigation::Failed(path);
@@ -36,6 +37,20 @@ impl DesktopApp {
                 }
             }
         }
+    }
+
+    fn schedule_open_hint(&self, id: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(navigation::HINT_DELAY).await;
+            let _ = this.update(cx, |app, cx| {
+                if app.current == Some(id)
+                    && app.ws(id).is_some_and(|w| w.opening_path().is_some())
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn select(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -48,25 +63,16 @@ impl DesktopApp {
             w.focus_input = true;
         }
         self.start(id, cx);
-        if !self.resume_open(id)
+        let started_open = self.resume_open(id, cx);
+        if !started_open
             && self
                 .ws(id)
                 .is_some_and(|w| w.status == Status::Ready && !w.changing_session())
         {
             self.send(id, "get_state", Value::Null, Pending::State);
         }
-        if self.ws(id).is_some_and(|w| w.opening_path().is_some()) {
-            cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(navigation::HINT_DELAY).await;
-                let _ = this.update(cx, |app, cx| {
-                    if app.current == Some(id)
-                        && app.ws(id).is_some_and(|w| w.opening_path().is_some())
-                    {
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
+        if !started_open && self.ws(id).is_some_and(|w| w.opening_path().is_some()) {
+            self.schedule_open_hint(id, cx);
         }
         self.save_config();
     }
@@ -106,6 +112,13 @@ impl Navigation {
             *next = Some(Target::New);
         } else {
             *self = Self::Idle;
+        }
+    }
+    pub(super) fn queue_new(&mut self) {
+        if let Self::Loading { next, .. } = self {
+            *next = Some(Target::New);
+        } else {
+            *self = Self::Queued(Target::New);
         }
     }
     pub(super) fn restore(&mut self, path: Option<String>) {

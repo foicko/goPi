@@ -276,17 +276,18 @@ impl DesktopApp {
             return false;
         }
         if let Some((id, sid, input)) = self.rename.clone()
-            && input.focus_handle(cx).is_focused(window)
             && !input.read(cx).is_composing()
-            && matches!(key, "enter" | "escape")
         {
-            if key == "escape" {
+            if plain && key == "escape" {
                 self.rename = None;
-            } else {
-                self.session_action(id, &sid, Some(input.read(cx).value().to_string()), cx);
+                cx.notify();
+                return true;
             }
-            cx.notify();
-            return true;
+            if plain && key == "enter" && input.focus_handle(cx).is_focused(window) {
+                self.session_action(id, &sid, Some(input.read(cx).value().to_string()), cx);
+                cx.notify();
+                return true;
+            }
         }
         if plain && key == "escape" {
             if self.search.read(cx).is_composing() {
@@ -299,7 +300,8 @@ impl DesktopApp {
                 {
                     return false;
                 }
-                let has_suggestions = !Self::choices(w, cx).is_empty() || w.composer.scanning;
+                let has_suggestions = !Self::choices(w, cx).is_empty()
+                    || (w.composer.scanning && !w.composer.dismissed);
                 let expanded = w.composer.expanded;
                 let running = w.view.running;
                 if has_suggestions {
@@ -398,13 +400,6 @@ impl DesktopApp {
         let n = choices.len();
         let key = ev.keystroke.key.as_str();
         match key {
-            "escape" if n > 0 || w.composer.scanning => w.composer.dismissed = true,
-            "escape" if w.composer.expanded => self.expand_editor(window, cx),
-            "escape" => {
-                if self.menu.take().is_none() {
-                    self.abort();
-                }
-            }
             "tab" if n > 0 => {
                 let s = choices[w.composer.selected % n].clone();
                 self.pick(s, window, cx);

@@ -17,12 +17,23 @@ impl DesktopApp {
         }
         let was_ready = w.status == Status::Ready && w.client.is_some();
         let was_loading = w.navigation.loading();
+        let was_closing = w.preparing_close();
+        let already_empty = was_ready
+            && !was_loading
+            && !w.changing_session()
+            && !w.navigation.has_queued()
+            && w.session_file.is_none()
+            && w.view.items.is_empty();
         // Cancel any queued session switch before select() so resume_open() cannot race with new_session.
-        w.navigation.request_new();
+        if was_closing {
+            w.navigation.queue_new();
+        } else {
+            w.navigation.request_new();
+        }
         w.expanded = true;
         w.focus_input = true;
         self.select(id, cx);
-        if was_ready && !was_loading {
+        if was_ready && !was_loading && !was_closing && !already_empty {
             self.send(id, "new_session", Value::Null, Pending::SessionChange);
         }
     }

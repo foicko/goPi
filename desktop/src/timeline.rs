@@ -149,6 +149,21 @@ impl Timeline {
     pub fn stable(&self, i: usize) -> i64 {
         self.base + i as i64
     }
+    pub fn row_for_detail(&self, view: &SessionView, index: u64) -> Option<usize> {
+        self.rows.iter().position(|row| {
+            row.parts.iter().any(|(i, range)| match &view.items[*i] {
+                Item::User { detail, .. } => *detail == Some(index),
+                Item::Assistant { blocks, .. } => blocks[range.clone()].iter().any(|b| {
+                    matches!(
+                        b,
+                        Block::Tool { tool_call_id }
+                            if view.tools.get(tool_call_id).is_some_and(|t| t.detail == Some(index))
+                    )
+                }),
+                _ => false,
+            })
+        })
+    }
     pub fn prepend(&mut self, view: &SessionView, added: usize) {
         if added == 0 {
             return;
@@ -407,5 +422,39 @@ mod tests {
         timeline.event(&view, "message_start");
         assert_eq!(timeline.list.item_count(), 1049);
         assert_eq!(timeline.list.logical_scroll_top().item_ix, 548);
+    }
+
+    #[test]
+    fn row_for_detail_tracks_row_after_prepend() {
+        let mut timeline = Timeline::default();
+        let mut view = SessionView::default();
+        view.apply(
+            &json!({
+                "type": "session_loaded",
+                "historyId": 7,
+                "before": 2,
+                "messages": [
+                    {"role": "user", "timestamp": 2, "detailIndex": 5, "content": [{"type": "text", "text": "pic"}]},
+                    {"role": "assistant", "content": [{"type": "toolCall", "id": "t1", "name": "read", "arguments": {}}]},
+                    {"role": "toolResult", "toolCallId": "t1", "detailIndex": 6}
+                ]
+            }),
+            0,
+        );
+        timeline.event(&view, "session_loaded");
+        assert_eq!(timeline.row_for_detail(&view, 5), Some(0));
+        assert_eq!(timeline.row_for_detail(&view, 6), Some(1));
+        view.prepend(&json!({
+            "historyId": 7,
+            "before": 0,
+            "messages": [
+                {"role": "user", "timestamp": 1, "content": [{"type": "text", "text": "older 1"}]},
+                {"role": "user", "timestamp": 1, "content": [{"type": "text", "text": "older 2"}]}
+            ]
+        }));
+        timeline.prepend(&view, 2);
+        assert_eq!(timeline.row_for_detail(&view, 5), Some(2));
+        assert_eq!(timeline.row_for_detail(&view, 6), Some(3));
+        assert_eq!(timeline.row_for_detail(&view, 99), None);
     }
 }

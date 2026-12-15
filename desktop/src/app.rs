@@ -54,7 +54,7 @@ pub(crate) enum Pending {
     Commands,
     Approval,
     Page,
-    Detail(u64, usize, u64),
+    Detail(u64, u64),
     Plain,
     Settings(crate::settings::SettingsReply),
 }
@@ -284,7 +284,7 @@ impl Workspace {
     pub fn loading_detail(&self, index: u64) -> bool {
         self.pending
             .values()
-            .any(|k| matches!(k, Pending::Detail(_, _, idx) if *idx == index))
+            .any(|k| matches!(k, Pending::Detail(_, idx) if *idx == index))
     }
     pub(crate) fn store_detail(&mut self, entry: DetailEntry) {
         if let Some(pos) = self.details.iter().position(|d| d.index == entry.index) {
@@ -734,7 +734,7 @@ impl DesktopApp {
         }
     }
 
-    pub fn load_detail(&mut self, row: usize, index: u64) {
+    pub fn load_detail(&mut self, index: u64) {
         let Some(w) = self.current_ws() else { return };
         if w.detail(index).is_some() || w.loading_detail(index) {
             return;
@@ -745,7 +745,7 @@ impl DesktopApp {
             id,
             "history_detail",
             json!({"historyId":history,"index":index}),
-            Pending::Detail(history, row, index),
+            Pending::Detail(history, index),
         );
     }
 
@@ -793,7 +793,7 @@ impl DesktopApp {
         }
         let open = grouped != w.expanded_items.contains(key);
         if open && let Some(index) = detail {
-            self.load_detail(row, index);
+            self.load_detail(index);
         }
     }
 }
@@ -976,6 +976,9 @@ mod tests {
         assert!(w.navigation.has_queued());
         w.pending.clear();
         assert_eq!(w.navigation.finish().as_deref(), Some("slow.jsonl"));
+        assert_eq!(w.take_open_target(), Some(super::navigation::Target::New));
+
+        w.navigation.queue_new();
         assert_eq!(w.take_open_target(), Some(super::navigation::Target::New));
     }
     #[test]

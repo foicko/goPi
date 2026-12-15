@@ -294,7 +294,7 @@ impl DesktopApp {
                                     ),
                             )
                             .when_some(*detail, |d, index| {
-                                d.child(self.render_detail(w, row_ix, index, cx))
+                                d.child(self.render_detail(w, index, cx))
                             }),
                     )
                     .into_any_element()
@@ -481,13 +481,7 @@ impl DesktopApp {
         }
     }
 
-    fn render_detail(
-        &self,
-        w: &Workspace,
-        row_ix: usize,
-        index: u64,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_detail(&self, w: &Workspace, index: u64, cx: &mut Context<Self>) -> AnyElement {
         let mut col = div().flex().flex_col().gap_2();
         if let Some(entry) = w.detail(index) {
             if !entry.text.is_empty() {
@@ -522,7 +516,7 @@ impl DesktopApp {
             col = col.child(
                 ghost(SharedString::from(format!("detail-{index}")), "加载内容").on_click(
                     cx.listener(move |this, _, _, cx| {
-                        this.load_detail(row_ix, index);
+                        this.load_detail(index);
                         cx.notify();
                     }),
                 ),
@@ -621,7 +615,14 @@ impl DesktopApp {
             {
                 card = card.child(copy_error(&t.id, &entry.text, cx));
             }
-            card = card.child(self.render_detail(w, row_ix, index, cx));
+            card = card.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(rgb(BORDER))
+                    .child(self.render_detail(w, index, cx)),
+            );
         }
         if open && t.detail.is_none() && t.status == ToolStatus::Error && !output.is_empty() {
             card = card.child(copy_error(&t.id, output, cx));

@@ -345,8 +345,10 @@ impl DesktopApp {
                 .gap_0p5();
             if !self.show_archived
                 && query.is_empty()
+                && is_current
                 && w.status == Status::Ready
                 && w.session_file.is_none()
+                && w.opening_path().is_none()
                 && !w.sessions.iter().any(|s| w.is_open(s))
             {
                 sessions = sessions.child(self.session_row(w, None, true, now, cx));
@@ -393,6 +395,7 @@ impl DesktopApp {
         let ws = workspace.id;
         let running = active && workspace.phase().is_some();
         let opening = session.is_some_and(|s| workspace.opening_path() == Some(s.path.as_str()));
+        let show_opening = opening && workspace.show_open_hint();
         let selected =
             self.current == Some(ws) && (opening || active && workspace.opening_path().is_none());
         let pinned = session.is_some_and(|s| self.config.pinned_sessions.contains(&s.path));
@@ -442,9 +445,6 @@ impl DesktopApp {
                     .px_2()
                     .py_1()
                     .cursor_pointer()
-                    .when(opening, |d| {
-                        d.child(div().text_color(rgb(MUTED)).child("打开中…"))
-                    })
                     .when(running, |d| {
                         d.child(
                             status_dot(if workspace.view.approval_pending() {
@@ -474,15 +474,28 @@ impl DesktopApp {
                         move |window, cx| Tooltip::new(full.clone()).build(window, cx)
                     })
                     .child(div().flex_1().min_w_0().truncate().child(title))
-                    .when_some(session.filter(|s| !running && s.modified > 0), |d, s| {
+                    .when(show_opening, |d| {
                         d.child(
                             div()
                                 .flex_none()
-                                .text_color(rgb(FAINT))
+                                .whitespace_nowrap()
+                                .text_color(rgb(MUTED))
                                 .text_meta()
-                                .child(crate::display::modified_at(s.modified, now)),
+                                .child("打开中…"),
                         )
                     })
+                    .when_some(
+                        session.filter(|s| !show_opening && !running && s.modified > 0),
+                        |d, s| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .text_color(rgb(FAINT))
+                                    .text_meta()
+                                    .child(crate::display::modified_at(s.modified, now)),
+                            )
+                        },
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(path) = &path {
                             this.open_session(ws, path.clone(), cx);

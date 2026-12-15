@@ -1,18 +1,11 @@
-param([switch]$Release)
-
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path -Parent $PSScriptRoot)
 
 $target = Join-Path $PSScriptRoot 'target'
 $cargoArgs = @(
-    '+stable-x86_64-pc-windows-msvc', 'build', '--locked',
+    '+stable-x86_64-pc-windows-msvc', 'build', '--locked', '--release',
     '--manifest-path', 'desktop/Cargo.toml', '--target-dir', $target
 )
-$profile = 'debug'
-if ($Release) {
-    $cargoArgs += '--release'
-    $profile = 'release'
-}
 cargo @cargoArgs
 if ($LASTEXITCODE -ne 0) { throw 'Could not build goPi Desktop.' }
 
@@ -25,7 +18,7 @@ if (!$bin) {
 }
 New-Item -ItemType Directory -Path $bin -Force | Out-Null
 $desktop = Join-Path $bin 'gopi-desktop.exe'
-Copy-Item -LiteralPath (Join-Path $target "$profile/gopi-desktop.exe") -Destination $desktop
+Copy-Item -LiteralPath (Join-Path $target 'release/gopi-desktop.exe') -Destination $desktop
 
 go install ./cmd/gopi
 if ($LASTEXITCODE -ne 0) { throw 'Could not install the gopi command.' }

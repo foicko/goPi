@@ -7,14 +7,14 @@ goPi 桌面端位于 [`desktop/`](../desktop/)，使用 Rust + GPUI（`gpui-kit`
 环境要求：Go 1.27，Rust ≥ 1.100（Windows 使用 MSVC 工具链）。
 
 ```powershell
-# 安装到 Go bin 目录并创建桌面快捷方式
+# 编译 Release 版并安装到 Go bin 目录，同时创建桌面快捷方式
 ./desktop/install.ps1
 
 # 开发运行（"--" 之后的参数原样传给每个 gopi 子进程）
-cargo +stable-x86_64-pc-windows-msvc run --manifest-path desktop/Cargo.toml -- -demo
+cargo +stable-x86_64-pc-windows-msvc run --release --manifest-path desktop/Cargo.toml -- -demo
 
 # 单元测试（黄金事件流 reducer、草稿、文件索引、配置、单实例、RPC 端到端）
-cargo +stable-x86_64-pc-windows-msvc test --manifest-path desktop/Cargo.toml
+cargo +stable-x86_64-pc-windows-msvc test --release --manifest-path desktop/Cargo.toml
 ```
 
 - 后端二进制查找顺序：`GOPI_BIN` 环境变量 → 桌面端可执行文件同目录的 `gopi` → Cargo 构建期产物（结果进程内缓存）。

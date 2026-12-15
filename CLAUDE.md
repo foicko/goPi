@@ -12,7 +12,7 @@ Conventions:
 - Claude writes all of goPi. Prefer clear hand-written code over convenience libraries (providers are hand-written over `net/http` + SSE, no vendor SDKs).
 - Use pi as the reference for agent behavior and model-facing text. Prefer idiomatic Go and Rust. Keep source comments in English and reserve them for contracts, invariants and non-obvious decisions.
 - For desktop and workspace lifecycle ideas, consult deepseek-harness (dsh, deepseek-ai/deepseek-harness). Credit borrowed ideas in the relevant documentation. Do not copy code.
-- **After every commit, run `go install ./cmd/gopi`** so `C:\Users\48174\go\bin\gopi.exe` (on PATH) matches the commit, and report whether it worked. Don't kill the user's gopi processes. Still commit only when asked.
+- **After every commit, run `go install ./cmd/gopi`** so `C:\Users\48174\go\bin\gopi.exe` (on PATH) matches the commit, and report whether it worked. Desktop installs always use Release (`desktop/install.ps1` builds `--release`). Don't kill the user's gopi processes. Still commit only when asked.
 - Never write API keys into the repository.
 
 ## Reference source
@@ -45,9 +45,9 @@ go run ./cmd/gopi -rpc -demo             # RPC mode with the scripted faux model
 go test ./protocol -run Golden -update   # regenerate golden event streams
 go test ./ai/providers/anthropic -run Golden -update
 GOPI_LIVE_TEST=1 go test ./ai/providers/anthropic -run Live -v   # real call, skipped by default
-cargo +stable-x86_64-pc-windows-msvc build --manifest-path desktop/Cargo.toml
-cargo +stable-x86_64-pc-windows-msvc test --manifest-path desktop/Cargo.toml   # reducer on golden streams + end-to-end against GOPI_BIN
-GOPI_DESKTOP_CONFIG=<scratch>/desktop.json desktop/target/debug/gopi-desktop.exe -demo   # args after the exe go to every gopi child; GOPI_DESKTOP_PROMPT=... sends one message on start
+cargo +stable-x86_64-pc-windows-msvc build --release --manifest-path desktop/Cargo.toml
+cargo +stable-x86_64-pc-windows-msvc test --release --manifest-path desktop/Cargo.toml   # reducer on golden streams + end-to-end against GOPI_BIN
+GOPI_DESKTOP_CONFIG=<scratch>/desktop.json desktop/target/release/gopi-desktop.exe -demo   # args after the exe go to every gopi child; GOPI_DESKTOP_PROMPT=... sends one message on start
 ```
 
 When testing, use `-settings` / `GOPI_DESKTOP_CONFIG` on scratch files, never the user's real ones. Offline provider tests replay recorded SSE in `ai/providers/*/testdata/`.

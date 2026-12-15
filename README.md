@@ -26,7 +26,7 @@ gopi .                                     # 打开桌面端并切换到当前�
 gopi -rpc -c                               # 用 RPC 继续当前目录最近的会话
 gopi -rpc -demo                             # RPC 模式，假模型，不联网
 
-cargo +stable-x86_64-pc-windows-msvc run --manifest-path desktop/Cargo.toml   # 桌面端
+cargo +stable-x86_64-pc-windows-msvc run --release --manifest-path desktop/Cargo.toml   # 桌面端
 ```
 
 RPC 模式常用参数：`-tools read,bash,edit,write,grep,find,ls`；`-model` / `-api` / `-base-url` / `-effort` / `-max-tokens`（只对这次运行）；`-system-prompt` / `-append-system-prompt`；`-settings`（默认 `<UserConfigDir>/gopi/settings.json`）；`-yes`、`-no-session`、`-demo`。
@@ -62,5 +62,5 @@ RPC 模式常用参数：`-tools read,bash,edit,write,grep,find,ls`；`-model` /
 
 ```bash
 go build ./... && go vet ./... && go test ./...
-cargo +stable-x86_64-pc-windows-msvc test --manifest-path desktop/Cargo.toml
+cargo +stable-x86_64-pc-windows-msvc test --release --manifest-path desktop/Cargo.toml
 ```

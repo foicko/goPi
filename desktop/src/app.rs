@@ -395,7 +395,7 @@ impl DesktopApp {
                 Some(format!("读取 {} 失败：{e}", config_path.display())),
             ),
         };
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索会话标题"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索会话  Ctrl+K"));
         cx.subscribe(&search, |_, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 cx.notify();

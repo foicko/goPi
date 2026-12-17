@@ -1,5 +1,17 @@
 use super::*;
 
+/// Starter prompts offered on an empty conversation. Clicking one fills the
+/// composer so it can be edited before sending.
+const STARTERS: [(IconName, &str); 4] = [
+    (IconName::FolderOpen, "介绍这个项目的结构和关键模块"),
+    (IconName::Search, "找出代码里可能存在的 bug"),
+    (IconName::Terminal, "运行测试并修复失败的用例"),
+    (IconName::FileText, "总结最近的 Git 提交记录"),
+];
+
+/// Hover group shared by every timeline row; only one row is hovered at a time.
+const ROW_GROUP: &str = "timeline-row";
+
 impl DesktopApp {
     pub(super) fn render_thread(
         &mut self,
@@ -22,68 +34,56 @@ impl DesktopApp {
             .gap_2()
             .py_1();
         if show_older {
+            let loading = w.loading_page();
             col = col.child(
-                ghost(
-                    "history-page",
-                    if w.loading_page() {
-                        "正在加载…".to_string()
-                    } else {
-                        format!("加载更早的消息（还有 {} 条）", w.view.before)
-                    },
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.load_older_history();
-                    cx.notify();
-                })),
+                div()
+                    .id("history-page")
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_3()
+                    .py_1()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .text_label()
+                    .text_color(rgb(MUTED))
+                    .when(!loading, |d| {
+                        d.cursor_pointer()
+                            .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+                    })
+                    .map(|d| {
+                        if loading {
+                            d.child(motion::spinner("history-spinner", MUTED))
+                                .child("正在加载…")
+                        } else {
+                            d.child(icon_sm(IconName::ArrowUp))
+                                .child(format!("加载更早的消息（还有 {} 条）", w.view.before))
+                        }
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.load_older_history();
+                        cx.notify();
+                    })),
             );
         }
         if w.view.items.is_empty() {
-            let hint = match w.status {
-                Status::Starting => "正在启动 gopi…",
-                Status::Stopped => "gopi 还没启动，发消息时自动启动。",
-                Status::Missing => "找不到这个文件夹。",
-                Status::Failed(_) => "gopi 已退出，点上面的「重启」。",
-                Status::Ready if w.approval_mode == "turbo" => {
-                    "免审批已开启。执行命令和写入文件前不会询问。"
-                }
-                Status::Ready => {
-                    "在下面输入消息开始。gopi 会在这个文件夹里读写文件、运行命令（默认先问你）。"
-                }
-            };
-            col = col.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .text_center()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_title()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(w.entry.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_label()
-                            .text_color(rgb(FAINT))
-                            .child(w.entry.path.display().to_string()),
-                    )
-                    .child(div().pt_2().text_color(rgb(MUTED)).child(hint)),
-            );
+            col = col.child(self.render_welcome(w, cx));
         }
         let mut panel = div()
+            .relative()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
-            .on_mouse_down(MouseButton::Left, cx.listener(|app, _, _, cx| {
-                if app.menu.take().is_some() {
-                    cx.notify();
-                }
-            }));
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|app, _, _, cx| {
+                    if app.menu.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            );
         if show_older || w.view.items.is_empty() {
             panel = panel.child(col.when(w.view.items.is_empty(), |d| {
                 d.flex_1().min_h_0().justify_center().overflow_hidden()
@@ -108,21 +108,19 @@ impl DesktopApp {
             .and_then(|s| s.error_message.as_ref())
         {
             panel = panel.child(
-                layout
-                    .column()
-                    .text_label()
-                    .text_color(rgb(DANGER))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(format!("运行出错：{e}")),
-                    )
-                    .child(copy_error("settled", e, cx)),
+                layout.column().child(
+                    callout(DANGER, IconName::CircleAlert)
+                        .mt_0()
+                        .mb_1()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(format!("运行出错：{e}")),
+                        )
+                        .child(copy_error("settled", e, cx)),
+                ),
             );
         }
         let mut status = layout
@@ -132,7 +130,8 @@ impl DesktopApp {
             .gap_2()
             .text_label()
             .text_color(rgb(MUTED));
-        if let Some(phase) = w.phase().filter(|_| !w.view.approval_pending()) {
+        let phase = w.phase().filter(|_| !w.view.approval_pending());
+        if let Some(phase) = phase {
             let mut label = phase.to_string();
             if let Some(retry) = &w.view.retry {
                 label.push_str(&format!(
@@ -153,20 +152,136 @@ impl DesktopApp {
                 ));
             }
             status = status
-                .child(status_dot(if w.view.retry.is_some() { WARN } else { OK }))
+                .h(rems(1.75))
+                .map(|d| {
+                    if w.view.retry.is_some() {
+                        d.child(status_dot(WARN))
+                    } else {
+                        d.child(motion::spinner("phase-spinner", ACCENT))
+                    }
+                })
                 .child(div().min_w_0().truncate().child(label));
         }
-        if !state.is_following_tail() && !w.view.items.is_empty() {
-            status = status
-                .child(div().flex_1())
-                .child(
-                    ghost("latest", "↓ 回到最新").on_click(cx.listener(move |_, _, _, cx| {
-                        state.set_follow_mode(FollowMode::Tail);
-                        cx.notify();
-                    })),
-                );
+        let jump = (!state.is_following_tail() && !w.view.items.is_empty()).then(|| {
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom(rems(if phase.is_some() { 2.25 } else { 0.75 }))
+                .flex()
+                .justify_center()
+                .child(motion::rise(
+                    "jump-latest",
+                    div().child(
+                        div()
+                            .id("latest")
+                            .occlude()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .px_3()
+                            .py_1()
+                            .rounded_full()
+                            .bg(rgb(RAISED))
+                            .border_1()
+                            .border_color(rgb(BORDER_STRONG))
+                            .shadow_md()
+                            .text_label()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(SELECTED)))
+                            .child(icon_sm(IconName::ArrowDown))
+                            .child("回到最新")
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                state.set_follow_mode(FollowMode::Tail);
+                                cx.notify();
+                            })),
+                    ),
+                ))
+        });
+        panel.child(status).children(jump).into_any_element()
+    }
+
+    fn render_welcome(&self, w: &Workspace, cx: &mut Context<Self>) -> AnyElement {
+        let ready = w.status == Status::Ready;
+        let hint = match w.status {
+            Status::Starting => "正在启动 gopi…",
+            Status::Stopped => "gopi 还没启动，发消息时自动启动。",
+            Status::Missing => "找不到这个文件夹。",
+            Status::Failed(_) => "gopi 已退出，点上面的「重启」。",
+            Status::Ready if w.approval_mode == "turbo" => {
+                "免审批已开启：执行命令和写入文件前不会询问。"
+            }
+            Status::Ready => "gopi 会在这个文件夹里读写文件、运行命令，执行前默认先征求你的同意。",
+        };
+        let mut starters = div()
+            .mt_4()
+            .w_full()
+            .max_w(rems(36.))
+            .flex()
+            .flex_wrap()
+            .justify_center()
+            .gap_2();
+        for (i, (icon, text)) in STARTERS.into_iter().enumerate() {
+            starters = starters.child(
+                div()
+                    .id(("starter", i))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(PANEL))
+                    .text_label()
+                    .text_color(rgb(MUTED))
+                    .cursor_pointer()
+                    .hover(|s| {
+                        s.bg(rgb(HOVER))
+                            .border_color(rgb(BORDER_STRONG))
+                            .text_color(rgb(TEXT))
+                    })
+                    .child(icon_sm(icon).text_color(rgb(ACCENT)))
+                    .child(text)
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.restore_text(text, window, cx)),
+                    ),
+            );
         }
-        panel.child(status).into_any_element()
+        motion::fade(
+            SharedString::from(format!("welcome-{}", w.id)),
+            div()
+                .w_full()
+                .min_w_0()
+                .text_center()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_1p5()
+                .child(logo(rems(2.75)).rounded_xl().text_title().mb_3())
+                .child(
+                    div()
+                        .text_title()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(w.entry.name.clone()),
+                )
+                .child(
+                    div()
+                        .text_label()
+                        .text_color(rgb(FAINT))
+                        .child(w.entry.path.display().to_string()),
+                )
+                .child(
+                    div()
+                        .pt_2()
+                        .max_w(rems(30.))
+                        .text_color(rgb(MUTED))
+                        .child(hint),
+                )
+                .when(ready, |d| d.child(starters)),
+        )
+        .into_any_element()
     }
 
     fn render_timeline_row(
@@ -184,10 +299,15 @@ impl DesktopApp {
         };
         let summary = row.summary(&w.view);
         let grouped = summary.is_some();
-        let row_root = div().w_full().flex().justify_center();
+        let row_root = div()
+            .id(("row", row_ix))
+            .group(ROW_GROUP)
+            .w_full()
+            .flex()
+            .justify_center();
         let mut line = layout
             .column()
-            .py(px(6. + self.metrics.extra))
+            .py(px(7. + self.metrics.extra))
             .flex()
             .flex_col()
             .gap_2();
@@ -201,22 +321,28 @@ impl DesktopApp {
             );
             let open = w.expanded_items.contains(&key);
             line = line.child(
-                div()
-                    .id(SharedString::from(key.clone()))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .min_h(CONTROL_SM)
-                    .cursor_pointer()
-                    .text_label()
-                    .text_color(rgb(MUTED))
-                    .hover(|s| s.text_color(rgb(TEXT)))
-                    .child(disclosure(open))
-                    .child(summary)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle(row_ix, &key);
-                        cx.notify();
-                    })),
+                div().flex().child(
+                    div()
+                        .id(SharedString::from(key.clone()))
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .min_h(CONTROL_SM)
+                        .px_2()
+                        .ml(rems(-0.5))
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_label()
+                        .text_color(rgb(MUTED))
+                        .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+                        .child(icon_sm(IconName::CircleCheck).text_color(rgb(FAINT)))
+                        .child(summary)
+                        .child(disclosure(open).text_color(rgb(FAINT)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle(row_ix, &key);
+                            cx.notify();
+                        })),
+                ),
             );
             if !open {
                 return row_root.child(line).into_any_element();
@@ -243,62 +369,64 @@ impl DesktopApp {
                 text,
                 detail,
                 timestamp,
-            } => {
-                div()
-                    .flex()
-                    .justify_end()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .max_w(px(640. + self.metrics.extra * 48.))
-                            .px_3()
-                            .py_2()
-                            .rounded_lg()
-                            .bg(rgb(PANEL))
-                            .child(if text.is_empty() {
-                                "图片消息".to_owned()
-                            } else {
-                                text.clone()
-                            })
-                            .child(
-                                div()
-                                    .mt_1()
-                                    .flex()
-                                    .justify_end()
-                                    .items_center()
-                                    .gap_1()
-                                    .text_meta()
-                                    .text_color(rgb(FAINT))
-                                    .child(crate::display::clock(*timestamp))
-                                    .when(!text.is_empty(), |d| {
-                                        d.child(copy_button(i, text.clone(), cx))
-                                    })
-                                    .when(
-                                        (entry_id.is_some() || *timestamp > 0)
-                                            && !w.view.running
-                                            && w.can_submit(),
-                                        |d| {
-                                            let entry_id = entry_id.clone();
-                                            let ts = *timestamp;
-                                            d.child(
-                                                icon_button(
-                                                    SharedString::from(format!("edit-{i}")),
-                                                    IconName::Pencil,
-                                                    "编辑并分支",
-                                                )
-                                                .on_click(cx.listener(move |app, _, _, cx| {
-                                                    app.edit_message(entry_id.as_deref(), ts, cx)
-                                                })),
-                                            )
+            } => div()
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap_1()
+                .child(
+                    div()
+                        .min_w_0()
+                        .max_w(px(640. + self.metrics.extra * 48.))
+                        .px_4()
+                        .py_2p5()
+                        .rounded(rems(1.125))
+                        .bg(rgb(RAISED))
+                        .child(if text.is_empty() {
+                            "图片消息".to_owned()
+                        } else {
+                            text.clone()
+                        })
+                        .when_some(*detail, |d, index| {
+                            d.child(div().mt_2().child(self.render_detail(w, index, cx)))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_0p5()
+                        .text_meta()
+                        .text_color(rgb(FAINT))
+                        .invisible()
+                        .group_hover(ROW_GROUP, |s| s.visible())
+                        .child(div().mr_1().child(crate::display::clock(*timestamp)))
+                        .when(!text.is_empty(), |d| {
+                            d.child(copy_button(i, text.clone(), cx))
+                        })
+                        .when(
+                            (entry_id.is_some() || *timestamp > 0)
+                                && !w.view.running
+                                && w.can_submit(),
+                            |d| {
+                                let entry_id = entry_id.clone();
+                                let ts = *timestamp;
+                                d.child(
+                                    icon_button(
+                                        SharedString::from(format!("edit-{i}")),
+                                        IconName::Pencil,
+                                        "编辑并分支",
+                                    )
+                                    .on_click(cx.listener(
+                                        move |app, _, _, cx| {
+                                            app.edit_message(entry_id.as_deref(), ts, cx)
                                         },
-                                    ),
-                            )
-                            .when_some(*detail, |d, index| {
-                                d.child(self.render_detail(w, index, cx))
-                            }),
-                    )
-                    .into_any_element()
-            }
+                                    )),
+                                )
+                            },
+                        ),
+                )
+                .into_any_element(),
             Item::Assistant {
                 timestamp,
                 blocks,
@@ -346,35 +474,42 @@ impl DesktopApp {
                         _ => None,
                     })
                     .collect::<String>();
-                if !body.is_empty() || error_message.is_some() {
+                if !body.is_empty() {
                     col = col.child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap_0p5()
                             .text_meta()
                             .text_color(rgb(FAINT))
-                            .child(crate::display::clock(*timestamp))
-                            .when(!body.is_empty(), |d| {
-                                d.child(copy_button(format!("{i}-{}", range.start), body, cx))
-                            }),
+                            .invisible()
+                            .group_hover(ROW_GROUP, |s| s.visible())
+                            .child(copy_button(format!("{i}-{}", range.start), body, cx))
+                            .child(div().ml_1().child(crate::display::clock(*timestamp))),
                     );
                 }
                 if let Some(e) = error_message {
                     col = col.child(
-                        div()
-                            .text_label()
-                            .text_color(rgb(DANGER))
-                            .child(format!("出错：{e}"))
+                        callout(DANGER, IconName::CircleAlert)
+                            .mt_0()
+                            .child(div().flex_1().min_w_0().child(format!("出错：{e}")))
                             .child(copy_error(&format!("assistant-{i}"), e, cx)),
                     );
                 } else if stop_reason.as_deref() == Some("aborted") {
-                    col = col.child(div().text_label().text_color(rgb(MUTED)).child("已中断"));
-                } else if stop_reason.as_deref() == Some("length") {
                     col = col.child(
                         div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
                             .text_label()
-                            .text_color(rgb(WARN))
+                            .text_color(rgb(FAINT))
+                            .child(div().size(rems(0.5)).rounded(px(2.)).bg(rgb(FAINT)))
+                            .child("已中断"),
+                    );
+                } else if stop_reason.as_deref() == Some("length") {
+                    col = col.child(
+                        callout(WARN, IconName::TriangleAlert)
+                            .mt_0()
                             .child("回复达到长度上限，被截断"),
                     );
                 }
@@ -387,20 +522,21 @@ impl DesktopApp {
                 restore,
                 ..
             } => {
-                let color = match tone {
-                    Tone::Ok => OK,
-                    Tone::Warn => WARN,
-                    Tone::Error => DANGER,
+                let (color, icon) = match tone {
+                    Tone::Ok => (OK, IconName::CircleCheck),
+                    Tone::Warn => (WARN, IconName::TriangleAlert),
+                    Tone::Error => (DANGER, IconName::CircleAlert),
                 };
                 let key = format!("nt-{}-{}-{}", w.id, w.view.history_id, w.timeline.stable(i));
                 let open = w.expanded_items.contains(&key);
                 let mut row = div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .text_label()
-                    .text_color(rgb(color))
-                    .child(text.clone());
+                    .child(icon_sm(icon).text_color(rgb(color)).flex_none())
+                    .child(div().text_color(rgb(color)).child(text.clone()));
                 if *tone == Tone::Error {
                     row = row.child(copy_error(&key, text, cx));
                 }
@@ -409,8 +545,9 @@ impl DesktopApp {
                     row = row.child(
                         ghost(
                             SharedString::from(key.clone()),
-                            if open { "收起" } else { "查看摘要" },
+                            if open { "收起摘要" } else { "查看摘要" },
                         )
+                        .child(disclosure(open))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.toggle(row_ix, &k);
                             cx.notify();
@@ -430,10 +567,12 @@ impl DesktopApp {
                 if let (true, Some(d)) = (open, detail) {
                     col = col.child(
                         div()
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
+                            .px_4()
+                            .py_3()
+                            .rounded_lg()
                             .bg(rgb(PANEL))
+                            .border_1()
+                            .border_color(rgb(BORDER))
                             .text_label()
                             .text_color(rgb(MUTED))
                             .child(clip(d, 8000)),
@@ -450,24 +589,31 @@ impl DesktopApp {
             } => {
                 let mut t = format!("用时 {}", fmt_ms(*ms));
                 if *tokens > 0 {
-                    t.push_str(&format!(" · {tokens} tokens"));
+                    t.push_str(&format!(" · {} tokens", fmt_count(*tokens)));
                 }
                 if let Some(wm) = wait_ms {
                     t.push_str(&format!("（其中等待审批 {}）", fmt_ms(*wm)));
                 }
-                match *outcome {
-                    Some("aborted") => t.push_str(" · 已中断"),
-                    Some("error") => t.push_str(" · 出错"),
-                    _ => {}
-                }
+                let mark = match *outcome {
+                    Some("aborted") => {
+                        t.push_str(" · 已中断");
+                        FAINT
+                    }
+                    Some("error") => {
+                        t.push_str(" · 出错");
+                        DANGER
+                    }
+                    _ => OK,
+                };
                 div()
-                    .text_meta()
-                    .text_color(rgb(FAINT))
-                    .child(t)
                     .id(SharedString::from(format!("cost-{i}")))
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap_1p5()
+                    .text_meta()
+                    .text_color(rgb(FAINT))
+                    .child(status_dot(mark))
+                    .child(t)
                     .when(usage.sum() > 0, |d| {
                         let tip = format!(
                             "输入 {}   输出 {}\n缓存命中 {}   缓存写入 {}",
@@ -497,30 +643,41 @@ impl DesktopApp {
                     img(image.clone())
                         .max_w(relative(1.))
                         .max_h(px(360.))
+                        .rounded_md()
                         .object_fit(ObjectFit::Contain),
                 );
             }
             if entry.text.is_empty() && entry.images.is_empty() {
-                col = col.child("没有可显示的内容");
+                col = col.child(
+                    div()
+                        .text_label()
+                        .text_color(rgb(FAINT))
+                        .child("没有可显示的内容"),
+                );
             }
         } else if w.loading_detail(index) {
             col = col.child(
                 div()
-                    .px_3()
-                    .py_1()
+                    .flex()
+                    .items_center()
+                    .gap_2()
                     .text_label()
                     .text_color(rgb(MUTED))
+                    .child(motion::spinner(
+                        SharedString::from(format!("detail-spinner-{index}")),
+                        MUTED,
+                    ))
                     .child("正在加载内容…"),
             );
         } else {
-            col = col.child(
+            col = col.child(div().flex().child(
                 ghost(SharedString::from(format!("detail-{index}")), "加载内容").on_click(
                     cx.listener(move |this, _, _, cx| {
                         this.load_detail(index);
                         cx.notify();
                     }),
                 ),
-            );
+            ));
         }
         col.into_any_element()
     }
@@ -535,29 +692,50 @@ impl DesktopApp {
     ) -> AnyElement {
         let key = format!("tool-{grouped}-{}-{}-{}", w.id, w.view.history_id, t.id);
         let open = grouped != w.expanded_items.contains(&key);
-        let (label, color) = match t.status {
-            ToolStatus::Pending => ("准备中", FAINT),
-            ToolStatus::Waiting => ("等待审批", WARN),
-            ToolStatus::Running => ("运行中", OK),
-            ToolStatus::Success => ("完成", MUTED),
-            ToolStatus::Error => ("失败", DANGER),
-        };
-        let mut status = label.to_string();
-        if let Some(ms) = t.duration_ms {
-            status.push_str(&format!(" · {}", fmt_ms(ms)));
-        }
         let k = key.clone();
         let detail_index = t.detail;
+        let status: AnyElement = match t.status {
+            ToolStatus::Pending => div()
+                .text_meta()
+                .text_color(rgb(FAINT))
+                .child("准备中")
+                .into_any_element(),
+            ToolStatus::Waiting => div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_meta()
+                .text_color(rgb(WARN))
+                .child(icon_sm(IconName::ShieldAlert))
+                .child("等待审批")
+                .into_any_element(),
+            ToolStatus::Running => motion::spinner("tool-spinner", ACCENT).into_any_element(),
+            ToolStatus::Success => icon_sm(IconName::Check)
+                .text_color(rgb(OK))
+                .into_any_element(),
+            ToolStatus::Error => div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_meta()
+                .text_color(rgb(DANGER))
+                .child(icon_sm(IconName::CircleX))
+                .child("失败")
+                .into_any_element(),
+        };
+        let border = match t.status {
+            ToolStatus::Waiting => tint(WARN, 0x80),
+            ToolStatus::Error => tint(DANGER, 0x55),
+            _ => rgb(BORDER),
+        };
         let mut card = div()
             .flex()
             .flex_col()
-            .rounded_md()
+            .rounded_lg()
+            .overflow_hidden()
             .border_1()
-            .border_color(rgb(if t.status == ToolStatus::Waiting {
-                WARN
-            } else {
-                BORDER
-            }))
+            .border_color(border)
+            .bg(rgb(PANEL))
             .child(
                 div()
                     .id(SharedString::from(key))
@@ -565,12 +743,17 @@ impl DesktopApp {
                     .items_center()
                     .gap_2()
                     .px_3()
-                    .py_1p5()
+                    .min_h(rems(2.25))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(PANEL)))
-                    .child(disclosure(open).text_color(rgb(MUTED)))
+                    .hover(|s| s.bg(rgb(HOVER)))
+                    .child(
+                        icon_sm(tool_icon(&t.name))
+                            .text_color(rgb(MUTED))
+                            .flex_none(),
+                    )
                     .child(
                         div()
+                            .flex_none()
                             .font_family("Consolas")
                             .text_label()
                             .font_weight(FontWeight::SEMIBOLD)
@@ -579,72 +762,111 @@ impl DesktopApp {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .truncate()
                             .font_family("Consolas")
                             .text_label()
                             .text_color(rgb(MUTED))
                             .child(tool_summary(t)),
                     )
-                    .child(div().text_label().text_color(rgb(color)).child(status))
+                    .when_some(t.duration_ms, |d, ms| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_meta()
+                                .text_color(rgb(FAINT))
+                                .child(fmt_ms(ms)),
+                        )
+                    })
+                    .child(div().flex_none().flex().items_center().child(status))
+                    .child(disclosure(open).text_color(rgb(FAINT)).flex_none())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_tool(row_ix, &k, detail_index, grouped);
                         cx.notify();
                     })),
             );
+        if !open {
+            return card.into_any_element();
+        }
         let output = if t.result_text.is_empty() {
             &t.partial_text
         } else {
             &t.result_text
         };
-        if open {
+        let failed = t.status == ToolStatus::Error;
+        let (args_label, args) = match t.args.get("command").and_then(|v| v.as_str()) {
+            Some(command) => ("命令", format!("$ {command}")),
+            None => ("参数", t.args_text.clone()),
+        };
+        card =
+            card.child(tool_section(args_label, None).child(code_text(clip(&args, 4000), MUTED)));
+        if let Some(index) = t.detail {
+            let copy = failed
+                .then(|| w.detail(index).filter(|e| !e.text.is_empty()))
+                .flatten()
+                .map(|entry| copy_error(&t.id, &entry.text, cx).into_any_element());
             card = card.child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(rgb(BORDER))
-                    .font_family("Consolas")
-                    .text_label()
-                    .text_color(rgb(MUTED))
-                    .child(clip(&t.args_text, 4000)),
-            );
-        }
-        if open && let Some(index) = t.detail {
-            if t.status == ToolStatus::Error
-                && let Some(entry) = w.detail(index).filter(|e| !e.text.is_empty())
-            {
-                card = card.child(copy_error(&t.id, &entry.text, cx));
-            }
-            card = card.child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(rgb(BORDER))
+                tool_section(if failed { "错误" } else { "结果" }, copy)
                     .child(self.render_detail(w, index, cx)),
             );
         }
-        if open && t.detail.is_none() && t.status == ToolStatus::Error && !output.is_empty() {
-            card = card.child(copy_error(&t.id, output, cx));
-        }
-        if open && !output.is_empty() {
+        if !output.is_empty() {
+            let copy = (failed && t.detail.is_none())
+                .then(|| copy_error(&t.id, output, cx).into_any_element());
             card = card.child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(rgb(BORDER))
-                    .font_family("Consolas")
-                    .text_label()
-                    .text_color(rgb(if t.status == ToolStatus::Error {
-                        DANGER
-                    } else {
-                        TEXT
-                    }))
-                    .child(clip(output, 12000)),
+                tool_section(if failed { "错误" } else { "输出" }, copy).child(code_text(
+                    clip(output, 12000),
+                    if failed { DANGER } else { TEXT },
+                )),
             );
         }
         card.into_any_element()
+    }
+}
+
+fn tool_section(label: &'static str, action: Option<AnyElement>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .px_3()
+        .py_2()
+        .border_t_1()
+        .border_color(rgb(BORDER))
+        .bg(rgb(BG))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .min_h(CONTROL_SM)
+                .child(
+                    div()
+                        .flex_1()
+                        .text_meta()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(FAINT))
+                        .child(label),
+                )
+                .children(action),
+        )
+}
+
+fn code_text(text: String, color: u32) -> Div {
+    div()
+        .font_family("Consolas")
+        .text_label()
+        .text_color(rgb(color))
+        .child(text)
+}
+
+fn tool_icon(name: &str) -> IconName {
+    match name {
+        "bash" | "powershell" => IconName::Terminal,
+        "read" => IconName::FileText,
+        "edit" | "write" => IconName::FilePen,
+        "grep" | "find" => IconName::Search,
+        "ls" => IconName::FolderOpen,
+        _ => IconName::Wrench,
     }
 }
 
@@ -660,34 +882,54 @@ fn render_thinking(
     let key = if grouped { format!("group-{key}") } else { key };
     let open = !done || (grouped != w.expanded_items.contains(&key));
     let k = key.clone();
+    let label = if done {
+        div().child("思考过程").into_any_element()
+    } else {
+        motion::pulse(
+            SharedString::from(format!("{key}-pulse")),
+            div().child("思考中…"),
+        )
+        .into_any_element()
+    };
     div()
         .flex()
         .flex_col()
         .gap_1()
         .child(
-            div()
-                .id(SharedString::from(key))
-                .text_label()
-                .text_color(rgb(MUTED))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap_1()
-                .min_h(CONTROL_SM)
-                .hover(|s| s.text_color(rgb(TEXT)))
-                .child(disclosure(open))
-                .child(if done { "思考" } else { "思考中…" })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.toggle(row_ix, &k);
-                    cx.notify();
-                })),
+            div().flex().child(
+                div()
+                    .id(SharedString::from(key))
+                    .text_label()
+                    .text_color(rgb(MUTED))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .min_h(CONTROL_SM)
+                    .px_2()
+                    .ml(rems(-0.5))
+                    .rounded_md()
+                    .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+                    .child(icon_sm(IconName::Brain).text_color(rgb(if done {
+                        FAINT
+                    } else {
+                        ACCENT
+                    })))
+                    .child(label)
+                    .child(disclosure(open).text_color(rgb(FAINT)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle(row_ix, &k);
+                        cx.notify();
+                    })),
+            ),
         )
         .when(open, |d| {
             d.child(
                 div()
+                    .ml(rems(0.25))
                     .pl_3()
                     .border_l_2()
-                    .border_color(rgb(BORDER))
+                    .border_color(rgb(BORDER_STRONG))
                     .text_label()
                     .text_color(rgb(MUTED))
                     .child(clip(text, 20000)),
@@ -720,6 +962,19 @@ fn fmt_ms(ms: u64) -> String {
     }
 }
 
+/// Thousands separators for token counts: 12,345.
+fn fmt_count(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn tool_summary(t: &ToolView) -> String {
     for k in ["path", "command", "pattern"] {
         if let Some(v) = t.args.get(k).and_then(|v| v.as_str()) {
@@ -727,4 +982,16 @@ fn tool_summary(t: &ToolView) -> String {
         }
     }
     String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fmt_count;
+    #[test]
+    fn counts_group_thousands() {
+        assert_eq!(fmt_count(0), "0");
+        assert_eq!(fmt_count(999), "999");
+        assert_eq!(fmt_count(1000), "1,000");
+        assert_eq!(fmt_count(1234567), "1,234,567");
+    }
 }

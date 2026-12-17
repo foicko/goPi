@@ -8,6 +8,7 @@ mod display;
 mod file_index;
 #[cfg(windows)]
 mod instance;
+mod motion;
 mod rpc;
 mod scale;
 mod settings;
@@ -50,6 +51,7 @@ fn main() {
             gpui_kit::init(cx);
             cx.set_app_identity("goPi.Desktop", "goPi");
             Theme::change(ThemeMode::Dark, None, cx);
+            ui::apply_theme(cx);
             let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),

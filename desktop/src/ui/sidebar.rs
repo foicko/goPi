@@ -1,9 +1,24 @@
 use super::*;
 
 impl DesktopApp {
+    pub(crate) fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.config.sidebar_collapsed = false;
+        cx.on_next_frame(window, |app, window, cx| {
+            app.search.update(cx, |s, cx| {
+                s.focus(window, cx);
+                s.select_all(window, cx);
+            });
+        });
+        self.save_config();
+        cx.notify();
+    }
+
     pub(super) fn render_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let current = self.current;
         let collapsed = self.config.sidebar_collapsed;
+        let can_create = self
+            .current_ws()
+            .is_some_and(|w| w.status != Status::Missing);
         let toggle = nav_button(
             "toggle-sidebar",
             if collapsed {
@@ -34,9 +49,9 @@ impl DesktopApp {
                 .flex()
                 .flex_col()
                 .items_center()
-                .gap_3()
+                .gap_2()
                 .child(toggle)
-                .when_some(current, |d, id| {
+                .when_some(current.filter(|_| can_create), |d, id| {
                     d.child(
                         nav_button("rail-new", IconName::SquarePen, "新建会话  Ctrl+N").on_click(
                             cx.listener(move |app, _, _, cx| {
@@ -46,6 +61,10 @@ impl DesktopApp {
                         ),
                     )
                 })
+                .child(
+                    nav_button("rail-search", IconName::Search, "搜索会话  Ctrl+K")
+                        .on_click(cx.listener(|app, _, window, cx| app.focus_search(window, cx))),
+                )
                 .child(div().flex_1())
                 .child(
                     nav_button("rail-settings", IconName::Settings, "设置").on_click(cx.listener(
@@ -66,6 +85,7 @@ impl DesktopApp {
             .flex_1()
             .overflow_y_scroll()
             .px_2()
+            .pb_2()
             .gap_1();
         for w in &self.workspaces {
             list = list.child(self.render_workspace(w, current == Some(w.id), &query, now, cx));
@@ -85,13 +105,51 @@ impl DesktopApp {
         if self.workspaces.is_empty() {
             list = list.child(
                 div()
-                    .px_2()
+                    .mx_1()
+                    .mt_2()
+                    .px_3()
                     .py_4()
+                    .rounded_lg()
+                    .border_1()
+                    .border_dashed()
+                    .border_color(rgb(BORDER_STRONG))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
                     .text_label()
                     .text_color(rgb(MUTED))
-                    .child("点击上方的文件夹图标添加工作区。"),
+                    .child(icon_md(IconName::FolderPlus).text_color(rgb(FAINT)))
+                    .child("还没有工作区")
+                    .child(
+                        ghost("sidebar-add-folder", "添加文件夹")
+                            .text_color(rgb(ACCENT))
+                            .on_click(cx.listener(|app, _, _, cx| app.add_folder(cx))),
+                    ),
             );
         }
+        let new_session = current
+            .filter(|_| can_create && !self.show_archived)
+            .map(|id| {
+                div()
+                    .id("sidebar-new")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .min_h(ROW)
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_color(rgb(TEXT))
+                    .hover(|s| s.bg(rgb(HOVER)))
+                    .child(icon_md(IconName::SquarePen).text_color(rgb(MUTED)))
+                    .child(div().flex_1().child("新建会话"))
+                    .child(kbd("Ctrl N"))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.new_session(id, cx);
+                        cx.notify();
+                    }))
+            });
         div()
             .w(px(self.metrics.sidebar))
             .flex_shrink_0()
@@ -105,7 +163,8 @@ impl DesktopApp {
                 div()
                     .pl_3()
                     .pr_2()
-                    .py_2()
+                    .pt_2()
+                    .pb_1()
                     .flex()
                     .items_center()
                     .gap_1()
@@ -148,38 +207,18 @@ impl DesktopApp {
                 div()
                     .px_2()
                     .pb_2()
-                    .child(Input::new(&self.search).small().h(CONTROL).cleanable(true)),
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(new_session)
+                    .child(
+                        Input::new(&self.search)
+                            .small()
+                            .h(CONTROL)
+                            .cleanable(true)
+                            .prefix(icon_sm(IconName::Search).text_color(rgb(FAINT))),
+                    ),
             )
-            .when_some(self.rename.as_ref(), |d, (id, sid, input)| {
-                let (id, sid, input) = (*id, sid.clone(), input.clone());
-                d.child(
-                    div()
-                        .px_2()
-                        .pb_2()
-                        .child(Input::new(&input).small().h(CONTROL))
-                        .child(
-                            div()
-                                .flex()
-                                .justify_end()
-                                .child(ghost("cancel-name", "取消").on_click(cx.listener(
-                                    |app, _, _, cx| {
-                                        app.rename = None;
-                                        cx.notify();
-                                    },
-                                )))
-                                .child(ghost("save-name", "保存名称").on_click(cx.listener(
-                                    move |app, _, _, cx| {
-                                        app.session_action(
-                                            id,
-                                            &sid,
-                                            Some(input.read(cx).value().to_string()),
-                                            cx,
-                                        );
-                                    },
-                                ))),
-                        ),
-                )
-            })
             .child(list)
             .child(
                 div()
@@ -227,7 +266,7 @@ impl DesktopApp {
             Status::Ready
                 if w.view.running && (!w.expanded || !w.sessions.iter().any(|s| w.is_open(s))) =>
             {
-                Some((OK, "运行中"))
+                Some((ACCENT, "运行中"))
             }
             _ => None,
         };
@@ -273,18 +312,18 @@ impl DesktopApp {
             .group(group_name.clone())
             .flex()
             .items_center()
+            .gap_0p5()
             .min_h(ROW)
             .px_1()
             .rounded_md()
-            .when(is_current, |d| d.bg(rgb(PANEL)))
             .hover(|s| s.bg(rgb(HOVER)))
             .child(
                 icon_button(
                     "disclosure",
                     if w.expanded {
-                        IconName::ChevronDown
+                        IconName::FolderOpen
                     } else {
-                        IconName::ChevronRight
+                        IconName::Folder
                     },
                     if w.expanded {
                         "折叠会话"
@@ -292,6 +331,7 @@ impl DesktopApp {
                         "展开会话"
                     },
                 )
+                .when(is_current, |b| b.text_color(rgb(ACCENT)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.toggle_expanded(id, cx);
                     cx.notify();
@@ -308,10 +348,18 @@ impl DesktopApp {
                     .py_1()
                     .cursor_pointer()
                     .text_color(rgb(if is_current { TEXT } else { MUTED }))
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(if is_current {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
                     .child(div().truncate().child(w.entry.name.clone()))
                     .when_some(status, |d, (color, _)| {
-                        d.child(status_dot(color).flex_shrink_0())
+                        if color == ACCENT {
+                            d.child(motion::pulse("ws-pulse", status_dot(color)))
+                        } else {
+                            d.child(status_dot(color))
+                        }
                     })
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -319,55 +367,61 @@ impl DesktopApp {
                         cx.notify();
                     })),
             )
-            .when(!missing && !self.show_archived, |d| {
-                d.child(
-                    icon_button("new-session", IconName::Plus, "新建会话").on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.new_session(id, cx);
-                            cx.notify();
-                        },
-                    )),
-                )
-            })
             .child(
                 div()
-                    .flex_shrink_0()
+                    .flex_none()
+                    .flex()
+                    .items_center()
                     .when(!is_current, |d| {
                         d.invisible().group_hover(group_name, |s| s.visible())
                     })
+                    .when(!missing && !self.show_archived, |d| {
+                        d.child(
+                            icon_button("new-session", IconName::Plus, "在此工作区新建会话")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.new_session(id, cx);
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .child(actions),
             );
-        let mut group = div().flex().flex_col().gap_1().child(header);
+        let mut group = div().flex().flex_col().gap_0p5().child(header);
         if (w.expanded || !query.is_empty()) && !missing {
-            let mut sessions = div()
-                .flex()
-                .flex_col()
-                .ml_2()
-                .pl_1()
-                .border_l_1()
-                .border_color(rgb(BORDER))
-                .gap_0p5();
+            let mut sessions = div().flex().flex_col().pl_3().gap_0p5();
             let visible = visible_sessions(
                 &w.sessions,
                 query,
                 &self.config.pinned_sessions,
                 self.show_archived,
             );
+            let empty = |text: &'static str| {
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_label()
+                    .text_color(rgb(FAINT))
+                    .child(text)
+            };
             if visible.is_empty() && (w.status == Status::Starting || w.listing()) {
                 sessions = sessions.child(
                     div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
                         .text_label()
                         .text_color(rgb(MUTED))
+                        .child(motion::spinner("sessions-loading", FAINT))
                         .child("正在加载会话…"),
                 );
-            } else if visible.is_empty() && (!query.is_empty() || self.show_archived) {
-                sessions = sessions.child(div().text_label().text_color(rgb(FAINT)).child(
-                    if query.is_empty() {
-                        "暂无归档会话"
-                    } else {
-                        "无匹配会话"
-                    },
-                ));
+            } else if visible.is_empty() && !query.is_empty() {
+                sessions = sessions.child(empty("无匹配会话"));
+            } else if visible.is_empty() && self.show_archived {
+                sessions = sessions.child(empty("暂无归档会话"));
+            } else if visible.is_empty() && w.status == Status::Ready {
+                sessions = sessions.child(empty("还没有会话"));
             }
             for s in visible {
                 let active = w.is_open(s);
@@ -385,18 +439,37 @@ impl DesktopApp {
         active: bool,
         now: time::OffsetDateTime,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
         let ws = workspace.id;
+        let key = SharedString::from(format!("s-{ws}-{}", session.id));
+        if let Some((_, _, input)) = self
+            .rename
+            .as_ref()
+            .filter(|(id, sid, _)| *id == ws && *sid == session.id)
+        {
+            return div()
+                .id(key)
+                .flex()
+                .flex_col()
+                .gap_1()
+                .py_0p5()
+                .child(Input::new(input).small().h(CONTROL))
+                .child(
+                    div()
+                        .px_1()
+                        .text_meta()
+                        .text_color(rgb(FAINT))
+                        .child("Enter 保存 · Esc 取消"),
+                )
+                .into_any_element();
+        }
         let running = active && workspace.phase().is_some();
         let opening = workspace.opening_path() == Some(session.path.as_str());
         let show_opening = opening && workspace.show_open_hint();
         let selected =
             self.current == Some(ws) && (opening || active && workspace.opening_path().is_none());
         let pinned = self.config.pinned_sessions.contains(&session.path);
-        let mut title = session.title.clone();
-        if pinned {
-            title.insert_str(0, "★ ");
-        }
+        let title = session.title.clone();
         let finished = workspace
             .view
             .last_settled
@@ -412,7 +485,6 @@ impl DesktopApp {
                 }
             });
         let open_path = session.path.clone();
-        let key = SharedString::from(format!("s-{ws}-{}", session.id));
         let target = Removal::Session(ws, session.id.clone());
         let action_path = session.path.clone();
         let action_title = session.title.clone();
@@ -447,29 +519,26 @@ impl DesktopApp {
                     let p = sid.clone();
                     let q = sid.clone();
                     let title = action_title.clone();
-                    menu.item(PopupMenuItem::new("重命名").on_click(
-                        move |_, window, cx| {
-                            let _ = rename.update(cx, |app, cx| {
-                                let input = cx.new(|cx| {
-                                    InputState::new(window, cx).default_value(title.clone())
-                                });
-                                app.rename = Some((ws, p.clone(), input));
-                                cx.on_next_frame(window, |app, window, cx| {
-                                    if let Some((_, _, input)) = &app.rename {
-                                        input.update(cx, |s, cx| {
-                                            s.focus(window, cx);
-                                            s.select_all(window, cx);
-                                        });
-                                    }
-                                });
-                                cx.notify();
+                    menu.item(PopupMenuItem::new("重命名").on_click(move |_, window, cx| {
+                        let _ = rename.update(cx, |app, cx| {
+                            let input = cx
+                                .new(|cx| InputState::new(window, cx).default_value(title.clone()));
+                            app.rename = Some((ws, p.clone(), input));
+                            cx.on_next_frame(window, |app, window, cx| {
+                                if let Some((_, _, input)) = &app.rename {
+                                    input.update(cx, |s, cx| {
+                                        s.focus(window, cx);
+                                        s.select_all(window, cx);
+                                    });
+                                }
                             });
-                        },
-                    ))
+                            cx.notify();
+                        });
+                    }))
                     .item(
                         PopupMenuItem::new("导出 Markdown").on_click(move |_, _, cx| {
-                            let _ = export
-                                .update(cx, |app, cx| app.session_action(ws, &q, None, cx));
+                            let _ =
+                                export.update(cx, |app, cx| app.session_action(ws, &q, None, cx));
                         }),
                     )
                     .item(
@@ -479,34 +548,55 @@ impl DesktopApp {
                             "归档会话"
                         })
                         .on_click(move |_, _, cx| {
-                            let _ = archive.update(cx, |app, cx| {
-                                app.archive(ws, &target_id, !archived, cx)
-                            });
+                            let _ = archive
+                                .update(cx, |app, cx| app.archive(ws, &target_id, !archived, cx));
                         }),
                     )
                 };
                 let remove = owner.clone();
                 let target = target.clone();
-                menu.item(PopupMenuItem::new("删除会话").danger().on_click(
-                    move |_, window, cx| {
-                        let _ = remove.update(cx, |app, cx| {
-                            app.confirm_removal(target.clone(), window, cx)
-                        });
-                    },
-                ))
+                menu.separator()
+                    .item(
+                        PopupMenuItem::new("删除会话")
+                            .danger()
+                            .on_click(move |_, window, cx| {
+                                let _ = remove.update(cx, |app, cx| {
+                                    app.confirm_removal(target.clone(), window, cx)
+                                });
+                            }),
+                    )
             });
+        let trailing: Option<AnyElement> = if show_opening {
+            Some(motion::spinner("row-opening", FAINT).into_any_element())
+        } else if !running && session.modified > 0 {
+            Some(
+                div()
+                    .flex_none()
+                    .text_color(rgb(FAINT))
+                    .text_meta()
+                    .child(crate::display::modified_at(session.modified, now))
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+        let has_trailing = trailing.is_some();
         div()
             .id(key.clone())
             .group(key.clone())
+            .relative()
             .flex()
             .items_center()
-            .pr_1()
             .min_h(CONTROL)
             .rounded_md()
             .text_label()
             .text_color(rgb(if selected { TEXT } else { MUTED }))
-            .when(selected, |d| d.bg(rgb(HOVER)))
-            .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+            .when(selected, |d| {
+                d.bg(rgb(SELECTED)).font_weight(FontWeight::MEDIUM)
+            })
+            .when(!selected, |d| {
+                d.hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+            })
             .child(
                 div()
                     .id("open")
@@ -515,55 +605,59 @@ impl DesktopApp {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .px_2()
+                    .pl_2()
                     .py_1()
+                    // Without a trailing timestamp nothing reserves room for the
+                    // overlaid actions button, so the title would run under it.
+                    .map(|d| if has_trailing { d.pr_1p5() } else { d.pr_8() })
                     .cursor_pointer()
                     .when(running, |d| {
-                        d.child(
-                            status_dot(if workspace.view.approval_pending() {
-                                WARN
-                            } else {
-                                OK
-                            })
-                            .flex_shrink_0(),
-                        )
-                        .child(
+                        let dot = if workspace.view.approval_pending() {
+                            status_dot(WARN).into_any_element()
+                        } else {
+                            motion::pulse("row-pulse", status_dot(ACCENT)).into_any_element()
+                        };
+                        d.child(dot).child(
                             div()
-                                .text_color(rgb(MUTED))
+                                .flex_none()
+                                .text_color(rgb(if workspace.view.approval_pending() {
+                                    WARN
+                                } else {
+                                    MUTED
+                                }))
                                 .whitespace_nowrap()
                                 .child(workspace.phase().unwrap_or_default()),
                         )
                     })
-                    .when_some(finished, |d, (label, color)| {
-                        d.child(
-                            div()
-                                .text_color(rgb(color))
-                                .whitespace_nowrap()
-                                .child(label),
-                        )
+                    .when(pinned, |d| {
+                        d.child(icon_sm(IconName::Pin).text_color(rgb(FAINT)).flex_none())
                     })
                     .tooltip({
                         let full = title.clone();
                         move |window, cx| Tooltip::new(full.clone()).build(window, cx)
                     })
                     .child(div().flex_1().min_w_0().truncate().child(title))
-                    .when(show_opening, |d| {
+                    .when_some(finished, |d, (label, color)| {
                         d.child(
                             div()
                                 .flex_none()
-                                .whitespace_nowrap()
-                                .text_color(rgb(MUTED))
+                                .flex()
+                                .items_center()
+                                .gap_1()
                                 .text_meta()
-                                .child("打开中…"),
+                                .text_color(rgb(color))
+                                .whitespace_nowrap()
+                                .child(status_dot(color))
+                                .child(label),
                         )
                     })
-                    .when(!show_opening && !running && session.modified > 0, |d| {
+                    .when_some(trailing, |d, el| {
                         d.child(
                             div()
                                 .flex_none()
-                                .text_color(rgb(FAINT))
-                                .text_meta()
-                                .child(crate::display::modified_at(session.modified, now)),
+                                .when(!selected, |d| d.group_hover(key.clone(), |s| s.invisible()))
+                                .when(selected, |d| d.invisible())
+                                .child(el),
                         )
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -573,12 +667,22 @@ impl DesktopApp {
             )
             .child(
                 div()
-                    .flex_shrink_0()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right_0()
+                    .pr_0p5()
+                    .pl_1()
+                    .rounded_md()
+                    .bg(rgb(if selected { SELECTED } else { HOVER }))
+                    .flex()
+                    .items_center()
                     .when(!selected, |d| {
                         d.invisible().group_hover(key, |s| s.visible())
                     })
                     .child(actions),
             )
+            .into_any_element()
     }
 
     pub(crate) fn confirm_removal(
@@ -608,7 +712,7 @@ impl DesktopApp {
                     return;
                 };
                 let name = clip(session.title.lines().next().unwrap_or("会话"), 96);
-                format!("「{name}」的历史记录将永久删除。")
+                format!("「{name}」的历史记录将永久删除，无法恢复。")
             }
         };
         let owner = cx.weak_entity();

@@ -6,8 +6,8 @@ use serde_json::{Map, Value, json};
 use crate::app::{DesktopApp, Pending, Status, View, Workspace};
 use crate::scale::{CONTROL_SM, ROW, TextScale as _};
 use crate::ui::{
-    ACCENT, ACCENT_FG, BORDER, DANGER, FAINT, HOVER, MUTED, OK, PANEL, Removal, SIDEBAR, TEXT,
-    WARN, ghost, primary, status_dot,
+    ACCENT, ACCENT_FG, BORDER, DANGER, FAINT, HOVER, MUTED, OK, PANEL, Removal, SELECTED, SIDEBAR,
+    TEXT, WARN, ghost, primary, status_dot, tint,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -156,7 +156,7 @@ fn segment(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -
         .rounded_md()
         .text_label()
         .cursor_pointer()
-        .when(on, |d| d.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+        .when(on, |d| d.bg(rgb(SELECTED)).text_color(rgb(TEXT)))
         .when(!on, |d| {
             d.text_color(rgb(MUTED)).hover(|s| s.text_color(rgb(TEXT)))
         })
@@ -513,13 +513,17 @@ impl DesktopApp {
             .border_r_1()
             .border_color(rgb(BORDER))
             .child(
-                ghost("settings-back", "← 返回对话")
-                    .px_3()
-                    .mb_2()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.view = View::Chat;
-                        cx.notify();
-                    })),
+                crate::ui::ghost_icon(
+                    "settings-back",
+                    gpui_kit::assets::IconName::ArrowLeft,
+                    "返回对话",
+                )
+                .px_3()
+                .mb_2()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.view = View::Chat;
+                    cx.notify();
+                })),
             );
         for t in Tab::ALL {
             nav = nav.child(
@@ -532,7 +536,7 @@ impl DesktopApp {
                     .rounded_md()
                     .cursor_pointer()
                     .when(t == tab, |d| {
-                        d.bg(rgb(HOVER)).font_weight(FontWeight::MEDIUM)
+                        d.bg(rgb(SELECTED)).font_weight(FontWeight::MEDIUM)
                     })
                     .when(t != tab, |d| {
                         d.text_color(rgb(MUTED))
@@ -580,7 +584,7 @@ impl DesktopApp {
                     .px_3()
                     .py_2()
                     .rounded_md()
-                    .bg(rgba(0xef6b6b22))
+                    .bg(tint(DANGER, 0x1a))
                     .text_label()
                     .child(e.clone()),
             );

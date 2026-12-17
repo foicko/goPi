@@ -7,7 +7,24 @@ use std::borrow::Cow;
 icon_assets!(
     Toolbar,
     [
-        Archive, AtSign, Expand, FolderPlus, Paperclip, Pencil, Shrink, Slash, SquarePen
+        Archive,
+        AtSign,
+        Brain,
+        Expand,
+        FilePen,
+        FolderPlus,
+        Image,
+        Paperclip,
+        Pencil,
+        Pin,
+        ShieldAlert,
+        ShieldCheck,
+        Shrink,
+        Slash,
+        Sparkles,
+        SquarePen,
+        Terminal,
+        Wrench
     ]
 );
 
@@ -36,25 +53,46 @@ mod tests {
     fn desktop_icons_are_embedded() {
         for icon in [
             Archive,
+            ArrowDown,
             ArrowLeft,
+            ArrowUp,
             AtSign,
+            Brain,
+            Check,
             ChevronDown,
             ChevronRight,
+            CircleAlert,
+            CircleCheck,
+            CircleX,
             Close,
             Copy,
             Info,
             Ellipsis,
             Expand,
+            FilePen,
+            FileText,
+            Folder,
+            FolderOpen,
             FolderPlus,
+            Image,
+            LoaderCircle,
             PanelLeftClose,
             PanelLeftOpen,
             Paperclip,
             Pencil,
+            Pin,
             Plus,
+            Search,
             Settings,
+            ShieldAlert,
+            ShieldCheck,
             Shrink,
             Slash,
+            Sparkles,
             SquarePen,
+            Terminal,
+            TriangleAlert,
+            Wrench,
         ] {
             let path = icon.path();
             assert!(

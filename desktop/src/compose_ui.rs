@@ -1,12 +1,8 @@
 use crate::{
     app::{DesktopApp, Menu, Pending, View, Workspace},
     composer::{self, Attachment, Suggestion},
-    scale::{TextScale as _, icon_button},
     state::Item,
-    ui::{HOVER, MUTED, OK, ghost},
 };
-use gpui_kit::assets::IconName;
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::json;
 use std::{path::PathBuf, time::Duration};
@@ -157,7 +153,7 @@ impl DesktopApp {
             cx.notify();
         }
     }
-    fn pick(&mut self, s: Suggestion, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn pick(&mut self, s: Suggestion, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.current else { return };
         let Some(w) = self.ws_mut(id) else { return };
         if w.input.is_none() {
@@ -183,7 +179,7 @@ impl DesktopApp {
                 .update(cx, |s, cx| s.set_selections(vec![(pos..pos, false)], cx));
         }
     }
-    fn choices(w: &Workspace, cx: &App) -> Vec<Suggestion> {
+    pub(crate) fn choices(w: &Workspace, cx: &App) -> Vec<Suggestion> {
         if w.input.is_none() {
             return vec![];
         }
@@ -258,10 +254,9 @@ impl DesktopApp {
                         || ed.name.read(cx).is_composing()
                         || ed.base_url.read(cx).is_composing()
                         || ed.api_key.read(cx).is_composing()
-                        || ed
-                            .models
-                            .iter()
-                            .any(|m| m.id.read(cx).is_composing() || m.window.read(cx).is_composing());
+                        || ed.models.iter().any(|m| {
+                            m.id.read(cx).is_composing() || m.window.read(cx).is_composing()
+                        });
                     if composing {
                         return false;
                     }
@@ -338,17 +333,11 @@ impl DesktopApp {
         if !keystroke.modifiers.shift && matches!(key, "b" | "k") {
             if key == "b" {
                 self.config.sidebar_collapsed = !self.config.sidebar_collapsed;
+                self.save_config();
+                cx.notify();
             } else {
-                self.config.sidebar_collapsed = false;
-                cx.on_next_frame(window, |app, window, cx| {
-                    app.search.update(cx, |s, cx| {
-                        s.focus(window, cx);
-                        s.select_all(window, cx);
-                    });
-                });
+                self.focus_search(window, cx);
             }
-            self.save_config();
-            cx.notify();
             return true;
         }
         let Some(w) = self.current_ws() else {
@@ -367,7 +356,7 @@ impl DesktopApp {
         cx.notify();
         true
     }
-    fn expand_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn expand_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.current
             && let Some(w) = self.ws_mut(id)
         {
@@ -408,21 +397,27 @@ impl DesktopApp {
                 w.composer.selected =
                     (w.composer.selected + if key == "up" { n - 1 } else { 1 }) % n
             }
-            "up" | "down" if {
-                let value = editor.value();
-                if value.is_empty() {
-                    key == "up"
-                } else if w.composer.history_pos.is_some() {
-                    let cursor = editor.cursor().min(value.len());
-                    if key == "up" {
-                        value.get(..cursor).is_some_and(|before| !before.contains('\n'))
+            "up" | "down"
+                if {
+                    let value = editor.value();
+                    if value.is_empty() {
+                        key == "up"
+                    } else if w.composer.history_pos.is_some() {
+                        let cursor = editor.cursor().min(value.len());
+                        if key == "up" {
+                            value
+                                .get(..cursor)
+                                .is_some_and(|before| !before.contains('\n'))
+                        } else {
+                            value
+                                .get(cursor..)
+                                .is_some_and(|after| !after.contains('\n'))
+                        }
                     } else {
-                        value.get(cursor..).is_some_and(|after| !after.contains('\n'))
+                        false
                     }
-                } else {
-                    false
-                }
-            } => {
+                } =>
+            {
                 let pos = match (w.composer.history_pos, key) {
                     (Some(0), "down") => None,
                     (Some(i), "down") => Some(i - 1),
@@ -459,7 +454,7 @@ impl DesktopApp {
         window.prevent_default();
         cx.notify();
     }
-    fn choose_files(&mut self, id: u64, cx: &mut Context<Self>) {
+    pub(crate) fn choose_files(&mut self, id: u64, cx: &mut Context<Self>) {
         let key = self.ws(id).map(|w| w.composer.session.clone());
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -478,169 +473,64 @@ impl DesktopApp {
         })
         .detach();
     }
-    pub(crate) fn composer_tools(&self, w: &Workspace, cx: &mut Context<Self>) -> AnyElement {
-        let id = w.id;
-        let c = &w.composer;
-        let mut col = div().flex().flex_col().gap_1().text_label();
-        if self.menu == Some(Menu::Add) {
-            let mut menu = div()
-                .flex()
-                .flex_wrap()
-                .gap_1()
-                .rounded_md()
-                .bg(rgb(HOVER))
-                .p_1()
-                .child(ghost("attach", "添加图片或文件").on_click(cx.listener(
-                    move |app, _, _, cx| {
-                        app.menu = None;
-                        app.choose_files(id, cx);
-                        cx.notify();
-                    },
-                )));
-            for (label, value, icon) in [
-                ("引用文件", "@", IconName::AtSign),
-                ("选择命令", "/", IconName::Slash),
-            ] {
-                menu = menu.child(
-                    ghost(label, label)
-                        .child(crate::scale::icon_sm(icon))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.menu = None;
-                            if let Some(w) = this.ws_mut(id) {
-                                let draft = w.composer.change();
-                                if value == "/" {
-                                    draft.text.insert_str(0, "/ ");
-                                } else {
-                                    if !draft.text.is_empty() {
-                                        draft.text.push(' ')
-                                    }
-                                    draft.text.push('@');
-                                }
-                            }
-                            this.sync_editor(window, cx);
-                            if value == "@" {
-                                this.index_files(id, cx);
-                            } else if let Some(w) = this.ws(id).filter(|w| w.input.is_some()) {
-                                w.input()
-                                    .update(cx, |s, cx| s.set_selections(vec![(1..1, false)], cx));
-                            }
-                        })),
-                );
-            }
-
-            col = col.child(menu);
-        }
-        let bar = div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .text_color(rgb(MUTED))
-            .child(
-                icon_button("add-menu", IconName::Plus, "添加附件、引用文件或选择命令").on_click(
-                    cx.listener(|app, _, _, cx| {
-                        app.menu = (app.menu != Some(Menu::Add)).then_some(Menu::Add);
-                        cx.notify();
-                    }),
-                ),
-            )
-            .child(div().flex_1())
-            .when(c.loading > 0, |d| d.child("正在处理附件…"))
-            .when(c.scanning && c.index.is_none(), |d| d.child("索引文件中…"))
-            .child(
-                icon_button(
-                    "expand",
-                    if c.expanded {
-                        IconName::Shrink
-                    } else {
-                        IconName::Expand
-                    },
-                    if c.expanded {
-                        "收起编辑器  Ctrl+Shift+Enter"
-                    } else {
-                        "展开编辑器  Ctrl+Shift+Enter"
-                    },
-                )
-                .on_click(cx.listener(|this, _, window, cx| this.expand_editor(window, cx))),
-            );
-        let choices = Self::choices(w, cx);
-        if !choices.is_empty() {
-            let selected = c.selected % choices.len();
-            let mut menu = div().rounded_md().bg(rgb(HOVER)).p_1();
-            for (i, s) in choices.into_iter().enumerate() {
-                menu =
-                    menu.child(
-                        ghost(("suggest", i), s.value.clone())
-                            .truncate()
-                            .flex()
-                            .items_center()
-                            .when(i == selected, |d| {
-                                d.bg(rgb(crate::ui::BORDER)).text_color(rgb(OK))
-                            })
-                            .child(
-                                div()
-                                    .ml_2()
-                                    .truncate()
-                                    .text_color(rgb(MUTED))
-                                    .child(s.hint.clone()),
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.pick(s.clone(), window, cx)
-                            })),
-                    );
-            }
-            col = col.child(menu);
-        }
-        if !c.draft().files.is_empty() {
-            let mut files = div()
-                .id("attachment-list")
-                .flex()
-                .flex_wrap()
-                .gap_1()
-                .max_h(rems(5.5))
-                .overflow_y_scroll();
-            for (i, f) in c.draft().files.iter().enumerate() {
-                let mut chip = div()
-                    .flex()
-                    .items_center()
-                    .rounded_md()
-                    .bg(rgb(HOVER))
-                    .pl_2()
-                    .child(div().truncate().max_w(rems(13.)).child(f.label()));
-                if matches!(f, Attachment::Paste(_)) {
-                    chip = chip.child(ghost(("paste", i), "展开").on_click(cx.listener(
-                        move |this, _, window, cx| {
-                            if let Some(w) = this.ws_mut(id)
-                                && matches!(
-                                    w.composer.draft().files.get(i),
-                                    Some(Attachment::Paste(_))
-                                )
-                                && let Attachment::Paste(text) = w.composer.change().files.remove(i)
-                            {
-                                let draft = w.composer.change();
-                                if !draft.text.is_empty() {
-                                    draft.text.push('\n');
-                                }
-                                draft.text.push_str(&text);
-                            }
-                            this.sync_editor(window, cx);
-                        },
-                    )));
+    /// Inserts `@` (file reference) or `/` (command) and opens its completions.
+    pub(crate) fn insert_trigger(
+        &mut self,
+        id: u64,
+        value: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu = None;
+        if let Some(w) = self.ws_mut(id) {
+            let draft = w.composer.change();
+            if value == "/" {
+                draft.text.insert_str(0, "/ ");
+            } else {
+                if !draft.text.is_empty() && !draft.text.ends_with(char::is_whitespace) {
+                    draft.text.push(' ')
                 }
-                files = files.child(chip.child(
-                    icon_button(("remove", i), IconName::Close, "移除附件").on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            if let Some(w) = this.ws_mut(id)
-                                && i < w.composer.draft().files.len()
-                            {
-                                w.composer.change().files.remove(i);
-                            }
-                            cx.notify();
-                        },
-                    )),
-                ));
+                draft.text.push('@');
             }
-            col = col.child(files);
+            w.composer.dismissed = false;
         }
-        col.child(bar).into_any_element()
+        self.sync_editor(window, cx);
+        if value == "@" {
+            self.index_files(id, cx);
+        } else if let Some(w) = self.ws(id).filter(|w| w.input.is_some()) {
+            w.input()
+                .update(cx, |s, cx| s.set_selections(vec![(1..1, false)], cx));
+        }
+    }
+    /// Moves a collapsed paste back into the editor.
+    pub(crate) fn expand_paste(
+        &mut self,
+        id: u64,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(w) = self.ws_mut(id)
+            && matches!(
+                w.composer.draft().files.get(index),
+                Some(Attachment::Paste(_))
+            )
+            && let Attachment::Paste(text) = w.composer.change().files.remove(index)
+        {
+            let draft = w.composer.change();
+            if !draft.text.is_empty() {
+                draft.text.push('\n');
+            }
+            draft.text.push_str(&text);
+        }
+        self.sync_editor(window, cx);
+    }
+    pub(crate) fn remove_attachment(&mut self, id: u64, index: usize, cx: &mut Context<Self>) {
+        if let Some(w) = self.ws_mut(id)
+            && index < w.composer.draft().files.len()
+        {
+            w.composer.change().files.remove(index);
+        }
+        cx.notify();
     }
 }

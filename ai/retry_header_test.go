@@ -7,8 +7,6 @@ import (
 	"time"
 )
 
-// 测试里可以用 net/http：_test.go 不算进 ai 包对外的依赖（go list -deps ./agent 看不到它）。
-// 这里用真的 http.Header，顺便确认它满足 Header 接口；日期和 http.ParseTime 的结果对照。
 func TestRetryAfterHeader(t *testing.T) {
 	future := time.Now().Add(90 * time.Second).UTC()
 	cases := []struct {
@@ -32,7 +30,6 @@ func TestRetryAfterHeader(t *testing.T) {
 	}
 }
 
-// parseHTTPDate 必须和 net/http 的 ParseTime 认同样的写法、得到同样的时间。
 func TestParseHTTPDateMatchesNetHTTP(t *testing.T) {
 	for _, v := range []string{
 		"Sun, 06 Nov 1994 08:49:37 GMT",

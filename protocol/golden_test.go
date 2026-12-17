@@ -14,18 +14,8 @@ import (
 
 var update = flag.Bool("update", false, "rewrite testdata/*.jsonl")
 
-// 这些 golden 文件是"一个正确的 agent + 运行时应该发出什么"的样例，供三方使用：
-//   - 这里的测试：CheckStream 必须接受它们；
-//   - 用户写 agent 时：对照着看事件顺序和字段；
-//   - Web 前端（A7）：reducer 的测试直接回放这些文件。
-// 改动契约时用 go test ./protocol -run Golden -update 重新生成，再人工检查 diff。
-
-// 时间戳从一个固定值开始、按固定步长增加，而不是用 time.Now()：这样每次生成的文件都一模一样，
-// golden 比较才有意义。
 const baseTime = 1763000000000
 
-// gen 是一个小小的"事件流生成器"：每个方法发出一类事件，场景函数像写剧本一样把它们串起来。
-// 它不是 agent，只是手工写出"正确的 agent 应该发出什么"。
 type gen struct {
 	envs []Envelope
 	at   int64
@@ -33,7 +23,6 @@ type gen struct {
 }
 
 func (g *gen) emit(ev map[string]any) {
-	// map 序列化时键按字母排序；把 type 挪到最前面，文件读起来方便。
 	typ := ev["type"].(string)
 	delete(ev, "type")
 	rest, err := json.Marshal(ev)
@@ -52,7 +41,6 @@ func (g *gen) emit(ev map[string]any) {
 
 func (g *gen) now() int64 { g.ts += 1000; return baseTime + g.ts }
 
-// userPrompt 发出用户消息的 message_start / message_end（用户消息不流式，所以没有 update）。
 func (g *gen) userPrompt(text string) *ai.UserMessage {
 	m := &ai.UserMessage{Content: []ai.Content{ai.TextContent{Text: text}}, Timestamp: g.now()}
 	g.emit(map[string]any{"type": MessageStart, "message": m})
@@ -60,26 +48,6 @@ func (g *gen) userPrompt(text string) *ai.UserMessage {
 	return m
 }
 
-func (g *gen) requestSent(turn int) {
-	g.emit(map[string]any{"type": RequestSent, "turn": turn, "provider": "anthropic", "body": map[string]any{
-		"model": "deepseek-v4-flash", "max_tokens": 32000, "stream": true, "messages": "…（省略，真实事件里是完整请求体）",
-	}})
-}
-
-// responseRaw 发出这次请求收到的原始 SSE（缩短过的 Anthropic 事件）。
-func (g *gen) responseRaw(turn int) {
-	g.emit(map[string]any{"type": ResponseRaw, "turn": turn, "provider": "anthropic", "events": []map[string]string{
-		{"event": "message_start", "data": `{"type":"message_start","message":{"id":"msg_1","model":"deepseek-v4-flash","usage":{"input_tokens":1200,"output_tokens":1}}}`},
-		{"event": "content_block_start", "data": `{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`},
-		{"event": "content_block_delta", "data": `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"用户想要一句话的介绍。"}}`},
-		{"event": "content_block_stop", "data": `{"type":"content_block_stop","index":0}`},
-		{"event": "message_delta", "data": `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":42}}`},
-		{"event": "message_stop", "data": `{"type":"message_stop"}`},
-	}})
-}
-
-// assistant 按块流式发出 msg：message_start（只有消息头）→ 每块 start / 两个 delta / end → message_end。
-// open 为 true 时最后一块不发 end（模拟中途中断）。
 func (g *gen) assistant(msg *ai.AssistantMessage, open bool) {
 	head := *msg
 	head.Content = []ai.Content{}
@@ -131,13 +99,12 @@ func (g *gen) assistantMsg(stop ai.StopReason, blocks ...ai.Content) *ai.Assista
 type toolRun struct {
 	call     ai.ToolCall
 	updates  []string
-	approval Decision // "" 不需要审批
+	approval Decision
 	output   string
 	isError  bool
 	details  any
 }
 
-// tool 发出一次工具执行和它的 toolResult 消息，返回这条消息。
 func (g *gen) tool(r toolRun) *ai.ToolResultMessage {
 	g.emit(map[string]any{"type": ToolExecutionStart, "toolCallId": r.call.ID, "toolName": r.call.Name, "args": r.call.Arguments})
 	if r.approval != "" {
@@ -187,28 +154,23 @@ func call(id, name, args string) ai.ToolCall {
 }
 
 var scenarios = map[string]func(g *gen){
-	// 最简单的一次运行：一个回合，思考 + 回答，没有工具。
 	"text": func(g *gen) {
 		g.emit(map[string]any{"type": AgentStart})
 		g.emit(map[string]any{"type": TurnStart})
 		u := g.userPrompt("用一句话介绍 goPi")
-		g.requestSent(1)
 		a := g.assistantMsg(ai.StopReasonStop,
 			ai.ThinkingContent{Thinking: "用户想要一句话的介绍。", ThinkingSignature: "sig-1"},
 			ai.TextContent{Text: "goPi 是用 Go 重写的 pi 编码 agent。"})
 		g.assistant(a, false)
-		g.responseRaw(1)
 		g.turnEnd(a)
 		g.agentEnd(u, a)
 		g.settled(false, "")
 	},
 
-	// 两个回合：第一回合并排调用 read 和 bash（bash 有流式输出），第二回合给出答案。
 	"tools": func(g *gen) {
 		g.emit(map[string]any{"type": AgentStart})
 		g.emit(map[string]any{"type": TurnStart})
 		u := g.userPrompt("go.mod 里的模块名是什么？测试能过吗？")
-		g.requestSent(1)
 		read := call("toolu_01", "read", `{"path":"go.mod"}`)
 		bash := call("toolu_02", "bash", `{"command":"go test ./..."}`)
 		a1 := g.assistantMsg(ai.StopReasonToolUse, ai.TextContent{Text: "我先看看文件，再跑测试。"}, read, bash)
@@ -218,7 +180,6 @@ var scenarios = map[string]func(g *gen){
 			output: "ok  \tgopi/ai\t0.4s\nok  \tgopi/tools/diff\t0.7s\n", details: map[string]any{"exitCode": 0}})
 		g.turnEnd(a1, r1, r2)
 		g.emit(map[string]any{"type": TurnStart})
-		g.requestSent(2)
 		a2 := g.assistantMsg(ai.StopReasonStop, ai.TextContent{Text: "模块名是 gopi，测试全部通过。"})
 		g.assistant(a2, false)
 		g.turnEnd(a2)
@@ -226,8 +187,6 @@ var scenarios = map[string]func(g *gen){
 		g.settled(false, "")
 	},
 
-	// 审批：第一回合 bash 允许一次；第二回合 write 被拒绝（结果是 isError 的 toolResult），
-	// 第三回合模型对拒绝做出回应。审批事件由运行时发出，夹在 tool_execution_start 和 end 之间。
 	"approval": func(g *gen) {
 		g.emit(map[string]any{"type": AgentStart})
 		g.emit(map[string]any{"type": TurnStart})
@@ -251,11 +210,6 @@ var scenarios = map[string]func(g *gen){
 		g.settled(false, "")
 	},
 
-	// 中断的两种位置：
-	//  1. 等待审批时中断：审批以 aborted 结束，工具没有执行，但仍然有 isError 的 toolResult；
-	//  2. 模型输出到一半时中断：assistant 消息 stopReason 为 aborted，最后一个块没有 end，
-	//     turn_end 的 toolResults 为空。
-	// 两次运行都以 agent_settled {aborted: true} 结束。
 	"abort": func(g *gen) {
 		g.emit(map[string]any{"type": AgentStart})
 		g.emit(map[string]any{"type": TurnStart})
@@ -279,11 +233,6 @@ var scenarios = map[string]func(g *gen){
 		g.settled(true, "")
 	},
 
-	// 出错的三种情况：
-	//  1. 输出被 max_tokens 截断（stopReason length）：工具调用的参数可能不完整，不执行，直接给错误结果，
-	//     然后继续下一回合（对应 pi 的 failToolCallsFromTruncatedMessage）；
-	//  2. 模型请求失败（stopReason error）：这一回合没有工具，运行结束，但 agent_settled 的 aborted 为 false；
-	//  3. Run 根本没开始（例如没配置 API key）：只有一个带 errorMessage 的 agent_settled。
 	"errors": func(g *gen) {
 		g.emit(map[string]any{"type": AgentStart})
 		g.emit(map[string]any{"type": TurnStart})
@@ -306,10 +255,6 @@ var scenarios = map[string]func(g *gen){
 		g.settled(false, "no API key configured for provider anthropic (set ANTHROPIC_API_KEY)")
 	},
 
-	// 自动重试（由 coding.AgentSession 发出，pi 的 auto_retry_*）：
-	//  1. 第一次请求 529 过载 → 等 2 秒重试 → 又失败 → 等 4 秒再试 → 成功。
-	//     重试的运行从现有历史继续（没有新的用户消息）；成功的那条回复一结束就发 auto_retry_end {success: true}。
-	//  2. 失败后在等待重试时被中断：auto_retry_end {success: false, finalError: "Retry cancelled"}，然后 settled。
 	"retry": func(g *gen) {
 		overloaded := "HTTP 529 overloaded_error: Overloaded"
 		failed := func() *ai.AssistantMessage {
@@ -355,11 +300,6 @@ var scenarios = map[string]func(g *gen){
 		g.settled(true, "")
 	},
 
-	// 压缩（由 coding.AgentSession 发出）和分支：
-	//  1. 运行结束后上下文超过阈值：compaction_start {threshold} … compaction_end，不重跑；
-	//  2. 模型报上下文超长：压缩，compaction_end {willRetry: true}，紧接着重跑那一回合（没有新的用户消息）；
-	//  3. 手动压缩：一次单独的操作，只有 compaction_start / compaction_end，然后 agent_settled；
-	//  4. 从某条用户消息开分支：两次操作之间发 session_loaded（分支之后的全部消息），再接着对话。
 	"compaction": func(g *gen) {
 		result := func(tokens int) map[string]any {
 			return map[string]any{"summary": "## Goal\n总结 README\n\n<read-files>\nREADME.md\n</read-files>", "firstKeptEntryId": "a1b2c3d4",
@@ -410,11 +350,6 @@ var scenarios = map[string]func(g *gen){
 		g.settled(false, "")
 	},
 
-	// 插话和追加（由 coding.AgentSession 发出 queue_update）：
-	//  1. 模型回答时用户插了一句：回合结束后它作为用户消息进入下一回合，queue_update 清空；
-	//     又追加了一条：agent 本来要停下时送进去，再跑一回合。都在同一次运行里；
-	//  2. 插话在运行快结束时才到：agent_end 之后不发 agent_settled，直接开始下一次运行把它送进去；
-	//  3. 排着队的时候被中断：没送出去的消息在 queue_update 的 discarded 里（前端放回输入框）。
 	"queue": func(g *gen) {
 		queue := func(steering, followUp []string, discarded ...string) {
 			ev := map[string]any{"type": QueueUpdate, "steering": steering, "followUp": followUp}
@@ -478,8 +413,6 @@ var scenarios = map[string]func(g *gen){
 		g.settled(true, "")
 	},
 
-	// 从磁盘恢复的会话（server 打开会话文件时）：第一个事件是 session_loaded，带着恢复出来的消息，
-	// 之后和普通会话一样。
 	"session": func(g *gen) {
 		read := call("toolu_41", "read", `{"path":"go.mod"}`)
 		history := []ai.Message{
@@ -500,7 +433,6 @@ var scenarios = map[string]func(g *gen){
 	},
 }
 
-// render 跑一个场景，把所有 Envelope 写成 JSONL（每行一个 JSON）。
 func render(build func(*gen)) []byte {
 	g := &gen{}
 	build(g)
@@ -513,8 +445,6 @@ func render(build func(*gen)) []byte {
 	return buf.Bytes()
 }
 
-// 每个场景：先生成（-update 时写文件），再和文件逐字节比较，最后用 CheckStream 验证它确实合法。
-// "文件和代码一致"和"文件符合契约"两件事都要保证。
 func TestGoldenStreams(t *testing.T) {
 	for name, build := range scenarios {
 		t.Run(name, func(t *testing.T) {

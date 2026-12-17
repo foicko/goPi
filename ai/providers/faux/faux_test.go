@@ -15,7 +15,6 @@ func userCtx(text string) ai.Context {
 	return ai.Context{Messages: []ai.Message{&ai.UserMessage{Content: []ai.Content{ai.TextContent{Text: text}}}}}
 }
 
-// types 收集事件类型，并把连续相同的类型合并成一个（多个 text_delta 记成一个），便于断言整体顺序。
 func types(t *testing.T, s *ai.EventStream) []string {
 	t.Helper()
 	var out []string
@@ -28,8 +27,6 @@ func types(t *testing.T, s *ai.EventStream) []string {
 	return out
 }
 
-// 最典型的用法：两步剧本模拟"先调用工具，再回答"。事件顺序必须和真实 provider 一致，
-// 因为 agent 和前端都依赖这个顺序。
 func TestScriptedTwoTurns(t *testing.T) {
 	p := New(
 		Reply(Message(Thinking("想一想"), Text("我来读一下文件，然后告诉你结果。"), ToolCallWithID("c1", "read", map[string]any{"path": "go.mod"}))),
@@ -63,7 +60,6 @@ func TestScriptedTwoTurns(t *testing.T) {
 	}
 }
 
-// 剧本用完了还请求：返回 error 消息，不 panic。
 func TestScriptExhaustedReturnsError(t *testing.T) {
 	m := New().Stream(context.Background(), model, userCtx("hi"), ai.StreamOptions{}).Result()
 	if m.StopReason != ai.StopReasonError || !strings.Contains(m.ErrorMessage, "no more scripted responses") {
@@ -71,7 +67,6 @@ func TestScriptExhaustedReturnsError(t *testing.T) {
 	}
 }
 
-// Step 可以是函数，根据收到的上下文决定回复（这里把用户的话原样回显）。
 func TestDynamicStepSeesContext(t *testing.T) {
 	p := New(func(conv ai.Context) *ai.AssistantMessage {
 		last := conv.Messages[len(conv.Messages)-1].(*ai.UserMessage)
@@ -82,7 +77,6 @@ func TestDynamicStepSeesContext(t *testing.T) {
 	}
 }
 
-// Calls() 保存的是请求当时的快照：调用方之后再往自己的切片里追加，不影响已记录的内容。
 func TestCallsAreSnapshots(t *testing.T) {
 	p := New(Reply(Message(Text("ok"))))
 	conv := userCtx("hi")
@@ -93,7 +87,6 @@ func TestCallsAreSnapshots(t *testing.T) {
 	}
 }
 
-// 第 3 个增量之后取消：结果是 aborted，并且只有一部分文字（不是空的，也不是全部 200 个字）。
 func TestAbortKeepsPartial(t *testing.T) {
 	p := New(Reply(Message(Text(strings.Repeat("字", 200)))))
 	p.ChunkSize = 4
@@ -120,7 +113,6 @@ func TestAbortKeepsPartial(t *testing.T) {
 	}
 }
 
-// 剧本可以模拟出错（例如 HTTP 500）和输出被截断（stopReason length），用来测 agent 的错误处理。
 func TestErrorAndTruncatedSteps(t *testing.T) {
 	p := New(Reply(Error("HTTP 500", Text("half"))), Reply(Truncated(ToolCall("write", `{"path":"a"}`))))
 	m := p.Stream(context.Background(), model, userCtx("x"), ai.StreamOptions{}).Result()
@@ -133,7 +125,6 @@ func TestErrorAndTruncatedSteps(t *testing.T) {
 	}
 }
 
-// OnRequest 在 Stream 里同步调用（不在后台 goroutine），所以这里直接读 body 不需要加锁。
 func TestOnRequestHook(t *testing.T) {
 	var body string
 	New(Reply(Message(Text("ok")))).Stream(context.Background(), model, userCtx("hello"), ai.StreamOptions{
@@ -144,7 +135,6 @@ func TestOnRequestHook(t *testing.T) {
 	}
 }
 
-// Registry 按 Model.API 分发；没注册的协议得到一条 error 消息。
 func TestRegistryDispatch(t *testing.T) {
 	r := ai.Registry{API: New(Reply(Message(Text("via registry"))))}
 	if got := r.Stream(context.Background(), model, userCtx("x"), ai.StreamOptions{}).Result().Text(); got != "via registry" {

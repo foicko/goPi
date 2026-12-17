@@ -1,21 +1,5 @@
 package coding
 
-// 提示词模板。对应 pi 的 packages/coding-agent/src/core/prompt-templates.ts：
-//
-//	PromptTemplate        ← PromptTemplate
-//	LoadPromptTemplates   ← loadPromptTemplates（includeDefaults 的两个目录）
-//	loadTemplateFromFile  ← loadTemplateFromFile
-//	parseCommandArgs      ← parseCommandArgs
-//	substituteArgs        ← substituteArgs
-//	ExpandPromptTemplate  ← expandPromptTemplate
-//
-// 模板是一个 Markdown 文件，文件名就是命令名：review.md 让用户可以发 "/review src/main.go"，
-// 消息在发给模型之前换成文件正文，正文里的 $1、$@ 换成参数。适合反复要写的长要求（代码审查清单、发版步骤）。
-//
-// goPi 找模板的目录：<用户配置目录>/gopi/prompts（pi 的 ~/.pi/agent/prompts）和 <工作目录>/.gopi/prompts
-// （pi 的 <cwd>/.pi/prompts），都不往子目录里找。同名的模板都保留，展开时用第一个（pi 的 dedupePrompts 会
-// 记一条诊断，效果相同）。
-
 import (
 	"os"
 	"path/filepath"
@@ -25,7 +9,6 @@ import (
 	"unicode"
 )
 
-// PromptTemplate 是一个提示词模板（pi 的 PromptTemplate）。
 type PromptTemplate struct {
 	Name         string `json:"name"`
 	Description  string `json:"description"`
@@ -34,7 +17,6 @@ type PromptTemplate struct {
 	FilePath     string `json:"filePath"`
 }
 
-// PromptTemplateDirs 返回要找模板的目录：全局的在前，项目的在后（pi 的顺序）。agentDir 为空时跳过全局的。
 func PromptTemplateDirs(cwd, agentDir string) []string {
 	var dirs []string
 	if agentDir != "" {
@@ -43,7 +25,6 @@ func PromptTemplateDirs(cwd, agentDir string) []string {
 	return append(dirs, filepath.Join(cwd, ".gopi", "prompts"))
 }
 
-// LoadPromptTemplates 加载 dirs 里的 .md 文件（不进子目录）。
 func LoadPromptTemplates(dirs []string) ([]PromptTemplate, []Diagnostic) {
 	var out []PromptTemplate
 	var diags []Diagnostic
@@ -55,7 +36,7 @@ func LoadPromptTemplates(dirs []string) ([]PromptTemplate, []Diagnostic) {
 		}
 		for _, e := range entries {
 			p := filepath.Join(dir, e.Name())
-			st, err := os.Stat(p) // 跟随符号链接
+			st, err := os.Stat(p)
 			if err != nil || !st.Mode().IsRegular() || !strings.HasSuffix(e.Name(), ".md") {
 				continue
 			}
@@ -75,8 +56,6 @@ func LoadPromptTemplates(dirs []string) ([]PromptTemplate, []Diagnostic) {
 	return out, diags
 }
 
-// loadTemplateFromFile 对应 pi 的 loadTemplateFromFile：说明取 frontmatter 的 description，
-// 没有时用正文第一个非空行（最多 60 个字符）。
 func loadTemplateFromFile(path string) (PromptTemplate, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -107,8 +86,6 @@ func loadTemplateFromFile(path string) (PromptTemplate, error) {
 	return t, nil
 }
 
-// parseCommandArgs 对应 pi 的 parseCommandArgs：按空白切参数，像 bash 一样认引号。
-// 引号只在参数开头才算（所以 don't 里的 ' 是普通字符）；"" 是一个空参数；没闭合的引号当普通字符。
 func parseCommandArgs(s string) []string {
 	runes := []rune(s)
 	var args []string
@@ -143,7 +120,6 @@ func parseCommandArgs(s string) []string {
 			hasToken = true
 		}
 		if quote != 0 && i == len(runes)-1 {
-			// 没闭合的引号：把引号当普通字符，从它后面重新解析（打开引号时 cur 一定是空的）。
 			quote = 0
 			cur.Reset()
 			cur.WriteRune(runes[quoteStart])
@@ -158,14 +134,6 @@ func parseCommandArgs(s string) []string {
 
 var templateArgPattern = regexp.MustCompile(`\$\{(\d+|ARGUMENTS|@):-([^}]*)\}|\$\{@:(\d+)(?::(\d+))?\}|\$(ARGUMENTS|@|\d+)`)
 
-// substituteArgs 对应 pi 的 substituteArgs，支持：
-//
-//	$1 $2 …                第几个参数（没有时为空）
-//	$@ / $ARGUMENTS        全部参数，用空格连起来
-//	${N:-默认值}            第 N 个参数，没有或为空时用默认值；${@:-默认值} 同理
-//	${@:N} / ${@:N:L}      从第 N 个起的参数 / 从第 N 个起的 L 个
-//
-// 只替换模板本身：参数里出现的 $1 不会再被替换。
 func substituteArgs(content string, args []string) string {
 	all := strings.Join(args, " ")
 	return templateArgPattern.ReplaceAllStringFunc(content, func(m string) string {
@@ -183,7 +151,7 @@ func substituteArgs(content string, args []string) string {
 			return value
 		case sliceStart != "":
 			start, _ := strconv.Atoi(sliceStart)
-			start = max(0, start-1) // 用户写的从 1 开始；0 也当 1（bash 的习惯）
+			start = max(0, start-1)
 			if start > len(args) {
 				start = len(args)
 			}
@@ -211,8 +179,6 @@ func argAt(args []string, n string) string {
 
 var templateCommandPattern = regexp.MustCompile(`^/(\S+)(?:\s+([\s\S]*))?$`)
 
-// ExpandPromptTemplate 对应 pi 的 expandPromptTemplate：text 是 "/模板名 参数…" 且有这个模板时，返回展开后的正文；
-// 否则原样返回。
 func ExpandPromptTemplate(text string, templates []PromptTemplate) string {
 	if !strings.HasPrefix(text, "/") {
 		return text

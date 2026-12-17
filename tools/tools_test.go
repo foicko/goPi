@@ -11,15 +11,14 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/image/bmp"
+
 	"gopi/agent"
 	"gopi/ai"
 	"gopi/tools/env"
 	"gopi/tools/shell"
 )
 
-// 这些测试按 pi 的行为逐条检查四个工具，全部跑在 env.Memory 上（只有最后一个用真实的 shell）。
-
-// call 像 agent 循环那样调用工具：先 PrepareArguments，再按 schema 校验，再 Execute。
 func call(t *testing.T, tool *agent.Tool, args any) (agent.ToolResult, error) {
 	t.Helper()
 	raw, err := json.Marshal(args)
@@ -96,7 +95,6 @@ func TestTruncateTail(t *testing.T) {
 	if r.Content != "4\n5" || r.TruncatedBy != TruncatedByLines {
 		t.Errorf("by lines: %+v", r)
 	}
-	// 最后一行超过上限：只保留它的结尾，并且不切开多字节字符（"中" 是 3 个字节）。
 	r = TruncateTail("x\n中中中中", TruncationOptions{MaxBytes: 7})
 	if !r.LastLinePartial || r.Content != "中中" {
 		t.Errorf("partial last line: %+v", r)
@@ -120,7 +118,6 @@ func TestRead(t *testing.T) {
 	if got := callText(t, read, map[string]any{"path": "a.txt"}); got != "one\ntwo\nthree\nfour\n" {
 		t.Errorf("full read = %q", got)
 	}
-	// @ 前缀会被去掉；limit 只读一部分时提示还剩几行。文件有 5 "行"（结尾换行后面算一个空行，和 pi 相同）。
 	got := callText(t, read, map[string]any{"path": "@a.txt", "offset": 2, "limit": 2})
 	if got != "two\nthree\n\n[2 more lines in file. Use offset=4 to continue.]" {
 		t.Errorf("offset/limit = %q", got)
@@ -158,7 +155,6 @@ func TestReadLongLine(t *testing.T) {
 func pngOf(t *testing.T, w, h int) string {
 	t.Helper()
 	img := image.NewNRGBA(image.Rect(0, 0, w, h))
-	// 伪随机的像素，PNG 压缩不了多少，才能测到"大小超限"。
 	x := uint32(1)
 	for i := range img.Pix {
 		x = x*1664525 + 1013904223
@@ -183,12 +179,10 @@ func TestReadImage(t *testing.T) {
 	if img, ok := r.Content[1].(ai.ImageContent); !ok || img.MimeType != "image/png" || img.Data == "" {
 		t.Errorf("image block = %#v", r.Content[1])
 	}
-	// 解码不了的图片：只有说明，没有图片块（pi 的 processImage 失败时也是这样）。
 	r, err = call(t, NewReadTool(e), map[string]any{"path": "broken.png"})
 	if err != nil || len(r.Content) != 1 || !strings.Contains(textOf(r), "[Image omitted:") {
 		t.Fatalf("broken image = %#v, %v", r.Content, err)
 	}
-	// 当前模型不能看图：照样读，加一句说明。
 	textOnly := func() ai.Model { return ai.Model{Input: []string{"text"}} }
 	r, err = call(t, NewReadToolWith(e, ReadOptions{Model: textOnly}), map[string]any{"path": "shot.png"})
 	if err != nil || !strings.HasSuffix(textOf(r), "[Current model does not support images. The image will be omitted from this request.]") {
@@ -196,13 +190,11 @@ func TestReadImage(t *testing.T) {
 	}
 }
 
-// 超过 2000 像素的图缩到 2000 以内，提示里说明原图大小和坐标比例。
 func TestProcessImageResizes(t *testing.T) {
 	p := ProcessImage([]byte(pngOf(t, 3000, 1500)), "image/png", ImageResizeOptions{})
 	if !p.OK || len(p.Hints) != 1 || p.Hints[0] != "[Image: original 3000x1500, displayed at 2000x1000. Multiply coordinates by 1.50 to map to original image.]" {
 		t.Fatalf("processed = ok %v hints %v", p.OK, p.Hints)
 	}
-	// 大小超限时继续缩小，直到放得下。
 	small, ok := ResizeImage([]byte(pngOf(t, 300, 300)), "image/png", ImageResizeOptions{MaxBytes: 4000})
 	if !ok || small.Width >= 300 || len(small.Data) >= 4000 {
 		t.Fatalf("resized = %dx%d, %d bytes, ok %v", small.Width, small.Height, len(small.Data), ok)
@@ -287,26 +279,21 @@ func TestEditKeepsCRLFAndBOM(t *testing.T) {
 }
 
 func TestEditFuzzyOnlyTouchesEditedLines(t *testing.T) {
-	// 文件用的是弯引号，并且有行尾空格；模型写的是直引号、没有行尾空格。
-	// 宽松匹配能找到它，而且没被编辑的第一行（也有行尾空格）原样保留。
 	e := env.NewMemory("/work", map[string]string{"q.txt": "keep me  \nsay “hi”  \nend\n"})
 	_, err := edit(t, e, map[string]any{"path": "q.txt", "edits": one(`say "hi"`, `say "bye"`)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c, _ := e.File("q.txt"); c != "keep me  \nsay \"bye\"\nend\n" {
+	if c, _ := e.File("q.txt"); c != "keep me  \nsay \"bye\"  \nend\n" {
 		t.Errorf("file = %q", c)
 	}
 }
 
 func TestPrepareEditArguments(t *testing.T) {
 	cases := map[string]string{
-		// 旧版顶层参数
-		`{"path":"a","oldText":"x","newText":"y"}`: `{"edits":[{"newText":"y","oldText":"x"}],"path":"a"}`,
-		// edits 写成了 JSON 字符串
+		`{"path":"a","oldText":"x","newText":"y"}`:                       `{"edits":[{"newText":"y","oldText":"x"}],"path":"a"}`,
 		`{"path":"a","edits":"[{\"oldText\":\"x\",\"newText\":\"y\"}]"}`: `{"edits":[{"newText":"y","oldText":"x"}],"path":"a"}`,
-		// edits 是单个对象
-		`{"path":"a","edits":{"oldText":"x","newText":"y"}}`: `{"edits":[{"newText":"y","oldText":"x"}],"path":"a"}`,
+		`{"path":"a","edits":{"oldText":"x","newText":"y"}}`:             `{"edits":[{"newText":"y","oldText":"x"}],"path":"a"}`,
 	}
 	for in, want := range cases {
 		if got := string(prepareEditArguments(json.RawMessage(in))); got != want {
@@ -409,7 +396,7 @@ func TestBashTruncatesAndSavesFullOutput(t *testing.T) {
 
 func TestBashStreamsThrottledUpdates(t *testing.T) {
 	e := bashEnv(func(_ context.Context, req shell.Request) (shell.Result, error) {
-		for i := 0; i < 50; i++ { // 50 行几乎同时到达：不应该产生 50 个更新
+		for i := 0; i < 50; i++ {
 			req.OnOutput("tick\n")
 		}
 		return shell.Result{Output: strings.Repeat("tick\n", 50)}, nil
@@ -465,5 +452,136 @@ func TestNormalizeWindowsShellPath(t *testing.T) {
 		if got := normalizeWindowsShellPath(in); got != want {
 			t.Errorf("normalizeWindowsShellPath(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestEditFuzzyPreservesUnmatchedBytes(t *testing.T) {
+	original := utf8BOM + "ＡＢＣ ① ㎏ e\u0301 “old” ㎏  \r\nkeep  \nlast “line”\n"
+	e := env.NewMemory("/work", map[string]string{"x": original})
+	_, err := edit(t, e, map[string]any{"path": "x", "edits": []Edit{
+		{OldText: `"old"`, NewText: "new"}, {OldText: "①", NewText: "②"}, {OldText: `"line"`, NewText: "tail"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := utf8BOM + "ＡＢＣ ② ㎏ e\u0301 new ㎏  \r\nkeep  \nlast tail\n"
+	if got, _ := e.File("x"); got != want {
+		t.Fatalf("got %q want %q", got, want)
+	}
+}
+
+func TestEditRejectsAmbiguousMatches(t *testing.T) {
+	for _, tc := range []struct{ text, old string }{
+		{"aaa", "aa"},
+		{"ＡＡＡ", "AA"},
+		{"e\u0301 e\u0301", "e"},
+		{"   ", "  "},
+	} {
+		e := env.NewMemory("/work", map[string]string{"x": tc.text})
+		_, err := edit(t, e, map[string]any{"path": "x", "edits": one(tc.old, "X")})
+		if got, _ := e.File("x"); err == nil || got != tc.text {
+			t.Errorf("ambiguous %q in %q: got %q, err=%v", tc.old, tc.text, got, err)
+		}
+	}
+}
+
+func TestEditRejectsPartialUnicodeExpansion(t *testing.T) {
+	e := env.NewMemory("/work", map[string]string{"x": "5㎏"})
+	if _, err := edit(t, e, map[string]any{"path": "x", "edits": one("k", "X")}); err == nil {
+		t.Fatal("accepted half of a normalized character")
+	}
+	if got, _ := e.File("x"); got != "5㎏" {
+		t.Fatal(got)
+	}
+}
+
+type cancelOnWrite struct {
+	*env.Memory
+	cancel context.CancelFunc
+}
+
+func (e cancelOnWrite) WriteFile(ctx context.Context, path string, data []byte) error {
+	err := e.Memory.WriteFile(ctx, path, data)
+	e.cancel()
+	return err
+}
+
+func TestMutationCancellationBoundary(t *testing.T) {
+	for _, name := range []string{"write", "edit"} {
+		for _, before := range []bool{true, false} {
+			ctx, cancel := context.WithCancel(context.Background())
+			e := cancelOnWrite{env.NewMemory("/work", map[string]string{"x": "before"}), cancel}
+			tool := NewWriteTool(e)
+			args := map[string]any{"path": "x", "content": "after"}
+			if name == "edit" {
+				tool = NewEditTool(e)
+				args = map[string]any{"path": "x", "edits": one("before", "after")}
+			}
+			if before {
+				cancel()
+			}
+			raw, _ := json.Marshal(args)
+			_, err := tool.Execute(ctx, "test", raw, nil)
+			cancel()
+			got, _ := e.File("x")
+			if before && (err == nil || got != "before") || !before && (err != nil || got != "after") {
+				t.Errorf("%s cancelled before=%v: file=%q err=%v", name, before, got, err)
+			}
+		}
+	}
+}
+
+func TestFuzzyMultilineBoundaryKeepsPrefixAndSuffix(t *testing.T) {
+	e := env.NewMemory("/work", map[string]string{"x": "first  \r\n“second”  \r\n"})
+	_, err := edit(t, e, map[string]any{"path": "x", "edits": one("\n\"second\"", "\nthird")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := e.File("x"); got != "first  \r\nthird  \r\n" {
+		t.Fatalf("unexpected text %q", got)
+	}
+}
+
+func TestBoundedSearch(t *testing.T) {
+	e, err := env.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	huge := 1e9
+	if _, err := executeGrep(t.Context(), e, grepParams{Pattern: "foo", Context: &huge}); err == nil {
+		t.Fatal("accepted excessive context")
+	}
+	pattern := strings.Repeat("{x,y}", 30)
+	if _, err := executeFind(t.Context(), e, pattern, "", nil); err == nil {
+		t.Fatal("accepted excessive brace expansion")
+	}
+	if got := expandBraces("{x,y}{a,b}"); len(got) != 4 {
+		t.Fatal(got)
+	}
+}
+func TestSaveCancelledOutput(t *testing.T) {
+	e := env.NewMemory("/work", nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	output := strings.Repeat("x", DefaultMaxBytes+1)
+	_, d := formatShellOutput(ctx, e, shellToolConfig{}, shell.Result{Cancelled: true, Output: output}, "")
+	data, err := e.ReadFile(t.Context(), d.FullOutputPath)
+	if err != nil || string(data) != output {
+		t.Fatal(err, d.FullOutputPath)
+	}
+}
+
+func TestReadBitmapConvertsToPNG(t *testing.T) {
+	var b bytes.Buffer
+	if err := bmp.Encode(&b, image.NewRGBA(image.Rect(0, 0, 4, 3))); err != nil {
+		t.Fatal(err)
+	}
+	e := env.NewMemory("/work", map[string]string{"shot.bmp": b.String()})
+	r, err := call(t, NewReadTool(e), map[string]any{"path": "shot.bmp"})
+	if err != nil || len(r.Content) != 2 {
+		t.Fatal(err, r)
+	}
+	if img, ok := r.Content[1].(ai.ImageContent); !ok || img.MimeType != "image/png" || img.Data == "" {
+		t.Fatal(r)
 	}
 }

@@ -9,15 +9,13 @@ import (
 	"gopi/tools/env"
 )
 
-// grep / find / ls 和 glob 匹配的测试，按 pi 的 grep.ts / find.ts / ls.ts 的行为逐条检查，都跑在 env.Memory 上。
-
 func TestMatchGlob(t *testing.T) {
 	cases := []struct {
 		pattern, name string
 		fold, want    bool
 	}{
 		{"*.go", "main.go", false, true},
-		{"*.go", ".hidden.go", false, true}, // * 也匹配以 . 开头的名字
+		{"*.go", ".hidden.go", false, true},
 		{"*.go", "dir/main.go", false, false},
 		{"src/**/*.ts", "src/a.ts", false, true},
 		{"src/**/*.ts", "src/x/y/a.ts", false, true},
@@ -58,7 +56,6 @@ func searchEnv() *env.Memory {
 func TestLs(t *testing.T) {
 	e := searchEnv()
 	got := callText(t, NewLsTool(e), map[string]any{})
-	// 按名字排序（不分大小写），目录带 /，包括以 . 开头的；ls 不看 .gitignore。
 	want := ".git/\n.gitignore\nbin.dat\ndebug.log\ndist/\nkeep.log\nmain.go\nnode_modules/\nREADME.md\nsrc/"
 	if got != want {
 		t.Fatalf("ls =\n%s", got)
@@ -76,25 +73,21 @@ func TestLs(t *testing.T) {
 func TestFind(t *testing.T) {
 	e := searchEnv()
 	find := NewFindTool(e)
-	// 没有 / 的模式在任意深度匹配文件名；遵守 .gitignore（dist/、*.log，但 !keep.log），跳过 .git 和 node_modules。
 	if got := callText(t, find, map[string]any{"pattern": "*.ts"}); got != "src/a.ts\nsrc/sub/b.ts" {
 		t.Fatalf("*.ts = %q", got)
 	}
 	if got := callText(t, find, map[string]any{"pattern": "*.log"}); got != "keep.log" {
 		t.Fatalf("*.log = %q", got)
 	}
-	// 有 / 的模式从搜索目录开始；./ 去掉；src/** 不包括 src 本身；目录带 /。
 	if got := callText(t, find, map[string]any{"pattern": "./src/*.ts"}); got != "src/a.ts" {
 		t.Fatalf("./src/*.ts = %q", got)
 	}
 	if got := callText(t, find, map[string]any{"pattern": "src/**"}); got != "src/.env\nsrc/a.ts\nsrc/sub/\nsrc/sub/b.ts" {
 		t.Fatalf("src/** = %q", got)
 	}
-	// 全小写的模式不分大小写。
 	if got := callText(t, find, map[string]any{"pattern": "readme*"}); got != "README.md" {
 		t.Fatalf("readme* = %q", got)
 	}
-	// path 换搜索目录，结果相对它。
 	if got := callText(t, find, map[string]any{"pattern": "*.ts", "path": "src/sub"}); got != "b.ts" {
 		t.Fatalf("in src/sub = %q", got)
 	}
@@ -113,9 +106,7 @@ func TestFind(t *testing.T) {
 func TestGrep(t *testing.T) {
 	e := searchEnv()
 	grep := NewGrepTool(e)
-	// 遵守 .gitignore，跳过二进制文件；匹配行是 "路径:行号: 内容"。
 	got := callText(t, grep, map[string]any{"pattern": "hello"})
-	// 遍历顺序是 env.ReadDir 的顺序（Memory 按字节排序，大写在前）。
 	want := "README.md:2: hello world\nkeep.log:1: hello kept\nmain.go:4: \tprintln(\"hello\")\nnode_modules/x.js:1: hello dep\nsrc/sub/b.ts:1: export const b = 2 // hello"
 	if got != want {
 		t.Fatalf("grep hello =\n%s", got)
@@ -129,12 +120,10 @@ func TestGrep(t *testing.T) {
 	if got := callText(t, grep, map[string]any{"pattern": "(", "literal": true}); got != "main.go:3: func main() {\nmain.go:4: \tprintln(\"hello\")" {
 		t.Fatalf("literal = %q", got)
 	}
-	// 上下文行是 "路径-行号- 内容"。搜一个文件时路径只显示文件名。
 	got = callText(t, grep, map[string]any{"pattern": "println", "path": "main.go", "context": 1})
 	if got != "main.go-3- func main() {\nmain.go:4: \tprintln(\"hello\")\nmain.go-5- }" {
 		t.Fatalf("context = %q", got)
 	}
-	// 到了上限：只有真的还有更多匹配时才提示。
 	got = callText(t, grep, map[string]any{"pattern": "hello", "limit": 1})
 	if got != "README.md:2: hello world\n\n[1 matches limit reached. Use limit=2 for more, or refine pattern]" {
 		t.Fatalf("limit = %q", got)
@@ -153,7 +142,6 @@ func TestGrepLongLinesAndTrailingContext(t *testing.T) {
 		"a.txt": "x1\nx2\ny\nx3\n" + strings.Repeat("z", 600) + "x\n",
 	})
 	grep := NewGrepTool(e)
-	// 第 2 个匹配到了上限；它后文里的 x3 当作上下文显示，并证明结果被截掉了。
 	got := callText(t, grep, map[string]any{"pattern": "x", "limit": 2, "context": 2})
 	want := "a.txt:1: x1\na.txt:2: x2\na.txt-3- y\na.txt-4- x3\n\n[2 matches limit reached. Use limit=4 for more, or refine pattern]"
 	if got != want {
@@ -165,7 +153,6 @@ func TestGrepLongLinesAndTrailingContext(t *testing.T) {
 	}
 }
 
-// 在真实的文件系统上（Windows 上是反斜杠路径）跑一遍：仓库根目录的 .gitignore 在子目录里搜索时也生效。
 func TestSearchOnLocalFilesystem(t *testing.T) {
 	root := t.TempDir()
 	for path, content := range map[string]string{

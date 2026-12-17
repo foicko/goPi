@@ -1,20 +1,5 @@
 package tools
 
-// 图片处理：read 读到的图片和用户贴进对话的图片，在放进历史之前先变成模型能收的样子。
-// 对应 pi 的三个文件：
-//
-//	ProcessImage        ← utils/image-process.ts 的 processImage（规范 MIME 类型、缩放、生成给模型看的提示）
-//	ResizeImage         ← utils/image-resize-core.ts 的 resizeImageInProcess（缩到 2000×2000 和 4.5MB 以内）
-//	FormatDimensionNote ← utils/image-resize.ts 的 formatDimensionNote（告诉模型坐标要乘多少）
-//
-// 为什么要缩放：Anthropic 对单张图片有 5MB（base64 之后）和 8000 像素的限制，超了整个请求 400；
-// 太大的图也白白占上下文。pi 用 Photon（Rust 编译成 WASM）的 Lanczos3 缩放；goPi 用标准库的
-// image/png、image/jpeg、image/gif 解码，缩放是手写的"面积平均"（每个目标像素取它覆盖的源像素的平均值），
-// 缩小时效果和 Lanczos 接近，代码短，适合阅读。
-//
-// 和 pi 的差别：标准库不能解码 WebP 和 BMP。WebP 在尺寸和大小都没超限时原样发出（各家都收 WebP），超了就省略；
-// BMP 模型不收，pi 会先转成 PNG，goPi 直接省略并说明。pi 还按 EXIF 方向旋转照片，goPi 没有。
-
 import (
 	"bytes"
 	"encoding/base64"
@@ -26,14 +11,15 @@ import (
 	"image/jpeg"
 	"image/png"
 	"strings"
+
+	"golang.org/x/image/bmp"
 )
 
-// ImageResizeOptions 是 pi 的 ImageResizeOptions，零值字段用默认值。
 type ImageResizeOptions struct {
-	MaxWidth    int // 默认 2000
-	MaxHeight   int // 默认 2000
-	MaxBytes    int // base64 之后的大小上限，默认 4.5MB（Anthropic 的 5MB 留点余量）
-	JPEGQuality int // 默认 80
+	MaxWidth    int
+	MaxHeight   int
+	MaxBytes    int
+	JPEGQuality int
 }
 
 func (o ImageResizeOptions) withDefaults() ImageResizeOptions {
@@ -52,7 +38,6 @@ func (o ImageResizeOptions) withDefaults() ImageResizeOptions {
 	return o
 }
 
-// ResizedImage 是 pi 的 ResizedImage。Data 是 base64。
 type ResizedImage struct {
 	Data           string
 	MimeType       string
@@ -63,8 +48,6 @@ type ResizedImage struct {
 	WasResized     bool
 }
 
-// ProcessedImage 是 ProcessImage 的结果（pi 的 ProcessImageResult）：OK 时是要放进历史的图片和提示，
-// 否则 Message 说明为什么省略了图片。
 type ProcessedImage struct {
 	OK       bool
 	Data     string // base64
@@ -73,7 +56,6 @@ type ProcessedImage struct {
 	Message  string
 }
 
-// normalizeImageMimeType 对应 pi 的 normalizeSupportedImageMimeType：模型能收的四种，别的返回空。
 func normalizeImageMimeType(mime string) string {
 	base, _, _ := strings.Cut(mime, ";")
 	switch strings.ToLower(strings.TrimSpace(base)) {
@@ -89,11 +71,24 @@ func normalizeImageMimeType(mime string) string {
 	return ""
 }
 
-// ProcessImage 对应 pi 的 processImage（autoResizeImages 为 true 的那条路，pi 的默认）。
 func ProcessImage(data []byte, mime string, opts ImageResizeOptions) ProcessedImage {
+	if mime == "image/bmp" {
+		cfg, err := bmp.DecodeConfig(bytes.NewReader(data))
+		if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 32_000_000/cfg.Height {
+			return ProcessedImage{Message: "[Image omitted: could not be converted to a supported inline image format.]"}
+		}
+		img, err := bmp.Decode(bytes.NewReader(data))
+		if err != nil {
+			return ProcessedImage{Message: "[Image omitted: invalid bitmap.]"}
+		}
+		var buf bytes.Buffer
+		if err = png.Encode(&buf, img); err != nil {
+			return ProcessedImage{Message: "[Image omitted: bitmap conversion failed.]"}
+		}
+		data, mime = buf.Bytes(), "image/png"
+	}
 	normalized := normalizeImageMimeType(mime)
 	if normalized == "" {
-		// pi 在这里把 BMP 等格式转成 PNG；goPi 不能解码它们。
 		return ProcessedImage{Message: "[Image omitted: could not be converted to a supported inline image format.]"}
 	}
 	resized, ok := ResizeImage(data, normalized, opts)
@@ -107,7 +102,6 @@ func ProcessImage(data []byte, mime string, opts ImageResizeOptions) ProcessedIm
 	return ProcessedImage{OK: true, Data: resized.Data, MimeType: resized.MimeType, Hints: hints}
 }
 
-// FormatDimensionNote 对应 pi 的 formatDimensionNote：缩放过的图片，告诉模型原图多大、坐标乘几。
 func FormatDimensionNote(r ResizedImage) string {
 	if !r.WasResized {
 		return ""
@@ -117,17 +111,8 @@ func FormatDimensionNote(r ResizedImage) string {
 		r.OriginalWidth, r.OriginalHeight, r.Width, r.Height, scale)
 }
 
-// base64Size 是 n 个字节编码成 base64 之后的长度。
 func base64Size(n int) int { return (n + 2) / 3 * 4 }
 
-// ResizeImage 对应 pi 的 resizeImageInProcess，策略相同：
-//
-//  1. 尺寸和大小都没超限：原样返回；
-//  2. 先按比例缩到 MaxWidth × MaxHeight 以内；
-//  3. 同一尺寸下 PNG 和 JPEG 都编码一次，取小的；还超就用更低的 JPEG 质量（85、70、55、40）；
-//  4. 还超就把宽高各乘 0.75 再试，直到 1×1。
-//
-// 解码不了（WebP 超限、文件坏了）或者怎么缩都超限时返回 false。
 func ResizeImage(data []byte, mime string, opts ImageResizeOptions) (ResizedImage, bool) {
 	o := opts.withDefaults()
 	cfg, _, cfgErr := image.DecodeConfig(bytes.NewReader(data))
@@ -136,7 +121,6 @@ func ResizeImage(data []byte, mime string, opts ImageResizeOptions) (ResizedImag
 			OriginalWidth: cfg.Width, OriginalHeight: cfg.Height, Width: cfg.Width, Height: cfg.Height}, true
 	}
 	if mime == "image/webp" && cfgErr != nil && base64Size(len(data)) < o.MaxBytes {
-		// 标准库读不了 WebP 的尺寸。大小没超限就照原样发出，尺寸交给服务端判断（pi 能解码，会检查尺寸）。
 		return ResizedImage{Data: base64.StdEncoding.EncodeToString(data), MimeType: mime}, true
 	}
 	src, err := decodeImage(data, mime)
@@ -165,7 +149,6 @@ func ResizeImage(data []byte, mime string, opts ImageResizeOptions) (ResizedImag
 		img := resizeArea(src, w, h)
 		png := encodeCandidate(img, "image/png", 0)
 		jpg := encodeCandidate(img, "image/jpeg", qualities[0])
-		// 先试 PNG 和默认质量的 JPEG 里小的那个，再试另一个，最后试更低质量的 JPEG。
 		candidates := []candidate{png, jpg}
 		if jpg.size < png.size {
 			candidates = []candidate{jpg, png}
@@ -197,7 +180,7 @@ func decodeImage(data []byte, mime string) (image.Image, error) {
 	case "image/jpeg":
 		return jpeg.Decode(r)
 	case "image/gif":
-		return gif.Decode(r) // 动图只取第一帧（pi 的 Photon 也是）
+		return gif.Decode(r)
 	}
 	return nil, fmt.Errorf("cannot decode %s", mime)
 }
@@ -223,11 +206,7 @@ func encodeCandidate(img image.Image, mime string, quality int) candidate {
 	return candidate{data: data, size: len(data), mime: mime}
 }
 
-// resizeArea 把 src 缩放到 w × h：每个目标像素是它在原图上覆盖的那块矩形里所有像素的平均值（按覆盖面积加权）。
-// 放大时（目标比原图大）退化成最近邻。透明的部分先铺上白底：同一张结果要分别编码成 PNG 和 JPEG 比大小，
-// 而 JPEG 没有透明度（不铺底的话透明处会变黑）。
 func resizeArea(src image.Image, w, h int) *image.NRGBA {
-	// 先转成 NRGBA 一次，后面直接读切片，比每个像素调用 At() 快得多。
 	b := src.Bounds()
 	s := image.NewNRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
 	draw.Draw(s, s.Bounds(), &image.Uniform{color.White}, image.Point{}, draw.Src)
@@ -247,7 +226,6 @@ func resizeArea(src image.Image, w, h int) *image.NRGBA {
 			var sum [4]float64
 			var area float64
 			for sy := int(y0); sy < sh && float64(sy) < y1; sy++ {
-				// 这一行源像素在目标像素里占的高度（首尾两行可能只覆盖一部分）。
 				hy := min(float64(sy+1), y1) - max(float64(sy), y0)
 				if hy <= 0 {
 					continue
@@ -267,7 +245,7 @@ func resizeArea(src image.Image, w, h int) *image.NRGBA {
 					area += a
 				}
 			}
-			if area == 0 { // 放大时目标像素可能落在两个源像素之间：取最近的那个
+			if area == 0 {
 				sx, sy := min(int(x0), sw-1), min(int(y0), sh-1)
 				copy(dst.Pix[y*dst.Stride+x*4:], s.Pix[sy*s.Stride+sx*4:sy*s.Stride+sx*4+4])
 				continue

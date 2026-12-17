@@ -18,7 +18,6 @@ func assistant(text string, ts int64) *ai.AssistantMessage {
 	return &ai.AssistantMessage{Content: []ai.Content{ai.TextContent{Text: text}}, API: "anthropic-messages", Provider: "deepseek", Model: "deepseek-flash", StopReason: ai.StopReasonStop, Timestamp: ts}
 }
 
-// must 让测试里可以直接写 must(Create(...))：出错就 panic，测试失败并打印调用栈。
 func must[T any](v T, err error) T {
 	if err != nil {
 		panic(err)
@@ -35,7 +34,6 @@ func lines(t *testing.T, path string) []string {
 	return strings.Split(strings.TrimRight(string(data), "\n"), "\n")
 }
 
-// 文件要等第一条对话消息才创建；之后每个条目追加一行，parentId 串成一条链。
 func TestFileCreatedLazilyThenAppended(t *testing.T) {
 	dir := t.TempDir()
 	m := must(Create("/work/proj", dir))
@@ -70,7 +68,6 @@ func TestFileCreatedLazilyThenAppended(t *testing.T) {
 	}
 }
 
-// 重新打开文件后，上下文、设置、条目都和写之前一样，并且接着追加到同一个文件。
 func TestOpenRestoresContext(t *testing.T) {
 	dir := t.TempDir()
 	m := must(Create("/work/proj", dir))
@@ -98,7 +95,6 @@ func TestOpenRestoresContext(t *testing.T) {
 	}
 }
 
-// 分支：把叶子挪回去再追加，当前路径就换成新的那条，旧路线还在。
 func TestBranch(t *testing.T) {
 	m := InMemory("/w")
 	u1 := must(m.AppendMessage(user("one", 1)))
@@ -120,7 +116,6 @@ func TestBranch(t *testing.T) {
 	}
 }
 
-// 写到一半被杀掉的最后一行：截去半截记录，之前的条目都还在。
 func TestTruncatedLastLineIsSkipped(t *testing.T) {
 	dir := t.TempDir()
 	m := must(Create("/w", dir))
@@ -130,6 +125,10 @@ func TestTruncatedLastLineIsSkipped(t *testing.T) {
 	f.Close()
 
 	o := must(Open(m.File()))
+	backups := must(filepath.Glob(m.File() + ".partial-*"))
+	if len(backups) != 1 || !strings.HasSuffix(string(must(os.ReadFile(backups[0]))), `"parentId":`) {
+		t.Fatal("missing partial record backup")
+	}
 	if n := len(o.Entries()); n != 1 {
 		t.Fatalf("want 1 entry, got %d", n)
 	}
@@ -153,7 +152,6 @@ func TestStaleSessionCannotAppend(t *testing.T) {
 	}
 }
 
-// 不认识的条目（pi 的 label、custom 等）原样保留，不进上下文。
 func TestUnknownEntriesKept(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "x_s1.jsonl")
@@ -188,7 +186,7 @@ func TestListFindAndName(t *testing.T) {
 	b := must(Create("/work/proj", dir))
 	must(b.AppendMessage(user("second\nsession", 2000)))
 	must(b.AppendSessionInfo("Named\nsession"))
-	empty := must(Create("/work/proj", dir)) // 没有对话：不出现在列表里
+	empty := must(Create("/work/proj", dir))
 	_ = empty
 
 	list := must(List(dir, ""))
@@ -212,8 +210,6 @@ func TestListFindAndName(t *testing.T) {
 	}
 }
 
-// fork：新会话只有到指定条目为止的路径，文件立刻写好，文件头记着原会话；原会话不变。
-// 空的 leafID 得到一个空会话（还没有文件）。Stats 统计整个文件。
 func TestCreateBranchedSessionAndStats(t *testing.T) {
 	dir := t.TempDir()
 	m := must(Create("/work/proj", dir))
@@ -295,5 +291,113 @@ func TestArchivePreservesNameAndDelete(t *testing.T) {
 	}
 	if _, err := os.Stat(m.File()); !os.IsNotExist(err) {
 		t.Fatalf("session file still exists after Delete: %v", err)
+	}
+}
+
+func TestWorkspaceAndBrokenHistory(t *testing.T) {
+	cwd := t.TempDir()
+	m := must(Create(cwd, t.TempDir()))
+	id := must(m.AppendMessage(user("first", 1)))
+	must(m.AppendMessage(user("middle", 2)))
+	must(m.AppendMessage(user("last", 3)))
+	orig := string(must(os.ReadFile(m.File())))
+	if _, err := OpenForWorkspace(m.File(), t.TempDir()); err == nil {
+		t.Fatal("accepted foreign session")
+	}
+	if len(must(OpenForWorkspace(m.File(), cwd)).Transcript()) != 3 {
+		t.Fatal("wrong history")
+	}
+	lines := strings.Split(orig, "\n")
+	for _, bad := range []string{"{", strings.Replace(lines[2], id, "missing", 1), lines[1], `{"type":"message","id":"broken","message":{"role":"user","content":42}}`} {
+		data := strings.Replace(orig, lines[2], bad, 1)
+		if err := os.WriteFile(m.File(), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Open(m.File()); err == nil || !strings.Contains(err.Error(), "第 3 行") {
+			t.Fatalf("accepted damaged line %s: %v", bad, err)
+		}
+		if string(must(os.ReadFile(m.File()))) != data {
+			t.Fatal("damaged file modified")
+		}
+	}
+}
+
+func TestPagedToolOutputRestoration(t *testing.T) {
+	cwd := t.TempDir()
+	sm := must(Create(cwd, t.TempDir()))
+	must(sm.AppendMessage(user("old", 1)))
+	large := strings.Repeat("content", 8192)
+	result := func(id string) *ai.ToolResultMessage {
+		return &ai.ToolResultMessage{ToolCallID: id, ToolName: "read", Content: []ai.Content{ai.TextContent{Text: large}}}
+	}
+	archived := must(sm.AppendMessage(result("old")))
+	kept := must(sm.AppendMessage(user("new", 3)))
+	active := must(sm.AppendMessage(result("new")))
+	must(sm.AppendCompaction("summary", kept, 50000, nil, nil))
+	paged := must(OpenPaged(sm.File(), cwd))
+	if paged.Entry(archived).archive == nil || paged.Entry(active).archive != nil {
+		t.Fatal("unexpected deferred set")
+	}
+	if got := paged.Entry(archived).Message.(*ai.ToolResultMessage); len(got.Content) != 0 {
+		t.Fatal("retained historical payload")
+	}
+	check := func(msg ai.Message) {
+		t.Helper()
+		if got := msg.(*ai.ToolResultMessage).Content; len(got) != 1 || got[0].(ai.TextContent).Text != large {
+			t.Fatal("incomplete restored output")
+		}
+	}
+	check(paged.Entry(active).Message)
+	check(must(paged.ReadBranchMessage(archived)))
+	check(must(paged.FullTranscript())[1])
+	snapshot := paged.HistoryEntries()[1]
+	check(must(snapshot.FullMessage()))
+	fork := must(paged.CreateBranchedSession(archived))
+	check(must(Open(fork.File())).Transcript()[1])
+	if err := paged.Branch(archived); err != nil {
+		t.Fatal(err)
+	}
+	check(paged.BuildSessionContext().Messages[1])
+	orig := string(must(os.ReadFile(sm.File())))
+	if err := os.WriteFile(sm.File(), []byte(strings.Replace(orig, large, strings.Repeat("X", len(large)), 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := snapshot.FullMessage(); err == nil {
+		t.Fatal("stale offset accepted")
+	}
+}
+
+func TestAppendMetaToFileAndPersistedInfo(t *testing.T) {
+	dir := t.TempDir()
+	cwd := filepath.Join(dir, "work")
+	sm, err := Create(cwd, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := sm.PersistedInfo(); ok {
+		t.Fatal("unflushed session reported persisted info")
+	}
+	if _, err := sm.AppendMessage(user("hello", 1000)); err != nil {
+		t.Fatal(err)
+	}
+	info, ok := sm.PersistedInfo()
+	if !ok || info.ID != sm.ID() || info.Title() != "hello" {
+		t.Fatalf("unexpected persisted info: %+v ok=%v", info, ok)
+	}
+	if err := AppendSessionInfoToFile(sm.File(), cwd, "wrong-id", "bad"); err == nil {
+		t.Fatal("accepted mismatched session id")
+	}
+	if err := AppendSessionInfoToFile(sm.File(), cwd, sm.ID(), "line1\n\nline2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := AppendArchivedToFile(sm.File(), cwd, sm.ID(), true); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenForWorkspace(sm.File(), cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopened.SessionName() != "line1 line2" || !reopened.Archived() {
+		t.Fatalf("unexpected metadata: name=%q archived=%v", reopened.SessionName(), reopened.Archived())
 	}
 }

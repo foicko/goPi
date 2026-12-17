@@ -1,9 +1,0 @@
-@import 'tailwindcss' source(none);
-@import './styles/beui.css';
-
-/* Tailwind 只扫这些文件里的类名。 */
-@source './components/**/*.{ts,tsx}';
-@source './App.tsx';
-
-/* goPi 自己的样式放在 components 层：同一个元素上写的 Tailwind 工具类（utilities 层）能覆盖它们。 */
-@import './layout.css' layer(components);

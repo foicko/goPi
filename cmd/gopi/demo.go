@@ -1,11 +1,5 @@
 package main
 
-// -demo：用 faux 假模型演示一次完整的流程，不联网、不需要 API key，适合离线体验界面和验证前端。
-//
-// 每条用户消息的剧本都一样：思考 → 一句话 → 同时调用 shell（ls，需要审批）和 read（go.mod，不需要审批）
-// → 工具结果回来后，用一段 Markdown 总结。工具是真的在工作目录里执行的。
-// 演示模式的会话默认不存盘；加上 -session-dir 就会存，可以用来试"重启服务后恢复会话"。
-
 import (
 	"context"
 	"fmt"
@@ -20,30 +14,20 @@ import (
 	"gopi/tools/shell"
 )
 
-// demoModel 的上下文窗口故意设得很小（16000），聊十来轮就会触发自动压缩，演示压缩的效果；也可以随时点"压缩"。
-// 几轮能触发取决于 system prompt 有多长：工作目录里的 AGENTS.md / CLAUDE.md 也算在里面，而压缩缩小不了它们，
-// 只能把对话换成摘要。
 var demoModel = ai.Model{ID: "faux-demo", API: faux.API, Provider: "faux", Reasoning: true, ContextWindow: 16000}
 
-// demoCompaction：上下文超过 12000 token 就压缩，最近约 300 token 的对话原样保留
-// （pi 的默认是预留 16384、保留 20000，演示的对话太短，用默认值什么都压缩不了）。
 var demoCompaction = compaction.Settings{Enabled: true, ReserveTokens: 4000, KeepRecentTokens: 300}
 
-// demoProvider 每次请求都往剧本里追加一步 demoStep 再回放：faux 本来是按固定剧本走完就结束的，
-// 这样就能无限地对话下去。
-//
-// 消息里带"重试"两个字时，第一次请求假装服务端过载（HTTP 529），演示自动重试：
-// 界面上先出现失败的回复和"几秒后重试"的提示，然后重试成功，照常走完剧本。
 func demoProvider() ai.Provider {
 	p := faux.New()
 	p.ChunkSize = 3
-	p.Delay = 15 * time.Millisecond // 慢一点，界面上能看出是流式输出
+	p.Delay = 15 * time.Millisecond
 	var mu sync.Mutex
-	failed := map[int64]bool{} // 已经假装失败过的用户消息（按时间戳），每条只失败一次
+	failed := map[int64]bool{}
 	return ai.ProviderFunc(func(ctx context.Context, m ai.Model, conv ai.Context, opts ai.StreamOptions) *ai.EventStream {
 		step := faux.Step(demoStep)
 		if conv.SystemPrompt == compaction.SummarizationSystemPrompt {
-			step = demoSummary // 压缩时的总结请求
+			step = demoSummary
 		} else if n := len(conv.Messages); n > 0 {
 			if u, ok := conv.Messages[n-1].(*ai.UserMessage); ok && strings.Contains(textOf(u.Content), "重试") {
 				mu.Lock()
@@ -59,7 +43,6 @@ func demoProvider() ai.Provider {
 	})
 }
 
-// demoSummary 回答压缩时的总结请求：照着 pi 的摘要格式写一段固定的内容。
 func demoSummary(ai.Context) *ai.AssistantMessage {
 	return faux.Message(faux.Text(demoSummaryText))
 }
@@ -89,7 +72,6 @@ const demoSummaryText = `## Goal
 ## Critical Context
 - 这是演示模式生成的摘要，不是模型写的`
 
-// demoRetryPolicy 是演示模式的重试策略：等待时间比默认的短，演示时不用干等。
 var demoRetryPolicy = ai.RetryPolicy{Enabled: true, MaxRetries: 3, BaseDelay: 1500 * time.Millisecond}
 
 func textOf(content []ai.Content) string {
@@ -148,8 +130,16 @@ func demoStep(conv ai.Context) *ai.AssistantMessage {
 			"| 准备工具调用 | agent（逐个） | shell 要，read 不要 |\n" +
 			"| 执行工具 | agent（并行） | — |\n" +
 			"| 读结果、回答 | 模型 | — |\n\n" +
-			"```go\n// 对应 agent/loop.go 的 runLoop：没有工具调用、没有插话和追加时退出\n```"))
+			"```go\nemit(AgentEnd{Messages: *newMessages})\n```"))
 	default:
 		return faux.Message(faux.Text("…"))
 	}
+}
+
+func clip(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
 }

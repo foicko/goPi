@@ -3,24 +3,24 @@
 > 代码：[`protocol/`](../protocol/)；样例：[`protocol/testdata/*.jsonl`](../protocol/testdata/)。
 > 规则改动时，三处一起改：本文、`protocol/check.go`、golden 文件（`go test ./protocol -run Golden -update`）。
 
-agent 和所有前端（Web 服务、CLI、评测）之间只通过两样东西交流：
+agent 和 RPC 宿主（例如桌面端）之间只通过两样东西交流：
 
 1. **事件**：agent 通过 `RunIO.Emit` 交出的 JSON 对象，前端只认这里定义的格式；
-2. **`protocol.Runner` 接口**：前端怎样驱动 agent。
+2. **`protocol.Runner` 接口**描述单次运行，`coding.Runtime` 提供 RPC 需要的会话操作。
 
 agent 包怎样设计自己的 Go 事件类型不受限制，只要 `json.Marshal` 的结果满足本文。验收方式：
 
 ```go
 var rec protocol.Recorder
 err := myAgent.Run(ctx, protocol.RunRequest{Prompt: prompt}, protocol.RunIO{Emit: rec.Emit})
-// err 为 nil，rec.Err() 为 nil，protocol.Check(rec.Events()) 为 nil
+// Expect err, rec.Err() and protocol.Check(rec.Events()) to be nil.
 ```
 
 配合 `ai/providers/faux` 的脚本化回复，可以离线把下文每条规则都测到。
 
 ## 和 pi 的关系
 
-事件名和含义与 pi 的 `AgentEvent`（[`study/03-agent-loop/types.ts`](../study/03-agent-loop/types.ts) 末尾）一致，发出顺序与 pi 的 `runLoop` / `streamAssistantResponse` / `executeToolCalls`（[`study/03-agent-loop/agent-loop.ts`](../study/03-agent-loop/agent-loop.ts)）一致。传输形状参照 pi 的 JSON 模式（`modes/json-event.ts` 的 `toJsonEvent`）：**`message_update` 不带完整的 partial 消息，只带增量**。
+事件名和含义与 pi 的 `AgentEvent`（`packages/agent/src/types.ts` 末尾）一致，发出顺序与 pi 的 `runLoop` / `streamAssistantResponse` / `executeToolCalls`（`packages/agent/src/agent-loop.ts`）一致。传输形状参照 pi 的 JSON 模式（`modes/json-event.ts` 的 `toJsonEvent`）：**`message_update` 不带完整的 partial 消息，只带增量**。
 
 不同之处：
 
@@ -29,30 +29,22 @@ err := myAgent.Run(ctx, protocol.RunRequest{Prompt: prompt}, protocol.RunIO{Emit
 | `message_update` | 进程内带 `message`（partial 快照）；JSON 模式去掉它，加上 `usage` | 只有 `assistantMessageEvent`（goPi 的 `ai.Event` 本来就只带增量） |
 | `toolcall_start` | JSON 模式在增量事件上补 `id`、`toolName` | `assistantMessageEvent.toolCall` 带 `{id, name}`（`ai.Event` 原样） |
 | 审批 | 没有内置审批，靠扩展在 `beforeToolCall` 里实现 | `tool_approval_request` / `tool_approval_resolved`，由运行时发出 |
-| 请求体 | 没有 | `request_sent`（Inspector 用，可选） |
-| 原始响应 | 没有（`onProviderStreamEvent` 回调只在进程内） | `response_raw`（Inspector 用，可选）：一次请求收到的原始流，assistant 消息结束后一次发出 |
 | 运行结束 | `agent_end` 后 `agent_settled` | 相同；goPi 的 `agent_settled` 多一个可选的 `errorMessage` |
 | 自动重试 | `auto_retry_start` / `auto_retry_end`；被中断的回复（aborted）也算"重试成功" | 同名同字段，由 `coding.AgentSession` 发出；被中断的不算成功，发 `auto_retry_end {success: false, finalError: "Retry cancelled"}` |
 | 压缩 | `compaction_start` / `compaction_end`；在运行前后和回合之间检查阈值；摘要是单独的 `compactionSummary` 消息角色 | 同名同字段，同样在运行前后及回合之间检查；超长重试用尽时成对发 `compaction_start` / `compaction_end`；摘要是一条带固定前缀的 user 消息，会话文件里仍然是 `compaction` 条目 |
 | 插话和追加 | `queue_update {steering, followUp}`；按文字匹配哪条被送出了；运行结束后还留在队列里的消息等下一次 prompt；中断时由 TUI 把它们放回编辑器 | 同名同字段，按消息指针匹配；留在队列里的消息在 `Run` 返回前用一次新的运行送出（规则 30）；中断或出错时清空队列，`discarded` 带着文字，前端提供"放回输入框" |
-| 恢复会话 | 没有这个事件（TUI 启动时直接读会话文件画出历史；RPC 客户端用 `get_messages` 命令取） | `session_loaded`：带着恢复出来的消息。Web 订阅使用历史尾页 |
+| 恢复会话 | 没有这个事件（TUI 启动时直接读会话文件画出历史；RPC 客户端用 `get_messages` 命令取） | `session_loaded`：带着恢复出来的消息 |
 | 中断后剩下的工具调用 | `executeToolCallsSequential` / `Parallel` 在中断后 `break`，剩下的调用没有任何事件和结果；下一轮请求立刻以 aborted 结束，缺的结果等下次请求时由 `transformMessages` 合成 "No result provided" | 当轮补齐：剩下的每个调用也发 `tool_execution_start` / `end`（`isError: true`）和 toolResult 消息（规则 15，见 `abort.jsonl`）。会话文件和界面上不会留下没有结局的调用，`TransformMessages` 只是最后一道保险 |
 
 ## 外层：Envelope
 
-运行时（server）给每个事件编号、打时间戳，SSE 上传的是：
+golden 文件和契约检查用的外层：给每个事件编号、打时间戳（RPC 模式直接写裸事件，没有这一层）：
 
 ```json
 {"id": 12, "at": 1763000000084, "event": { "type": "message_update", ... }}
 ```
 
-- `id` 从 1 开始，每个事件加 1；重连时浏览器发 `Last-Event-ID`，服务器从下一个开始重放。
-- SSE 的 `id:` 行写成 `<epoch>-<id>`，epoch 是服务这次启动的随机标识。事件日志只在内存里，服务重启后从 1 重新编号；
-  `Last-Event-ID` 的 epoch 对不上时，服务器从第 1 个事件补发（对从磁盘恢复的会话，第一个事件是 `session_loaded`）。
-
-Web 使用 `GET /api/sessions/{id}/events?view=window`。首次订阅的 `session_loaded` 带历史尾页和其覆盖的最后一个 SSE 序号，断线后仍从收到的最后序号续传。正在运行的会话先发本次运行开始前的尾页，再补发本次运行的事件。分支后的 `session_loaded` 替换已加载的历史页。
-
-历史页的 `messageIds` 与 `messages` 一一对应，`durationAfter` 按消息 ID 标记任务结束后的用时。存在 `before` 时，调用 `GET /api/sessions/{id}/history?before=…` 获取更早一页。页内图片带 `url`，按需通过同源鉴权接口获取。普通 SSE 订阅仍返回完整快照。
+- `id` 从 1 开始，每个事件加 1。
 - `at` 是 Unix 毫秒，不倒退。
 - 一行一个 Envelope 写下来就是 golden 文件的格式（JSONL）。
 
@@ -64,8 +56,10 @@ type Runner interface {
 }
 type RunRequest struct{ Prompt *ai.UserMessage }
 type RunIO struct {
-	Emit    func(event any)
-	Approve func(ctx context.Context, req ApprovalRequest) (Decision, error) // nil = 全部允许
+	Emit            func(event any)
+	Approve         ApproveFunc
+	PrepareNextTurn func(context.Context, ai.Model, ai.ThinkingLevel) []ai.Message
+	OnModelRequest  func(ai.Model, ai.Context, ai.StreamOptions)
 }
 ```
 
@@ -74,7 +68,8 @@ type RunIO struct {
 - 模型出错**不是** `Run` 的错误：它表现为 `stopReason: "error"` 的 assistant 消息，`Run` 返回 nil。`Run` 只在根本没法开始时返回 error，这时一个事件都不发。
 - `Emit` 同步返回，顺序即调用顺序，可以并发调用（并行执行的工具、运行中到来的插话都会从别的 goroutine 发事件）。
 - `agent_settled` 和审批事件由运行时发，agent 不发。
-- 插话和追加不经过 `RunIO`：Runner 另外实现 `protocol.Queuer`（`Steer` / `FollowUp`），运行时在 `Run` 进行中调用它；不在运行时它返回 `ErrNotRunning`，运行时把消息当作新的 prompt。
+- `Approve` 为空时默认允许。`PrepareNextTurn` 可以在两轮之间替换上下文，`OnModelRequest` 用于观察模型请求。
+- RPC 通过 `coding.Runtime.Core()` 取得 `AgentSession`，直接调用 `Steer` 和 `FollowUp`。会话空闲时返回 `ErrNotRunning`，RPC 将输入作为新 prompt 处理。
 
 ## 事件
 
@@ -90,12 +85,10 @@ type RunIO struct {
 | `turn_end` | `message`, `toolResults` | `message` 是本回合 assistant 消息的最终版；`toolResults` 是本回合的 toolResult 消息，按发出顺序，没有时为 `[]` |
 | `message_start` | `message` | 任何消息开始。assistant 消息此时只有消息头（`content: []`，`stopReason: ""`） |
 | `message_update` | `assistantMessageEvent` | 只用于 assistant 消息，内容是一个 `ai.Event`，类型只能是块事件：`text_*`、`thinking_*`、`toolcall_*`（`start` / `done` / `error` 分别对应 `message_start` / `message_end`，不出现在这里） |
-| `message_end` | `message` | 消息的**最终权威版本**。前端应该用它整个替换流式累积出来的内容 |
+| `message_end` | `message`, `entryId?` | 消息的最终内容。用户消息成功写入会话后，`entryId` 标识对应的会话条目。 |
 | `tool_execution_start` | `toolCallId`, `toolName`, `args` | 开始处理一个工具调用（审批也在这之后） |
 | `tool_execution_update` | `toolCallId`, `toolName`, `args`, `partialResult` | 工具的流式进度，`partialResult` 是到目前为止的累积结果 `{content, details?}` |
 | `tool_execution_end` | `toolCallId`, `toolName`, `result`, `isError`, `durationMs?` | `result` 是 `{content, details?}`；工具没真正执行（被拒绝、被中断、参数无效）时没有 `durationMs` |
-| `request_sent` | `turn`, `provider`, `body` | 可选。每次请求模型之前，实际发出的请求体（经过 `convertToLlm` 和 provider 转换后） |
-| `response_raw` | `turn`, `provider`, `events`, `truncated?` | 可选。这次请求收到的原始流：`events` 是 `[{event, data}]`（Anthropic 的 SSE 事件；HTTP 出错时是 `http_error` 和响应体；faux 是它发出的 `ai.Event` 的 JSON），超过 2 MiB 的部分丢掉并标 `truncated`。在 assistant 消息的 `message_end` 之后、工具执行之前发出，`turn` 和同一次请求的 `request_sent` 相同。provider 没交出任何原始事件时不发 |
 
 `assistantMessageEvent` 的形状就是 `ai.Event`：
 
@@ -114,7 +107,7 @@ type RunIO struct {
 | `tool_approval_request` | `toolCallId`, `toolName`, `args` | 运行时的 `Approve` 开始等用户。已经"总是允许"的工具不发 |
 | `tool_approval_resolved` | `toolCallId`, `toolName`, `decision` | `once`、`always`、`deny`，或 `aborted`（等待时被中断） |
 | `agent_settled` | `aborted`, `errorMessage?` | `Run` 返回之后发。`aborted` 表示 ctx 被取消过。没有对应运行、只带 `errorMessage` 的 `agent_settled` 表示 `Run` 一开始就失败了 |
-| `session_loaded` | `sessionId`, `messages` | server 从磁盘打开一个会话时发，是这个会话事件日志的第一个事件。`messages` 是恢复出来的上下文（会话树上从叶子到根的那条路径；压缩过的话是摘要消息加上保留下来的消息），前端用它重建界面；收到它时前端丢掉已有的状态（服务重启过）。分支（`POST …/branch`）之后也会发一次，带着分支点之前的消息。可选字段：`usage` / `compactionUsage`（整个会话的用量，Inspector 用），`taskDurations`（对象，键是开始一个任务的用户消息的 `timestamp`，值是这个任务的用时毫秒，按会话文件里条目的写入时间算；对话里"用时"用它） |
+| `session_loaded` | `sessionId`, `messages` | RPC 启动或切换会话时发。`messages` 是当前分支的完整历史（桌面分页模式只返回最新一页），前端用它重建界面；收到它时前端替换已有的会话状态。分支（`branch`）之后也会发一次，带着分支点之前的消息。可选字段：`usage` / `compactionUsage`（整个会话及各次压缩的用量），`taskDurations`（对象，键是开始一个任务的用户消息的 `timestamp`，值是这个任务的用时毫秒，按会话文件里条目的写入时间算；对话里"用时"用它） |
 
 ### 由 `coding.AgentSession` 发出的（自动重试，pi 的同名事件）
 
@@ -127,10 +120,10 @@ type RunIO struct {
 
 | 事件 | 字段 | 说明 |
 |---|---|---|
-| `compaction_start` | `reason` | 开始压缩上下文。`reason` 是 `manual`（`POST …/compact`）、`threshold`（上下文超过 `contextWindow - reserveTokens`）或 `overflow`（模型报上下文超长） |
+| `compaction_start` | `reason` | 开始压缩上下文。`reason` 是 `manual`（`compact`）、`threshold`（上下文超过 `contextWindow - reserveTokens`）或 `overflow`（模型报上下文超长） |
 | `compaction_end` | `reason`, `result`, `aborted`, `willRetry`, `errorMessage?` | `reason` 和 `compaction_start` 的相同。成功时 `result` 是 `{summary, firstKeptEntryId, tokensBefore, details}`，失败或被中断时为 `null`，`errorMessage` 说明原因（例如 `Nothing to compact (session too small)`）。`willRetry: true` 只在 `overflow` 压缩成功后出现：接下来重跑刚才失败的那一回合，没有新的用户消息 |
 
-摘要在上下文里是一条 user 消息，文字以 `The conversation history before this point was compacted into the following summary:` 开头、摘要包在 `<summary>` 里（pi 的 `compactionSummary` 角色，goPi 没有新增消息角色，见 `session.SummaryOf`）。前端用同样的前缀认出它，显示成一条提示而不是用户消息。
+模型上下文和默认 RPC 消息沿用 pi 的用户消息格式封装摘要。桌面分页使用独立的 `compaction` 类型，由 Go 根据会话中的压缩条目生成，详见[历史分页](rpc.md#桌面端历史分页)。
 
 ### 由 `coding.AgentSession` 发出的（插话和追加，pi 的同名事件）
 
@@ -138,11 +131,11 @@ type RunIO struct {
 |---|---|---|
 | `queue_update` | `steering`, `followUp`, `discarded?` | 插话 / 追加队列变了：消息进队列、被送进对话（它的用户消息 `message_start` 之后）、或者被丢掉时各发一次，带着两个队列现在的全部文字。`discarded` 是 goPi 加的：运行被中断或出错结束时，还没送出的消息从队列里清掉，它们的文字放在这里，前端提供"放回输入框" |
 
-插话（`POST …/steer`）在当前回合的工具执行完之后、下一次请求模型之前作为用户消息进入对话；追加（`POST …/follow_up`）在 agent 本来要停下时进入。两者在同一次运行里，所以通常不会多出 `agent_start`；只有消息到得太晚（循环已经过了最后一个检查点），`AgentSession` 才在 `agent_end` 之后直接开始下一次运行把它送进去（规则 30）。
+插话（`steer`）在当前回合的工具执行完之后、下一次请求模型之前作为用户消息进入对话；追加（`follow_up`）在 agent 本来要停下时进入。两者在同一次运行里，所以通常不会多出 `agent_start`；只有消息到得太晚（循环已经过了最后一个检查点），`AgentSession` 才在 `agent_end` 之后直接开始下一次运行把它送进去（规则 30）。
 
 ### 保留了名字、没有实现的
 
-`context_usage`、`model_change`、`thinking_level_change`。名字取自 pi 的 `AgentSessionEvent`。目前未作为线上事件发出：模型和思考强度的变化只作为条目写进会话文件（`coding.AgentSession` 在运行前记录），界面上也没有上下文用量的圆环。要加时先改本文和 `protocol`，`Check` 会拒绝未登记的事件类型。
+`context_usage`、`model_change`、`thinking_level_change`。名字取自 pi 的 `AgentSessionEvent`。目前未作为线上事件发出：模型、思考强度和上下文用量通过 `get_state`（含 `stats`）同步，变更记录直接写入会话文件（`coding.AgentSession` 在运行前记录）。要加为事件时先改本文和 `protocol`，`Check` 会拒绝未登记的事件类型。
 
 ## 顺序规则
 
@@ -157,7 +150,7 @@ type RunIO struct {
 **回合内的顺序**
 
 4. 用户消息（第一回合的 prompt、以后的插话）在 assistant 消息之前。pi 也是先 `turn_start` 再发 prompt 的 `message_start/end`。
-5. 每个回合恰好一条 assistant 消息。`request_sent` 只能在它开始之前；`response_raw` 只能在它的 `message_end` 之后，每回合最多一个。
+5. 每个回合恰好一条 assistant 消息。
 6. 消息不嵌套：`message_start` 和 `message_end` 成对，角色相同。
 7. 工具相关的事件都在 assistant 消息的 `message_end` 之后。
 
@@ -229,4 +222,4 @@ type RunIO struct {
 | `queue.jsonl` | 一次运行里先插话、再追加；插话到得太晚，`agent_end` 之后直接开始第二次运行；排着队时被中断，`discarded` 带回没送出的消息 |
 | `compaction.jsonl` | 运行结束后超过阈值的压缩；上下文超长 → 压缩 → `willRetry` 重跑；手动压缩但已经压缩过（失败）；分支后的 `session_loaded` 和接着的对话 |
 
-它们由 [`protocol/golden_test.go`](../protocol/golden_test.go) 生成，消息 JSON 直接来自 `ai` 包的序列化，所以和真实 agent 发出的一致。Web 前端的 reducer 测试也回放这些文件。
+它们由 [`protocol/golden_test.go`](../protocol/golden_test.go) 生成，消息 JSON 直接来自 `ai` 包的序列化，所以和真实 agent 发出的一致。桌面端 `desktop/src/state.rs` 的测试也回放这些文件。

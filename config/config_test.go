@@ -10,7 +10,6 @@ import (
 	"gopi/ai"
 )
 
-// clearEnv 让测试不受本机环境变量影响。
 func clearEnv(t *testing.T) {
 	for _, k := range []string{"ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "GOPI_MODEL"} {
 		t.Setenv(k, "")
@@ -72,7 +71,6 @@ func TestLoadKeepsProviderOrderAndResolves(t *testing.T) {
 	if len(pub.Providers) != 2 || pub.Providers[0].ID != "deepseek" || pub.Providers[1].ID != "anthropic" || pub.Providers[1].Name != "anthropic" {
 		t.Fatalf("order/name: %+v", pub.Providers)
 	}
-	// 默认值填进 Public；没写的上下文窗口和最大输出用 pi 的默认值。
 	if m := pub.Providers[0].Models[1]; m.ContextWindow != DefaultContextWindow || m.MaxTokens != DefaultMaxTokens {
 		t.Fatalf("defaults: %+v", m)
 	}
@@ -80,11 +78,9 @@ func TestLoadKeepsProviderOrderAndResolves(t *testing.T) {
 	if err != nil || res.Key != "sk-ant-abcdefghijkl" || res.API != ai.APIAnthropicMessages || level != ai.ThinkingMedium {
 		t.Fatalf("got %+v %s %v", res, level, err)
 	}
-	// 不支持思考的模型：思考强度一律 off。
 	if _, level, _ := s.Resolve(Choice{Provider: "deepseek", Model: "deepseek-chat", ThinkingLevel: ai.ThinkingHigh}); level != ai.ThinkingOff {
 		t.Fatalf("non-reasoning model got %s", level)
 	}
-	// 不存在的模型：退回默认模型。
 	if res, level, _ := s.Resolve(Choice{Provider: "gone", Model: "x"}); res.Model.ID != "deepseek-flash" || level != ai.ThinkingHigh {
 		t.Fatalf("fallback: %+v %s", res, level)
 	}
@@ -102,7 +98,6 @@ func TestMigrateLegacyFile(t *testing.T) {
 		res.Model.Window() != 1000000 || res.Model.OutputLimit() != 384000 || !res.Model.Reasoning || level != ai.ThinkingMedium {
 		t.Fatalf("got %+v %s", res, level)
 	}
-	// 读入时不改文件；第一次保存时写成新格式，旧字段消失，key 还在。
 	if data, _ := os.ReadFile(path); !strings.Contains(string(data), `"model":"deepseek-flash"`) {
 		t.Fatalf("file rewritten on load: %s", data)
 	}
@@ -206,7 +201,6 @@ func TestResolveKey(t *testing.T) {
 func TestCommandLineOverrides(t *testing.T) {
 	clearEnv(t)
 	t.Setenv("ANTHROPIC_API_KEY", "env-key-1234567890")
-	// -model 选设置里已有的模型（可以写 服务商ID/模型ID），-effort / -max-tokens 只影响这次启动。
 	s, path := load(t, twoProviders, Overrides{Model: "anthropic/claude-opus-5-5", ThinkingLevel: ai.ThinkingLow, MaxTokens: 2048})
 	res, level, _ := s.Resolve(s.Default())
 	if res.ProviderID != "anthropic" || level != ai.ThinkingLow || res.Model.OutputLimit() != 2048 {
@@ -215,7 +209,6 @@ func TestCommandLineOverrides(t *testing.T) {
 	if strings.Join(s.Public().Overrides, " ") != "-model -effort -max-tokens" {
 		t.Fatalf("overrides: %v", s.Public().Overrides)
 	}
-	// -base-url 组成临时服务商：key 借用接口地址相同的服务商的，不写进文件。
 	s, _ = load(t, twoProviders, Overrides{BaseURL: "https://api.deepseek.com/", API: ai.APIOpenAIResponses, Model: "deepseek-flash"})
 	res, _, _ = s.Resolve(s.Default())
 	if res.ProviderID != "cli" || res.Key != "sk-deepseek-1234567890" || res.Model.Window() != 1000000 {
@@ -279,5 +272,146 @@ func TestApprovalModePersistenceAndValidation(t *testing.T) {
 	bad := "yolo"
 	if err := s.SetDefaults(DefaultsUpdate{ApprovalMode: &bad}); err == nil {
 		t.Fatal("invalid approvalMode should fail")
+	}
+}
+
+func TestSharedStoreDoesNotRestoreTurbo(t *testing.T) {
+	a, path := load(t, `{"approvalMode":"turbo"}`, Overrides{})
+	b, err := Load(path, Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = a.SetDefaults(DefaultsUpdate{ApprovalMode: ptr("default")}); err != nil {
+		t.Fatal(err)
+	}
+	if b.ApprovalMode() != "default" {
+		t.Fatal("stale approval mode")
+	}
+	if err = b.SetDefaults(DefaultsUpdate{AutoRetry: ptr(false)}); err != nil {
+		t.Fatal(err)
+	}
+	if a.AutoRetry() || a.ApprovalMode() != "default" {
+		t.Fatal("stale write")
+	}
+	if err = b.SetDefaults(DefaultsUpdate{ApprovalMode: ptr("turbo")}); err != nil {
+		t.Fatal(err)
+	}
+	if a.ApprovalMode() != "turbo" {
+		t.Fatal("not refreshed")
+	}
+	if err = os.WriteFile(path, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if a.ApprovalMode() != "default" || a.SetDefaults(DefaultsUpdate{}) == nil {
+		t.Fatal("must fail closed on malformed settings")
+	}
+}
+
+func TestConcurrentSharedStore(t *testing.T) {
+	a, path := load(t, twoProviders, Overrides{})
+	b, err := Load(path, Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 10; i++ {
+		on := i%2 != 0
+		done := make(chan error, 2)
+		go func() { done <- a.SetDefaults(DefaultsUpdate{AutoRetry: &on}) }()
+		go func() { done <- b.SetDefaults(DefaultsUpdate{AutoCompaction: &on}) }()
+		for range 2 {
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if a.AutoCompaction() != on || b.AutoRetry() != on {
+			t.Fatal("lost concurrent update")
+		}
+	}
+}
+
+func TestSharedStoreRespectsEmptyProviders(t *testing.T) {
+	a, path := load(t, twoProviders, Overrides{})
+	b, err := Load(path, Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"deepseek", "anthropic"} {
+		if err := a.DeleteProvider(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b.SetDefaults(DefaultsUpdate{AutoRetry: ptr(false)}); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.Public().Providers) != 0 {
+		t.Fatal("deleted provider came back")
+	}
+}
+
+func TestRunSettingsSnapshot(t *testing.T) {
+	store, _ := load(t, twoProviders, Overrides{})
+	before, _, err := store.Resolve(Choice{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	off, preset := false, "custom"
+	if err := store.SetDefaults(DefaultsUpdate{AutoRetry: &off, AutoCompaction: &off, SystemPrompt: &preset}); err != nil {
+		t.Fatal(err)
+	}
+	after, _, err := store.Resolve(Choice{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !before.AutoRetry || !before.AutoCompaction || before.SystemPrompt != "" ||
+		after.AutoRetry || after.AutoCompaction || after.SystemPrompt != preset {
+		t.Fatal("run settings did not follow the selected snapshot")
+	}
+}
+
+func TestResponsesOverrides(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	if _, err := Load(path, Overrides{API: ai.APIOpenAIResponses}); err == nil {
+		t.Fatal("must not guess an Anthropic model")
+	}
+	s, err := Load(path, Overrides{API: ai.APIOpenAIResponses, Model: "test-model"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.cli.APIKey != "$OPENAI_API_KEY" {
+		t.Fatal("incorrect responses key variable")
+	}
+}
+
+func TestSettingsReadersAllowReplacement(t *testing.T) {
+	writer, path := load(t, twoProviders, Overrides{})
+	reader, err := Load(path, Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				done <- nil
+				return
+			default:
+				if err := reader.reloadLocked(); err != nil {
+					done <- err
+					return
+				}
+			}
+		}
+	}()
+	for i := 0; i < 30; i++ {
+		if err := writer.SetDefaults(DefaultsUpdate{AutoRetry: ptr(i%2 == 0)}); err != nil {
+			t.Error(err)
+			break
+		}
+	}
+	close(stop)
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }

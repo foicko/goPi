@@ -1,15 +1,5 @@
 package config
 
-// 服务商和模型：类型、校验、key 的写法、设置文件的 JSON 形状，以及旧格式的迁移。
-//
-//	Provider / Model     ← pi models.json 里 providers.<id> 和 models[] 的子集（name、api、baseUrl、apiKey；
-//	                       id、name、reasoning、input、contextWindow、maxTokens）
-//	resolveKey           ← pi 解析 apiKey 的规则：字面值、"$NAME" / "${NAME}" 读环境变量、"$$" / "$!" 转义。
-//	                       pi 还支持 "!命令"（用命令的输出当 key），goPi 不支持，见 resolveKey 的注释
-//	Providers 的 JSON    ← pi 的 providers 是以服务商 ID 为键的对象；goPi 按文件里的顺序读写，
-//	                       设置页面上的顺序就是用户添加的顺序
-//	parseFile / migrate  ← goPi 自己的：把旧版本的单模型设置转换成一个服务商
-
 import (
 	"bytes"
 	"encoding/json"
@@ -23,25 +13,20 @@ import (
 	"gopi/ai"
 )
 
-// pi 的默认值（models-configuration.md：contextWindow 128000，maxTokens 16384）。
 const (
 	DefaultContextWindow = 128000
 	DefaultMaxTokens     = 16384
 )
 
-// Model 是服务商下面的一个模型。ContextWindow / MaxTokens 为 0 时用默认值。
 type Model struct {
-	ID            string `json:"id"`
-	Name          string `json:"name,omitempty"`
-	Reasoning     bool   `json:"reasoning,omitempty"` // 是否接受思考参数（pi 的 Model.reasoning，默认 false）
-	ContextWindow int    `json:"contextWindow,omitempty"`
-	MaxTokens     int    `json:"maxTokens,omitempty"`
-	// Input 是模型接受的输入（pi 的 input："text"、"image"），不写时和 pi 一样是 ["text"]：
-	// 不能看图的模型收到图片会报错，所以要用户明确打开。
-	Input []string `json:"input,omitempty"`
+	ID            string   `json:"id"`
+	Name          string   `json:"name,omitempty"`
+	Reasoning     bool     `json:"reasoning,omitempty"`
+	ContextWindow int      `json:"contextWindow,omitempty"`
+	MaxTokens     int      `json:"maxTokens,omitempty"`
+	Input         []string `json:"input,omitempty"`
 }
 
-// InputTypes 返回模型接受的输入类型，没写时是 ["text"]（pi 的默认值）。
 func (m Model) InputTypes() []string {
 	if len(m.Input) == 0 {
 		return []string{"text"}
@@ -49,7 +34,6 @@ func (m Model) InputTypes() []string {
 	return m.Input
 }
 
-// Window 返回上下文窗口（决定什么时候自动压缩）。
 func (m Model) Window() int {
 	if m.ContextWindow > 0 {
 		return m.ContextWindow
@@ -57,7 +41,6 @@ func (m Model) Window() int {
 	return DefaultContextWindow
 }
 
-// OutputLimit 返回每次回复的最大输出 token 数。
 func (m Model) OutputLimit() int {
 	if m.MaxTokens > 0 {
 		return m.MaxTokens
@@ -65,17 +48,15 @@ func (m Model) OutputLimit() int {
 	return DefaultMaxTokens
 }
 
-// Provider 是一个模型服务商：一个接口地址、一种线上协议、一个 key，下面挂若干模型。
 type Provider struct {
-	ID      string  `json:"-"` // 设置文件里是 providers 对象的键
+	ID      string  `json:"-"`
 	Name    string  `json:"name,omitempty"`
-	API     string  `json:"api"`              // anthropic-messages 或 openai-responses
-	BaseURL string  `json:"baseUrl"`          // 例如 https://api.deepseek.com/anthropic（Messages）或 https://api.deepseek.com（Responses）
-	APIKey  string  `json:"apiKey,omitempty"` // 字面值，或者 "$环境变量名"
+	API     string  `json:"api"`
+	BaseURL string  `json:"baseUrl"`
+	APIKey  string  `json:"apiKey,omitempty"`
 	Models  []Model `json:"models"`
 }
 
-// DisplayName 返回显示用的名字（没填名字时用 ID）。
 func (p Provider) DisplayName() string {
 	if p.Name != "" {
 		return p.Name
@@ -83,7 +64,6 @@ func (p Provider) DisplayName() string {
 	return p.ID
 }
 
-// Model 按 ID 找模型。
 func (p Provider) Model(id string) (Model, bool) {
 	for _, m := range p.Models {
 		if m.ID == id {
@@ -138,10 +118,8 @@ func (p Provider) validate() error {
 	return nil
 }
 
-// Providers 是有顺序的服务商列表。JSON 里是以 ID 为键的对象（pi 的格式），读写都保持文件里的顺序。
 type Providers []Provider
 
-// Get 按 ID 找服务商。
 func (ps Providers) Get(id string) (Provider, bool) {
 	for _, p := range ps {
 		if p.ID == id {
@@ -151,7 +129,6 @@ func (ps Providers) Get(id string) (Provider, bool) {
 	return Provider{}, false
 }
 
-// MarshalJSON 按切片的顺序写出对象（map 的键在 Go 里没有顺序，所以不能先转成 map）。
 func (ps Providers) MarshalJSON() ([]byte, error) {
 	var b bytes.Buffer
 	b.WriteByte('{')
@@ -175,7 +152,6 @@ func (ps Providers) MarshalJSON() ([]byte, error) {
 	return b.Bytes(), nil
 }
 
-// UnmarshalJSON 用 json.Decoder 逐个读键值对，保留文件里的顺序。
 func (ps *Providers) UnmarshalJSON(data []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	tok, err := dec.Token()
@@ -185,7 +161,7 @@ func (ps *Providers) UnmarshalJSON(data []byte) error {
 	if d, ok := tok.(json.Delim); !ok || d != '{' {
 		return errors.New("providers 应该是一个对象，键是服务商 ID")
 	}
-	var out Providers
+	out := Providers{}
 	for dec.More() {
 		tok, err := dec.Token()
 		if err != nil {
@@ -199,14 +175,13 @@ func (ps *Providers) UnmarshalJSON(data []byte) error {
 		p.ID = id
 		out = append(out, p)
 	}
-	if _, err := dec.Token(); err != nil { // 结尾的 }
+	if _, err := dec.Token(); err != nil {
 		return err
 	}
 	*ps = out
 	return nil
 }
 
-// legacy 是 2026-11-14 之前的单模型设置文件（一个模型、一个接口地址、一个 key）。
 type legacy struct {
 	Model         string           `json:"model"`
 	API           string           `json:"api"`
@@ -218,8 +193,6 @@ type legacy struct {
 	ContextWindow int              `json:"contextWindow"`
 }
 
-// parseFile 读设置文件。旧格式（没有 providers，但有 model / baseUrl / apiKey 等字段）转换成一个服务商；
-// 文件本身不在这里改写，下次保存时才写成新格式。
 func parseFile(data []byte) (Settings, error) {
 	var st Settings
 	if err := json.Unmarshal(data, &st); err != nil {
@@ -249,14 +222,12 @@ func migrate(old legacy) Settings {
 	}
 	key := old.APIKey
 	if key == "" {
-		key = "$ANTHROPIC_API_KEY" // 旧版本没写 key 时用的就是这个环境变量
+		key = "$ANTHROPIC_API_KEY"
 	}
 	model := old.Model
 	if model == "" {
 		model = envOr("GOPI_MODEL", "claude-opus-5-5")
 	}
-	// 旧版本没写窗口时按 200000 算（那时的默认值）。迁移时写成明确的数字，压缩时机才和迁移前一样；
-	// 新建的模型不写窗口时用 pi 的默认值 DefaultContextWindow。
 	window := old.ContextWindow
 	if window == 0 {
 		window = 200000
@@ -266,7 +237,6 @@ func migrate(old legacy) Settings {
 		DefaultProvider: id, DefaultModel: model, DefaultThinkingLevel: old.ThinkingLevel,
 		Providers: Providers{{
 			ID: id, Name: nameFor(id), API: api, BaseURL: base, APIKey: key,
-			// 旧版本没写 reasoning 时按支持处理。
 			Models: []Model{{ID: model, Reasoning: old.Reasoning == nil || *old.Reasoning, ContextWindow: window, MaxTokens: old.MaxTokens}},
 		}},
 	}
@@ -274,13 +244,6 @@ func migrate(old legacy) Settings {
 
 var envKeyPattern = regexp.MustCompile(`^\$(\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))$`)
 
-// resolveKey 把设置里写的 key 变成真正的 key（pi 的规则）：
-//
-//	"$NAME" 或 "${NAME}"  读环境变量 NAME（用的时候才读，所以改了环境变量重启 gopi 就生效）
-//	"$$…"、"$!…"          转义：去掉开头的 $，剩下的照原样（key 本身以 $ 或 ! 开头时用）
-//	"!命令"               pi 会执行这条命令、用它的输出当 key；goPi 不支持（设置文件能被网页改写，
-//	                       而网页只隔着一个本地 token，不想让它变成执行任意命令的入口）
-//	其他                  字面值
 func resolveKey(raw string) (string, error) {
 	switch {
 	case raw == "":
@@ -296,7 +259,6 @@ func resolveKey(raw string) (string, error) {
 	return raw, nil
 }
 
-// envName 返回 "$NAME" / "${NAME}" 里的变量名；不是这种写法时返回空。
 func envName(raw string) string {
 	m := envKeyPattern.FindStringSubmatch(raw)
 	if m == nil {
@@ -308,8 +270,6 @@ func envName(raw string) string {
 	return m[3]
 }
 
-// idFromURL 从接口地址猜一个服务商 ID：https://api.deepseek.com/anthropic → deepseek，
-// https://api.anthropic.com → anthropic，本机地址 → local。迁移旧设置、用环境变量组成第一个服务商时用。
 func idFromURL(base string) string {
 	u, err := url.Parse(base)
 	if err != nil || u.Hostname() == "" {
@@ -335,7 +295,6 @@ func idFromURL(base string) string {
 	return id
 }
 
-// nameFor 给常见的服务商 ID 一个好看的名字，其余的就用 ID。
 func nameFor(id string) string {
 	switch id {
 	case "anthropic":

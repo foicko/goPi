@@ -5,12 +5,9 @@ reference/
 /gopi.exe
 /bin/
 
+# desktop (Rust) build output
+/desktop/target/
+
 # local caches
 .cache/
 
-# frontend
-/web/node_modules/
-/web/dist/*
-!/web/dist/.keep
-/tutorial/node_modules/
-/tutorial/dist/

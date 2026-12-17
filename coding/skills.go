@@ -1,29 +1,5 @@
 package coding
 
-// 技能（Agent Skills）。对应 pi 的 packages/coding-agent/src/core/skills.ts：
-//
-//	Skill                  ← Skill
-//	LoadSkills             ← loadSkills（加上 package-manager.ts 里决定去哪些目录找的部分）
-//	loadSkillsFromDir      ← loadSkillsFromDirInternal
-//	loadSkillFromFile      ← loadSkillFromFile
-//	validateSkillName      ← validateName
-//	FormatSkillsForPrompt  ← formatSkillsForPrompt
-//	expandSkillCommand     ← agent-session.ts 的 _expandSkillCommand（/skill:名字 参数）
-//
-// 技能是一个目录，里面的 SKILL.md 用 frontmatter 写名字和说明，正文是具体做法。system prompt 里只列出
-// 名字、说明和文件位置（<available_skills>），模型觉得用得上时自己用 read 读那个文件——这叫"渐进披露"：
-// 几十个技能也只占几行上下文。用户也可以在消息开头写 /skill:名字，把整个技能直接塞进这条消息。
-//
-// goPi 找技能的目录（pi 的对应目录在括号里）：
-//
-//	<工作目录>/.gopi/skills                      （<cwd>/.pi/skills）
-//	<工作目录及其上层，直到 git 仓库根>/.agents/skills （同 pi）
-//	<用户配置目录>/gopi/skills                    （~/.pi/agent/skills）
-//	~/.agents/skills                             （同 pi）
-//
-// 同名的技能先找到的算数（pi 记一条 collision 诊断）。pi 还有"项目是否可信"的设置（不可信的项目不加载
-// 项目里的技能）、settings 里额外的技能路径和 --skill 参数，goPi 没有。
-
 import (
 	"fmt"
 	"os"
@@ -37,23 +13,19 @@ const (
 	maxSkillDescriptionLength = 1024
 )
 
-// Skill 是一个技能（pi 的 Skill）。
 type Skill struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	FilePath    string `json:"filePath"`
-	BaseDir     string `json:"baseDir"`
-	// DisableModelInvocation：不列进 system prompt，只能用 /skill:名字 调用（frontmatter 的 disable-model-invocation）。
-	DisableModelInvocation bool `json:"disableModelInvocation,omitempty"`
+	Name                   string `json:"name"`
+	Description            string `json:"description"`
+	FilePath               string `json:"filePath"`
+	BaseDir                string `json:"baseDir"`
+	DisableModelInvocation bool   `json:"disableModelInvocation,omitempty"`
 }
 
-// Diagnostic 是加载技能、模板时的一条警告（pi 的 ResourceDiagnostic）。
 type Diagnostic struct {
 	Message string `json:"message"`
 	Path    string `json:"path"`
 }
 
-// SkillDirs 返回要找技能的目录，按优先级排列（见文件开头）。agentDir 为空时跳过用户配置目录那一项。
 func SkillDirs(cwd, agentDir string) []string {
 	dirs := []string{filepath.Join(cwd, ".gopi", "skills")}
 	dirs = append(dirs, ancestorAgentsSkillDirs(cwd)...)
@@ -69,8 +41,6 @@ func SkillDirs(cwd, agentDir string) []string {
 	return dirs
 }
 
-// ancestorAgentsSkillDirs 对应 pi 的 collectAncestorAgentsSkillDirs：从工作目录往上每一层的 .agents/skills，
-// 到 git 仓库根目录为止（不在仓库里时一直到根目录）。
 func ancestorAgentsSkillDirs(cwd string) []string {
 	dir, err := filepath.Abs(cwd)
 	if err != nil {
@@ -112,7 +82,6 @@ func slicesContainsPath(list []string, p string) bool {
 	return false
 }
 
-// LoadSkills 从 dirs 里加载技能（pi 的 loadSkills）。同名的只留第一个，同一个文件（经过符号链接）只加载一次。
 func LoadSkills(dirs []string) ([]Skill, []Diagnostic) {
 	var skills []Skill
 	var diags []Diagnostic
@@ -141,10 +110,6 @@ func LoadSkills(dirs []string) ([]Skill, []Diagnostic) {
 	return skills, diags
 }
 
-// loadSkillsFromDir 对应 pi 的 loadSkillsFromDirInternal，规则：
-//   - 目录里有 SKILL.md：它就是一个技能，不再往下找；
-//   - 否则根目录下直接放的 .md 文件也算技能（includeRootFiles，只对最上层的目录）；
-//   - 往子目录里继续找 SKILL.md，跳过以 . 开头的和 node_modules，遵守 .gitignore / .ignore / .fdignore。
 func loadSkillsFromDir(dir, root string, includeRootFiles bool) ([]Skill, []Diagnostic) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -172,7 +137,7 @@ func loadSkillsFromDir(dir, root string, includeRootFiles bool) ([]Skill, []Diag
 			continue
 		}
 		p := filepath.Join(dir, name)
-		st, err := os.Stat(p) // 跟随符号链接
+		st, err := os.Stat(p)
 		if err != nil {
 			continue
 		}
@@ -197,8 +162,6 @@ func loadSkillsFromDir(dir, root string, includeRootFiles bool) ([]Skill, []Diag
 	return skills, diags
 }
 
-// loadSkillFromFile 对应 pi 的 loadSkillFromFile：名字取 frontmatter 的 name，没有时用所在目录的名字；
-// 说明必须有（没有说明的不算技能）。名字不合规只记警告，照样加载。
 func loadSkillFromFile(path string) (*Skill, []Diagnostic) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -208,7 +171,7 @@ func loadSkillFromFile(path string) (*Skill, []Diagnostic) {
 	fm, _ := parseFrontmatter(string(raw))
 	description := strings.TrimSpace(frontmatterString(fm, "description"))
 	if !declared && description == "" {
-		return nil, nil // 根目录下普通的 .md 文件，不是技能
+		return nil, nil
 	}
 	var diags []Diagnostic
 	if description == "" {
@@ -233,7 +196,6 @@ func loadSkillFromFile(path string) (*Skill, []Diagnostic) {
 
 var skillNamePattern = regexp.MustCompile(`^[a-z0-9-]+$`)
 
-// validateSkillName 对应 pi 的 validateName（Agent Skills 规范）。
 func validateSkillName(name string) []string {
 	var errs []string
 	if len(name) > maxSkillNameLength {
@@ -251,9 +213,6 @@ func validateSkillName(name string) []string {
 	return errs
 }
 
-// FormatSkillsForPrompt 对应 pi 的 formatSkillsForPrompt：system prompt 里 <skills> 段的内容（pi 原文）。
-// readTool 是读技能文件用的工具："read"、"bash"，或者 ""（只能间接读到）。
-// DisableModelInvocation 的技能不列出。没有可列的技能时返回空。
 func FormatSkillsForPrompt(skills []Skill, readTool string) string {
 	var visible []Skill
 	for _, s := range skills {
@@ -294,8 +253,6 @@ var xmlEscaper = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`
 
 func escapeXML(s string) string { return xmlEscaper.Replace(s) }
 
-// expandSkillCommand 对应 pi 的 _expandSkillCommand：消息以 /skill:名字 开头时，换成整个技能的内容
-// （包在 <skill> 标签里），后面的参数接在下面。不认识的技能、读不了文件时原样返回。
 func expandSkillCommand(text string, skills []Skill) string {
 	if !strings.HasPrefix(text, "/skill:") {
 		return text
@@ -320,12 +277,8 @@ func expandSkillCommand(text string, skills []Skill) string {
 	return text
 }
 
-// skillIgnoreFileNames 是技能目录里要遵守的忽略文件（pi 的 IGNORE_FILE_NAMES）。
 var skillIgnoreFileNames = []string{".gitignore", ".ignore", ".fdignore"}
 
-// skillIgnore 是一个目录里忽略文件的规则。pi 用 ignore 库，规则从技能根目录一路累积下来；goPi 简化成只看
-// 当前目录自己的忽略文件，模式按名字或相对这个目录的路径用 filepath.Match 匹配，不支持 ! 和 **。
-// 技能目录里很少有复杂的忽略规则，这足够把 node_modules、构建产物之类的挡在外面。
 type skillIgnore struct {
 	dir      string
 	patterns []string

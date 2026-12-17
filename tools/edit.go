@@ -1,16 +1,5 @@
 package tools
 
-// 对应 pi 的 packages/coding-agent/src/core/tools/edit.ts：
-//
-//	NewEditTool          ← createEditToolDefinition / createEditTool
-//	EditPrompt           ← editToolSystemPromptContribution
-//	prepareEditArguments ← prepareEditArguments（兼容几种"不标准"的参数写法）
-//	validateEditInput    ← validateEditInput
-//
-// 匹配和替换的细节在 edit_diff.go。这里是外层的流程：
-// 解析路径 → 排队（同一文件的修改串行）→ 检查文件 → 读 → 去 BOM → 换成 LF → 匹配替换 → 算 diff
-// → 套回原来的换行风格、加回 BOM → 写回。
-
 import (
 	"context"
 	"encoding/json"
@@ -23,7 +12,6 @@ import (
 	"gopi/tools/env"
 )
 
-// EditPrompt 是 edit 在 system prompt 里的说明和准则。
 var EditPrompt = PromptContribution{
 	Snippet: "Make precise file edits with exact text replacement, including multiple disjoint edits in one call",
 	Guidelines: []string{
@@ -52,7 +40,6 @@ var editSchema = json.RawMessage(`{
   "required": ["path", "edits"]
 }`)
 
-// NewEditTool 创建 edit 工具。
 func NewEditTool(e env.Env) *agent.Tool {
 	return &agent.Tool{
 		Tool: ai.Tool{
@@ -96,7 +83,7 @@ func executeEdit(ctx context.Context, e env.Env, path string, edits []Edit) (age
 			}
 			code := err.Error()
 			if errors.Is(err, fs.ErrNotExist) {
-				code = "ENOENT" // 和 pi（Node 的错误码）一样
+				code = "ENOENT"
 			}
 			return agent.ToolResult{}, fmt.Errorf("Could not edit file: %s. Error code: %s.", path, code)
 		}
@@ -120,16 +107,24 @@ func executeEdit(ctx context.Context, e env.Env, path string, edits []Edit) (age
 			return agent.ToolResult{}, errAborted
 		}
 
-		// 原文本来就全是 LF：新文本可以直接用。否则把替换套回原文，保留每一行原来的换行符。
 		final := applied.newContent
 		if content != normalized {
 			final = applyReplacementsToOriginal(content, applied.replacements)
 		}
-		if err := e.WriteFile(ctx, abs, []byte(bom+final)); err != nil {
-			return agent.ToolResult{}, err
+		if local, ok := e.(*env.Local); ok {
+			err = local.ReplaceIfUnchanged(ctx, abs, []byte(bom+final), raw)
+		} else {
+			var current []byte
+			current, err = e.ReadFile(ctx, abs)
+			if err == nil && string(current) != string(raw) {
+				err = errors.New("file changed during edit; read it again before retrying")
+			}
+			if err == nil {
+				err = commitFile(ctx, e, abs, []byte(bom+final))
+			}
 		}
-		if ctx.Err() != nil {
-			return agent.ToolResult{}, errAborted
+		if err != nil {
+			return agent.ToolResult{}, err
 		}
 		return agent.ToolResult{
 			Content: []ai.Content{ai.TextContent{Text: fmt.Sprintf("Successfully replaced %d block(s) in %s.", len(edits), path)}},
@@ -138,16 +133,10 @@ func executeEdit(ctx context.Context, e env.Env, path string, edits []Edit) (age
 	})
 }
 
-// prepareEditArguments 在校验之前把几种常见的"不标准"写法改成标准形状：
-//   - edits 写成了 JSON 字符串："[{...}]" 或 "{...}"；
-//   - edits 是单个对象而不是数组；
-//   - 旧版参数：顶层直接给 oldText / newText（追加到 edits 末尾）。
-//
-// 这些都是真实模型会犯的错。与其让校验失败、模型再试一次，不如直接修好。
 func prepareEditArguments(raw json.RawMessage) json.RawMessage {
 	var args map[string]any
 	if err := json.Unmarshal(raw, &args); err != nil {
-		return raw // 不是对象：原样交给校验，让它报错
+		return raw
 	}
 	isSingle := func(v any) bool {
 		m, ok := v.(map[string]any)

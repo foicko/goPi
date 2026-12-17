@@ -1,29 +1,3 @@
-// 【RPC 模式】本文件属于 2026-12-10 移植的 RPC 模式（分支 rpc-mode，回退点是标签 pre-rpc-mode）。
-//
-// Package rpc 移植 pi 的 RPC 模式（packages/coding-agent/src/modes/rpc/rpc-mode.ts）：
-// 把 agent 当成一个长期运行的子进程，宿主程序（IDE 插件、桌面端界面……）往它的 stdin 写 JSONL 命令，
-// 从 stdout 读回应和事件。说明见 study/05-event-protocol/rpc.md（pi 文档的中文译本）。
-//
-//	Run            ← runRpcMode
-//	(*mode).handle ← handleCommand（按命令类型分派）
-//	(*mode).line   ← handleInputLine（解析一行、出错时回 parse 错误）
-//	(*mode).emit   ← session.subscribe 里的 output(toJsonEvent(event))
-//	(*mode).shutdown ← shutdown
-//
-// 它和 Web 模式（server 包）是同一个核心外面的两个"适配器"：Web 是 "HTTP POST 命令 + SSE 事件"，
-// 这里是 "stdin 命令 + stdout 事件"。所以运行生命周期的写法（一次只跑一个操作、Run 返回后发 agent_settled、
-// 审批挂起等回复、空闲时的插话当作 prompt）和 server/session.go 的 Session 一样，只是少了事件日志和多订阅者：
-// RPC 只有一个客户端，进程跟着它走，不需要断线重连。
-//
-// 和 pi 的差别（有意的）：
-//   - 事件写出去时和 pi 一样是事件对象本身（没有 -json 模式的 Envelope 外层），一行一个。
-//   - goPi 有工具审批：需要审批时发 tool_approval_request 事件，客户端用 approve 命令回复。
-//   - 启动时、以及换了会话（new_session / switch_session / fork / clone / branch）之后，先发一个
-//     session_loaded 事件，带着当前会话的全部消息：客户端可以和 Web 前端一样用"界面 = reduce(事件)"，
-//     不需要另外调用 get_messages（pi 没有这个事件）。
-//   - steer / follow_up 在空闲时直接开始一次运行（disposition 为 "started"），和 Web 的 POST steer 一样；
-//     pi 在空闲时也把它们排进队列，等下一次 prompt。
-//   - 进程级的事情（信号、stdout 背压、扩展请求的关机）按 Go 的方式处理，见 Run 和 writer。
 package rpc
 
 import (
@@ -32,27 +6,32 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http/httptrace"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"gopi/agent"
 	"gopi/ai"
+	"gopi/coding"
 	"gopi/protocol"
 	"gopi/session"
 )
 
-// Options 是 RPC 模式的输入。
+type residentListHost interface {
+	ListSessionsWithResident(ctx context.Context, active *session.Manager) ([]SessionSummary, error)
+}
+
 type Options struct {
-	In  io.Reader // 命令从这里读（通常是 os.Stdin）
-	Out io.Writer // 回应和事件写到这里（通常是 os.Stdout）；只放协议记录，日志一律写 stderr
-	// Runner 是一开始的会话。
-	Runner protocol.Runner
-	// Host 创建、切换会话，读写设置；可以为 nil（测试）。
-	Host Host
-	// NeedsApproval 决定一个工具调用要不要问客户端；nil 表示都要问（和 protocol.ApprovalGate 一样）。
-	// 它在每次工具调用时调用，所以可以读当前的设置（Turbo 模式）。
-	NeedsApproval func(toolName string) bool
+	PagedHistory         bool
+	In                   io.Reader
+	Out                  io.Writer
+	Runner               coding.Runtime
+	Host                 Host
+	NeedsApproval        func(toolName string) bool
+	AllowSessionApproval bool
 }
 
 var (
@@ -62,55 +41,59 @@ var (
 	errNoPending = errors.New("no pending approval with this toolCallId")
 )
 
-// unsupported 是 pi 有、goPi 没有实现的命令（见 types.go 开头）。
 var unsupported = map[string]bool{
 	"cycle_model": true, "set_steering_mode": true, "set_follow_up_mode": true,
 	"bash": true, "abort_bash": true, "export_html": true, "get_entries": true, "get_tree": true,
 }
 
-// mode 是一次 RPC 模式运行的全部状态（pi 的 runRpcMode 里那些闭包变量）。
 type mode struct {
-	out   *writer
-	host  Host
-	needs func(string) bool
+	history              *historySnapshot
+	out                  *writer
+	host                 Host
+	needs                func(string) bool
+	allowSessionApproval bool
+	sessionApproval      string
 
-	// pendingCount 是插话 + 追加队列里的消息数，从 queue_update 事件里记下来（get_state 的 pendingMessageCount）。
-	// 用原子变量而不是 mu：emit 会在持有 mu 时被调用（agent_settled、session_loaded）。
 	pendingCount atomic.Int64
 
 	mu         sync.Mutex
-	runner     protocol.Runner
-	gate       *protocol.ApprovalGate // 一个会话一个："总是允许"只在这个会话里有效
-	running    bool                   // 有一个操作（Run 或 Compact）在进行
-	compacting bool                   // 进行中的操作是手动压缩
+	runner     coding.Runtime
+	gate       *protocol.ApprovalGate
+	running    bool
+	compacting bool
 	cancel     context.CancelFunc
-	done       chan struct{} // 当前操作结束（agent_settled 发出）时关闭
+	done       chan struct{}
 	pending    map[string]chan protocol.Decision
-	closing    bool // 正在关机：不再开始新的操作
+	closing    bool
 
-	async sync.WaitGroup // 还没回复的异步命令（abort、compact、等运行结束的插话）
+	async         sync.WaitGroup
+	discovery     context.Context
+	stopDiscovery context.CancelFunc
 }
 
-// Run 对应 pi 的 runRpcMode：发出第一个 session_loaded，然后一行一行地处理命令，直到 stdin 关闭（EOF）或 ctx 被取消。
-// 退出前中断正在进行的操作，并等它收尾（事件序列完整、会话文件写完），再等所有异步命令回复完。
-//
-// 返回 nil 表示正常结束（stdin 关闭或 ctx 取消）；读 stdin 出错时返回那个错误。
 func Run(ctx context.Context, o Options) error {
-	m := &mode{
-		out:     &writer{w: o.Out},
-		host:    o.Host,
-		needs:   o.NeedsApproval,
-		pending: map[string]chan protocol.Decision{},
+	if o.Runner == nil {
+		return errors.New("RPC requires a session")
 	}
-	m.setRunnerLocked(o.Runner)
-	m.emit(loadedEvent(o.Runner))
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	output := newWriter(o.Out, cancel)
+	m := &mode{
+		out:                  output,
+		host:                 o.Host,
+		needs:                o.NeedsApproval,
+		allowSessionApproval: o.AllowSessionApproval,
+		pending:              map[string]chan protocol.Decision{},
+	}
+	if o.PagedHistory {
+		m.history = &historySnapshot{}
+	}
+	m.loadSessionLocked(o.Runner)
 
-	// 读 stdin 放在单独的 goroutine 里：Read 没法被取消，ctx 被取消时主循环直接走，不等它。
 	lines := make(chan []byte)
 	readErr := make(chan error, 1)
 	go func() {
 		readErr <- readJSONLines(o.In, func(line []byte) {
-			// 复制一份：读取器会复用缓冲区。
 			select {
 			case lines <- append([]byte(nil), line...):
 			case <-ctx.Done():
@@ -123,23 +106,23 @@ loop:
 	for {
 		select {
 		case line := <-lines:
-			// 命令按到达顺序同步处理（prompt 之后紧跟的 steer 一定看到 prompt 已经开始），
-			// 只有需要等待的命令（abort、compact……）把"等待 + 回复"放进 goroutine。
 			m.line(ctx, line)
 		case err = <-readErr:
-			break loop // stdin 关闭（pi 的 process.stdin.on("end", shutdown)）
+			break loop
 		case <-ctx.Done():
 			break loop // Ctrl+C / SIGTERM
 		}
 	}
-	m.shutdown()
-	return err
+	return errors.Join(err, m.prepareClose(true), output.finish())
 }
 
-// shutdown 对应 pi 的 shutdown：不再接受新操作，中断正在进行的操作并等它发出 agent_settled，
-// 再等异步命令把回应写完。和 pi 不同，这里不 os.Exit，由调用方返回退出码。
-func (m *mode) shutdown() {
+// The command reader stays paused until all previously submitted work settles.
+func (m *mode) prepareClose(cancelRunning bool) error {
 	m.mu.Lock()
+	if m.running && !cancelRunning {
+		m.mu.Unlock()
+		return errRunning
+	}
 	m.closing = true
 	cancel, done := m.cancel, m.done
 	m.mu.Unlock()
@@ -147,10 +130,18 @@ func (m *mode) shutdown() {
 		cancel()
 		<-done
 	}
+	if m.stopDiscovery != nil {
+		m.stopDiscovery()
+		m.stopDiscovery = nil
+		m.discovery = nil
+	}
 	m.async.Wait()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.closing = false
+	return m.runner.Core().FlushPending()
 }
 
-// line 对应 pi 的 handleInputLine：解析一行 JSON，交给 handle；解析失败回 command 为 "parse" 的错误。
 func (m *mode) line(ctx context.Context, line []byte) {
 	var cmd Command
 	if err := json.Unmarshal(line, &cmd); err != nil {
@@ -162,11 +153,11 @@ func (m *mode) line(ctx context.Context, line []byte) {
 	}
 }
 
-// handle 对应 pi 的 handleCommand：按命令类型分派。ok 为 false 表示回应会在之后由 goroutine 发出
-// （pi 里 prompt 返回 undefined、之后再 output 的写法）。
 func (m *mode) handle(ctx context.Context, cmd Command) (resp Response, ok bool) {
 	id, t := cmd.ID, cmd.Type
 	switch t {
+	case "get_settings", "set_defaults", "put_provider", "delete_provider", "discover_models", "list_system_prompts":
+		return m.settings(ctx, cmd)
 	// ---------------- Prompting ----------------
 	case "prompt":
 		behavior := cmd.StreamingBehavior
@@ -174,7 +165,6 @@ func (m *mode) handle(ctx context.Context, cmd Command) (resp Response, ok bool)
 			return fail(id, t, fmt.Errorf("streamingBehavior must be \"steer\" or \"followUp\", got %q", behavior)), true
 		}
 		if behavior == "" {
-			// pi：运行中发 prompt 又没说是插话还是追加，就报错。
 			if err := m.startPrompt(cmd.Message, cmd.Images); err != nil {
 				if errors.Is(err, errRunning) {
 					err = errors.New("Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.")
@@ -189,8 +179,23 @@ func (m *mode) handle(ctx context.Context, cmd Command) (resp Response, ok bool)
 	case "follow_up":
 		return m.submit(ctx, cmd, true)
 
+	case "prepare_close":
+		if cmd.CheckOnly {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			if !m.running {
+				if err := m.runner.Core().FlushPending(); err != nil {
+					return fail(id, t, err), true
+				}
+			}
+			return success(id, t, nil), true
+		}
+		if err := m.prepareClose(cmd.CancelRunning); err != nil {
+			return fail(id, t, err), true
+		}
+		return success(id, t, nil), true
+
 	case "abort":
-		// pi：中断当前操作，等会话空闲了再回复。
 		m.mu.Lock()
 		cancel, done := m.cancel, m.done
 		m.mu.Unlock()
@@ -202,57 +207,24 @@ func (m *mode) handle(ctx context.Context, cmd Command) (resp Response, ok bool)
 		return Response{}, false
 
 	case "clear_queue":
-		c, ok := m.current().(protocol.QueueClearer)
-		if !ok {
-			return fail(id, t, errNoSupport(t)), true
-		}
-		steering, followUp := c.ClearQueue()
+		steering, followUp := m.session().ClearQueue()
 		return success(id, t, map[string][]string{"steering": nonNil(steering), "followUp": nonNil(followUp)}), true
 
-	case "new_session":
-		// pi 的 parentSession 参数（记下"从哪个会话来"）goPi 不支持，忽略。
-		return m.replaceSession(id, t, func() (protocol.Runner, error) {
-			if m.host == nil {
-				return nil, errNoHost
-			}
-			return m.host.NewSession()
-		}, map[string]bool{"cancelled": false})
+	case "new_session", "switch_session":
+		return m.replaceSession(cmd), true
 
 	// ---------------- State ----------------
 	case "get_state":
 		return success(id, t, m.state()), true
 
 	// ---------------- Model ----------------
-	case "set_model":
-		sel, ok := m.current().(protocol.ModelSelector)
-		if !ok {
-			return fail(id, t, errNoSupport(t)), true
-		}
-		// persist：和 pi 的 setModel 一样，换的模型也成为新会话的默认值。
-		if err := sel.SelectModel(protocol.ModelChoice{Provider: cmd.Provider, Model: cmd.ModelID}, true); err != nil {
-			return fail(id, t, fmt.Errorf("Model not found: %s/%s (%w)", cmd.Provider, cmd.ModelID, err)), true
-		}
-		return success(id, t, sel.CurrentModel()), true
+	case "set_model", "set_thinking_level", "cycle_thinking_level", "get_available_thinking_levels":
+		return m.modelCommand(cmd), true
 	case "get_available_models":
 		if m.host == nil {
 			return fail(id, t, errNoHost), true
 		}
-		return success(id, t, map[string][]ModelInfo{"models": nonNilModels(m.host.AvailableModels())}), true
-
-	// ---------------- Thinking ----------------
-	case "set_thinking_level":
-		sel, ok := m.current().(protocol.ModelSelector)
-		if !ok {
-			return fail(id, t, errNoSupport(t)), true
-		}
-		if err := sel.SelectModel(protocol.ModelChoice{ThinkingLevel: cmd.Level}, true); err != nil {
-			return fail(id, t, err), true
-		}
-		return success(id, t, nil), true
-	case "cycle_thinking_level":
-		return m.cycleThinkingLevel(id, t), true
-	case "get_available_thinking_levels":
-		return success(id, t, map[string][]string{"levels": m.thinkingLevels()}), true
+		return success(id, t, map[string][]ModelInfo{"models": nonNil(m.host.AvailableModels())}), true
 
 	// ---------------- Compaction ----------------
 	case "compact":
@@ -273,66 +245,75 @@ func (m *mode) handle(ctx context.Context, cmd Command) (resp Response, ok bool)
 		}
 		return success(id, t, nil), true
 
+	case "manage_session":
+		return m.manageSession(ctx, cmd), true
+	case "set_session_approval":
+		if err := m.setSessionApproval(cmd.SessionID, cmd.Mode); err != nil {
+			return fail(id, t, err), true
+		}
+		return success(id, t, nil), true
+	case "set_approval_mode":
+		if cmd.Mode != "default" && cmd.Mode != "turbo" {
+			return fail(id, t, errors.New(`mode must be "default" or "turbo"`)), true
+		}
+		if m.host == nil {
+			return fail(id, t, errNoHost), true
+		}
+		if err := m.host.SetApprovalMode(cmd.Mode); err != nil {
+			return fail(id, t, err), true
+		}
+		return success(id, t, nil), true
+
 	// ---------------- Retry ----------------
 	case "abort_retry":
-		a, ok := m.current().(protocol.RetryAborter)
-		if !ok {
-			return fail(id, t, errNoSupport(t)), true
-		}
-		a.AbortRetry()
+		m.session().AbortRetry()
 		return success(id, t, nil), true
 
 	// ---------------- Session ----------------
 	case "get_session_stats":
-		r, ok := m.current().(protocol.StatsReporter)
-		if !ok {
-			return fail(id, t, errNoSupport(t)), true
-		}
-		return success(id, t, r.SessionStats()), true
-	case "switch_session":
-		if strings.TrimSpace(cmd.SessionPath) == "" {
-			return fail(id, t, errors.New("sessionPath is required")), true
-		}
-		return m.replaceSession(id, t, func() (protocol.Runner, error) {
-			if m.host == nil {
-				return nil, errNoHost
-			}
-			return m.host.SwitchSession(cmd.SessionPath)
-		}, map[string]bool{"cancelled": false})
-	case "fork", "clone":
-		return m.fork(id, t, cmd.EntryID, t == "clone"), true
+		return success(id, t, m.current().SessionStats()), true
+	case "fork_for_edit", "fork", "clone":
+		return m.fork(cmd), true
 	case "get_fork_messages":
 		return success(id, t, map[string]any{"messages": forkMessages(m.current())}), true
 	case "get_last_assistant_text":
 		return success(id, t, map[string]any{"text": lastAssistantText(m.current())}), true
+	case "export_markdown":
+		return success(id, t, map[string]string{"markdown": conversationMarkdown(m.session().Session().Transcript())}), true
+	case "set_session_archived":
+		if cmd.Archived == nil {
+			return fail(id, t, errors.New("archived is required")), true
+		}
+		core := m.session()
+		if cmd.SessionID == "" || core.Session().ID() != cmd.SessionID {
+			return fail(id, t, errors.New("会话已经切换，请重试")), true
+		}
+		if err := core.SetArchived(*cmd.Archived); err != nil {
+			return fail(id, t, err), true
+		}
+		return success(id, t, nil), true
 	case "set_session_name":
 		name := strings.TrimSpace(cmd.Name)
 		if name == "" {
 			return fail(id, t, errors.New("Session name cannot be empty")), true
 		}
-		n, ok := m.current().(protocol.SessionNamer)
-		if !ok {
-			return fail(id, t, errNoSupport(t)), true
-		}
-		if err := n.SetSessionName(name); err != nil {
+		if err := m.session().SetSessionName(name); err != nil {
 			return fail(id, t, err), true
 		}
 		return success(id, t, nil), true
 
 	// ---------------- Messages / commands ----------------
+	case "history_page", "history_detail":
+		return m.historyCommand(cmd), true
 	case "get_messages":
-		return success(id, t, map[string]any{"messages": transcript(m.current())}), true
+		messages, err := m.session().Session().FullTranscript()
+		if err != nil {
+			return fail(id, t, err), true
+		}
+		return success(id, t, map[string]any{"messages": nonNil(messages)}), true
 	case "get_commands":
-		var commands []protocol.Command
-		if c, ok := m.current().(protocol.CommandLister); ok {
-			commands = c.Commands()
-		}
-		if commands == nil {
-			commands = []protocol.Command{}
-		}
-		return success(id, t, map[string]any{"commands": commands}), true
+		return success(id, t, map[string]any{"commands": nonNil(m.session().Commands())}), true
 
-	// ---------------- goPi 自己加的命令 ----------------
 	case "approve":
 		if err := m.resolve(cmd.ToolCallID, protocol.Decision(cmd.Decision)); err != nil {
 			return fail(id, t, err), true
@@ -346,11 +327,7 @@ func (m *mode) handle(ctx context.Context, cmd Command) (resp Response, ok bool)
 		if m.running {
 			return fail(id, t, errRunning), true
 		}
-		r, ok := m.runner.(protocol.ContextReloader)
-		if !ok {
-			return fail(id, t, errNoSupport(t)), true
-		}
-		files, err := r.ReloadContextFiles()
+		files, err := m.runner.Core().ReloadContextFiles()
 		if err != nil {
 			return fail(id, t, err), true
 		}
@@ -359,14 +336,13 @@ func (m *mode) handle(ctx context.Context, cmd Command) (resp Response, ok bool)
 		if m.host == nil {
 			return fail(id, t, errNoHost), true
 		}
-		list, err := m.host.ListSessions(ctx)
+		list, err := m.listSessions(ctx)
 		if err != nil {
 			return fail(id, t, err), true
 		}
-		if list == nil {
-			list = []SessionSummary{}
-		}
-		return success(id, t, map[string]any{"sessions": list}), true
+		return success(id, t, map[string]any{"sessions": nonNil(list)}), true
+	case "delete_session":
+		return m.deleteSession(ctx, id, t, cmd.SessionID), true
 	}
 
 	if unsupported[t] {
@@ -375,61 +351,90 @@ func (m *mode) handle(ctx context.Context, cmd Command) (resp Response, ok bool)
 	return fail(id, t, fmt.Errorf("Unknown command: %s", t)), true
 }
 
-// ---------------------------------------------------------------------------
-// 运行生命周期：和 server/session.go 的 Prompt / Compact / operate / Abort 一一对应
-// ---------------------------------------------------------------------------
-
-// current 返回当前会话的 Runner。
-func (m *mode) current() protocol.Runner {
+func (m *mode) current() coding.Runtime {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.runner
 }
 
-// setRunnerLocked 换成另一个会话：新的 Runner、新的审批门（"总是允许"不带到别的会话）。
-// 调用时持有 m.mu（启动时还没有别的 goroutine，不持有也可以）。
-func (m *mode) setRunnerLocked(r protocol.Runner) {
+func (m *mode) session() *coding.AgentSession { return m.current().Core() }
+
+func (m *mode) listSessions(ctx context.Context) ([]SessionSummary, error) {
+	if rh, ok := m.host.(residentListHost); ok {
+		return rh.ListSessionsWithResident(ctx, m.session().Session())
+	}
+	return m.host.ListSessions(ctx)
+}
+
+func (m *mode) setRunnerLocked(r coding.Runtime) {
 	m.runner = r
-	m.gate = &protocol.ApprovalGate{Needs: m.needs, Ask: m.ask}
+	m.resetApprovalLocked("")
 	m.pendingCount.Store(0)
 }
 
-// startPrompt 开始一次运行并立刻返回（pi 的 session.prompt 在 preflight 成功后就回复 "started"）。
-// 已经有操作在进行时返回 errRunning。
 func (m *mode) startPrompt(text string, images []ai.ImageContent) error {
 	prompt := userMessage(text, images)
-	return m.start(false, func(ctx context.Context, io protocol.RunIO, r protocol.Runner) error {
-		return r.Run(ctx, protocol.RunRequest{Prompt: prompt}, io)
+	_, err := m.start(false, func(ctx context.Context, io protocol.RunIO, r coding.Runtime) error {
+		var delivered atomic.Bool
+		emit := io.Emit
+		io.Emit = func(ev any) {
+			if start, ok := ev.(agent.MessageStart); ok && start.Message.Role() == ai.RoleUser {
+				delivered.Store(true)
+			}
+			emit(ev)
+		}
+		if m.history != nil {
+			phase := func(name string) {
+				if ctx.Err() == nil {
+					emit(map[string]string{"type": protocol.RequestPhase, "phase": name})
+				}
+			}
+			ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+				GetConn: func(string) { phase("connecting") },
+				WroteRequest: func(info httptrace.WroteRequestInfo) {
+					if info.Err == nil {
+						phase("waiting")
+					}
+				},
+			})
+		}
+		err := r.Run(ctx, protocol.RunRequest{Prompt: prompt}, io)
+		if err != nil && !delivered.Load() {
+			if m.history != nil {
+				emit(map[string]any{"type": protocol.PromptReturned, "text": text, "images": images})
+			} else if text != "" {
+				emit(protocol.QueueUpdateEvent{Discarded: []string{text}})
+			}
+		}
+		return err
 	})
+	return err
 }
 
-// start 开始一个操作（Run 或 Compact），在自己的 goroutine 里进行，结束后发 agent_settled。
-func (m *mode) start(compacting bool, op func(context.Context, protocol.RunIO, protocol.Runner) error) error {
+func (m *mode) start(compacting bool, op func(context.Context, protocol.RunIO, coding.Runtime) error) (<-chan struct{}, error) {
 	m.mu.Lock()
 	if m.closing {
 		m.mu.Unlock()
-		return errShutdown
+		return nil, errShutdown
 	}
 	if m.running {
 		m.mu.Unlock()
-		return errRunning
+		return nil, errRunning
 	}
 	m.running, m.compacting = true, compacting
-	m.done = make(chan struct{})
-	// ctx 不从任何命令派生：只有 abort 和关机能取消它。
+	done := make(chan struct{})
+	m.done = done
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
 	runner, gate := m.runner, m.gate
 	m.mu.Unlock()
 
 	go m.operate(ctx, cancel, runner, gate, op)
-	return nil
+	return done, nil
 }
 
-// operate 对应 server.Session.operate：跑一个操作，然后在同一把锁里把 running 置回 false 并发出 agent_settled，
-// 这样客户端收到 agent_settled 后马上发的下一条 prompt 不会被拒绝（契约规则 23）。
-func (m *mode) operate(ctx context.Context, cancel context.CancelFunc, r protocol.Runner, gate *protocol.ApprovalGate,
-	op func(context.Context, protocol.RunIO, protocol.Runner) error) {
+func (m *mode) operate(ctx context.Context, cancel context.CancelFunc, r coding.Runtime, gate *protocol.ApprovalGate,
+	op func(context.Context, protocol.RunIO, coding.Runtime) error) {
 	defer cancel()
 	err := op(ctx, protocol.RunIO{Emit: m.emit, Approve: gate.Approve(m.emit)}, r)
 	settled := protocol.AgentSettledEvent{Aborted: ctx.Err() != nil}
@@ -437,17 +442,13 @@ func (m *mode) operate(ctx context.Context, cancel context.CancelFunc, r protoco
 		settled.ErrorMessage = err.Error()
 	}
 	m.mu.Lock()
+	// Publish settlement before a waiting prompt can start a new run.
 	m.running, m.compacting, m.cancel = false, false, nil
 	m.emit(settled)
 	close(m.done)
 	m.mu.Unlock()
 }
 
-// submit 处理插话 / 追加（steer、follow_up，以及带 streamingBehavior 的 prompt），和 server.Session.queue 的逻辑相同：
-//   - 没有在运行：就是一条普通的 prompt，开始一次运行（disposition "started"，goPi 的做法）；
-//   - 在运行：交给 Runner 的队列（"queued"）；
-//   - 运行"刚好在结束"（Runner 返回 ErrNotRunning）：等这次操作结束再试一次。这一步要等，
-//     所以放进 goroutine，回应之后再发（ok 为 false）。
 func (m *mode) submit(ctx context.Context, cmd Command, followUp bool) (Response, bool) {
 	id, t := cmd.ID, cmd.Type
 	disposition, wait, err := m.trySubmit(cmd.Message, cmd.Images, followUp)
@@ -474,7 +475,6 @@ func (m *mode) submit(ctx context.Context, cmd Command, followUp bool) (Response
 	return Response{}, false
 }
 
-// trySubmit 试一次 submit。wait 不为 nil 表示要等这个 channel 关闭（当前操作结束）后再试。
 func (m *mode) trySubmit(text string, images []ai.ImageContent, followUp bool) (disposition string, wait <-chan struct{}, err error) {
 	for {
 		m.mu.Lock()
@@ -483,14 +483,11 @@ func (m *mode) trySubmit(text string, images []ai.ImageContent, followUp bool) (
 		if !running {
 			err := m.startPrompt(text, images)
 			if errors.Is(err, errRunning) {
-				continue // 另一个 goroutine 抢先开始了一次运行：这次就排进它的队列
+				continue
 			}
 			return "started", nil, err
 		}
-		q, ok := runner.(protocol.Queuer)
-		if !ok {
-			return "", nil, errRunning
-		}
+		q := runner.Core()
 		if followUp {
 			err = q.FollowUp(text, images)
 		} else {
@@ -503,16 +500,10 @@ func (m *mode) trySubmit(text string, images []ai.ImageContent, followUp bool) (
 	}
 }
 
-// compact 对应 pi 的 compact 命令：等压缩做完再回复，data 是压缩结果（pi 的 CompactionResult）。
-// 压缩和 Web 的 POST compact 一样是一个单独的操作：发 compaction_start / compaction_end，最后是 agent_settled。
 func (m *mode) compact(id, t, instructions string) (Response, bool) {
-	c, ok := m.current().(protocol.Compactor)
-	if !ok {
-		return fail(id, t, errNoSupport(t)), true
-	}
 	var result protocol.CompactionEndEvent
 	var opErr error
-	err := m.start(true, func(ctx context.Context, io protocol.RunIO, _ protocol.Runner) error {
+	done, err := m.start(true, func(ctx context.Context, io protocol.RunIO, c coding.Runtime) error {
 		emit := io.Emit
 		io.Emit = func(ev any) {
 			if end, ok := ev.(protocol.CompactionEndEvent); ok {
@@ -526,11 +517,8 @@ func (m *mode) compact(id, t, instructions string) (Response, bool) {
 	if err != nil {
 		return fail(id, t, err), true
 	}
-	m.mu.Lock()
-	done := m.done
-	m.mu.Unlock()
 	m.later(func() Response {
-		<-done // done 关闭之前 operate 已经写完了 result 和 opErr（channel 的关闭建立了先后关系）
+		<-done
 		switch {
 		case opErr != nil:
 			return fail(id, t, opErr)
@@ -546,7 +534,6 @@ func (m *mode) compact(id, t, instructions string) (Response, bool) {
 	return Response{}, false
 }
 
-// later 在 goroutine 里等待，然后写出回应。关机时 Run 会等所有这样的 goroutine 结束。
 func (m *mode) later(f func() Response) {
 	m.async.Add(1)
 	go func() {
@@ -555,11 +542,6 @@ func (m *mode) later(f func() Response) {
 	}()
 }
 
-// ---------------------------------------------------------------------------
-// 审批（goPi）：和 server.Session 的 ask / Resolve 一样，只是回复来自 approve 命令
-// ---------------------------------------------------------------------------
-
-// ask 是 ApprovalGate 的 Ask：登记一个等待中的审批，阻塞到客户端发来 approve 或运行被中断。
 func (m *mode) ask(ctx context.Context, req protocol.ApprovalRequest) (protocol.Decision, error) {
 	ch := make(chan protocol.Decision, 1)
 	m.mu.Lock()
@@ -576,7 +558,6 @@ func (m *mode) ask(ctx context.Context, req protocol.ApprovalRequest) (protocol.
 	}
 }
 
-// resolve 把客户端的审批决定交给正在等待的工具调用。
 func (m *mode) resolve(toolCallID string, d protocol.Decision) error {
 	switch d {
 	case protocol.DecisionOnce, protocol.DecisionAlways, protocol.DecisionDeny:
@@ -590,284 +571,168 @@ func (m *mode) resolve(toolCallID string, d protocol.Decision) error {
 	if !ok {
 		return errNoPending
 	}
-	ch <- d // 带 1 个缓冲，不会阻塞
+	ch <- d
 	return nil
 }
 
-// ---------------------------------------------------------------------------
-// 换会话：new_session / switch_session / fork / clone / branch
-// ---------------------------------------------------------------------------
-
-// replaceSession 在空闲时换成 open 打开的会话，并发出 session_loaded。
-// 整个过程持有 m.mu：换会话很快（读一个文件），这样也不会有一条 prompt 插到中间。
-func (m *mode) replaceSession(id, t string, open func() (protocol.Runner, error), data any) (Response, bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.running {
-		return fail(id, t, errRunning), true
-	}
-	r, err := open()
-	if err != nil {
-		return fail(id, t, err), true
-	}
-	m.setRunnerLocked(r)
-	m.emit(loadedEvent(r))
-	return success(id, t, data), true
-}
-
-// fork 对应 pi 的 fork / clone 命令：分出一个新会话并切换过去（pi 也是切换过去；Web 模式里原会话还开着，
-// 这里只有一个"当前会话"，原会话留在磁盘上，可以用 switch_session 回去）。
-// fork 的 entryId 是一条用户消息的条目 ID（get_fork_messages 给出），回应里的 text 是那条消息的文字。
-func (m *mode) fork(id, t, entryID string, clone bool) Response {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.running {
-		return fail(id, t, errRunning)
-	}
-	f, ok := m.runner.(protocol.Forker)
-	if !ok {
-		return fail(id, t, errNoSupport(t))
-	}
-	var ts int64
-	if !clone {
-		var err error
-		if ts, err = userMessageTimestamp(m.runner, entryID); err != nil {
-			return fail(id, t, err)
-		}
-	}
-	res, err := f.Fork(ts, clone)
-	if err != nil {
-		return fail(id, t, err)
-	}
-	m.setRunnerLocked(res.Runner)
-	m.emit(loadedEvent(res.Runner))
-	if clone {
-		return success(id, t, map[string]bool{"cancelled": false})
-	}
-	return success(id, t, map[string]any{"text": res.Text, "cancelled": false})
-}
-
-// branch（goPi，对应 Web 的"重新编辑"）：在同一个会话文件里从某条用户消息重新开始，之后的内容不再是当前路线。
-// 回应里的 text 是那条消息的文字，客户端放回输入框；之后发出 session_loaded。
-func (m *mode) branch(id, t, entryID string) Response {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.running {
-		return fail(id, t, errRunning)
-	}
-	b, ok := m.runner.(protocol.Brancher)
-	if !ok {
-		return fail(id, t, errNoSupport(t))
-	}
-	ts, err := userMessageTimestamp(m.runner, entryID)
-	if err != nil {
-		return fail(id, t, err)
-	}
-	res, err := b.Branch(ts)
-	if err != nil {
-		return fail(id, t, err)
-	}
-	m.emit(loadedEvent(m.runner))
-	return success(id, t, map[string]string{"text": res.Text})
-}
-
-// ---------------------------------------------------------------------------
-// 查询
-// ---------------------------------------------------------------------------
-
-// state 对应 pi 的 get_state。
 func (m *mode) state() SessionState {
 	m.mu.Lock()
-	r, running, compacting := m.runner, m.running, m.compacting
+	r, running, compacting, approval := m.runner, m.running, m.compacting, m.sessionApproval
 	m.mu.Unlock()
 	st := SessionState{
-		IsStreaming:  running && !compacting,
-		IsCompacting: compacting,
-		// goPi 的插话 / 追加模式在创建会话时定下（agent.Options），都是 pi 的默认值 one-at-a-time，RPC 不能改。
+		SessionApproval:     approval,
+		IsStreaming:         running && !compacting,
+		IsCompacting:        compacting,
 		SteeringMode:        "one-at-a-time",
 		FollowUpMode:        "one-at-a-time",
 		PendingMessageCount: int(m.pendingCount.Load()),
-		MessageCount:        len(transcript(r)),
 	}
-	if sel, ok := r.(protocol.ModelSelector); ok {
-		if c := sel.CurrentModel(); c.Model != "" {
-			st.Model, st.ThinkingLevel = &c, c.ThinkingLevel
-		}
+	stats := r.SessionStats()
+	st.Model = stats.Model
+	if st.Model != nil {
+		st.ThinkingLevel = st.Model.ThinkingLevel
 	}
-	if s, ok := r.(protocol.StatsReporter); ok {
-		stats := s.SessionStats()
-		st.SessionFile, st.SessionID, st.AutoCompactionEnabled = stats.SessionFile, stats.SessionID, stats.AutoCompaction
+	if m.history != nil {
+		st.Stats = &stats
 	}
-	if n, ok := r.(protocol.SessionNamer); ok {
-		st.SessionName = n.SessionName()
+	st.SessionFile, st.SessionID, st.AutoCompactionEnabled = stats.SessionFile, stats.SessionID, stats.AutoCompaction
+	st.MessageCount = stats.BranchMessages
+	st.SessionName = r.Core().SessionName()
+	if m.host != nil {
+		st.ApprovalMode = m.host.ApprovalMode()
 	}
 	return st
 }
 
-// thinkingLevels 是当前模型可选的思考强度。
-func (m *mode) thinkingLevels() []string {
+func (m *mode) modelCommand(cmd Command) Response {
+	id, t := cmd.ID, cmd.Type
 	sel, ok := m.current().(protocol.ModelSelector)
-	if !ok || m.host == nil {
-		return []string{string(ai.ThinkingOff)}
-	}
-	c := sel.CurrentModel()
-	levels := m.host.ThinkingLevels(c.Provider, c.Model)
-	if len(levels) == 0 {
-		return []string{string(ai.ThinkingOff)}
-	}
-	return levels
-}
-
-// cycleThinkingLevel 对应 pi 的 cycle_thinking_level：换到下一个可选的思考强度；只有一个可选时回 data: null。
-func (m *mode) cycleThinkingLevel(id, t string) Response {
-	sel, ok := m.current().(protocol.ModelSelector)
-	if !ok {
+	if !ok && t != "get_available_thinking_levels" {
 		return fail(id, t, errNoSupport(t))
 	}
-	levels := m.thinkingLevels()
+	switch t {
+	case "set_model":
+		if err := sel.SelectModel(protocol.ModelChoice{Provider: cmd.Provider, Model: cmd.ModelID}, true); err != nil {
+			return fail(id, t, fmt.Errorf("Model not found: %s/%s (%w)", cmd.Provider, cmd.ModelID, err))
+		}
+		return success(id, t, sel.CurrentModel())
+	case "set_thinking_level":
+		if err := sel.SelectModel(protocol.ModelChoice{ThinkingLevel: cmd.Level}, true); err != nil {
+			return fail(id, t, err)
+		}
+		return success(id, t, nil)
+	}
+	var levels []string
+	var current protocol.ModelChoice
+	if ok && m.host != nil {
+		current = sel.CurrentModel()
+		levels = m.host.ThinkingLevels(current.Provider, current.Model)
+	}
+	if len(levels) == 0 {
+		levels = []string{string(ai.ThinkingOff)}
+	}
+	if t == "get_available_thinking_levels" {
+		return success(id, t, map[string][]string{"levels": levels})
+	}
 	if len(levels) <= 1 {
 		return success(id, t, jsonNull)
 	}
-	cur := sel.CurrentModel().ThinkingLevel
-	next := levels[0]
-	for i, l := range levels {
-		if l == cur {
-			next = levels[(i+1)%len(levels)]
-			break
-		}
-	}
+	next := levels[(slices.Index(levels, current.ThinkingLevel)+1)%len(levels)]
 	if err := sel.SelectModel(protocol.ModelChoice{ThinkingLevel: next}, true); err != nil {
 		return fail(id, t, err)
 	}
 	return success(id, t, map[string]string{"level": next})
 }
 
-// historyReader 是 Runner 可选实现的接口：当前路线上显示的消息和它们的会话条目 ID（session.HistoryEntries）。
-type historyReader interface {
-	HistoryEntries() []session.HistoryEntry
-}
-
-// forkMessage 是 get_fork_messages 的一项（pi 的 getUserMessagesForForking）。
-type forkMessage struct {
-	EntryID string `json:"entryId"`
-	Text    string `json:"text"`
-}
-
-// forkMessages 列出当前路线上可以作为 fork / branch 起点的用户消息。
-func forkMessages(r protocol.Runner) []forkMessage {
-	out := []forkMessage{}
-	h, ok := r.(historyReader)
-	if !ok {
-		return out
-	}
-	for _, e := range h.HistoryEntries() {
-		u, ok := e.Message.(*ai.UserMessage)
-		if !ok {
-			continue
-		}
-		if _, isSummary := session.SummaryOf(u); !isSummary { // 压缩摘要也是一条 user 消息，不能当起点
-			out = append(out, forkMessage{EntryID: e.ID, Text: textOf(u.Content)})
-		}
-	}
-	return out
-}
-
-// userMessageTimestamp 把条目 ID 换成那条用户消息的 timestamp：goPi 的 Forker / Brancher 按 timestamp 找消息
-// （Web 前端只拿得到消息本身），RPC 沿用 pi 的条目 ID，在这里转换。
-func userMessageTimestamp(r protocol.Runner, entryID string) (int64, error) {
-	if entryID == "" {
-		return 0, errors.New("entryId is required")
-	}
-	if h, ok := r.(historyReader); ok {
-		for _, e := range h.HistoryEntries() {
-			if u, ok := e.Message.(*ai.UserMessage); ok && e.ID == entryID {
-				return u.Timestamp, nil
-			}
-		}
-	}
-	return 0, fmt.Errorf("Entry not found: %s", entryID)
-}
-
-// transcript 是界面要显示的全部消息（pi 的 session.messages）。
-func transcript(r protocol.Runner) []ai.Message {
-	if t, ok := r.(protocol.TranscriptReader); ok {
-		if msgs := t.Transcript(); msgs != nil {
-			return msgs
-		}
-	}
-	return []ai.Message{}
-}
-
-// lastAssistantText 对应 pi 的 getLastAssistantText：最后一条有文字的 assistant 消息的文字；没有时为 nil（JSON 的 null）。
-func lastAssistantText(r protocol.Runner) *string {
-	msgs := transcript(r)
-	for i := len(msgs) - 1; i >= 0; i-- {
-		a, ok := msgs[i].(*ai.AssistantMessage)
-		if !ok {
-			continue
-		}
-		if text := textOf(a.Content); text != "" {
-			return &text
-		}
-	}
-	return nil
-}
-
-// loadedEvent 生成 session_loaded（和 server.Session.loadedEvent 相同，多一个会话 ID）。
-func loadedEvent(r protocol.Runner) protocol.SessionLoadedEvent {
-	ev := protocol.SessionLoadedEvent{Messages: transcript(r)}
-	if s, ok := r.(protocol.StatsReporter); ok {
-		ev.SessionID = s.SessionStats().SessionID
-	}
-	if reporter, ok := r.(protocol.UsageReporter); ok {
-		usage, compactions := reporter.SessionUsage()
-		ev.Usage = &usage
-		ev.CompactionUsage = compactions
-	}
-	if timer, ok := r.(protocol.TaskTimer); ok {
-		ev.TaskDurations = timer.TaskDurations()
-	}
-	return ev
-}
-
-// ---------------------------------------------------------------------------
-// 输出
-// ---------------------------------------------------------------------------
-
-// emit 是交给 agent 的 RunIO.Emit：把事件写成一行。它可能在持有 m.mu 时被调用，所以自己不拿 m.mu。
 func (m *mode) emit(ev any) {
 	if q, ok := ev.(protocol.QueueUpdateEvent); ok {
 		m.pendingCount.Store(int64(len(q.Steering) + len(q.FollowUp)))
+		if m.history != nil && len(q.Returned) > 0 {
+			for _, draft := range q.Returned {
+				m.out.write(map[string]any{"type": protocol.PromptReturned, "text": draft.Text, "images": draft.Images})
+			}
+			q.Discarded = nil
+			ev = q
+		}
 	}
 	m.out.write(ev)
 }
 
-// reply 写一条回应。
 func (m *mode) reply(r Response) { m.out.write(r) }
 
-// writer 把记录一行一行地写出去。agent 并行执行工具时事件来自多个 goroutine，加锁保证每行完整。
-//
-// 背压：写 stdout 的管道满了时 Write 会阻塞，于是 agent 的 Emit 也阻塞，agent 自然就慢下来
-// （pi 要专门等 waitForRawStdoutBackpressure，Go 的阻塞写天然就是这样）。
+// A stalled peer must not hold the session lock. Bound queued bytes and
+// fail the connection on overflow rather than silently dropping events.
+func newWriter(out io.Writer, cancel context.CancelFunc) *writer {
+	w := &writer{w: out, lines: make(chan []byte, 4096), done: make(chan struct{}), cancel: cancel}
+	go func() {
+		defer close(w.done)
+		for line := range w.lines {
+			n, err := out.Write(line)
+			w.pending.Add(-int64(len(line)))
+			if err == nil && n != len(line) {
+				err = io.ErrShortWrite
+			}
+			if err != nil {
+				w.fail(err)
+				return
+			}
+		}
+	}()
+	return w
+}
+
+func (w *writer) fail(err error) {
+	w.once.Do(func() { w.err = err; w.cancel() })
+}
+func (w *writer) finish() error {
+	w.mu.Lock()
+	w.closed = true
+	close(w.lines)
+	w.mu.Unlock()
+	select {
+	case <-w.done:
+		return w.err
+	case <-time.After(5 * time.Second):
+		return errors.New("RPC output did not drain")
+	}
+}
+
 type writer struct {
-	mu sync.Mutex
-	w  io.Writer
+	closed  bool
+	lines   chan []byte
+	done    chan struct{}
+	pending atomic.Int64
+	cancel  context.CancelFunc
+	once    sync.Once
+	err     error
+	mu      sync.Mutex
+	w       io.Writer
 }
 
 func (w *writer) write(v any) {
 	line, err := serializeJSONLine(v)
 	if err != nil {
-		// 序列化失败说明代码有 bug；写一个能看出问题的事件，比让整个进程崩溃好。
 		line, _ = serializeJSONLine(map[string]string{"type": "marshal_error", "error": err.Error()})
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.w.Write(line) // 客户端关了 stdout 时写会失败；那时也没有人可以告诉了，读 stdin 很快会遇到 EOF
+	if w.closed {
+		return
+	}
+	if w.lines == nil {
+		_, w.err = w.w.Write(line)
+		return
+	}
+	if w.pending.Add(int64(len(line))) <= 128<<20 {
+		select {
+		case w.lines <- line:
+			return
+		default:
+		}
+	}
+	w.pending.Add(-int64(len(line)))
+	w.fail(errors.New("RPC output queue full"))
 }
-
-// ---------------------------------------------------------------------------
-// 小工具
-// ---------------------------------------------------------------------------
 
 func success(id, command string, data any) Response {
 	return Response{ID: id, Type: "response", Command: command, Success: true, Data: data}
@@ -881,7 +746,6 @@ func errNoSupport(command string) error {
 	return fmt.Errorf("this session does not support %s", command)
 }
 
-// userMessage 组成用户消息：文字在前，图片在后（只有图片时不放空的文字块），和 server 的 userMessage 相同。
 func userMessage(text string, images []ai.ImageContent) *ai.UserMessage {
 	m := &ai.UserMessage{Timestamp: time.Now().UnixMilli()}
 	if text != "" || len(images) == 0 {
@@ -893,7 +757,6 @@ func userMessage(text string, images []ai.ImageContent) *ai.UserMessage {
 	return m
 }
 
-// textOf 拼起内容块里的文字。
 func textOf(content []ai.Content) string {
 	var b strings.Builder
 	for _, c := range content {
@@ -904,16 +767,9 @@ func textOf(content []ai.Content) string {
 	return b.String()
 }
 
-func nonNil(s []string) []string {
+func nonNil[T any](s []T) []T {
 	if s == nil {
-		return []string{}
-	}
-	return s
-}
-
-func nonNilModels(s []ModelInfo) []ModelInfo {
-	if s == nil {
-		return []ModelInfo{}
+		return []T{}
 	}
 	return s
 }

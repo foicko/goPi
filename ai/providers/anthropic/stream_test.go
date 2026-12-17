@@ -9,7 +9,6 @@ import (
 	"gopi/ai"
 )
 
-// runTranslator 不经过 HTTP，直接用录制的 SSE 文件驱动 translator（T1.5）。
 func runTranslator(t *testing.T, file string) (*ai.AssistantMessage, []ai.Event) {
 	t.Helper()
 	f, err := os.Open(file)
@@ -20,7 +19,7 @@ func runTranslator(t *testing.T, file string) (*ai.AssistantMessage, []ai.Event)
 	out := &ai.AssistantMessage{Content: []ai.Content{}}
 	var events []ai.Event
 	tr := newTranslator(out, func(ev ai.Event) bool { events = append(events, ev); return true })
-	if err := tr.translate(context.Background(), f, nil); err != nil {
+	if err := tr.translate(context.Background(), f); err != nil {
 		t.Fatalf("translate: %v", err)
 	}
 	if err := tr.finish(); err != nil {
@@ -29,7 +28,6 @@ func runTranslator(t *testing.T, file string) (*ai.AssistantMessage, []ai.Event)
 	return out, events
 }
 
-// compress 把连续相同的事件类型合并成一个，便于断言整体顺序。
 func compress(events []ai.Event) string {
 	var parts []string
 	for _, ev := range events {
@@ -41,7 +39,6 @@ func compress(events []ai.Event) string {
 	return strings.Join(parts, " ")
 }
 
-// 用录制的纯文本回复（thinking + text）检查事件顺序、最终内容和 usage。
 func TestTranslateRecordedText(t *testing.T) {
 	out, events := runTranslator(t, "testdata/text.sse")
 
@@ -58,7 +55,6 @@ func TestTranslateRecordedText(t *testing.T) {
 	if got := out.Text(); got != "Go 是一种由 Google 开发的、语法简洁、原生支持并发和垃圾回收的静态类型编译型编程语言，常用于后端服务、云原生和网络编程。" {
 		t.Fatalf("text = %q", got)
 	}
-	// text_end / thinking_end 带的是完整内容
 	for _, ev := range events {
 		if ev.Type == ai.EventTextEnd && ev.Content != out.Text() {
 			t.Fatalf("text_end content = %q", ev.Content)
@@ -76,7 +72,6 @@ func TestTranslateRecordedText(t *testing.T) {
 	}
 }
 
-// 用录制的工具调用回复检查：两个并排的工具调用，参数被正确拼接并解析成 JSON 对象。
 func TestTranslateRecordedToolCalls(t *testing.T) {
 	out, events := runTranslator(t, "testdata/tool.sse")
 
@@ -98,7 +93,6 @@ func TestTranslateRecordedToolCalls(t *testing.T) {
 			t.Errorf("call %d = %+v", i, calls[i])
 		}
 	}
-	// toolcall_start 带 id 和名字（UI 要用）；toolcall_end 带解析好的完整调用
 	var starts, ends int
 	for _, ev := range events {
 		switch ev.Type {
@@ -125,7 +119,6 @@ func TestTranslateRecordedToolCalls(t *testing.T) {
 	}
 }
 
-// 严格解析的各种情况：空、合法对象、半截 JSON、不是对象（例如数组）。
 func TestParseArguments(t *testing.T) {
 	cases := []struct {
 		in, args string
@@ -134,9 +127,9 @@ func TestParseArguments(t *testing.T) {
 		{``, `{}`, false},
 		{`  `, `{}`, false},
 		{`{"path": "go.mod"}`, `{"path": "go.mod"}`, false},
-		{`{"pa`, `{}`, true},  // 被截断
-		{`["a"]`, `{}`, true}, // 不是对象
-		{`null`, `{}`, true},  // 不是对象
+		{`{"pa`, `{}`, true},
+		{`["a"]`, `{}`, true},
+		{`null`, `{}`, true},
 	}
 	for _, c := range cases {
 		args, errMsg := ai.ParseToolArguments(c.in)
@@ -146,7 +139,6 @@ func TestParseArguments(t *testing.T) {
 	}
 }
 
-// Anthropic 的每种 stop_reason 都映射到统一的 StopReason；不认识的值要报错而不是瞎猜。
 func TestMapStopReason(t *testing.T) {
 	cases := map[string]ai.StopReason{
 		"end_turn": ai.StopReasonStop, "max_tokens": ai.StopReasonLength, "tool_use": ai.StopReasonToolUse,

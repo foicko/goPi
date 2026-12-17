@@ -1,4 +1,3 @@
-// 【RPC 模式】本文件属于 2026-12-10 移植的 RPC 模式（分支 rpc-mode，回退点是标签 pre-rpc-mode）。
 package rpc
 
 import (
@@ -7,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net/http/httptrace"
 	"strings"
 	"testing"
 	"time"
@@ -25,7 +25,6 @@ import (
 // ---------------------------------------------------------------------------
 
 func TestReadJSONLinesFraming(t *testing.T) {
-	// big 超过 bufio.Scanner 默认的 64 KiB 上限；input 里有 CRLF、空行、行内 U+2028，最后一行没有 \n。
 	big := strings.Repeat("x", 200_000)
 	input := "{\"a\":1}\r\n\n{\"b\":\" \"}\n{\"c\":\"" + big + "\"}"
 	var got []string
@@ -56,19 +55,15 @@ func TestSerializeJSONLineEscapesLineSeparators(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// 测试用的客户端：像宿主程序那样写命令、读一行行输出
-// ---------------------------------------------------------------------------
-
 type client struct {
 	t     *testing.T
 	in    *io.PipeWriter
 	lines chan json.RawMessage
 	done  chan error
-	all   []json.RawMessage // 读到的全部记录（回应 + 事件）
+	all   []json.RawMessage
 }
 
-func startRPC(t *testing.T, runner protocol.Runner, needs func(string) bool) *client {
+func startRPC(t *testing.T, runner coding.Runtime, needs func(string) bool) *client {
 	t.Helper()
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
@@ -97,7 +92,6 @@ func (c *client) send(cmd string) {
 	}
 }
 
-// next 读下一条记录，最多等 5 秒。
 func (c *client) next() map[string]any {
 	c.t.Helper()
 	select {
@@ -117,7 +111,6 @@ func (c *client) next() map[string]any {
 	}
 }
 
-// until 一直读，直到读到 pred 为真的记录，返回它。
 func (c *client) until(pred func(map[string]any) bool) map[string]any {
 	c.t.Helper()
 	for {
@@ -135,7 +128,6 @@ func isResponse(id string) func(map[string]any) bool {
 	return func(v map[string]any) bool { return v["type"] == "response" && v["id"] == id }
 }
 
-// events 返回读到的事件（去掉回应），用来跑 protocol.CheckStream。
 func (c *client) checkEvents() {
 	c.t.Helper()
 	var buf bytes.Buffer
@@ -154,11 +146,10 @@ func (c *client) checkEvents() {
 	}
 }
 
-// close 关掉 stdin，等 Run 返回。
 func (c *client) close() {
 	c.t.Helper()
 	c.in.Close()
-	for line := range c.lines { // 读完剩下的输出，Run 才能写完
+	for line := range c.lines {
 		c.all = append(c.all, line)
 	}
 	select {
@@ -171,7 +162,26 @@ func (c *client) close() {
 	}
 }
 
-func newSession(t *testing.T, p *faux.Provider) *coding.AgentSession {
+func TestSessionWithoutModelSelector(t *testing.T) {
+	m := mode{runner: newSession(t, faux.New())}
+	resp, _ := m.handle(context.Background(), Command{Type: "get_available_thinking_levels"})
+	if levels := resp.Data.(map[string][]string)["levels"]; len(levels) != 1 || levels[0] != "off" {
+		t.Fatalf("levels = %v", levels)
+	}
+	for _, command := range []string{"set_model", "set_thinking_level", "cycle_thinking_level"} {
+		resp, _ := m.handle(context.Background(), Command{Type: command})
+		if resp.Success || resp.Error != errNoSupport(command).Error() {
+			t.Fatalf("%s: %+v", command, resp)
+		}
+	}
+}
+
+func newSession(t testing.TB, p *faux.Provider) *coding.AgentSession {
+	t.Helper()
+	return testSession(t, p, session.InMemory("/proj"))
+}
+
+func testSession(t testing.TB, p *faux.Provider, sm *session.Manager) *coding.AgentSession {
 	t.Helper()
 	sh := shell.Shell{Kind: shell.Bash, Path: "bash"}
 	s, err := coding.NewSession(coding.Options{
@@ -180,7 +190,7 @@ func newSession(t *testing.T, p *faux.Provider) *coding.AgentSession {
 		Env:           env.NewMemory("/proj", nil),
 		Shell:         &sh,
 		ThinkingLevel: ai.ThinkingLow,
-	}, session.InMemory("/proj"), ai.RetryPolicy{})
+	}, sm, ai.RetryPolicy{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +286,6 @@ func TestAbortWhileWaitingForApproval(t *testing.T) {
 	c.send(`{"id":"1","type":"prompt","message":"run it"}`)
 	c.until(isType("tool_approval_request"))
 	c.send(`{"id":"2","type":"abort"}`)
-	// abort 的回应要等会话空闲：agent_settled 一定在它前面。
 	var sawSettled bool
 	c.until(func(v map[string]any) bool {
 		if v["type"] == "agent_settled" {
@@ -322,6 +331,10 @@ func TestBadInput(t *testing.T) {
 	if r := c.until(isResponse("n")); r["error"] != "Session name cannot be empty" {
 		t.Fatalf("empty name = %v", r)
 	}
+	c.send(`{"id":"a","type":"set_approval_mode","mode":"yolo"}`)
+	if r := c.until(isResponse("a")); r["error"] != `mode must be "default" or "turbo"` {
+		t.Fatalf("bad approval mode = %v", r)
+	}
 	c.send(`{"id":"h","type":"get_available_models"}`)
 	if r := c.until(isResponse("h")); r["success"] != false {
 		t.Fatalf("no host should fail: %v", r)
@@ -348,13 +361,14 @@ func TestForkSwitchesSessionAndReloads(t *testing.T) {
 	p := faux.New(faux.Reply(faux.Message(faux.Text("one"))), faux.Reply(faux.Message(faux.Text("two"))))
 	c := startRPC(t, newSession(t, p), nil)
 	c.send(`{"id":"1","type":"prompt","message":"first question"}`)
+	first := c.until(isType("message_end"))
 	c.until(isType("agent_settled"))
 	c.send(`{"id":"2","type":"prompt","message":"second question"}`)
 	c.until(isType("agent_settled"))
 
 	c.send(`{"id":"3","type":"get_fork_messages"}`)
 	msgs := c.until(isResponse("3"))["data"].(map[string]any)["messages"].([]any)
-	if len(msgs) != 2 {
+	if len(msgs) != 2 || first["entryId"] != msgs[0].(map[string]any)["entryId"] {
 		t.Fatalf("fork messages = %v", msgs)
 	}
 	second := msgs[1].(map[string]any)
@@ -389,4 +403,256 @@ func TestStdinCloseAbortsTheRun(t *testing.T) {
 		t.Fatalf("last record = %s, want agent_settled aborted", last)
 	}
 	c.checkEvents()
+}
+
+func entriesFromMessages(messages []ai.Message) []session.HistoryEntry {
+	entries := make([]session.HistoryEntry, len(messages))
+	for i, msg := range messages {
+		entries[i].Message = msg
+	}
+	return entries
+}
+
+func TestPagedHistory(t *testing.T) {
+	var messages []ai.Message
+	for i := 0; i < 12; i++ {
+		messages = append(messages, &ai.UserMessage{Timestamp: int64(i)})
+	}
+	messages = append(messages, &ai.AssistantMessage{Content: []ai.Content{ai.ToolCall{ID: "call", Name: "read", Arguments: json.RawMessage("{}")}}}, &ai.ToolResultMessage{ToolCallID: "call", Content: []ai.Content{ai.TextContent{Text: "large-result"}}})
+	for i := 0; i < historyPageSize-1; i++ {
+		messages = append(messages, &ai.UserMessage{Content: []ai.Content{ai.ImageContent{Data: "large-image"}}})
+	}
+	h := &historySnapshot{id: 1, entries: entriesFromMessages(messages)}
+	page := h.page(len(messages))
+	buf, err := json.Marshal(page)
+	if err != nil || bytes.Contains(buf, []byte("large-")) || page["before"] != 12 {
+		t.Fatalf("page boundary or leaked detail: %v %v", page["before"], err)
+	}
+	m := mode{history: h}
+	if m.historyCommand(Command{Type: "history_page", Before: 12, HistoryID: 2}).Success {
+		t.Fatal("accepted stale history")
+	}
+	if got := h.page(12); got["before"] != 0 || len(got["messages"].([]any)) != 12 {
+		t.Fatal("incorrect previous page")
+	}
+	for index, want := range map[int]string{13: "large-result", 14: "large-image"} {
+		r := m.historyCommand(Command{Type: "history_detail", HistoryID: 1, Index: index})
+		data, err := json.Marshal(r.Data)
+		if err != nil || !r.Success || !bytes.Contains(data, []byte(want)) {
+			t.Fatal("missing lazy content")
+		}
+	}
+}
+
+type rejectedPrompt struct{ coding.Runtime }
+
+func (rejectedPrompt) Run(context.Context, protocol.RunRequest, protocol.RunIO) error {
+	return io.ErrUnexpectedEOF
+}
+
+func TestRecoverPromptBeforeFirstEvent(t *testing.T) {
+	c := startRPC(t, rejectedPrompt{newSession(t, faux.New())}, nil)
+	c.send(`{"type":"prompt","message":"keep my draft"}`)
+	event := c.until(isType("queue_update"))
+	if discarded := event["discarded"].([]any); len(discarded) != 1 || discarded[0] != "keep my draft" {
+		t.Fatal(event)
+	}
+	c.until(isType("agent_settled"))
+	c.close()
+	c.checkEvents()
+}
+
+func TestDesktopEditForkPreservesOriginalAndImages(t *testing.T) {
+	r := newSession(t, faux.New())
+	sm := r.Session()
+	for _, msg := range []*ai.UserMessage{
+		{Timestamp: 10, Content: []ai.Content{ai.TextContent{Text: "same"}}},
+		{Timestamp: 20, Content: []ai.Content{ai.TextContent{Text: "same"}, ai.ImageContent{MimeType: "image/png", Data: "YWJj"}}},
+	} {
+		if _, err := sm.AppendMessage(msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := startRPC(t, r, nil)
+	c.next()
+	c.send(`{"type":"fork_for_edit","editTimestamp":20,"id":"edit"}`)
+	loaded := c.until(isType("session_loaded"))
+	if len(loaded["messages"].([]any)) != 1 || len(sm.Transcript()) != 2 {
+		t.Fatal("wrong fork position")
+	}
+	data := c.until(isResponse("edit"))["data"].(map[string]any)
+	if data["text"] != "same" || data["images"].([]any)[0].(map[string]any)["data"] != "YWJj" {
+		t.Fatal(data)
+	}
+	c.send(`{"type":"fork_for_edit","editTimestamp":20,"id":"stale"}`)
+	if c.until(isResponse("stale"))["success"] != false {
+		t.Fatal("stale edit accepted")
+	}
+	c.close()
+}
+
+type desktopPreflight struct{ coding.Runtime }
+
+func (desktopPreflight) Run(ctx context.Context, req protocol.RunRequest, io protocol.RunIO) error {
+	trace := httptrace.ContextClientTrace(ctx)
+	if trace != nil {
+		trace.GetConn("private-address")
+		trace.WroteRequest(httptrace.WroteRequestInfo{})
+	}
+	return context.Canceled
+}
+func TestDesktopStagesAndFailedAttachment(t *testing.T) {
+	runner := desktopPreflight{newSession(t, faux.New())}
+	var output bytes.Buffer
+	cmd := `{"id":"1","type":"prompt","message":"draft","images":[{"type":"image","data":"YWJj","mimeType":"image/png"}]}`
+	m := &mode{out: &writer{w: &output}, history: &historySnapshot{}}
+	m.setRunnerLocked(runner)
+	var c Command
+	if err := json.Unmarshal([]byte(cmd), &c); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.startPrompt(c.Message, c.Images); err != nil {
+		t.Fatal(err)
+	}
+	<-m.done
+	lines := output.String()
+	if strings.Contains(lines, "private-address") || !strings.Contains(lines, "connecting") || !strings.Contains(lines, "waiting") || !strings.Contains(lines, "prompt_returned") || !strings.Contains(lines, "YWJj") {
+		t.Fatal(lines)
+	}
+}
+
+func TestDesktopConversationExportAndUsage(t *testing.T) {
+	messages := []ai.Message{
+		&ai.UserMessage{Timestamp: 1, Content: []ai.Content{ai.TextContent{Text: "中文"}, ai.ImageContent{Data: "secret"}}},
+		&ai.AssistantMessage{Usage: ai.Usage{TotalTokens: 12, Output: 3}, Content: []ai.Content{ai.ThinkingContent{Thinking: "secret"}}},
+		&ai.ToolResultMessage{Content: []ai.Content{ai.TextContent{Text: "secret"}}},
+		&ai.AssistantMessage{Usage: ai.Usage{Input: 1, Output: 3, Reasoning: 2, CacheRead: 4}, Content: []ai.Content{ai.TextContent{Text: "**ok**"}}},
+		&ai.UserMessage{Timestamp: 2},
+		&ai.AssistantMessage{Usage: ai.Usage{TotalTokens: 9}},
+	}
+	h := historySnapshot{durations: map[int64]int64{1: 100, 2: 200}, entries: entriesFromMessages(messages)}
+	row := h.page(1)["messages"].([]any)[0].(map[string]any)
+	if usage := row["taskUsage"].(ai.Usage); row["taskTokens"] != 20 || usage.Output != 6 || usage.CacheRead != 4 || usage.Input != 1 {
+		t.Fatalf("split turn: %v", row)
+	}
+	if got := conversationMarkdown(messages); got != "# goPi 会话\n\n## 用户\n\n中文\n[图片已省略]\n\n## 助手\n\n**ok**\n" {
+		t.Fatalf("export: %q", got)
+	}
+}
+
+func TestPagedCompactionUsesStoredEntryType(t *testing.T) {
+	r := newSession(t, faux.New())
+	sm := r.Session()
+	userID, err := sm.AppendMessage(session.CompactionSummaryMessage("user input", 123))
+	if err != nil {
+		t.Fatal(err)
+	}
+	summaryID, err := sm.AppendCompaction("checkpoint", userID, 100, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := mode{history: &historySnapshot{}}
+	rows := m.loadedEvent(r).(map[string]any)["messages"].([]any)
+	if len(rows) != 2 || rows[0].(map[string]any)["role"] != ai.RoleUser || rows[0].(map[string]any)["entryId"] != userID {
+		t.Fatal(rows)
+	}
+	summary := rows[1].(map[string]any)
+	if summary["role"] != "compaction" || summary["summary"] != "checkpoint" || summary["content"] != nil {
+		t.Fatal(summary)
+	}
+	if forks := forkMessages(r); len(forks) != 1 || forks[0].EntryID != userID {
+		t.Fatal(forks)
+	}
+	if _, err := r.Branch(summaryID); err == nil {
+		t.Fatal("compaction accepted as branch target")
+	}
+	if _, _, err := editTarget(r, Command{EditTimestamp: 123}); err != nil {
+		t.Fatal(err)
+	}
+	full := (&mode{}).loadedEvent(r).(protocol.SessionLoadedEvent)
+	if sum, ok := session.SummaryOf(full.Messages[1]); !ok || sum != "checkpoint" {
+		t.Fatal("unpaged transcript changed")
+	}
+}
+
+func BenchmarkPagedSessionRestore(b *testing.B) {
+	r := newSession(b, faux.New())
+	sm := r.Session()
+	now := time.Now().UnixMilli()
+	for i := range 5000 {
+		if _, err := sm.AppendMessage(&ai.UserMessage{Timestamp: now + int64(i)*2, Content: []ai.Content{ai.TextContent{Text: "input"}}}); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := sm.AppendMessage(&ai.AssistantMessage{Timestamp: now + int64(i)*2 + 1, Content: []ai.Content{ai.TextContent{Text: "answer"}}, Usage: ai.Usage{Input: 20, Output: 5}}); err != nil {
+			b.Fatal(err)
+		}
+	}
+	m := mode{runner: r, history: &historySnapshot{}}
+	b.ReportAllocs()
+	for b.Loop() {
+		m.loadedEvent(r)
+		if st := m.state(); st.MessageCount != 10000 {
+			b.Fatal(st.MessageCount)
+		}
+	}
+}
+
+func TestPagedStateSeparatesActiveBranchFromSessionTotals(t *testing.T) {
+	r := newSession(t, faux.New())
+	sm := r.Session()
+	root, err := sm.AppendMessage(&ai.UserMessage{Timestamp: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sm.AppendMessage(&ai.AssistantMessage{Usage: ai.Usage{Input: 10}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sm.AppendMessage(&ai.UserMessage{Timestamp: 200}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sm.Branch(root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sm.AppendCompaction("summary", root, 5, nil, &ai.Usage{Output: 2}); err != nil {
+		t.Fatal(err)
+	}
+	m := mode{runner: r, history: &historySnapshot{}}
+	page := m.loadedEvent(r).(map[string]any)
+	state := m.state()
+	if state.MessageCount != 2 || state.Stats == nil || state.Stats.TotalMessages != 3 || state.Stats.Tokens.TotalTokens != 12 || state.Stats.SessionID != state.SessionID {
+		t.Fatalf("invalid paged state: %+v, stats: %+v", state, state.Stats)
+	}
+	if len(page["messages"].([]any)) != 2 || page["usage"].(*ai.Usage).TotalTokens != 12 {
+		t.Fatal(page)
+	}
+	m.history = nil
+	full := m.loadedEvent(r).(protocol.SessionLoadedEvent)
+	if len(full.Messages) != 2 || len(full.CompactionUsage) != 1 || full.Usage.TotalTokens != 12 || len(full.TaskDurations) != 1 {
+		t.Fatal(full)
+	}
+	data, err := json.Marshal(m.state())
+	if err != nil || bytes.Contains(data, []byte(`"stats"`)) {
+		t.Fatalf("unexpected default state: %s, %v", data, err)
+	}
+}
+
+func TestWriterReportsBrokenPipe(t *testing.T) {
+	r, w := io.Pipe()
+	r.Close()
+	defer w.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	output := newWriter(w, cancel)
+	output.write(map[string]string{"type": "test"})
+	if err := output.finish(); err == nil || ctx.Err() == nil {
+		t.Fatal(err, ctx.Err())
+	}
+}
+func TestPagedQueueRestoresImages(t *testing.T) {
+	var buf bytes.Buffer
+	m := mode{out: &writer{w: &buf}, history: &historySnapshot{}}
+	m.emit(protocol.QueueUpdateEvent{Discarded: []string{"placeholder"}, Returned: []protocol.ReturnedPrompt{{Text: "draft", Images: []ai.ImageContent{{Data: "YWJj", MimeType: "image/png"}}}}})
+	if got := buf.String(); strings.Contains(got, "placeholder") || !strings.Contains(got, "YWJj") || !strings.Contains(got, protocol.PromptReturned) {
+		t.Fatal(got)
+	}
 }

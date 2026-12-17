@@ -23,8 +23,10 @@ func TestCompactionBetweenToolTurns(t *testing.T) {
 		fail       bool
 		cancel     bool
 		queue      bool
+		clear      bool
 	}{
 		{name: "reuses prefix and preserves queued messages", resultSize: 10000, queue: true},
+		{name: "clear steering during compaction", resultSize: 10000, clear: true},
 		{name: "under threshold", resultSize: 10},
 		{name: "tool ends the run", resultSize: 10000, terminate: true},
 		{name: "summary fails and old context continues", resultSize: 10000, fail: true},
@@ -33,6 +35,12 @@ func TestCompactionBetweenToolTurns(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			p := faux.New(faux.Reply(faux.Message(faux.ToolCallWithID("call-1", "report", nil))))
 			sm := session.InMemory("/proj")
+			if _, err := sm.AppendMessage(&ai.UserMessage{Content: []ai.Content{faux.Text("an earlier completed question")}}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := sm.AppendMessage(faux.Message(faux.Text("an earlier answer"))); err != nil {
+				t.Fatal(err)
+			}
 			s := newTestSession(t, p, sm, ai.RetryPolicy{})
 			model := s.Agent().State().Model
 			model.API, model.ContextWindow = ai.APIAnthropicMessages, 20_000
@@ -52,7 +60,7 @@ func TestCompactionBetweenToolTurns(t *testing.T) {
 				p.Push(func(conv ai.Context) *ai.AssistantMessage {
 					first := p.Calls()[0]
 					if conv.SystemPrompt != first.SystemPrompt || !reflect.DeepEqual(conv.Tools, first.Tools) ||
-						len(conv.Messages) != 2 || !reflect.DeepEqual(conv.Messages[:1], first.Messages) {
+						len(conv.Messages) != len(first.Messages)+1 || !reflect.DeepEqual(conv.Messages[:len(first.Messages)], first.Messages) {
 						t.Fatal("summary did not preserve the original request")
 					}
 					if tc.fail {
@@ -75,7 +83,7 @@ func TestCompactionBetweenToolTurns(t *testing.T) {
 				rec.Emit(event)
 				switch event.(type) {
 				case agent.TurnEnd:
-					if tc.queue && count(rec.Types(), protocol.TurnEnd) == 1 {
+					if (tc.queue || tc.clear) && count(rec.Types(), protocol.TurnEnd) == 1 {
 						if err := s.Steer("steer before compaction", nil); err != nil {
 							t.Fatal(err)
 						}
@@ -83,6 +91,12 @@ func TestCompactionBetweenToolTurns(t *testing.T) {
 				case protocol.CompactionStartEvent:
 					if tc.cancel {
 						cancel()
+					}
+					if tc.clear {
+						steering, follow := s.ClearQueue()
+						if len(steering) != 1 || steering[0] != "steer before compaction" || len(follow) != 0 {
+							t.Fatalf("cleared %v / %v", steering, follow)
+						}
 					}
 					if tc.queue {
 						if err := s.FollowUp("follow up during compaction", nil); err != nil {
@@ -122,8 +136,15 @@ func TestCompactionBetweenToolTurns(t *testing.T) {
 			if summarized == tc.fail || (sm.LatestCompaction() != nil) == tc.fail {
 				t.Fatal("compaction did not install the expected history")
 			}
-			if result, ok := next[2].(*ai.ToolResultMessage); !ok || result.ToolCallID != "call-1" {
+			resultIndex := len(next) - 1
+			if tc.queue {
+				resultIndex--
+			}
+			if result, ok := next[resultIndex].(*ai.ToolResultMessage); !ok || result.ToolCallID != "call-1" {
 				t.Fatal("continuation lost the completed tool result")
+			}
+			if u, ok := next[resultIndex-2].(*ai.UserMessage); !ok || u.Content[0] != faux.Text("initial question") {
+				t.Fatal("continuation lost the original user request")
 			}
 			if tc.queue {
 				steer := next[len(next)-1].(*ai.UserMessage)

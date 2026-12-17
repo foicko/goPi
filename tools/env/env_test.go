@@ -12,9 +12,6 @@ import (
 	"gopi/tools/shell"
 )
 
-// 同一组行为断言跑在两种实现上，保证 Memory 的语义和真实磁盘一致。
-// eachEnv 把同一个测试函数分别跑在 Local（真实临时目录）和 Memory 上：
-// 如果 Memory 的行为和真实文件系统不一致，用户写工具测试时就会被误导。
 func eachEnv(t *testing.T, fn func(t *testing.T, e Env)) {
 	t.Run("Local", func(t *testing.T) {
 		l, err := NewLocal(t.TempDir())
@@ -26,7 +23,6 @@ func eachEnv(t *testing.T, fn func(t *testing.T, e Env)) {
 	t.Run("Memory", func(t *testing.T) { fn(t, NewMemory("", nil)) })
 }
 
-// 读不存在的文件、写入时自动建目录、Stat、ReadDir 的排序和目录标记、各种错误情况。
 func TestEnvFileOps(t *testing.T) {
 	ctx := context.Background()
 	eachEnv(t, func(t *testing.T, e Env) {
@@ -89,7 +85,6 @@ func TestEnvCancelledContext(t *testing.T) {
 	})
 }
 
-// Windows 风格的路径（反斜杠、盘符）在 Memory 里也能用，统一成正斜杠。
 func TestMemoryPaths(t *testing.T) {
 	m := NewMemory(`C:\work`, map[string]string{"src/main.go": "package main"})
 	if m.Cwd() != "/C:/work" {
@@ -107,7 +102,6 @@ func TestMemoryPaths(t *testing.T) {
 	}
 }
 
-// Memory 的 Exec 不执行真命令，而是交给测试写的 ExecFunc，并记录每次请求。
 func TestMemoryExec(t *testing.T) {
 	m := NewMemory("/work", nil)
 	if _, err := m.Exec(context.Background(), shell.Request{Command: "ls"}); err == nil {
@@ -132,5 +126,41 @@ func TestLocalExecUsesCwd(t *testing.T) {
 	res, err := l.Exec(context.Background(), shell.Request{Command: "ls"})
 	if err != nil || !strings.Contains(res.Output, "here.txt") {
 		t.Fatalf("res=%+v err=%v", res, err)
+	}
+}
+
+func TestLocalReplaceConflictAndLink(t *testing.T) {
+	dir := t.TempDir()
+	e, err := NewLocal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = e.WriteFile(t.Context(), "target", []byte("external")); err != nil {
+		t.Fatal(err)
+	}
+	if err = e.ReplaceIfUnchanged(t.Context(), "target", []byte("replacement"), []byte("old")); err == nil {
+		t.Fatal("overwrote external changes")
+	}
+	b, err := e.ReadFile(t.Context(), "target")
+	if err != nil || string(b) != "external" {
+		t.Fatal(err, string(b))
+	}
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 1 {
+		t.Fatal(entries)
+	}
+	link := filepath.Join(dir, "link")
+	if err = os.Symlink("target", link); err != nil {
+		t.Skip(err)
+	}
+	if err = e.ReplaceIfUnchanged(t.Context(), link, []byte("new"), b); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = os.Readlink(link); err != nil {
+		t.Fatal(err)
+	}
+	b, err = e.ReadFile(t.Context(), "target")
+	if err != nil || string(b) != "new" {
+		t.Fatal(err, string(b))
 	}
 }

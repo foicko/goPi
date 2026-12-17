@@ -1,23 +1,5 @@
 package tools
 
-// 对应 pi 的 packages/coding-agent/src/core/tools/bash.ts（和 powershell.ts、output-accumulator.ts 里工具层的部分）：
-//
-//	NewShellTool         ← createShellToolDefinition（bash 和 powershell 共用，按 shell 的种类选配置）
-//	BashPrompt           ← bashToolSystemPromptContribution
-//	PowerShellPrompt     ← powershellToolSystemPromptContribution
-//	BashDetails          ← BashToolDetails
-//	resolveTimeout       ← resolveTimeoutMs
-//	bashUpdateThrottle   ← BASH_UPDATE_THROTTLE_MS
-//
-// 进程层（找 shell、启动、超时、杀整棵进程树、解码 GBK）在 tools/shell，这里只做工具层：
-//
-//   - 边跑边把输出交给界面（onUpdate），但最多每 100ms 一次：命令每秒可能输出上千行，每行一个事件会把界面和事件日志淹没；
-//   - 输出从尾部截断（TruncateTail）：命令的错误和最终结果通常在最后；
-//   - 截断了就把完整输出存进临时文件，并把路径告诉模型，它需要时可以自己用 read 去看；
-//   - 退出码非 0 是一个"失败但有输出"的结果（IsError），中断和超时则是 error（带上到那时为止的输出）。
-//
-// pi 还会把会话信息放进 PI_* 环境变量并在 prompt 里提一句；goPi 没有这些变量，所以也没有那条准则。
-
 import (
 	"context"
 	"encoding/json"
@@ -39,16 +21,14 @@ import (
 
 const (
 	bashUpdateThrottle = 100 * time.Millisecond
-	maxTimeoutMs       = 2_147_483_647 // pi 的上限：setTimeout 能接受的最大毫秒数
+	maxTimeoutMs       = 2_147_483_647
 )
 
-// BashPrompt / PowerShellPrompt 是 shell 工具在 system prompt 里的说明。
 var (
 	BashPrompt       = PromptContribution{Snippet: "Execute bash commands (ls, grep, find, etc.)"}
 	PowerShellPrompt = PromptContribution{Snippet: "Execute PowerShell commands"}
 )
 
-// BashDetails 是 shell 工具结果的 details：只在截断时有内容。
 type BashDetails struct {
 	Truncation     *Truncation `json:"truncation,omitempty"`
 	FullOutputPath string      `json:"fullOutputPath,omitempty"`
@@ -63,12 +43,10 @@ var bashSchema = json.RawMessage(`{
   "required": ["command"]
 }`)
 
-// shellToolConfig 是 bash 和 powershell 两个工具不同的地方（pi 的 ShellToolConfig）。
 type shellToolConfig struct {
 	name, shellName, tempFilePrefix string
 }
 
-// ShellToolName 返回给定 shell 对应的工具名："bash" 或 "powershell"。
 func ShellToolName(sh shell.Shell) string {
 	return configFor(sh).name
 }
@@ -80,7 +58,6 @@ func configFor(sh shell.Shell) shellToolConfig {
 	return shellToolConfig{name: "bash", shellName: "bash", tempFilePrefix: "gopi-bash"}
 }
 
-// NewShellTool 创建执行命令的工具。sh 是要用的 shell：Git Bash / sh 时工具叫 bash，PowerShell 时叫 powershell。
 func NewShellTool(e env.Env, sh shell.Shell) *agent.Tool {
 	cfg := configFor(sh)
 	return &agent.Tool{
@@ -105,7 +82,6 @@ func NewShellTool(e env.Env, sh shell.Shell) *agent.Tool {
 	}
 }
 
-// resolveTimeout 校验 timeout 参数（秒），返回 time.Duration；没给时返回 0（不限时，和 pi 一样）。
 func resolveTimeout(timeout *float64) (time.Duration, error) {
 	if timeout == nil {
 		return 0, nil
@@ -134,7 +110,7 @@ func executeShell(ctx context.Context, e env.Env, sh shell.Shell, cfg shellToolC
 
 	up := newThrottledUpdater(onUpdate)
 	defer up.stop()
-	up.reset() // pi 一开始先发一个空的进度，让界面立刻显示"正在运行"
+	up.reset()
 
 	req := shell.Request{
 		Command: command, Timeout: d, Shell: &sh, OnOutput: up.append,
@@ -142,12 +118,10 @@ func executeShell(ctx context.Context, e env.Env, sh shell.Shell, cfg shellToolC
 	}
 	res, err := e.Exec(ctx, req)
 	if err != nil {
-		return agent.ToolResult{}, err // 根本没能启动（找不到 shell 之类）
+		return agent.ToolResult{}, err
 	}
 	up.flush()
 
-	// 中断和超时：到那时为止的输出 + 一行状态。作为 error 返回，结果是 isError。
-	// 没有输出时不写 "(no output)"，只留状态行。
 	switch {
 	case res.Cancelled:
 		text, _ := formatShellOutput(ctx, e, cfg, res, "")
@@ -169,7 +143,6 @@ func executeShell(ctx context.Context, e env.Env, sh shell.Shell, cfg shellToolC
 	return r, nil
 }
 
-// formatShellOutput 截断输出并加上说明；截断时把完整输出写进临时文件。emptyText 是没有输出时显示的文字。
 func formatShellOutput(ctx context.Context, e env.Env, cfg shellToolConfig, res shell.Result, emptyText string) (string, *BashDetails) {
 	output := res.Output
 	tr := TruncateTail(output, TruncationOptions{})
@@ -189,7 +162,7 @@ func formatShellOutput(ctx context.Context, e env.Env, cfg shellToolConfig, res 
 		return text, nil
 	}
 
-	fullPath := saveFullOutput(ctx, e, cfg, output)
+	fullPath := saveFullOutput(context.WithoutCancel(ctx), e, cfg, output)
 	startLine := tr.TotalLines - tr.OutputLines + 1
 	endLine := tr.TotalLines
 	switch {
@@ -208,7 +181,6 @@ func formatShellOutput(ctx context.Context, e env.Env, cfg shellToolConfig, res 
 	return text, &BashDetails{Truncation: &tr, FullOutputPath: fullPath}
 }
 
-// saveFullOutput 把完整输出写进系统临时目录下的一个新文件，返回它的路径；写失败时返回 "(unavailable)"。
 func saveFullOutput(ctx context.Context, e env.Env, cfg shellToolConfig, output string) string {
 	p := filepath.Join(os.TempDir(), fmt.Sprintf("%s-%d.log", cfg.tempFilePrefix, time.Now().UnixNano()))
 	if err := e.WriteFile(ctx, p, []byte(output)); err != nil {
@@ -224,10 +196,6 @@ func appendStatus(text, status string) string {
 	return text + "\n\n" + status
 }
 
-// throttledUpdater 累积命令输出，最多每 bashUpdateThrottle 调用一次 onUpdate（pi 的 scheduleOutputUpdate）。
-//
-// 输出回调在 shell 包的读取 goroutine 里调用，定时器在另一个 goroutine 里触发，所以用锁保护。
-// 每次更新发的是"到目前为止"的完整结果（截断后的尾部），不是增量：界面直接替换显示即可。
 type throttledUpdater struct {
 	mu       sync.Mutex
 	onUpdate agent.ToolUpdateFunc
@@ -278,7 +246,6 @@ func (u *throttledUpdater) append(text string) {
 	}
 }
 
-// flush 在命令结束后把还没发出的输出发出去。
 func (u *throttledUpdater) flush() {
 	u.mu.Lock()
 	defer u.mu.Unlock()

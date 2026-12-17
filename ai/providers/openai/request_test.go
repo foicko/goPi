@@ -17,8 +17,6 @@ func mustJSON(t *testing.T, v any) string {
 	return string(b)
 }
 
-// 会话中途从 Anthropic 换到 Responses：Anthropic 的思考（签名只有 Anthropic 认）丢掉，文本变成 message item
-// （没有签名，用备用 id msg_pi_N），工具调用的 id 改成合法字符，工具结果的 call_id 跟着改，配对不断。
 func TestHistoryFromAnthropic(t *testing.T) {
 	anth := &ai.AssistantMessage{
 		API: ai.APIAnthropicMessages, Provider: "anthropic", Model: "claude-opus-5-5", StopReason: ai.StopReasonToolUse,
@@ -50,8 +48,6 @@ func TestHistoryFromAnthropic(t *testing.T) {
 	}
 }
 
-// 目标是 OpenAI 自家的 provider 时，别家的 "call_id|item_id" 保留两段：item id 换成 fc_ + 哈希
-// （OpenAI 要求 function_call 的 id 以 fc_ 开头）；别的兼容端点整段变成合法字符。
 func TestNormalizeToolCallID(t *testing.T) {
 	openai := ai.Model{ID: "gpt-6", API: ai.APIOpenAIResponses, Provider: "openai"}
 	cases := []struct {
@@ -71,7 +67,6 @@ func TestNormalizeToolCallID(t *testing.T) {
 	}
 }
 
-// 同一个 provider 的另一个模型产生的工具调用不带 item id；思考关掉时推理模型发 effort: none。
 func TestDifferentModelAndThinkingOff(t *testing.T) {
 	other := &ai.AssistantMessage{
 		API: ai.APIOpenAIResponses, Provider: "openai", Model: "gpt-5", StopReason: ai.StopReasonToolUse,

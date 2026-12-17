@@ -31,14 +31,14 @@ func call(id, name, args string) ai.ToolCall {
 	return ai.ToolCall{ID: id, Name: name, Arguments: json.RawMessage(args)}
 }
 
-// 三段用户消息段，每段约 100 token（400 个字符）。
 func buildSession(t *testing.T) *session.Manager {
 	t.Helper()
 	m := session.InMemory("/w")
 	big := strings.Repeat("x", 400)
 	for i, msg := range []ai.Message{
 		user("first " + big), reply("ok", call("c1", "read", `{"path":"a.go"}`)), result("c1", big),
-		user("second " + big), reply("done", call("c2", "edit", `{"path":"b.go","edits":[]}`)), result("c2", "ok"),
+		user("second " + big), reply("done", call("c2", "edit", `{"path":"b.go","edits":[]}`)),
+		&ai.ToolResultMessage{ToolCallID: "c2", ToolName: "edit", Content: []ai.Content{ai.TextContent{Text: "ok"}}},
 		user("third " + big), reply("answer " + big),
 	} {
 		if _, err := m.AppendMessage(msg); err != nil {
@@ -51,12 +51,10 @@ func buildSession(t *testing.T) *session.Manager {
 func TestFindCutPointKeepsRecentTurns(t *testing.T) {
 	m := buildSession(t)
 	entries := m.ContextEntries()
-	// 保留约 200 token：最后一段（third + answer，约 200）。切分点应该落在 "third" 这条用户消息上。
 	cut := FindCutPoint(entries, 0, len(entries), 200)
 	if got := entries[cut.FirstKeptEntryIndex].Message.(*ai.UserMessage); !strings.HasPrefix(textOf(got.Content, ""), "third") || cut.IsSplitTurn {
 		t.Fatalf("cut = %+v at %q", cut, textOf(got.Content, ""))
 	}
-	// 只保留 50 token：切在最后一段中间（answer 这条 assistant 消息），前一半单独总结。
 	cut = FindCutPoint(entries, 0, len(entries), 50)
 	if entries[cut.FirstKeptEntryIndex].Message.Role() != ai.RoleAssistant || !cut.IsSplitTurn || cut.TurnStartIndex != 6 {
 		t.Fatalf("split cut = %+v", cut)
@@ -84,7 +82,8 @@ func TestPrepareAndCompactThenContextStartsWithSummary(t *testing.T) {
 	}
 	req := prov.Calls()[0]
 	prompt := textOf(req.Messages[0].(*ai.UserMessage).Content, "")
-	if req.SystemPrompt != SummarizationSystemPrompt || !strings.HasPrefix(prompt, "<conversation>\n[User]: first") ||
+	if req.SystemPrompt != SummarizationSystemPrompt || !strings.HasPrefix(prompt, "<conversation>\nOriginal message ID: ") ||
+		!strings.Contains(prompt, "[User]: first") ||
 		!strings.Contains(prompt, `[Assistant tool calls]: read(path="a.go")`) || !strings.HasSuffix(prompt, "Preserve exact file paths, function names, and error messages.") {
 		t.Fatalf("summarization request:\n%s", prompt)
 	}
@@ -93,14 +92,13 @@ func TestPrepareAndCompactThenContextStartsWithSummary(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := m.BuildSessionContext()
-	if len(ctx.Messages) != 3 {
-		t.Fatalf("after compaction the context has %d messages, want summary + 2 kept", len(ctx.Messages))
+	if len(ctx.Messages) != 4 {
+		t.Fatalf("after compaction the context has %d messages, want summary + earlier user input + 2 kept", len(ctx.Messages))
 	}
 	if sum, ok := session.SummaryOf(ctx.Messages[0]); !ok || !strings.HasPrefix(sum, "## Goal") {
 		t.Fatalf("first message is not the summary: %+v", ctx.Messages[0])
 	}
 
-	// 第二次压缩：在旧摘要的基础上更新，并继承文件列表。
 	m.AppendMessage(user("fourth " + strings.Repeat("y", 400)))
 	m.AppendMessage(reply("fine " + strings.Repeat("y", 400)))
 	p2 := PrepareCompaction(m.GetBranch(""), Settings{Enabled: true, KeepRecentTokens: 150})
@@ -144,8 +142,14 @@ func TestEstimateUsesUsageAfterCompactionOnly(t *testing.T) {
 		t.Fatalf("before compaction: %d", got)
 	}
 	m.AppendCompaction("short", id, 90010, nil, nil)
-	// 保留下来的 assistant 消息上的用量是压缩前的，不能再信：按字符估算。
 	if got := EstimateSessionContextTokens(m.GetBranch("")).Tokens; got > 100 {
 		t.Fatalf("after compaction the stale usage was trusted: %d", got)
+	}
+}
+
+func TestMissingProviderReturnsFailure(t *testing.T) {
+	result := Summarizer{}.complete(t.Context(), "summarize")
+	if result.StopReason != ai.StopReasonError || result.ErrorMessage == "" {
+		t.Fatal(result)
 	}
 }

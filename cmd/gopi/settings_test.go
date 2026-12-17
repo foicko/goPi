@@ -26,7 +26,6 @@ const testSettings = `{
   }
 }`
 
-// 每个会话记住自己选的模型；每次运行前按它从设置里查出模型和 key。设置改了（加了 key），下一次运行就用上。
 func TestSettingsRunnerUsesTheSessionsModel(t *testing.T) {
 	for _, k := range []string{"ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "GOPI_MODEL"} {
 		t.Setenv(k, "")
@@ -62,7 +61,6 @@ func TestSettingsRunnerUsesTheSessionsModel(t *testing.T) {
 		return r.Run(context.Background(), protocol.RunRequest{Prompt: &ai.UserMessage{Content: []ai.Content{ai.TextContent{Text: "hi"}}}}, protocol.RunIO{Emit: func(any) {}})
 	}
 
-	// 默认的 DeepSeek 没有 key：一开始就失败，不发请求。
 	if err := run(); err == nil || !strings.Contains(err.Error(), "DeepSeek") {
 		t.Fatalf("want a missing-key error naming DeepSeek, got %v", err)
 	}
@@ -73,7 +71,6 @@ func TestSettingsRunnerUsesTheSessionsModel(t *testing.T) {
 		t.Fatalf("current %+v", c)
 	}
 
-	// 这个会话换成 OpenAI 的 gpt-6（不支持思考 → off），同时存成默认值。
 	if err := r.SelectModel(protocol.ModelChoice{Provider: "openai", Model: "gpt-6", ThinkingLevel: "high"}, true); err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +81,6 @@ func TestSettingsRunnerUsesTheSessionsModel(t *testing.T) {
 		t.Fatalf("persist: %+v", d)
 	}
 
-	// 给 DeepSeek 填上 key，再换回去。
 	if err := store.PutProvider("deepseek", config.ProviderUpdate{Name: "DeepSeek", API: ai.APIAnthropicMessages, BaseURL: "https://api.deepseek.com/anthropic",
 		APIKey: "sk-deepseek-000000", Models: []config.Model{{ID: "deepseek-flash", Reasoning: true, MaxTokens: 4096}}}); err != nil {
 		t.Fatal(err)
@@ -109,7 +105,66 @@ func TestSettingsRunnerUsesTheSessionsModel(t *testing.T) {
 		t.Fatalf("second run: %+v %+v %s", second.model, second.opts, second.key)
 	}
 
+	child, _, err := r.Fork("", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if child.Core().Session().ID() == r.Core().Session().ID() {
+		t.Fatal("clone reused the parent session")
+	}
+	original := r.CurrentModel()
+	if err := r.SelectModel(protocol.ModelChoice{Provider: "openai", Model: "gpt-6"}, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := child.SessionStats().Model; got == nil || *got != original {
+		t.Fatalf("cloned model = %+v, want %+v", got, original)
+	}
+
 	if err := r.SelectModel(protocol.ModelChoice{Provider: "openai", Model: "nope"}, false); err == nil {
 		t.Fatal("selecting an unknown model should fail")
+	}
+}
+
+func TestInitialSessionResumesOnlyPersistedWorkspace(t *testing.T) {
+	root := t.TempDir()
+	store, err := config.Load(filepath.Join(root, "settings.json"), config.Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := options{cwd: root, demo: true, continueLast: true, noContextFiles: true}
+	open := func() *coding.AgentSession {
+		t.Helper()
+		dir, err := sessionDir(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		host := rpcHost{c: opts, Store: store, dir: dir}
+		r, err := host.initialSession()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.Core()
+	}
+	if open().SessionStats().SessionFile != "" {
+		t.Fatal("demo must default to memory")
+	}
+	opts.sessionDir = filepath.Join(root, "sessions")
+	s := open()
+	if _, err := s.Session().AppendMessage(&ai.UserMessage{Timestamp: 123, Content: []ai.Content{ai.TextContent{Text: "saved"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Session().AppendMessage(&ai.AssistantMessage{Timestamp: 124, Content: []ai.Content{ai.TextContent{Text: "answer"}}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, paged := range []bool{false, true} {
+		opts.pagedHistory = paged
+		resumed := open()
+		if resumed.Session().ID() != s.Session().ID() || len(resumed.Session().Transcript()) != 2 {
+			t.Fatalf("failed to restore session, paged=%v", paged)
+		}
+	}
+	opts.noSession = true
+	if len(open().Session().Transcript()) != 0 {
+		t.Fatal("no-session resumed saved history")
 	}
 }

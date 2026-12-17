@@ -10,13 +10,6 @@ import (
 	"gopi/ai"
 )
 
-// TestLiveTwoTurnToolUse 真实调用一次两轮对话：模型调用工具 → 把 thinking（带签名）、
-// tool_use 和 tool_result 回放给服务端 → 模型根据结果作答。验证 convertMessages 的输出能被服务端接受。
-//
-// 默认跳过（要花钱、要联网）。运行方法：
-//
-//	GOPI_LIVE_TEST=1 ANTHROPIC_API_KEY=... [ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic GOPI_MODEL=deepseek-flash] \
-//	  go test ./ai/providers/anthropic -run Live -v
 func TestLiveTwoTurnToolUse(t *testing.T) {
 	if os.Getenv("GOPI_LIVE_TEST") != "1" || os.Getenv("ANTHROPIC_API_KEY") == "" {
 		t.Skip("set GOPI_LIVE_TEST=1 and ANTHROPIC_API_KEY to run")

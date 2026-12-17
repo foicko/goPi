@@ -1,0 +1,460 @@
+use crate::state::{Block, Item, SessionView, ToolStatus};
+use gpui_kit::component::text::{TextView, TextViewState};
+use gpui_kit::component::{Sizable, Size};
+use gpui_kit::*;
+use std::{cell::RefCell, collections::VecDeque, ops::Range};
+
+struct CachedBlock {
+    key: (i64, usize),
+    state: Entity<TextViewState>,
+    revision: u64,
+}
+pub struct Timeline {
+    pub list: ListState,
+    pub rows: Vec<Row>,
+    base: i64,
+    cache: RefCell<VecDeque<CachedBlock>>,
+}
+impl Default for Timeline {
+    fn default() -> Self {
+        let list = ListState::new(0, ListAlignment::Top, px(380.));
+        list.set_follow_mode(FollowMode::Tail);
+        Self {
+            list,
+            rows: vec![],
+            base: 0,
+            cache: RefCell::default(),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Row {
+    pub parts: Vec<(usize, Range<usize>)>,
+    activity: bool,
+}
+
+impl Row {
+    pub fn summary(&self, view: &SessionView) -> Option<String> {
+        if !self.activity || (self.parts.len() == 1 && self.parts[0].1.len() < 2) {
+            return None;
+        }
+        let mut steps = 0;
+        let mut thinking = 0;
+        let mut commands = 0;
+        let mut tools = 0;
+        let mut files = std::collections::HashSet::new();
+        for (i, range) in &self.parts {
+            let Item::Assistant { blocks, .. } = &view.items[*i] else {
+                continue;
+            };
+            for block in &blocks[range.clone()] {
+                match block {
+                    Block::Thinking { .. } => thinking += 1,
+                    Block::Tool { tool_call_id } => {
+                        let t = view.tools.get(tool_call_id)?;
+                        match t.name.as_str() {
+                            "powershell" | "bash" => commands += 1,
+                            "edit" | "write" => {
+                                if let Some(path) =
+                                    t.args["path"].as_str().filter(|p| !p.is_empty())
+                                {
+                                    files.insert(path);
+                                } else {
+                                    tools += 1;
+                                }
+                            }
+                            _ => tools += 1,
+                        }
+                    }
+                    Block::Text { .. } => continue,
+                }
+                steps += 1;
+            }
+        }
+        if steps < 2 {
+            return None;
+        }
+        let mut labels = Vec::new();
+        if thinking > 0 {
+            labels.push(format!("思考 {thinking} 次"));
+        }
+        if commands > 0 {
+            labels.push(format!("执行 {commands} 条命令"));
+        }
+        if tools > 0 {
+            labels.push(format!("调用工具 {tools} 次"));
+        }
+        if !files.is_empty() {
+            labels.push(format!("修改 {} 个文件", files.len()));
+        }
+        Some(labels.join(" · "))
+    }
+}
+
+fn append_rows(result: &mut Vec<Row>, view: &SessionView, range: Range<usize>) {
+    for i in range {
+        let Item::Assistant {
+            blocks,
+            stop_reason,
+            error_message,
+            ..
+        } = &view.items[i]
+        else {
+            result.push(Row {
+                parts: vec![(i, 0..0)],
+                activity: false,
+            });
+            continue;
+        };
+        if blocks.is_empty()
+            || error_message.is_some()
+            || matches!(stop_reason.as_deref(), Some("error" | "aborted" | "length"))
+        {
+            result.push(Row {
+                parts: vec![(i, 0..blocks.len())],
+                activity: false,
+            });
+            continue;
+        }
+        let completed = |block: &Block| match block {
+            Block::Thinking { done, .. } => *done,
+            Block::Tool { tool_call_id } => view.tools.get(tool_call_id).is_some_and(|t| {
+                t.status == ToolStatus::Success
+                    && !matches!(t.approval.as_deref(), Some("pending" | "deny" | "aborted"))
+            }),
+            Block::Text { text, done, .. } => *done && text.trim().is_empty(),
+        };
+        let mut start = 0;
+        while start < blocks.len() {
+            let activity = completed(&blocks[start]);
+            let mut end = start + 1;
+            while end < blocks.len() && completed(&blocks[end]) == activity {
+                end += 1;
+            }
+            if activity && let Some(prev) = result.last_mut().filter(|r| r.activity) {
+                prev.parts.push((i, start..end));
+            } else {
+                result.push(Row {
+                    parts: vec![(i, start..end)],
+                    activity,
+                });
+            }
+            start = end;
+        }
+    }
+}
+
+impl Timeline {
+    pub fn stable(&self, i: usize) -> i64 {
+        self.base + i as i64
+    }
+    pub fn row_for_detail(&self, view: &SessionView, index: u64) -> Option<usize> {
+        self.rows.iter().position(|row| {
+            row.parts.iter().any(|(i, range)| match &view.items[*i] {
+                Item::User { detail, .. } => *detail == Some(index),
+                Item::Assistant { blocks, .. } => blocks[range.clone()].iter().any(|b| {
+                    matches!(
+                        b,
+                        Block::Tool { tool_call_id }
+                            if view.tools.get(tool_call_id).is_some_and(|t| t.detail == Some(index))
+                    )
+                }),
+                _ => false,
+            })
+        })
+    }
+    pub fn prepend(&mut self, view: &SessionView, added: usize) {
+        if added == 0 {
+            return;
+        }
+        self.base -= added as i64;
+        for row in &mut self.rows {
+            for (i, _) in &mut row.parts {
+                *i += added;
+            }
+        }
+        let mut older = Vec::new();
+        append_rows(&mut older, view, 0..added);
+        if older.last().is_some_and(|r| r.activity)
+            && let Some(first) = self.rows.first_mut().filter(|r| r.activity)
+        {
+            let mut merged = older.pop().unwrap();
+            merged.parts.append(&mut first.parts);
+            *first = merged;
+            self.list.remeasure_items(0..1);
+        }
+        self.list.splice(0..0, older.len());
+        self.rows.splice(0..0, older);
+    }
+    pub fn event(&mut self, view: &SessionView, ty: &str) {
+        if ty == "session_loaded" {
+            *self = Self::default();
+            append_rows(&mut self.rows, view, 0..view.items.len());
+            self.list.reset(self.rows.len());
+            self.list.set_follow_mode(FollowMode::Tail);
+            return;
+        }
+        let old = self.rows.len();
+        let mut start = self
+            .rows
+            .last()
+            .map_or(0, |r| r.parts.last().unwrap().0 + 1);
+        if start > 0
+            && start == view.items.len()
+            && matches!(
+                ty,
+                "message_update"
+                    | "message_end"
+                    | "tool_execution_end"
+                    | "tool_execution_start"
+                    | "tool_approval_request"
+                    | "tool_approval_resolved"
+            )
+        {
+            start -= 1;
+            while let Some(row) = self.rows.last_mut() {
+                if row.parts.last().unwrap().0 != start {
+                    break;
+                }
+                row.parts.pop();
+                if !row.parts.is_empty() {
+                    break;
+                }
+                self.rows.pop();
+            }
+        }
+        let mut dirty = self.rows.len().saturating_sub(1);
+        if ty == "tool_execution_update" && start > 0 {
+            while dirty > 0
+                && self.rows[dirty - 1]
+                    .parts
+                    .last()
+                    .is_some_and(|(i, _)| *i == start - 1)
+            {
+                dirty -= 1;
+            }
+        }
+        append_rows(&mut self.rows, view, start..view.items.len());
+        let n = self.rows.len();
+        if old != n {
+            self.list.splice(old.min(n)..old, n.saturating_sub(old));
+        }
+        if dirty < n {
+            self.list.remeasure_items(dirty..n);
+        }
+    }
+    pub fn markdown(
+        &self,
+        i: usize,
+        j: usize,
+        text: &str,
+        revision: u64,
+        cx: &mut App,
+    ) -> AnyElement {
+        let key = (self.stable(i), j);
+        let mut cache = self.cache.borrow_mut();
+        let block = if let Some(index) = cache.iter().position(|b| b.key == key) {
+            let mut b = cache.remove(index).unwrap();
+            if b.revision != revision {
+                b.state.update(cx, |state, cx| state.set_text(text, cx));
+                b.revision = revision;
+            }
+            b
+        } else {
+            CachedBlock {
+                key,
+                state: cx.new(|cx| TextViewState::markdown(text, cx)),
+                revision,
+            }
+        };
+        let element = TextView::new(&block.state)
+            .code_block_actions(move |code, _, _| {
+                let offset = code.span.as_ref().map_or(0, |span| span.start);
+                gpui_kit::component::clipboard::Clipboard::new(SharedString::from(format!(
+                    "code-{}-{}-{offset}",
+                    key.0, key.1
+                )))
+                .with_size(Size::Small)
+                .value(code.code())
+            })
+            .into_any_element();
+        cache.push_front(block);
+        cache.truncate(96);
+        element
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ListOffset, SessionView, Timeline, px};
+    use serde_json::json;
+    #[test]
+    fn grouping_keeps_errors_visible() {
+        let mut view = SessionView::default();
+        let mut messages = vec![];
+        for (id, name, failed) in [
+            ("a", "read", false),
+            ("b", "grep", false),
+            ("c", "read", true),
+            ("d", "write", false),
+            ("e", "ls", false),
+        ] {
+            messages.push(json!({"role":"assistant","content":[{"type":"toolCall","name":name,"id":id,"arguments":{}}]}));
+            messages.push(json!({"role":"toolResult","toolCallId":id,"isError":failed}));
+        }
+        view.apply(&json!({"type":"session_loaded","messages":messages}), 0);
+        let mut timeline = Timeline::default();
+        timeline.event(&view, "session_loaded");
+        assert_eq!(timeline.rows.len(), 3);
+        assert_eq!(timeline.rows[0].summary(&view).unwrap(), "调用工具 2 次");
+        assert_eq!(timeline.rows[1].parts, vec![(2, 0..1)]);
+        assert!(!timeline.rows[1].activity);
+        assert_eq!(timeline.rows[2].parts.len(), 2);
+    }
+    #[test]
+    fn text_splits_activity_and_repeated_edits_count_one_file() {
+        let mut view = SessionView::default();
+        view.apply(&json!({"type":"session_loaded","messages":[
+            {"role":"assistant","content":[
+                {"type":"thinking","thinking":"plan"},
+                {"type":"text","text":" "},
+                {"type":"toolCall","id":"a","name":"powershell","arguments":{}},
+                {"type":"text","text":"progress"},
+                {"type":"toolCall","id":"b","name":"write","arguments":{"path":"x"}},
+                {"type":"toolCall","id":"c","name":"edit","arguments":{"path":"x"}}]},
+            {"role":"toolResult","toolCallId":"a"},
+            {"role":"toolResult","toolCallId":"b"},
+            {"role":"toolResult","toolCallId":"c"},
+            {"role":"assistant","content":[{"type":"thinking","thinking":"verify"},{"type":"text","text":"done"}]}
+        ]}), 0);
+        let mut timeline = Timeline::default();
+        timeline.event(&view, "session_loaded");
+        let rows = &timeline.rows;
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].summary(&view).unwrap(), "思考 1 次 · 执行 1 条命令");
+        assert_eq!(rows[1].parts, vec![(0, 3..4)]);
+        assert_eq!(rows[2].summary(&view).unwrap(), "思考 1 次 · 修改 1 个文件");
+        assert_eq!(rows[3].parts, vec![(1, 1..2)]);
+    }
+
+    #[test]
+    fn live_group_waits_for_success_and_matches_replay() {
+        let mut view = SessionView::default();
+        let mut timeline = Timeline::default();
+        for ev in [
+            json!({"type":"message_start","message":{"role":"assistant"}}),
+            json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_start","contentIndex":0}}),
+            json!({"type":"message_end","message":{"role":"assistant","content":[
+                {"type":"thinking","thinking":"plan"},{"type":"toolCall","id":"a","name":"bash","arguments":{}}]}}),
+            json!({"type":"tool_approval_request","toolCallId":"a"}),
+            json!({"type":"tool_approval_resolved","toolCallId":"a","decision":"once"}),
+            json!({"type":"tool_execution_start","toolCallId":"a"}),
+            json!({"type":"tool_execution_end","toolCallId":"a","isError":false}),
+            json!({"type":"message_start","message":{"role":"assistant"}}),
+            json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_start","contentIndex":0}}),
+            json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_end","contentIndex":0,"content":"ok"}}),
+            json!({"type":"message_end","message":{"role":"assistant","stopReason":"aborted","content":[{"type":"thinking","thinking":"ok"}]}}),
+        ] {
+            view.apply(&ev, 1);
+            let ty = ev["type"].as_str().unwrap();
+            timeline.event(&view, ty);
+            let mut replay = Timeline::default();
+            replay.event(&view, "session_loaded");
+            assert_eq!(timeline.rows, replay.rows);
+            assert_eq!(timeline.list.item_count(), timeline.rows.len());
+            if matches!(ty, "tool_approval_request" | "tool_execution_start") {
+                assert!(!timeline.rows.last().unwrap().activity);
+                assert_eq!(timeline.rows.len(), 2);
+            }
+            if ty == "tool_execution_end" {
+                assert_eq!(timeline.rows.len(), 1);
+                assert_eq!(
+                    timeline.rows[0].summary(&view).unwrap(),
+                    "思考 1 次 · 执行 1 条命令"
+                );
+            }
+        }
+        assert_eq!(timeline.rows.len(), 2);
+        assert!(!timeline.rows[1].activity);
+    }
+
+    #[test]
+    fn prepend_merges_adjacent_activity() {
+        let mut timeline = Timeline::default();
+        let mut view = SessionView::default();
+        let msg = json!({"role":"assistant","content":[{"type":"thinking","thinking":"test"}]});
+        view.apply(
+            &json!({"type":"session_loaded","historyId":1,"before":1,"messages":[msg]}),
+            0,
+        );
+        timeline.event(&view, "session_loaded");
+        view.prepend(&json!({"historyId":1,"before":0,"messages":[msg]}));
+        timeline.prepend(&view, 1);
+        assert_eq!(timeline.list.item_count(), 1);
+        assert_eq!(timeline.rows[0].summary(&view).unwrap(), "思考 2 次");
+    }
+
+    #[test]
+    fn prepend_keeps_the_reading_anchor_and_stable_keys() {
+        let mut timeline = Timeline::default();
+        let mut view = SessionView::default();
+        let message =
+            json!({"role":"user","timestamp":1,"content":[{"type":"text","text":"hello"}]});
+        view.apply(&json!({"type":"session_loaded","historyId":11,"before":48,"messages":vec![message.clone();1000]}),0);
+        timeline.event(&view, "session_loaded");
+        timeline.list.pause_following_tail();
+        timeline.list.scroll_to(ListOffset {
+            item_ix: 500,
+            offset_in_item: px(4.),
+        });
+        let key = timeline.stable(500);
+        view.prepend(&json!({"historyId":11,"before":0,"messages":vec![message;48]}));
+        timeline.prepend(&view, 48);
+        assert_eq!(timeline.list.item_count(), 1048);
+        assert_eq!(timeline.stable(548), key);
+        assert_eq!(timeline.list.logical_scroll_top().item_ix, 548);
+        assert!(!timeline.list.is_following_tail());
+        view.apply(
+            &json!({"type":"message_start","message":{"role":"assistant"}}),
+            100,
+        );
+        timeline.event(&view, "message_start");
+        assert_eq!(timeline.list.item_count(), 1049);
+        assert_eq!(timeline.list.logical_scroll_top().item_ix, 548);
+    }
+
+    #[test]
+    fn row_for_detail_tracks_row_after_prepend() {
+        let mut timeline = Timeline::default();
+        let mut view = SessionView::default();
+        view.apply(
+            &json!({
+                "type": "session_loaded",
+                "historyId": 7,
+                "before": 2,
+                "messages": [
+                    {"role": "user", "timestamp": 2, "detailIndex": 5, "content": [{"type": "text", "text": "pic"}]},
+                    {"role": "assistant", "content": [{"type": "toolCall", "id": "t1", "name": "read", "arguments": {}}]},
+                    {"role": "toolResult", "toolCallId": "t1", "detailIndex": 6}
+                ]
+            }),
+            0,
+        );
+        timeline.event(&view, "session_loaded");
+        assert_eq!(timeline.row_for_detail(&view, 5), Some(0));
+        assert_eq!(timeline.row_for_detail(&view, 6), Some(1));
+        view.prepend(&json!({
+            "historyId": 7,
+            "before": 0,
+            "messages": [
+                {"role": "user", "timestamp": 1, "content": [{"type": "text", "text": "older 1"}]},
+                {"role": "user", "timestamp": 1, "content": [{"type": "text", "text": "older 2"}]}
+            ]
+        }));
+        timeline.prepend(&view, 2);
+        assert_eq!(timeline.row_for_detail(&view, 5), Some(2));
+        assert_eq!(timeline.row_for_detail(&view, 6), Some(3));
+        assert_eq!(timeline.row_for_detail(&view, 99), None);
+    }
+}

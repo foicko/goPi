@@ -52,6 +52,7 @@ func (s Summarizer) prefixRequest(p *Preparation, instructions string) (ai.Conte
 	if instructions != "" {
 		instruction += "\n\nAdditional focus: " + instructions
 	}
+	instruction += p.sources.prefixIndex(p.prefix)
 	conv := last.context
 	conv.Messages = append(slices.Clone(prefix), &ai.UserMessage{Content: []ai.Content{ai.TextContent{Text: instruction}}})
 	return conv, last.options, true

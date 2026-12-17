@@ -28,9 +28,9 @@ func TestApprovalGate(t *testing.T) {
 		tool string
 		want Decision
 	}{
-		{"read", DecisionOnce},   // 不需要问
-		{"bash", DecisionAlways}, // 问了，选了总是允许
-		{"bash", DecisionOnce},   // 记住了，不再问
+		{"read", DecisionOnce},
+		{"bash", DecisionAlways},
+		{"bash", DecisionOnce},
 		{"write", DecisionDeny},
 	} {
 		got, err := approve(ctx, ApprovalRequest{ToolCallID: "c", ToolName: c.tool, Args: json.RawMessage(`{}`)})

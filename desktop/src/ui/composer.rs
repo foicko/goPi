@@ -896,54 +896,34 @@ impl DesktopApp {
                     .flex()
                     .flex_col()
                     .gap_0p5()
-                    .child(menu_heading("本次打开的审批模式"));
+                    .child(menu_heading("审批模式"));
                 if w.view.running || !w.can_submit() {
                     return floating(
                         "menu-approval",
                         Side::Right,
-                        body.child(
+                        body.w(rems(16.)).max_w_full().ml_auto().child(
                             div()
                                 .px_2()
                                 .py_1p5()
                                 .text_label()
                                 .text_color(rgb(pal().muted))
-                                .child("请在任务结束后修改审批模式"),
+                                .child("请在任务结束后修改"),
                         ),
                     );
                 }
                 let current = w.session_approval.as_deref().unwrap_or("inherit");
                 for (mode, title, desc, icon) in [
-                    (
-                        "inherit",
-                        "跟随全局设置",
-                        "使用设置页中的全局审批模式",
-                        IconName::Settings,
-                    ),
-                    (
-                        "default",
-                        "执行前询问",
-                        "运行命令和写入文件前先征求同意",
-                        IconName::ShieldCheck,
-                    ),
-                    (
-                        "auto_edit",
-                        "自动编辑",
-                        "工作区内的文件修改直接执行；命令和区外写入仍会询问",
-                        IconName::FilePen,
-                    ),
-                    (
-                        "turbo",
-                        "全部允许",
-                        "不再询问，包括执行命令和写入文件",
-                        IconName::ShieldAlert,
-                    ),
+                    ("inherit", "跟随全局", "沿用设置页默认", IconName::Settings),
+                    ("default", "执行前询问", "命令与写入前询问", IconName::ShieldCheck),
+                    ("auto_edit", "自动编辑", "区内改文件免问，命令仍问", IconName::FilePen),
+                    ("turbo", "全部允许", "命令与写入均不询问", IconName::ShieldAlert),
                 ] {
                     let on = current == mode;
                     body = body.child(
                         menu_row(mode, on)
                             .items_start()
                             .cursor_pointer()
-                            .hover(|d| d.bg(rgb(pal().hover)))
+                            .when(!on, |d| d.hover(|d| d.bg(sidebar_hover_bg())))
                             .child(icon_sm(icon).mt_0p5().text_color(rgb(if mode == "turbo" {
                                 pal().warn
                             } else {
@@ -978,17 +958,7 @@ impl DesktopApp {
                 floating(
                     "menu-approval",
                     Side::Right,
-                    body.child(
-                        div()
-                            .mt_1()
-                            .px_2()
-                            .pt_1p5()
-                            .border_t_1()
-                            .border_color(rgb(pal().border))
-                            .text_meta()
-                            .text_color(rgb(pal().faint))
-                            .child("Shift+Tab 在询问与自动编辑之间切换。切换会话或重启后恢复全局设置；重新选择会清除本次工具授权。"),
-                    ),
+                    body.w(rems(16.)).max_w_full().ml_auto(),
                 )
             }
             Menu::Model => {

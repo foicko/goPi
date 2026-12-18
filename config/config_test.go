@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -58,7 +59,7 @@ func TestNoFileStartsFromEnv(t *testing.T) {
 	if res.ProviderID != "deepseek" || res.ProviderName != "DeepSeek" || res.Model.ID != "deepseek-flash" || res.Key != "env-key-1234567890" || level != ai.ThinkingLow {
 		t.Fatalf("got %+v %s", res, level)
 	}
-	if p := s.Public().Providers[0]; p.APIKeyEnv != "ANTHROPIC_API_KEY" || !p.HasAPIKey {
+	if p := s.Public().Providers[0]; p.APIKeyEnv != "ANTHROPIC_API_KEY" || !p.HasAPIKey || !slices.Equal(p.Models[0].Input, []string{"text", "image"}) {
 		t.Fatalf("public: %+v", p)
 	}
 }
@@ -71,7 +72,7 @@ func TestLoadKeepsProviderOrderAndResolves(t *testing.T) {
 	if len(pub.Providers) != 2 || pub.Providers[0].ID != "deepseek" || pub.Providers[1].ID != "anthropic" || pub.Providers[1].Name != "anthropic" {
 		t.Fatalf("order/name: %+v", pub.Providers)
 	}
-	if m := pub.Providers[0].Models[1]; m.ContextWindow != DefaultContextWindow || m.MaxTokens != DefaultMaxTokens {
+	if m := pub.Providers[0].Models[1]; m.ContextWindow != DefaultContextWindow || m.MaxTokens != DefaultMaxTokens || !slices.Equal(m.Input, []string{"text", "image"}) {
 		t.Fatalf("defaults: %+v", m)
 	}
 	res, level, err := s.Resolve(Choice{Provider: "anthropic", Model: "claude-opus-5-5", ThinkingLevel: ai.ThinkingMedium})
@@ -123,12 +124,15 @@ func TestPutProviderKeepsKeyAndOrder(t *testing.T) {
 	if res.Key != "sk-deepseek-1234567890" || res.BaseURL != "https://api.deepseek.com/anthropic" || res.ProviderName != "DeepSeek 2" {
 		t.Fatalf("empty apiKey should keep the old key: %+v", res)
 	}
-	if err := s.PutProvider("local", ProviderUpdate{API: ai.APIOpenAIResponses, BaseURL: "http://127.0.0.1:11434/v1", APIKey: "ollama", Models: []Model{{ID: "qwen"}}}); err != nil {
+	if err := s.PutProvider("local", ProviderUpdate{API: ai.APIOpenAIResponses, BaseURL: "http://127.0.0.1:11434/v1", APIKey: "ollama", Models: []Model{{ID: "qwen", Input: []string{"text"}}}}); err != nil {
 		t.Fatal(err)
 	}
 	s2, err := Load(path, Overrides{})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if local := s2.Public().Providers[2].Models[0]; !slices.Equal(local.Input, []string{"text"}) {
+		t.Fatalf("explicit text-only input lost: %+v", local)
 	}
 	ids := []string{}
 	for _, p := range s2.Public().Providers {

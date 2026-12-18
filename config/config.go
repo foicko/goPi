@@ -262,15 +262,8 @@ func envProvider() Provider {
 	id := idFromURL(base)
 	return Provider{
 		ID: id, Name: nameFor(id), API: ai.APIAnthropicMessages, BaseURL: base, APIKey: "$ANTHROPIC_API_KEY",
-		Models: []Model{{ID: envOr("GOPI_MODEL", "claude-opus-5-5"), Reasoning: true, MaxTokens: DefaultMaxTokens, Input: envInput(id)}},
+		Models: []Model{{ID: envOr("GOPI_MODEL", "claude-opus-5-5"), Reasoning: true, MaxTokens: DefaultMaxTokens}},
 	}
-}
-
-func envInput(id string) []string {
-	if id == "anthropic" {
-		return []string{"text", "image"}
-	}
-	return nil
 }
 
 func defaultBaseURL(api string) string {

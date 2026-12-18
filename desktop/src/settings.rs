@@ -87,7 +87,23 @@ pub struct ModelRow {
     pub id: Entity<InputState>,
     pub window: Entity<InputState>,
     pub reasoning: bool,
+    pub images: bool,
     pub extra: Value,
+}
+
+fn model_supports_images(m: &Value) -> bool {
+    match m["input"].as_array() {
+        Some(inputs) if !inputs.is_empty() => inputs.iter().any(|v| v.as_str() == Some("image")),
+        _ => true,
+    }
+}
+
+fn model_input_types(images: bool) -> Value {
+    if images {
+        json!(["text", "image"])
+    } else {
+        json!(["text"])
+    }
 }
 
 const API_TYPES: [(&str, &str); 2] = [
@@ -119,6 +135,7 @@ impl ModelRow {
             id: text_input(window, cx, m["id"].as_str().unwrap_or(""), "模型 ID"),
             window: text_input(window, cx, &window_text, "128000"),
             reasoning: m["reasoning"].as_bool().unwrap_or(false),
+            images: model_supports_images(m),
             extra: m.clone(),
         }
     }
@@ -424,6 +441,7 @@ impl DesktopApp {
                 }
             }
             m.insert("reasoning".into(), json!(row.reasoning));
+            m.insert("input".into(), model_input_types(row.images));
             models.push(Value::Object(m));
         }
         let update = json!({
@@ -845,25 +863,26 @@ impl DesktopApp {
                 .gap_2()
                 .text_label()
                 .text_color(rgb(FAINT))
-                .child(div().flex_1().child("模型 ID"))
+                .child(div().flex_1().min_w_0().child("模型 ID"))
                 .child(div().w(rems(7.5)).child("上下文窗口"))
-                .child(div().w(rems(7.)).child("思考")),
+                .child(div().w(rems(3.5)).child("思考"))
+                .child(div().w(rems(7.)).child("图片")),
         );
         for (i, row) in ed.models.iter().enumerate() {
             let on = row.reasoning;
+            let images_on = row.images;
             rows = rows.child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().child(Input::new(&row.id)))
+                    .child(div().flex_1().min_w_0().child(Input::new(&row.id)))
                     .child(div().w(rems(7.5)).child(Input::new(&row.window)))
                     .child(
                         div()
-                            .w(rems(7.))
+                            .w(rems(3.5))
                             .flex()
                             .items_center()
-                            .gap_2()
                             .child(switch(SharedString::from(format!("rs-{i}")), on).on_click(
                                 cx.listener(move |this, _, _, cx| {
                                     if let Some(r) = this
@@ -876,7 +895,29 @@ impl DesktopApp {
                                     }
                                     cx.notify();
                                 }),
-                            ))
+                            )),
+                    )
+                    .child(
+                        div()
+                            .w(rems(7.))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                switch(SharedString::from(format!("img-{i}")), images_on).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        if let Some(r) = this
+                                            .settings
+                                            .editor
+                                            .as_mut()
+                                            .and_then(|e| e.models.get_mut(i))
+                                        {
+                                            r.images = !r.images;
+                                        }
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
                             .child(div().flex_1())
                             .child(
                                 ghost(SharedString::from(format!("rmm-{i}")), "删除").on_click(
@@ -1259,5 +1300,24 @@ impl DesktopApp {
             .child(startup)
             .child(about)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{model_input_types, model_supports_images};
+    use serde_json::json;
+
+    #[test]
+    fn model_image_input_defaults_to_enabled() {
+        assert!(model_supports_images(&json!(null)));
+        assert!(model_supports_images(&json!({"id": "m"})));
+        assert!(model_supports_images(&json!({"id": "m", "input": []})));
+        assert!(model_supports_images(
+            &json!({"id": "m", "input": ["text", "image"]})
+        ));
+        assert!(!model_supports_images(&json!({"id": "m", "input": ["text"]})));
+        assert_eq!(model_input_types(true), json!(["text", "image"]));
+        assert_eq!(model_input_types(false), json!(["text"]));
     }
 }

@@ -29,7 +29,7 @@ type Model struct {
 
 func (m Model) InputTypes() []string {
 	if len(m.Input) == 0 {
-		return []string{"text"}
+		return []string{"text", "image"}
 	}
 	return m.Input
 }

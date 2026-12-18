@@ -11,7 +11,7 @@ import (
 func TestApprovalGate(t *testing.T) {
 	asked := 0
 	g := &ApprovalGate{
-		Needs: func(name string) bool { return name != "read" },
+		Needs: func(req ApprovalRequest) bool { return req.ToolName != "read" },
 		Ask: func(ctx context.Context, req ApprovalRequest) (Decision, error) {
 			asked++
 			if req.ToolName == "bash" {

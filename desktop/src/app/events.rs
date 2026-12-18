@@ -106,6 +106,19 @@ impl DesktopApp {
                 actions: vec![],
             });
         }
+        if ty == "user_question" && background {
+            cx.show_system_notification(SystemNotification {
+                tag: format!("gopi-question-{id}").into(),
+                title: "goPi · 等待你回答".into(),
+                body: format!(
+                    "{} · {}",
+                    w.entry.name,
+                    ev["question"].as_str().unwrap_or_default()
+                )
+                .into(),
+                actions: vec![],
+            });
+        }
         w.timeline.event(&w.view, &ty);
         if matches!(ty.as_str(), "session_loaded" | "agent_settled") {
             w.stopping = false;
@@ -153,7 +166,7 @@ impl DesktopApp {
             "message_end" if ev["message"]["role"] == "user" && w.session_file.is_none() => {
                 self.refresh(id, false);
             }
-            "agent_settled" | "compaction_end" => self.refresh(id, false),
+            "agent_settled" | "compaction_end" | "session_renamed" => self.refresh(id, false),
             _ => {}
         }
         self.resume_open(id, cx);

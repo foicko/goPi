@@ -32,7 +32,7 @@ err := myAgent.Run(ctx, protocol.RunRequest{Prompt: prompt}, protocol.RunIO{Emit
 | 运行结束 | `agent_end` 后 `agent_settled` | 相同；goPi 的 `agent_settled` 多一个可选的 `errorMessage` |
 | 自动重试 | `auto_retry_start` / `auto_retry_end`；被中断的回复（aborted）也算"重试成功" | 同名同字段，由 `coding.AgentSession` 发出；被中断的不算成功，发 `auto_retry_end {success: false, finalError: "Retry cancelled"}` |
 | 压缩 | `compaction_start` / `compaction_end`；在运行前后和回合之间检查阈值；摘要是单独的 `compactionSummary` 消息角色 | 同名同字段，同样在运行前后及回合之间检查；超长重试用尽时成对发 `compaction_start` / `compaction_end`；摘要是一条带固定前缀的 user 消息，会话文件里仍然是 `compaction` 条目 |
-| 插话和追加 | `queue_update {steering, followUp}`；按文字匹配哪条被送出了；运行结束后还留在队列里的消息等下一次 prompt；中断时由 TUI 把它们放回编辑器 | 同名同字段，按消息指针匹配；留在队列里的消息在 `Run` 返回前用一次新的运行送出（规则 30）；中断或出错时清空队列，`discarded` 带着文字，前端提供"放回输入框" |
+| 插话和追加 | `queue_update {steering, followUp}`；按文字匹配哪条被送出了；运行结束后还留在队列里的消息等下一次 prompt；中断时由 TUI 把它们放回编辑器 | 同名同字段，按消息指针匹配；留在队列里的消息在 `Run` 返回前用一次新的运行送出（规则 32）；中断或出错时清空队列，`discarded` 带着文字，前端提供"放回输入框" |
 | 恢复会话 | 没有这个事件（TUI 启动时直接读会话文件画出历史；RPC 客户端用 `get_messages` 命令取） | `session_loaded`：带着恢复出来的消息 |
 | 中断后剩下的工具调用 | `executeToolCallsSequential` / `Parallel` 在中断后 `break`，剩下的调用没有任何事件和结果；下一轮请求立刻以 aborted 结束，缺的结果等下次请求时由 `transformMessages` 合成 "No result provided" | 当轮补齐：剩下的每个调用也发 `tool_execution_start` / `end`（`isError: true`）和 toolResult 消息（规则 15，见 `abort.jsonl`）。会话文件和界面上不会留下没有结局的调用，`TransformMessages` 只是最后一道保险 |
 
@@ -106,6 +106,9 @@ type RunIO struct {
 |---|---|---|
 | `tool_approval_request` | `toolCallId`, `toolName`, `args` | 运行时的 `Approve` 开始等用户。已经"总是允许"的工具不发 |
 | `tool_approval_resolved` | `toolCallId`, `toolName`, `decision` | `once`、`always`、`deny`，或 `aborted`（等待时被中断） |
+| `user_question` | `toolCallId`, `toolName`, `question`, `options` | `ask_user` 工具开始等用户回答。`options` 是 `[{label, description?}]`（最多 4 个，可以为空数组）。思路借鉴 LiveAgent 的 AskUserQuestion |
+| `user_question_resolved` | `toolCallId`, `toolName`, `answer?`, `skipped?`, `aborted?` | 用户回答（`answer`）、跳过（`skipped: true`），或等待时被中断（`aborted: true`），三者必有其一 |
+| `session_renamed` | `sessionId`, `name` | 后台生成的会话标题写进会话文件之后发。可以出现在任何位置，包括运行中和两次运行之间 |
 | `agent_settled` | `aborted`, `errorMessage?` | `Run` 返回之后发。`aborted` 表示 ctx 被取消过。没有对应运行、只带 `errorMessage` 的 `agent_settled` 表示 `Run` 一开始就失败了 |
 | `session_loaded` | `sessionId`, `messages` | RPC 启动或切换会话时发。`messages` 是当前分支的完整历史（桌面分页模式只返回最新一页），前端用它重建界面；收到它时前端替换已有的会话状态。分支（`branch`）之后也会发一次，带着分支点之前的消息。可选字段：`usage` / `compactionUsage`（整个会话及各次压缩的用量），`taskDurations`（对象，键是开始一个任务的用户消息的 `timestamp`，值是这个任务的用时毫秒，按会话文件里条目的写入时间算；对话里"用时"用它） |
 
@@ -131,7 +134,7 @@ type RunIO struct {
 |---|---|---|
 | `queue_update` | `steering`, `followUp`, `discarded?` | 插话 / 追加队列变了：消息进队列、被送进对话（它的用户消息 `message_start` 之后）、或者被丢掉时各发一次，带着两个队列现在的全部文字。`discarded` 是 goPi 加的：运行被中断或出错结束时，还没送出的消息从队列里清掉，它们的文字放在这里，前端提供"放回输入框" |
 
-插话（`steer`）在当前回合的工具执行完之后、下一次请求模型之前作为用户消息进入对话；追加（`follow_up`）在 agent 本来要停下时进入。两者在同一次运行里，所以通常不会多出 `agent_start`；只有消息到得太晚（循环已经过了最后一个检查点），`AgentSession` 才在 `agent_end` 之后直接开始下一次运行把它送进去（规则 30）。
+插话（`steer`）在当前回合的工具执行完之后、下一次请求模型之前作为用户消息进入对话；追加（`follow_up`）在 agent 本来要停下时进入。两者在同一次运行里，所以通常不会多出 `agent_start`；只有消息到得太晚（循环已经过了最后一个检查点），`AgentSession` 才在 `agent_end` 之后直接开始下一次运行把它送进去（规则 32）。
 
 ### 保留了名字、没有实现的
 
@@ -177,26 +180,31 @@ type RunIO struct {
 20. 待审批期间，这个工具不能有 `update` / `end`；`turn_end` 前必须已 `resolved`。
 21. 决定是 `deny` 或 `aborted` 时，`tool_execution_end.isError` 必须为 true。
 
+**向用户提问**
+
+22. `user_question` 在该工具的 `tool_execution_start` 之后、`end` 之前；`question` 不为空，`options` 必须是数组；同一时刻最多一个待回答的问题。
+23. 待回答期间，这个工具不能有 `update` / `end`；`turn_end` 前必须已 `user_question_resolved`，并且 `resolved` 带 `answer`、`skipped` 或 `aborted` 之一。
+
 **整条流**（`protocol.CheckStream`，检查运行时写出的 Envelope）
 
-22. `id` 从 1 开始连续，`at` 不倒退。
-23. 每次运行（`agent_start` … `agent_end`）之后紧跟一个 `agent_settled`，除非紧跟的是 `auto_retry_start`（规则 25）；两次运行之间只能有 `agent_settled`。
-24. `session_loaded` 带 `messages` 数组，只能是第一个事件（`id` 为 1），或者在两次操作之间（没有运行、没有压缩的时候；分支之后发）。（`must be the first event or come between operations`）
+24. `id` 从 1 开始连续，`at` 不倒退。
+25. 每次运行（`agent_start` … `agent_end`）之后紧跟一个 `agent_settled`，除非紧跟的是 `auto_retry_start`（规则 27）；两次运行之间只能有 `agent_settled`。
+26. `session_loaded` 带 `messages` 数组，只能是第一个事件（`id` 为 1），或者在两次操作之间（没有运行、没有压缩的时候；分支之后发）。（`must be the first event or come between operations`）
 
 **自动重试**（一轮重试从第一个 `auto_retry_start` 开始，到 `auto_retry_end` 结束，中间可能有好几次运行）
 
-25. `auto_retry_start` 紧跟在一次运行的 `agent_end` 之后，这次运行最后一个回合的 `stopReason` 是 `error`；`attempt` 从 1 开始逐次加 1，不超过 `maxAttempts`；`delayMs` 不为负。它后面只能是重试的那次运行的 `agent_start`，或者 `auto_retry_end {success: false}`（等待时被中断）。（`must directly follow an agent_end`、`stopReason error`、`attempt N, want M`）
-26. `auto_retry_end` 的 `attempt` 等于最近一次 `auto_retry_start` 的。`success: true` 紧跟在一条正常结束（不是 `error` / `aborted`）的 assistant 消息的 `message_end` 之后；`success: false` 在运行的 `agent_end` 之后。（`directly follow the message_end`）
-27. 一轮重试必须在 `agent_settled` 之前结束。（`auto_retry_end missing`）
+27. `auto_retry_start` 紧跟在一次运行的 `agent_end` 之后，这次运行最后一个回合的 `stopReason` 是 `error`；`attempt` 从 1 开始逐次加 1，不超过 `maxAttempts`；`delayMs` 不为负。它后面只能是重试的那次运行的 `agent_start`，或者 `auto_retry_end {success: false}`（等待时被中断）。（`must directly follow an agent_end`、`stopReason error`、`attempt N, want M`）
+28. `auto_retry_end` 的 `attempt` 等于最近一次 `auto_retry_start` 的。`success: true` 紧跟在一条正常结束（不是 `error` / `aborted`）的 assistant 消息的 `message_end` 之后；`success: false` 在运行的 `agent_end` 之后。（`directly follow the message_end`）
+29. 一轮重试必须在 `agent_settled` 之前结束。（`auto_retry_end missing`）
 
 **压缩**
 
-28. `compaction_start` / `compaction_end` 成对、不嵌套，两者的 `reason` 相同，`compaction_end` 带 `aborted`。一次运行中只有 `threshold` 压缩可以出现在 `turn_end` 之后和下一次 `turn_start` 之前，`willRetry` 为 false。运行前后也可压缩，等待重试和重试中的压缩受同一事件顺序约束。压缩必须在 `agent_settled` 之前结束。
-29. `willRetry: true` 要求压缩成功（`result` 不为 `null`）并且在 `agent_end` 之后；它后面紧跟重跑的那次运行的 `agent_start`。（`willRetry needs a successful compaction`、`expected agent_start after compaction_end with willRetry`）
+30. `compaction_start` / `compaction_end` 成对、不嵌套，两者的 `reason` 相同，`compaction_end` 带 `aborted`。一次运行中只有 `threshold` 压缩可以出现在 `turn_end` 之后和下一次 `turn_start` 之前，`willRetry` 为 false。运行前后也可压缩，等待重试和重试中的压缩受同一事件顺序约束。压缩必须在 `agent_settled` 之前结束。
+31. `willRetry: true` 要求压缩成功（`result` 不为 `null`）并且在 `agent_end` 之后；它后面紧跟重跑的那次运行的 `agent_start`。（`willRetry needs a successful compaction`、`expected agent_start after compaction_end with willRetry`）
 
 **队列**
 
-30. `queue_update` 可以出现在任何位置（运行中、压缩中、两次运行之间），必须带 `steering` 和 `followUp` 数组。一次运行（或它之后的压缩）结束后，如果最近一个 `queue_update` 里还有排队的消息，下一个事件可以直接是 `agent_start`（把它们送进去的那次运行），不必先 `agent_settled`。（`missing steering or followUp`、`expected agent_settled`）
+32. `queue_update` 可以出现在任何位置（运行中、压缩中、两次运行之间），必须带 `steering` 和 `followUp` 数组。一次运行（或它之后的压缩）结束后，如果最近一个 `queue_update` 里还有排队的消息，下一个事件可以直接是 `agent_start`（把它们送进去的那次运行），不必先 `agent_settled`。（`missing steering or followUp`、`expected agent_settled`）
 
 ## 中断
 
@@ -205,6 +213,8 @@ type RunIO struct {
 - **模型输出到一半**：provider 返回 `stopReason: "aborted"` 的消息（带已收到的部分内容），agent 照常发 `message_end` 和 `turn_end`（`toolResults: []`），然后 `agent_end`。
 - **等待审批时**：`Approve` 返回 `ctx.Err()`；运行时发 `tool_approval_resolved {decision: "aborted"}`；agent 发 `tool_execution_end {isError: true}` 和一条 toolResult 消息（例如 "Tool execution was aborted."），本回合其余未执行的工具调用同样处理；然后 `turn_end`、`agent_end`。
 - **工具执行中**：工具的 ctx 被取消（bash 会杀掉整棵进程树），工具返回中断结果，之后同上。
+
+- **等待回答时**：`ask_user` 返回错误；运行时发 `user_question_resolved {aborted: true}`，之后同上。
 
 不管哪种，事件序列都必须完整，并且满足规则 15。样例见 `abort.jsonl`。
 

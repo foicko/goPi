@@ -65,6 +65,11 @@ type client struct {
 
 func startRPC(t *testing.T, runner coding.Runtime, needs func(string) bool) *client {
 	t.Helper()
+	return startRPCHost(t, runner, needs, nil)
+}
+
+func startRPCHost(t *testing.T, runner coding.Runtime, needs func(string) bool, host Host) *client {
+	t.Helper()
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
 	c := &client{t: t, in: inW, lines: make(chan json.RawMessage, 4096), done: make(chan error, 1)}
@@ -77,7 +82,11 @@ func startRPC(t *testing.T, runner coding.Runtime, needs func(string) bool) *cli
 		close(c.lines)
 	}()
 	go func() {
-		err := Run(context.Background(), Options{In: inR, Out: outW, Runner: runner, NeedsApproval: needs})
+		var policy func(protocol.ApprovalRequest) bool
+		if needs != nil {
+			policy = func(req protocol.ApprovalRequest) bool { return needs(req.ToolName) }
+		}
+		err := Run(context.Background(), Options{In: inR, Out: outW, Runner: runner, NeedsApproval: policy, Host: host})
 		outW.Close()
 		c.done <- err
 	}()
@@ -332,7 +341,7 @@ func TestBadInput(t *testing.T) {
 		t.Fatalf("empty name = %v", r)
 	}
 	c.send(`{"id":"a","type":"set_approval_mode","mode":"yolo"}`)
-	if r := c.until(isResponse("a")); r["error"] != `mode must be "default" or "turbo"` {
+	if r := c.until(isResponse("a")); r["error"] != `mode must be "default", "auto_edit" or "turbo"` {
 		t.Fatalf("bad approval mode = %v", r)
 	}
 	c.send(`{"id":"h","type":"get_available_models"}`)

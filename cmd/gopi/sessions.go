@@ -10,6 +10,7 @@ import (
 	"gopi/coding"
 	"gopi/config"
 	"gopi/session"
+	"gopi/tools"
 )
 
 func (h *rpcHost) initialSession() (coding.Runtime, error) {
@@ -64,6 +65,7 @@ func (h *rpcHost) runner(sm *session.Manager) (coding.Runtime, error) {
 		opts.ToolExecution = agent.ToolExecutionSequential
 	}
 	if c.demo {
+		tools.ShellYield = demoShellYield
 		opts.Model, opts.Provider, opts.ThinkingLevel = demoModel, demoProvider(), ai.ThinkingLow
 		s, err := coding.NewSession(opts, sm, demoRetryPolicy)
 		if err == nil {

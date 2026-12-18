@@ -29,7 +29,11 @@ func (h *historySnapshot) page(end int) map[string]any {
 	for i := start; i < end; i++ {
 		entry := h.entries[i]
 		if summary, ok := entry.CompactionSummary(); ok {
-			rows = append(rows, map[string]any{"role": "compaction", "summary": summary})
+			row := map[string]any{"role": "compaction", "summary": summary}
+			if n := entry.CompactionTokensBefore(); n > 0 {
+				row["tokensBefore"] = n
+			}
+			rows = append(rows, row)
 			continue
 		}
 		switch msg := entry.Message.(type) {

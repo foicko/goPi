@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 
 	"gopi/ai"
 )
@@ -78,6 +79,15 @@ func CheckStream(r io.Reader) error {
 			var ev struct{ Phase string }
 			if json.Unmarshal(env.Event, &ev) != nil || (ev.Phase != "connecting" && ev.Phase != "waiting") {
 				return fail(env.ID, typ, "invalid request phase")
+			}
+			continue
+		case SessionRenamed:
+			var ev struct {
+				SessionID string `json:"sessionId"`
+				Name      string `json:"name"`
+			}
+			if json.Unmarshal(env.Event, &ev) != nil || ev.SessionID == "" || strings.TrimSpace(ev.Name) == "" {
+				return fail(env.ID, typ, "session_renamed needs sessionId and name")
 			}
 			continue
 		case PromptReturned:
@@ -287,6 +297,11 @@ type wireEvent struct {
 	PartialResult         json.RawMessage   `json:"partialResult"`
 	IsError               *bool             `json:"isError"`
 	Decision              Decision          `json:"decision"`
+	Question              string            `json:"question"`
+	Options               []QuestionOption  `json:"options"`
+	Answer                string            `json:"answer"`
+	Skipped               bool              `json:"skipped"`
+	Aborted               bool              `json:"aborted"`
 }
 
 type checker struct {
@@ -303,6 +318,7 @@ type turnState struct {
 	tools            map[string]*toolState
 	results          []string
 	pendingApproval  string
+	pendingQuestion  string
 }
 
 type toolState struct {
@@ -311,6 +327,7 @@ type toolState struct {
 	isError  bool
 	approval Decision
 	result   bool
+	asking   bool
 }
 
 type openMessage struct {
@@ -415,6 +432,9 @@ func (c *checker) step(raw json.RawMessage) error {
 		if ts.approval == "pending" {
 			return fmt.Errorf("tool_execution_update while waiting for approval")
 		}
+		if ts.asking {
+			return fmt.Errorf("tool_execution_update while waiting for an answer")
+		}
 
 	case ToolExecutionEnd:
 		ts, err := c.runningTool(ev)
@@ -423,6 +443,9 @@ func (c *checker) step(raw json.RawMessage) error {
 		}
 		if ts.approval == "pending" {
 			return fmt.Errorf("tool_execution_end while waiting for approval")
+		}
+		if ts.asking {
+			return fmt.Errorf("tool_execution_end while waiting for an answer")
 		}
 		if ev.IsError == nil {
 			return fmt.Errorf("tool_execution_end needs isError")
@@ -462,6 +485,34 @@ func (c *checker) step(raw json.RawMessage) error {
 		}
 		ts.approval = ev.Decision
 		c.turn.pendingApproval = ""
+
+	case UserQuestion:
+		ts, err := c.runningTool(ev)
+		if err != nil {
+			return err
+		}
+		switch {
+		case c.turn.pendingQuestion != "" || c.turn.pendingApproval != "":
+			return fmt.Errorf("user_question while another request is pending")
+		case strings.TrimSpace(ev.Question) == "":
+			return fmt.Errorf("user_question needs a question")
+		case ev.Options == nil:
+			return fmt.Errorf("user_question needs options")
+		}
+		ts.asking, c.turn.pendingQuestion = true, ev.ToolCallID
+
+	case UserQuestionResolved:
+		ts, err := c.runningTool(ev)
+		if err != nil {
+			return err
+		}
+		if !ts.asking {
+			return fmt.Errorf("user_question_resolved without a pending question")
+		}
+		if !ev.Aborted && !ev.Skipped && strings.TrimSpace(ev.Answer) == "" {
+			return fmt.Errorf("user_question_resolved needs an answer, skipped or aborted")
+		}
+		ts.asking, c.turn.pendingQuestion = false, ""
 
 	default:
 		return fmt.Errorf("unknown event type (add it to docs/event-contract.md and protocol first)")
@@ -655,6 +706,9 @@ func (c *checker) turnEnd(ev wireEvent) error {
 	}
 	if t.assistant == nil {
 		return fmt.Errorf("turn_end without an assistant message")
+	}
+	if t.pendingQuestion != "" {
+		return fmt.Errorf("turn_end while question %q is pending", t.pendingQuestion)
 	}
 	if t.pendingApproval != "" {
 		return fmt.Errorf("turn_end while approval for %q is pending", t.pendingApproval)

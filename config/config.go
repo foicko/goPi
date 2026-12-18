@@ -23,18 +23,21 @@ type Settings struct {
 	Providers            Providers        `json:"providers"`
 	Compaction           *Toggle          `json:"compaction,omitempty"`
 	Retry                *Toggle          `json:"retry,omitempty"`
+	SessionTitles        *Toggle          `json:"sessionTitles,omitempty"`
 	SystemPrompt         string           `json:"systemPrompt,omitempty"`
 	ApprovalMode         string           `json:"approvalMode,omitempty"`
 }
 
 const (
-	ApprovalModeDefault = "default"
-	ApprovalModeTurbo   = "turbo"
+	ApprovalModeDefault  = "default"
+	ApprovalModeAutoEdit = "auto_edit"
+	ApprovalModeTurbo    = "turbo"
 )
 
 func normalizeApprovalMode(m string) string {
-	if strings.EqualFold(strings.TrimSpace(m), ApprovalModeTurbo) {
-		return ApprovalModeTurbo
+	switch m = strings.ToLower(strings.TrimSpace(m)); m {
+	case ApprovalModeTurbo, ApprovalModeAutoEdit:
+		return m
 	}
 	return ApprovalModeDefault
 }
@@ -58,6 +61,14 @@ func (s *Store) AutoRetry() bool {
 	defer s.mu.Unlock()
 	_ = s.reloadLocked()
 	return s.saved.Retry.on()
+}
+
+// SessionTitles reports whether new sessions get a generated title.
+func (s *Store) SessionTitles() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = s.reloadLocked()
+	return s.saved.SessionTitles.on()
 }
 
 func (s *Store) SystemPrompt() string {
@@ -411,6 +422,7 @@ type Public struct {
 	Providers            []PublicProvider `json:"providers"`
 	AutoCompaction       bool             `json:"autoCompaction"`
 	AutoRetry            bool             `json:"autoRetry"`
+	SessionTitles        bool             `json:"sessionTitles"`
 	SystemPrompt         string           `json:"systemPrompt"`
 	ApprovalMode         string           `json:"approvalMode"`
 }
@@ -434,7 +446,8 @@ func (s *Store) Public() Public {
 	reloadErr := s.reloadLocked()
 	def := s.defaultLocked()
 	out := Public{Path: s.path, Overrides: s.overrides, DefaultProvider: def.Provider, DefaultModel: def.Model, DefaultThinkingLevel: def.ThinkingLevel,
-		AutoCompaction: s.saved.Compaction.on(), AutoRetry: s.saved.Retry.on(), SystemPrompt: s.saved.SystemPrompt, ApprovalMode: normalizeApprovalMode(s.saved.ApprovalMode)}
+		AutoCompaction: s.saved.Compaction.on(), AutoRetry: s.saved.Retry.on(), SessionTitles: s.saved.SessionTitles.on(),
+		SystemPrompt: s.saved.SystemPrompt, ApprovalMode: normalizeApprovalMode(s.saved.ApprovalMode)}
 	if reloadErr != nil {
 		out.ApprovalMode = ApprovalModeDefault
 	}
@@ -463,6 +476,7 @@ type DefaultsUpdate struct {
 	DefaultThinkingLevel *ai.ThinkingLevel `json:"defaultThinkingLevel"`
 	AutoCompaction       *bool             `json:"autoCompaction"`
 	AutoRetry            *bool             `json:"autoRetry"`
+	SessionTitles        *bool             `json:"sessionTitles"`
 	SystemPrompt         *string           `json:"systemPrompt"`
 	ApprovalMode         *string           `json:"approvalMode"`
 }
@@ -484,6 +498,9 @@ func (s *Store) SetDefaults(u DefaultsUpdate) error {
 		if u.AutoRetry != nil {
 			next.Retry = &Toggle{Enabled: u.AutoRetry}
 		}
+		if u.SessionTitles != nil {
+			next.SessionTitles = &Toggle{Enabled: u.SessionTitles}
+		}
 		if u.SystemPrompt != nil {
 			next.SystemPrompt = strings.TrimSpace(*u.SystemPrompt)
 		}
@@ -492,10 +509,10 @@ func (s *Store) SetDefaults(u DefaultsUpdate) error {
 			switch m {
 			case "", ApprovalModeDefault:
 				next.ApprovalMode = ApprovalModeDefault
-			case ApprovalModeTurbo:
-				next.ApprovalMode = ApprovalModeTurbo
+			case ApprovalModeTurbo, ApprovalModeAutoEdit:
+				next.ApprovalMode = m
 			default:
-				return fmt.Errorf("不认识的审批模式 %q（可选 %s 或 %s）", *u.ApprovalMode, ApprovalModeDefault, ApprovalModeTurbo)
+				return fmt.Errorf("不认识的审批模式 %q（可选 %s、%s 或 %s）", *u.ApprovalMode, ApprovalModeDefault, ApprovalModeAutoEdit, ApprovalModeTurbo)
 			}
 		}
 		if u.DefaultProvider != nil || u.DefaultModel != nil {

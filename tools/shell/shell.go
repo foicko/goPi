@@ -165,6 +165,11 @@ type Request struct {
 	MaxOutputBytes int
 	SpillPrefix    string
 	KeepANSI       bool
+
+	// Yield, when positive, returns a Result with Job set if the command is
+	// still running after this long. The command keeps running; cancelling
+	// ctx no longer stops it, only Job.Stop or Timeout (counted from start).
+	Yield time.Duration
 }
 
 type Result struct {
@@ -176,6 +181,7 @@ type Result struct {
 	FullOutputPath string
 	Shell          Shell
 	Duration       time.Duration
+	Job            *Job
 }
 
 const waitDelay = 2 * time.Second
@@ -205,14 +211,8 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	cmd.Stdout = out
 	cmd.Stderr = out
 
-	runCtx := ctx
-	if req.Timeout > 0 {
-		var cancel context.CancelFunc
-		runCtx, cancel = context.WithTimeout(ctx, req.Timeout)
-		defer cancel()
-	}
-	if err := runCtx.Err(); err != nil {
-		return Result{Shell: sh, ExitCode: -1, Cancelled: ctx.Err() != nil, TimedOut: ctx.Err() == nil}, nil
+	if ctx.Err() != nil {
+		return Result{Shell: sh, ExitCode: -1, Cancelled: true}, nil
 	}
 
 	start := time.Now()
@@ -220,48 +220,142 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		return Result{}, fmt.Errorf("start %s: %w", sh.Path, err)
 	}
 	tree := attachTree(cmd.Process)
-	defer tree.close()
-
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
+	finish := func(waitErr error, cancelled, timedOut bool) (Result, error) {
+		defer tree.close()
+		res := Result{Shell: sh, Cancelled: cancelled, TimedOut: timedOut, ExitCode: -1}
+		res.Duration = time.Since(start)
+		out.flush()
+		res.Output = out.text()
+		res.OutputCapped = out.capped
+		if out.spill != nil {
+			if err := out.spill.Close(); err == nil && out.spillErr == nil {
+				res.FullOutputPath = out.spill.Name()
+			}
+		}
+		if !timedOut && !cancelled {
+			res.ExitCode = cmd.ProcessState.ExitCode()
+			var exitErr *exec.ExitError
+			if waitErr != nil && !errors.As(waitErr, &exitErr) && !errors.Is(waitErr, exec.ErrWaitDelay) {
+				return res, waitErr
+			}
+		}
+		return res, nil
+	}
 
-	res := Result{Shell: sh}
-	var waitErr error
+	var deadline, yield <-chan time.Time
+	if req.Timeout > 0 {
+		t := time.NewTimer(req.Timeout)
+		defer t.Stop()
+		deadline = t.C
+	}
+	if req.Yield > 0 {
+		t := time.NewTimer(req.Yield)
+		defer t.Stop()
+		yield = t.C
+	}
 	select {
-	case waitErr = <-done:
-	case <-runCtx.Done():
+	case err := <-done:
+		return finish(err, false, false)
+	case <-ctx.Done():
 		tree.kill()
-		waitErr = <-done
-		res.ExitCode = -1
-		if ctx.Err() != nil {
-			res.Cancelled = true
-		} else {
-			res.TimedOut = true
-		}
-	}
-	res.Duration = time.Since(start)
-	out.flush()
-	res.Output = out.text()
-	res.OutputCapped = out.capped
-	if out.spill != nil {
-		if err := out.spill.Close(); err == nil && out.spillErr == nil {
-			res.FullOutputPath = out.spill.Name()
-		}
+		return finish(<-done, true, false)
+	case <-deadline:
+		tree.kill()
+		return finish(<-done, false, true)
+	case <-yield:
 	}
 
-	if !res.TimedOut && !res.Cancelled {
-		res.ExitCode = cmd.ProcessState.ExitCode()
-		var exitErr *exec.ExitError
-		if waitErr != nil && !errors.As(waitErr, &exitErr) && !errors.Is(waitErr, exec.ErrWaitDelay) {
-			return res, waitErr
+	job := &Job{Command: req.Command, Started: start, out: out, done: make(chan struct{}), stop: make(chan struct{})}
+	res := Result{Shell: sh, ExitCode: -1, Duration: time.Since(start), Job: job}
+	res.Output, job.read = out.snapshot()
+	out.setOnOutput(nil)
+	go func() {
+		var timeout <-chan time.Time
+		if req.Timeout > 0 {
+			t := time.NewTimer(max0(req.Timeout - time.Since(start)))
+			defer t.Stop()
+			timeout = t.C
 		}
-	}
+		var r Result
+		var err error
+		select {
+		case waitErr := <-done:
+			r, err = finish(waitErr, false, false)
+		case <-job.stop:
+			tree.kill()
+			r, err = finish(<-done, true, false)
+		case <-timeout:
+			tree.kill()
+			r, err = finish(<-done, false, true)
+		}
+		job.mu.Lock()
+		job.res, job.err = r, err
+		job.mu.Unlock()
+		close(job.done)
+	}()
 	return res, nil
+}
+
+func max0(d time.Duration) time.Duration {
+	if d < 0 {
+		return 0
+	}
+	return d
+}
+
+// Job is a command that outlived Request.Yield. It owns its process tree
+// until the command exits or Stop is called.
+type Job struct {
+	Command string
+	Started time.Time
+
+	out      *collector
+	done     chan struct{}
+	stop     chan struct{}
+	stopOnce sync.Once
+
+	mu   sync.Mutex
+	read int
+	res  Result
+	err  error
+}
+
+func (j *Job) Done() <-chan struct{} { return j.done }
+
+// Result is valid once Done is closed.
+func (j *Job) Result() (Result, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.res, j.err
+}
+
+// Stop kills the whole process tree. The job finishes as cancelled.
+func (j *Job) Stop() { j.stopOnce.Do(func() { close(j.stop) }) }
+
+// SetOnOutput streams new output lines to fn until replaced; nil stops it.
+func (j *Job) SetOnOutput(fn func(string)) { j.out.setOnOutput(fn) }
+
+// Take returns output produced since the previous Take. dropped reports that
+// some of it no longer fits in memory (see Result.FullOutputPath once done).
+func (j *Job) Take() (text string, dropped bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	finished := false
+	select {
+	case <-j.done:
+		finished = true
+	default:
+	}
+	text, j.read, dropped = j.out.since(j.read, finished)
+	return text, dropped
 }
 
 type collector struct {
 	mu          sync.Mutex
 	raw         []byte
+	total       int
 	max         int
 	capped      bool
 	pending     []byte
@@ -288,6 +382,7 @@ func (c *collector) Write(p []byte) (int, error) {
 		_, c.spillErr = c.spill.Write(p)
 	}
 	c.raw = append(c.raw, p...)
+	c.total += len(p)
 	if len(c.raw) > 2*c.max {
 		copy(c.raw, c.raw[len(c.raw)-c.max:])
 		c.raw = c.raw[:c.max]
@@ -303,6 +398,60 @@ func (c *collector) Write(p []byte) (int, error) {
 		}
 	}
 	return len(p), nil
+}
+
+func (c *collector) setOnOutput(fn func(string)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.onLine != nil && fn == nil && len(c.pending) > 0 {
+		c.onLine(c.clean(Decode(c.pending)))
+	}
+	c.onLine = fn
+	c.pending = c.pending[:0]
+}
+
+// snapshot returns the retained output and the absolute offset it ends at.
+func (c *collector) snapshot() (string, int) {
+	text := c.text()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return text, c.total
+}
+
+// since decodes the bytes written after the absolute offset off. Unless
+// final, an incomplete UTF-8 sequence at the end waits for the next call.
+func (c *collector) since(off int, final bool) (text string, next int, dropped bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	first := c.total - len(c.raw)
+	if off < first {
+		off, dropped = first, true
+	}
+	b := c.raw[off-first:]
+	if !final {
+		b = b[:completeUTF8(b)]
+	}
+	next = off + len(b)
+	if dropped {
+		for len(b) > 0 && b[0]&0xc0 == 0x80 {
+			b = b[1:]
+		}
+	}
+	return c.clean(Decode(b)), next, dropped
+}
+
+// completeUTF8 is len(b) minus a trailing, possibly incomplete multi-byte sequence.
+func completeUTF8(b []byte) int {
+	for i := len(b) - 1; i >= 0 && i >= len(b)-3; i-- {
+		if b[i]&0xc0 == 0x80 {
+			continue
+		}
+		if b[i] >= 0xc0 && !utf8.FullRune(b[i:]) {
+			return i
+		}
+		break
+	}
+	return len(b)
 }
 
 func (c *collector) flush() {

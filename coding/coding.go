@@ -6,6 +6,7 @@ import (
 
 	"gopi/agent"
 	"gopi/ai"
+	"gopi/protocol"
 	"gopi/tools"
 	"gopi/tools/env"
 	"gopi/tools/shell"
@@ -171,10 +172,38 @@ func newAgent(o Options, historyTool *agent.Tool) (*agent.Agent, SystemPromptOpt
 	return a, prompt, nil
 }
 
+// Approval modes, as stored in settings and sent over RPC.
+const (
+	ApprovalDefault  = "default"
+	ApprovalAutoEdit = "auto_edit"
+	ApprovalTurbo    = "turbo"
+)
+
+// NeedsApproval reports whether the default mode asks before running a tool.
+// Reading, searching, waiting on processes the agent started and asking the
+// user never change anything on their own.
 func NeedsApproval(toolName string) bool {
 	switch toolName {
-	case "read", "grep", "find", "ls", sessionMessageTool:
+	case "read", "grep", "find", "ls", sessionMessageTool, tools.ProcessToolName, tools.AskUserToolName:
 		return false
 	}
 	return true
+}
+
+// ApprovalPolicy returns which calls need approval in mode. auto_edit lets
+// write and edit through only for files inside cwd; shell commands and paths
+// outside the workspace still ask. Unknown modes behave like default.
+func ApprovalPolicy(mode, cwd string) func(protocol.ApprovalRequest) bool {
+	switch mode {
+	case ApprovalTurbo:
+		return func(protocol.ApprovalRequest) bool { return false }
+	case ApprovalAutoEdit:
+		return func(req protocol.ApprovalRequest) bool {
+			if (req.ToolName == "write" || req.ToolName == "edit") && tools.EditsInsideWorkspace(cwd, req.Args) {
+				return false
+			}
+			return NeedsApproval(req.ToolName)
+		}
+	}
+	return func(req protocol.ApprovalRequest) bool { return NeedsApproval(req.ToolName) }
 }

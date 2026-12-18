@@ -2,10 +2,12 @@ package coding
 
 import (
 	"errors"
+	"unicode/utf8"
 
 	"gopi/agent"
 	"gopi/coding/compaction"
 	"gopi/protocol"
+	"gopi/session"
 )
 
 func (s *AgentSession) SetAutoCompactionEnabled(on bool) {
@@ -31,6 +33,17 @@ func (s *AgentSession) AbortRetry() bool {
 	return true
 }
 
+// Cwd is the workspace directory the session's tools run in.
+func (s *AgentSession) Cwd() string {
+	if s.opts.Env != nil {
+		return s.opts.Env.Cwd()
+	}
+	if s.opts.Cwd != "" {
+		return s.opts.Cwd
+	}
+	return s.session.Cwd()
+}
+
 func (s *AgentSession) SessionName() string { return s.session.SessionName() }
 
 func (s *AgentSession) SetSessionName(name string) error {
@@ -45,13 +58,21 @@ func (s *AgentSession) SetArchived(archived bool) error {
 
 func (s *AgentSession) SessionStats() protocol.SessionStats {
 	st, path := s.session.StatsWithBranch()
-	count := 0
+	count, compactions := 0, 0
 	for _, e := range path {
 		if e.HasMessage() {
 			count++
 		}
+		if e.Type == session.TypeCompaction {
+			compactions++
+		}
 	}
 	est := compaction.EstimateSessionContextTokens(path)
+	system := s.systemTokens()
+	if est.LastUsageIndex < 0 && est.Tokens > 0 {
+		// Without a reported usage the estimate covers messages only.
+		est.Tokens += system
+	}
 	s.mu.Lock()
 	autoCompaction, autoRetry, reserve := s.compaction.Enabled, s.retry.Enabled, s.compaction.ReserveTokens
 	s.mu.Unlock()
@@ -61,8 +82,20 @@ func (s *AgentSession) SessionStats() protocol.SessionStats {
 		UserMessages: st.UserMessages, AssistantMessages: st.AssistantMessages,
 		ToolCalls: st.ToolCalls, ToolResults: st.ToolResults, TotalMessages: st.TotalMessages,
 		Tokens: st.Tokens, ContextTokens: est.Tokens, ContextWindow: s.agent.Model().ContextWindow,
-		ReserveTokens: reserve, AutoCompaction: autoCompaction, AutoRetry: autoRetry,
+		SystemTokens: system, ReserveTokens: reserve, Compactions: compactions,
+		AutoCompaction: autoCompaction, AutoRetry: autoRetry,
 	}
+}
+
+// systemTokens estimates the fixed part of every request: about four
+// characters per token for prose and three for JSON schemas.
+func (s *AgentSession) systemTokens() int {
+	st := s.agent.State()
+	n := utf8.RuneCountInString(st.SystemPrompt) / 4
+	for _, t := range st.Tools {
+		n += (len(t.Name) + len(t.Description) + len(t.Parameters)) / 3
+	}
+	return n
 }
 
 func (s *AgentSession) Fork(entryID string, clone bool) (Runtime, string, error) {

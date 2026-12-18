@@ -90,9 +90,14 @@ type SessionStats struct {
 	Tokens            ai.Usage `json:"tokens"`
 	ContextTokens     int      `json:"contextTokens"`
 	ContextWindow     int      `json:"contextWindow"`
-	ReserveTokens     int      `json:"reserveTokens"`
-	AutoCompaction    bool     `json:"autoCompaction"`
-	AutoRetry         bool     `json:"autoRetry"`
+	// SystemTokens estimates the system prompt and tool definitions, which
+	// every request carries; ContextTokens includes them.
+	SystemTokens  int `json:"systemTokens"`
+	ReserveTokens int `json:"reserveTokens"`
+	// Compactions counts compaction checkpoints on the active branch.
+	Compactions    int  `json:"compactions"`
+	AutoCompaction bool `json:"autoCompaction"`
+	AutoRetry      bool `json:"autoRetry"`
 }
 
 type Command struct {

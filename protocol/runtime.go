@@ -170,7 +170,7 @@ func (e CompactionEndEvent) MarshalJSON() ([]byte, error) {
 }
 
 type ApprovalGate struct {
-	Needs func(toolName string) bool
+	Needs func(req ApprovalRequest) bool
 	Ask   func(ctx context.Context, req ApprovalRequest) (Decision, error)
 
 	mu     sync.Mutex
@@ -179,7 +179,7 @@ type ApprovalGate struct {
 
 func (g *ApprovalGate) Approve(emit func(any)) ApproveFunc {
 	return func(ctx context.Context, req ApprovalRequest) (Decision, error) {
-		if g.Needs != nil && !g.Needs(req.ToolName) {
+		if g.Needs != nil && !g.Needs(req) {
 			return DecisionOnce, nil
 		}
 		g.mu.Lock()
@@ -223,4 +223,96 @@ func (g *ApprovalGate) AlwaysAllowed() []string {
 		out = append(out, name)
 	}
 	return out
+}
+
+const (
+	UserQuestion         = "user_question"
+	UserQuestionResolved = "user_question_resolved"
+	SessionRenamed       = "session_renamed"
+)
+
+type QuestionOption struct {
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+}
+
+type Question struct {
+	Question string           `json:"question"`
+	Options  []QuestionOption `json:"options"`
+}
+
+// Answer is what the user chose or typed. Skipped means they declined.
+type Answer struct {
+	Text    string
+	Skipped bool
+}
+
+// AskFunc waits for the user's answer to the question of a running tool call.
+type AskFunc func(ctx context.Context, toolCallID, toolName string, q Question) (Answer, error)
+
+type askKey struct{}
+
+// WithAsk lets tools that run under ctx ask the user questions.
+func WithAsk(ctx context.Context, ask AskFunc) context.Context {
+	return context.WithValue(ctx, askKey{}, ask)
+}
+
+// AskFrom returns the AskFunc of ctx, or nil when nobody can answer.
+func AskFrom(ctx context.Context) AskFunc {
+	ask, _ := ctx.Value(askKey{}).(AskFunc)
+	return ask
+}
+
+type UserQuestionEvent struct {
+	ToolCallID string
+	ToolName   string
+	Question   Question
+}
+
+func (e UserQuestionEvent) MarshalJSON() ([]byte, error) {
+	opts := e.Question.Options
+	if opts == nil {
+		opts = []QuestionOption{}
+	}
+	return json.Marshal(struct {
+		Type       string           `json:"type"`
+		ToolCallID string           `json:"toolCallId"`
+		ToolName   string           `json:"toolName"`
+		Question   string           `json:"question"`
+		Options    []QuestionOption `json:"options"`
+	}{UserQuestion, e.ToolCallID, e.ToolName, e.Question.Question, opts})
+}
+
+type UserQuestionResolvedEvent struct {
+	ToolCallID string
+	ToolName   string
+	Answer     string
+	Skipped    bool
+	Aborted    bool
+}
+
+func (e UserQuestionResolvedEvent) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Type       string `json:"type"`
+		ToolCallID string `json:"toolCallId"`
+		ToolName   string `json:"toolName"`
+		Answer     string `json:"answer,omitempty"`
+		Skipped    bool   `json:"skipped,omitempty"`
+		Aborted    bool   `json:"aborted,omitempty"`
+	}{UserQuestionResolved, e.ToolCallID, e.ToolName, e.Answer, e.Skipped, e.Aborted})
+}
+
+// SessionRenamedEvent reports a title set outside a command, such as a
+// generated one. It may arrive at any time.
+type SessionRenamedEvent struct {
+	SessionID string
+	Name      string
+}
+
+func (e SessionRenamedEvent) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Type      string `json:"type"`
+		SessionID string `json:"sessionId"`
+		Name      string `json:"name"`
+	}{SessionRenamed, e.SessionID, e.Name})
 }

@@ -216,14 +216,19 @@ func (m *mode) manageSession(ctx context.Context, cmd Command) Response {
 // A fresh gate also clears all per-tool grants. Overrides never touch settings.
 func (m *mode) resetApprovalLocked(mode string) {
 	needs := m.needs
-	switch mode {
-	case "default":
-		needs = coding.NeedsApproval
-	case "turbo":
-		needs = func(string) bool { return false }
+	if mode != "" || needs == nil {
+		needs = coding.ApprovalPolicy(mode, m.runner.Core().Cwd())
 	}
 	m.sessionApproval = mode
-	m.gate = &protocol.ApprovalGate{Needs: needs, Ask: m.ask}
+	m.gate = &protocol.ApprovalGate{Needs: needs, Ask: m.waitApproval}
+}
+
+func validApprovalMode(mode string) bool {
+	switch mode {
+	case coding.ApprovalDefault, coding.ApprovalAutoEdit, coding.ApprovalTurbo:
+		return true
+	}
+	return false
 }
 
 func (m *mode) setSessionApproval(id, mode string) error {
@@ -241,9 +246,10 @@ func (m *mode) setSessionApproval(id, mode string) error {
 	switch mode {
 	case "inherit":
 		mode = ""
-	case "default", "turbo":
 	default:
-		return errors.New("unknown approval mode")
+		if !validApprovalMode(mode) {
+			return errors.New("unknown approval mode")
+		}
 	}
 	m.resetApprovalLocked(mode)
 	return nil

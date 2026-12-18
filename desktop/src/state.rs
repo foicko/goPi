@@ -23,6 +23,16 @@ pub struct ToolView {
     pub detail: Option<u64>,
     pub partial_text: String,
     pub duration_ms: Option<u64>,
+    /// Process tool id while a shell command keeps running in the background.
+    pub background: Option<String>,
+}
+
+/// A question the agent asked with the ask_user tool, waiting for an answer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Question {
+    pub tool_call_id: String,
+    pub question: String,
+    pub options: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -76,6 +86,13 @@ pub enum Item {
         tokens: u64,
         usage: TokenDetails,
     },
+    /// A compaction: earlier messages were replaced by a summary.
+    Checkpoint {
+        reason: Option<&'static str>,
+        tokens_before: Option<u64>,
+        summary: Option<String>,
+        retry: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -116,6 +133,7 @@ pub struct SessionView {
     pub compacting: Option<String>,
     pub queue_steering: Vec<String>,
     pub queue_follow_up: Vec<String>,
+    pub question: Option<Question>,
 }
 
 fn s(v: &Value, k: &str) -> String {
@@ -205,11 +223,10 @@ impl SessionView {
         for m in messages.as_array().into_iter().flatten() {
             match m["role"].as_str() {
                 Some("compaction") => {
-                    self.items.push(Item::Notice {
-                        tone: Tone::Ok,
-                        text: "之前的对话已压缩成摘要".into(),
-                        detail: opt_s(m, "summary"),
-                        restore: None,
+                    self.items.push(Item::Checkpoint {
+                        reason: None,
+                        tokens_before: m["tokensBefore"].as_u64(),
+                        summary: opt_s(m, "summary"),
                         retry: false,
                     });
                 }
@@ -344,7 +361,10 @@ impl SessionView {
                 }
             }
             "text_end" => {
-                let content = ev.get("content").and_then(Value::as_str).filter(|x| !x.is_empty());
+                let content = ev
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .filter(|x| !x.is_empty());
                 if let Some(Block::Text {
                     text,
                     done,
@@ -362,7 +382,10 @@ impl SessionView {
                 }
             }
             "thinking_end" => {
-                let content = ev.get("content").and_then(Value::as_str).filter(|x| !x.is_empty());
+                let content = ev
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .filter(|x| !x.is_empty());
                 if let Some(Block::Thinking { text, done }) =
                     self.last_assistant().and_then(|b| b.get_mut(i))
                 {
@@ -595,6 +618,48 @@ impl SessionView {
                 t.status = ToolStatus::Waiting;
                 t.approval = Some("pending".into());
             }
+            "user_question" => {
+                let id = s(ev, "toolCallId");
+                if id.is_empty() {
+                    return;
+                }
+                // Waiting for an answer counts like waiting for an approval.
+                self.approval_since.get_or_insert(at);
+                let options = ev["options"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|o| {
+                        let label = o["label"].as_str()?.trim();
+                        (!label.is_empty()).then(|| (label.to_string(), s(o, "description")))
+                    })
+                    .collect();
+                self.question = Some(Question {
+                    tool_call_id: id.clone(),
+                    question: s(ev, "question"),
+                    options,
+                });
+                if let Some(t) = self.tools.get_mut(&id) {
+                    t.status = ToolStatus::Waiting;
+                }
+            }
+            "user_question_resolved" => {
+                if self
+                    .question
+                    .as_ref()
+                    .is_some_and(|q| ev["toolCallId"] == q.tool_call_id.as_str())
+                {
+                    self.question = None;
+                }
+                if self.pending_approvals.is_empty() && self.question.is_none() {
+                    self.end_approval_wait(at);
+                }
+                if ev["aborted"] != true
+                    && let Some(t) = self.tools.get_mut(ev["toolCallId"].as_str().unwrap_or(""))
+                {
+                    t.status = ToolStatus::Running;
+                }
+            }
             "tool_approval_resolved" => {
                 self.pending_approvals.retain(|id| ev["toolCallId"] != *id);
                 if self.pending_approvals.is_empty() {
@@ -624,11 +689,13 @@ impl SessionView {
                     t.result_text = text_of(&ev["result"]["content"]);
                     t.duration_ms = ev["durationMs"].as_u64();
                     t.partial_text.clear();
+                    t.background = opt_s(&ev["result"]["details"], "background");
                 }
             }
             "agent_end" => self.streaming = None,
             "agent_settled" => {
                 self.pending_approvals.clear();
+                self.question = None;
                 self.end_approval_wait(at);
                 let wait = std::mem::take(&mut self.approval_wait_ms);
                 let reply = self.last_reply.take();
@@ -683,20 +750,11 @@ impl SessionView {
                 self.request_phase = None;
                 let result = &ev["result"];
                 if result.is_object() {
-                    let tail = if ev["willRetry"].as_bool().unwrap_or(false) {
-                        "，接着重试刚才那一轮"
-                    } else {
-                        ""
-                    };
-                    self.items.push(Item::Notice {
-                        tone: Tone::Ok,
-                        text: format!(
-                            "已压缩上下文（{why}，压缩前约 {} token）：较早的对话换成了摘要{tail}",
-                            u(result, "tokensBefore")
-                        ),
-                        detail: opt_s(result, "summary"),
-                        restore: None,
-                        retry: false,
+                    self.items.push(Item::Checkpoint {
+                        reason: Some(why),
+                        tokens_before: result["tokensBefore"].as_u64(),
+                        summary: opt_s(result, "summary"),
+                        retry: ev["willRetry"].as_bool().unwrap_or(false),
                     });
                 } else if ev["aborted"].as_bool().unwrap_or(false) {
                     self.push_notice(Tone::Error, "压缩被中断".into());
@@ -797,6 +855,7 @@ impl ToolView {
             detail: None,
             partial_text: String::new(),
             duration_ms: None,
+            background: None,
         }
     }
 
@@ -842,6 +901,7 @@ mod tests {
                 Item::Assistant { .. } => "assistant",
                 Item::Notice { .. } => "notice",
                 Item::Duration { .. } => "duration",
+                Item::Checkpoint { .. } => "checkpoint",
             })
             .collect()
     }
@@ -1050,25 +1110,27 @@ mod tests {
             matches!(&view.items[0], Item::User { text, .. } if text == "<summary>typed by user</summary>")
         );
         assert!(
-            matches!(&view.items[1], Item::Notice { detail: Some(text), .. } if text == "checkpoint")
+            matches!(&view.items[1], Item::Checkpoint { summary: Some(text), .. } if text == "checkpoint")
         );
     }
 
     #[test]
     fn compaction_notices_then_branch_resets() {
         let before = replay_until("compaction", |e| e["type"] == "session_loaded");
-        let tones: Vec<Tone> = before
+        let marks: Vec<String> = before
             .items
             .iter()
-            .filter_map(|i| {
-                if let Item::Notice { tone, .. } = i {
-                    Some(*tone)
-                } else {
-                    None
+            .filter_map(|i| match i {
+                Item::Notice { tone, .. } => Some(format!("{tone:?}")),
+                Item::Checkpoint { reason, .. } => {
+                    Some(format!("checkpoint:{}", reason.unwrap_or("-")))
                 }
+                _ => None,
             })
             .collect();
-        assert_eq!(tones, [Tone::Ok, Tone::Ok, Tone::Error]);
+        assert_eq!(marks.len(), 3);
+        assert!(marks[..2].iter().all(|m| m.starts_with("checkpoint:")));
+        assert_eq!(marks[2], "Error");
         assert!(before.compacting.is_none());
         let v = replay("compaction");
         assert_eq!(
@@ -1242,7 +1304,10 @@ mod pagination_tests {
     #[test]
     fn text_revision_only_changes_when_content_changes() {
         let mut view = SessionView::default();
-        view.apply(&json!({"type":"message_start","message":{"role":"assistant"}}), 1);
+        view.apply(
+            &json!({"type":"message_start","message":{"role":"assistant"}}),
+            1,
+        );
         view.apply(
             &json!({"type":"message_update","assistantMessageEvent":{"type":"text_start","contentIndex":0}}),
             2,
@@ -1280,6 +1345,48 @@ mod pagination_tests {
         };
         assert_eq!(rev_after_delta, rev_after_end);
     }
+
+    #[test]
+    fn question_waits_then_resolves() {
+        let mut v = SessionView::default();
+        v.apply(&json!({"type":"agent_start"}), 0);
+        v.apply(&json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"q","name":"ask_user","arguments":{"question":"Which?"}}]}}), 1);
+        v.apply(&json!({"type":"tool_execution_start","toolCallId":"q","toolName":"ask_user","args":{"question":"Which?"}}), 2);
+        v.apply(&json!({"type":"user_question","toolCallId":"q","toolName":"ask_user","question":"Which?","options":[{"label":"A","description":"first"},{"label":"  "},{"label":"B"}]}), 3);
+        let q = v.question.clone().expect("question");
+        assert_eq!(
+            q.options,
+            [
+                ("A".to_string(), "first".to_string()),
+                ("B".to_string(), String::new())
+            ]
+        );
+        assert!(v.approval_pending());
+        assert_eq!(v.tools["q"].status, ToolStatus::Waiting);
+        v.apply(&json!({"type":"user_question_resolved","toolCallId":"q","toolName":"ask_user","answer":"A"}), 5);
+        assert!(v.question.is_none() && !v.approval_pending());
+        assert_eq!(v.tools["q"].status, ToolStatus::Running);
+        v.apply(&json!({"type":"user_question","toolCallId":"q","toolName":"ask_user","question":"Again?","options":[]}), 6);
+        v.apply(&json!({"type":"agent_settled","aborted":true}), 7);
+        assert!(v.question.is_none());
+    }
+
+    #[test]
+    fn background_command_and_cache_rate() {
+        let mut v = SessionView::default();
+        v.apply(&json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"b","name":"bash","arguments":{"command":"make"}}]}}), 0);
+        v.apply(&json!({"type":"tool_execution_end","toolCallId":"b","toolName":"bash","isError":false,"result":{"content":[{"type":"text","text":"x"}],"details":{"background":"bg1"}}}), 1);
+        assert_eq!(v.tools["b"].background.as_deref(), Some("bg1"));
+        let none = TokenDetails::default();
+        assert_eq!(none.cache_rate(), None);
+        let u = TokenDetails {
+            input: 100,
+            output: 5,
+            cache_read: 300,
+            cache_write: 100,
+        };
+        assert_eq!(u.cache_rate(), Some(0.6));
+    }
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
@@ -1290,7 +1397,7 @@ pub struct TokenDetails {
     pub cache_write: u64,
 }
 impl TokenDetails {
-    fn read(v: &Value) -> Self {
+    pub fn read(v: &Value) -> Self {
         Self {
             input: u(v, "input"),
             output: u(v, "output"),
@@ -1304,6 +1411,13 @@ impl TokenDetails {
         self.cache_read += other.cache_read;
         self.cache_write += other.cache_write;
     }
+    /// Share of input served from the prompt cache, when the provider reports caching.
+    pub fn cache_rate(&self) -> Option<f64> {
+        let input = self.input + self.cache_read + self.cache_write;
+        (self.cache_read + self.cache_write > 0 && input > 0)
+            .then(|| self.cache_read as f64 / input as f64)
+    }
+
     pub fn sum(&self) -> u64 {
         self.input + self.output + self.cache_read + self.cache_write
     }

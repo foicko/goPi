@@ -244,6 +244,12 @@ impl Timeline {
             self.list.remeasure_items(dirty..n);
         }
     }
+    /// Drops cached Markdown so code blocks are highlighted again with the
+    /// current theme.
+    pub fn forget_markdown(&self) {
+        self.cache.borrow_mut().clear();
+        self.list.remeasure();
+    }
     pub fn markdown(
         &self,
         i: usize,

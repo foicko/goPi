@@ -30,7 +30,7 @@ type Options struct {
 	Out                  io.Writer
 	Runner               coding.Runtime
 	Host                 Host
-	NeedsApproval        func(toolName string) bool
+	NeedsApproval        func(protocol.ApprovalRequest) bool
 	AllowSessionApproval bool
 }
 
@@ -39,7 +39,13 @@ var (
 	errNoHost    = errors.New("this RPC host cannot do that")
 	errShutdown  = errors.New("RPC mode is shutting down")
 	errNoPending = errors.New("no pending approval with this toolCallId")
+	errNoAsk     = errors.New("no pending question with this toolCallId")
 )
+
+// titleHost is an optional Host part that enables generated session titles.
+type titleHost interface {
+	SessionTitles() bool
+}
 
 var unsupported = map[string]bool{
 	"cycle_model": true, "set_steering_mode": true, "set_follow_up_mode": true,
@@ -50,7 +56,7 @@ type mode struct {
 	history              *historySnapshot
 	out                  *writer
 	host                 Host
-	needs                func(string) bool
+	needs                func(protocol.ApprovalRequest) bool
 	allowSessionApproval bool
 	sessionApproval      string
 
@@ -64,11 +70,14 @@ type mode struct {
 	cancel     context.CancelFunc
 	done       chan struct{}
 	pending    map[string]chan protocol.Decision
+	questions  map[string]chan protocol.Answer
 	closing    bool
 
 	async         sync.WaitGroup
 	discovery     context.Context
 	stopDiscovery context.CancelFunc
+	titles        context.Context
+	stopTitles    context.CancelFunc
 }
 
 func Run(ctx context.Context, o Options) error {
@@ -84,7 +93,10 @@ func Run(ctx context.Context, o Options) error {
 		needs:                o.NeedsApproval,
 		allowSessionApproval: o.AllowSessionApproval,
 		pending:              map[string]chan protocol.Decision{},
+		questions:            map[string]chan protocol.Answer{},
 	}
+	m.titles, m.stopTitles = context.WithCancel(context.Background())
+	defer func() { m.stopTitles() }()
 	if o.PagedHistory {
 		m.history = &historySnapshot{}
 	}
@@ -135,9 +147,15 @@ func (m *mode) prepareClose(cancelRunning bool) error {
 		m.stopDiscovery = nil
 		m.discovery = nil
 	}
+	m.mu.Lock()
+	if m.stopTitles != nil {
+		m.stopTitles()
+	}
+	m.mu.Unlock()
 	m.async.Wait()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.titles, m.stopTitles = context.WithCancel(context.Background())
 	m.closing = false
 	return m.runner.Core().FlushPending()
 }
@@ -253,8 +271,8 @@ func (m *mode) handle(ctx context.Context, cmd Command) (resp Response, ok bool)
 		}
 		return success(id, t, nil), true
 	case "set_approval_mode":
-		if cmd.Mode != "default" && cmd.Mode != "turbo" {
-			return fail(id, t, errors.New(`mode must be "default" or "turbo"`)), true
+		if !validApprovalMode(cmd.Mode) {
+			return fail(id, t, errors.New(`mode must be "default", "auto_edit" or "turbo"`)), true
 		}
 		if m.host == nil {
 			return fail(id, t, errNoHost), true
@@ -316,6 +334,11 @@ func (m *mode) handle(ctx context.Context, cmd Command) (resp Response, ok bool)
 
 	case "approve":
 		if err := m.resolve(cmd.ToolCallID, protocol.Decision(cmd.Decision)); err != nil {
+			return fail(id, t, err), true
+		}
+		return success(id, t, nil), true
+	case "answer":
+		if err := m.answer(cmd.ToolCallID, protocol.Answer{Text: strings.TrimSpace(cmd.Answer), Skipped: cmd.Skip}); err != nil {
 			return fail(id, t, err), true
 		}
 		return success(id, t, nil), true
@@ -399,6 +422,9 @@ func (m *mode) startPrompt(text string, images []ai.ImageContent) error {
 			})
 		}
 		err := r.Run(ctx, protocol.RunRequest{Prompt: prompt}, io)
+		if delivered.Load() {
+			m.maybeTitle(r.Core())
+		}
 		if err != nil && !delivered.Load() {
 			if m.history != nil {
 				emit(map[string]any{"type": protocol.PromptReturned, "text": text, "images": images})
@@ -436,7 +462,7 @@ func (m *mode) start(compacting bool, op func(context.Context, protocol.RunIO, c
 func (m *mode) operate(ctx context.Context, cancel context.CancelFunc, r coding.Runtime, gate *protocol.ApprovalGate,
 	op func(context.Context, protocol.RunIO, coding.Runtime) error) {
 	defer cancel()
-	err := op(ctx, protocol.RunIO{Emit: m.emit, Approve: gate.Approve(m.emit)}, r)
+	err := op(protocol.WithAsk(ctx, m.ask), protocol.RunIO{Emit: m.emit, Approve: gate.Approve(m.emit)}, r)
 	settled := protocol.AgentSettledEvent{Aborted: ctx.Err() != nil}
 	if err != nil {
 		settled.ErrorMessage = err.Error()
@@ -542,7 +568,7 @@ func (m *mode) later(f func() Response) {
 	}()
 }
 
-func (m *mode) ask(ctx context.Context, req protocol.ApprovalRequest) (protocol.Decision, error) {
+func (m *mode) waitApproval(ctx context.Context, req protocol.ApprovalRequest) (protocol.Decision, error) {
 	ch := make(chan protocol.Decision, 1)
 	m.mu.Lock()
 	m.pending[req.ToolCallID] = ch
@@ -573,6 +599,76 @@ func (m *mode) resolve(toolCallID string, d protocol.Decision) error {
 	}
 	ch <- d
 	return nil
+}
+
+// ask parks a tool's question until the client sends answer.
+func (m *mode) ask(ctx context.Context, toolCallID, toolName string, q protocol.Question) (protocol.Answer, error) {
+	ch := make(chan protocol.Answer, 1)
+	m.mu.Lock()
+	m.questions[toolCallID] = ch
+	m.mu.Unlock()
+	m.emit(protocol.UserQuestionEvent{ToolCallID: toolCallID, ToolName: toolName, Question: q})
+	select {
+	case a := <-ch:
+		m.emit(protocol.UserQuestionResolvedEvent{ToolCallID: toolCallID, ToolName: toolName, Answer: a.Text, Skipped: a.Skipped})
+		return a, nil
+	case <-ctx.Done():
+		m.mu.Lock()
+		delete(m.questions, toolCallID)
+		m.mu.Unlock()
+		m.emit(protocol.UserQuestionResolvedEvent{ToolCallID: toolCallID, ToolName: toolName, Aborted: true})
+		return protocol.Answer{}, ctx.Err()
+	}
+}
+
+func (m *mode) answer(toolCallID string, a protocol.Answer) error {
+	if a.Text == "" && !a.Skipped {
+		return errors.New("answer must not be empty; send skip to decline")
+	}
+	m.mu.Lock()
+	ch, ok := m.questions[toolCallID]
+	delete(m.questions, toolCallID)
+	m.mu.Unlock()
+	if !ok {
+		return errNoAsk
+	}
+	ch <- a
+	return nil
+}
+
+// maybeTitle names an untitled session in the background after its first
+// delivered prompt. A title that arrives after a rename or a session switch
+// is dropped.
+func (m *mode) maybeTitle(core *coding.AgentSession) {
+	th, ok := m.host.(titleHost)
+	if !ok || !th.SessionTitles() || core.SessionName() != "" || !core.ClaimTitle() {
+		return
+	}
+	m.mu.Lock()
+	ctx := m.titles
+	if ctx == nil {
+		m.mu.Unlock()
+		return
+	}
+	m.async.Add(1)
+	m.mu.Unlock()
+	go func() {
+		defer m.async.Done()
+		ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		defer cancel()
+		title, err := core.GenerateTitle(ctx)
+		if err != nil {
+			return
+		}
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.runner.Core() != core || core.SessionName() != "" {
+			return
+		}
+		if core.SetSessionName(title) == nil {
+			m.emit(protocol.SessionRenamedEvent{SessionID: core.Session().ID(), Name: title})
+		}
+	}()
 }
 
 func (m *mode) state() SessionState {

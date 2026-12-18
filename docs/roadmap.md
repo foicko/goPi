@@ -19,7 +19,10 @@ goPi 是 pi 的 Go 移植，界面是 `desktop/` 的原生桌面端（GPUI），
 ## goPi 自己加的（pi 没有）
 
 - 系统提示词预设 `system-prompts/*.md`（`mode`: `preamble` / `replace` / `append`），设置里的 `systemPrompt` 选择。
-- 审批模式 `approvalMode`：`turbo` 时 RPC 模式下全部工具自动放行。
+- 审批模式 `approvalMode`：`turbo` 时 RPC 模式下全部工具自动放行；`auto_edit` 时工作区内的 write / edit 自动放行，命令和工作区外的写入仍询问（借鉴 LiveAgent）。
+- 长命令让出到后台：bash 超过让出时间先返回已有输出和 `bgN`，`process` 工具 `wait` / `stop` / `list`（借鉴 LiveAgent 的 ProcessWait / ProcessStop，Windows 上没有 tmux 时尤其有用）。
+- `ask_user` 工具：一个问题、最多 4 个选项、可自由回答或跳过，RPC 事件 `user_question` / 命令 `answer`（借鉴 LiveAgent 的 AskUserQuestion，去掉超时自动选择）。
+- 会话标题生成：第一次运行结束后用当前模型生成短标题（`sessionTitles`，可关闭），事件 `session_renamed`。
 - 会话存档（`session_info.archived`）、会话列表索引（`.gopi-index/`）。
 - 压缩摘要请求复用上一次请求的前缀（`coding/compaction/prefix.go`），命中 prompt cache。
 - 压缩后保留当前运行的用户请求和插话，以及预算内的较早用户原文。纯文本摘要借鉴 dsh 的工具输出裁剪，保留首尾。文件修改列表以成功的工具结果为准。

@@ -36,8 +36,11 @@ gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
 1. 启动后第一条输出是 `session_loaded`（goPi 增加，pi 没有）：默认带着当前会话的全部消息。换了会话（`new_session`、`switch_session`、`fork`、`clone`、`branch`）之后也会发。客户端用该事件重建会话界面。
 2. `prompt` 的回应只表示"已接受"（`disposition: "started"`），之后事件流式到来；**等到 `agent_settled` 才算做完**（中间可能有自动重试、压缩、插话、追加）。
 3. 一次只能有一个操作（运行或手动压缩）。运行中再发 `prompt` 要写 `streamingBehavior: "steer" | "followUp"`，否则报错。
-4. 工具审批（goPi 增加）：需要审批时发 `tool_approval_request` 事件，客户端回 `approve` 命令；`-yes` 或设置里的 Turbo 模式不问。审批的"总是允许"只在当前会话里有效，换会话后重新问。
-5. 关闭 stdin 或收到退出信号后，后端中断当前操作，等待运行和未完成命令结束，然后尝试补写会话。补写失败会写入 stderr 并以非零状态退出。需要保留重试机会的客户端应先发送 `prepare_close`，收到成功回应后再关闭 stdin。
+4. 工具审批（goPi 增加）：需要审批时发 `tool_approval_request` 事件，客户端回 `approve` 命令；`-yes` 或设置里的 Turbo 模式不问，`auto_edit` 模式不问工作区内的 write / edit（越出工作区、`..`、`.git` 和符号链接指向外面时仍然问）。审批的"总是允许"只在当前会话里有效，换会话后重新问。
+5. 向用户提问（goPi 增加）：模型调用 `ask_user` 时发 `user_question` 事件，客户端回 `answer` 命令；中断运行等于放弃回答。
+6. 后台命令（goPi 增加）：bash 超过让出时间（30 秒，演示模式 3 秒）还没结束时，工具先返回已有输出和 `bgN`，命令留在后台继续跑，模型用 `process` 工具 `wait` / `stop` / `list`。后台命令属于 gopi 进程，进程退出时一起结束（Windows 上靠 Job Object）。
+7. 会话标题（goPi 增加）：开启 `sessionTitles` 时，会话第一次运行结束后后台请求一次当前模型，生成不超过 40 字的标题，写进会话文件并发 `session_renamed`。手动命名过、或者期间切换了会话时放弃。演示模式不生成。
+8. 关闭 stdin 或收到退出信号后，后端中断当前操作，等待运行和未完成命令结束，然后尝试补写会话。补写失败会写入 stderr 并以非零状态退出。需要保留重试机会的客户端应先发送 `prepare_close`，收到成功回应后再关闭 stdin。
 
 ## 命令
 
@@ -74,14 +77,15 @@ gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
 | `get_messages` | | `{messages}` | 界面要显示的全部消息 |
 | `get_commands` | | `{commands}` | 提示词模板和技能（`/name`、`/skill:name`） |
 | **`approve`**（goPi） | `toolCallId`, `decision` | | `once` / `always` / `deny` |
+| **`answer`**（goPi） | `toolCallId`，`answer` 或 `skip: true` | | 回答当前的 `user_question`；没有对应的问题时报错 |
 | **`branch`**（goPi） | `entryId` | `{text}` | 同一个会话文件里从那条消息重新开始，之后发 `session_loaded` |
 | **`reload_context`**（goPi） | | `{files}` | 空闲时重读 AGENTS.md / CLAUDE.md、技能、模板 |
 | **`list_sessions`**（goPi） | | `{sessions}` | 这个工作目录保存过的会话（`path`、`id`、`title`、`archived`、时间、消息数），最近的在前；已落盘的当前会话直接复用内存摘要 |
 | **`delete_session`**（goPi） | `sessionId` | | 删除这个工作目录里保存的会话。删除当前会话时须等运行结束，成功后切到新会话并发出 `session_loaded` |
-| **`set_approval_mode`**（goPi） | `mode` | | `default` / `turbo`；写进 `settings.json` 的 `approvalMode`（演示模式只改内存），跟随全局设置的会话在下一次调用时生效。`get_state` 的 `approvalMode` 表示全局模式（`-yes` 时是 `turbo`） |
-| `set_session_approval` | `sessionId`、`mode` | | 仅当前空闲会话。default 或 turbo 覆盖全局值，inherit 恢复跟随。每次选择清除工具许可。切换运行实例后重置。存在覆盖时 `get_state.sessionApproval` 优先于 `approvalMode`。 |
+| **`set_approval_mode`**（goPi） | `mode` | | `default` / `auto_edit` / `turbo`；写进 `settings.json` 的 `approvalMode`（演示模式只改内存），跟随全局设置的会话在下一次调用时生效。`get_state` 的 `approvalMode` 表示全局模式（`-yes` 时是 `turbo`） |
+| `set_session_approval` | `sessionId`、`mode` | | 仅当前空闲会话。default、auto_edit 或 turbo 覆盖全局值，inherit 恢复跟随。每次选择清除工具许可。切换运行实例后重置。存在覆盖时 `get_state.sessionApproval` 优先于 `approvalMode`。 |
 | **`get_settings`**（goPi） | | 整份设置 | `config.Public`（服务商、默认模型、开关、`path`）。**永远不带 key 本身**，只有 `hasApiKey` / `apiKeyHint` / `apiKeyEnv` / `keyError`。下面的设置命令都在 `rpc/settings.go`，宿主不实现 `rpc.SettingsHost` 时回 `success:false` |
-| **`set_defaults`**（goPi） | `defaults`（`config.DefaultsUpdate`：`defaultProvider`、`defaultModel`、`defaultThinkingLevel`、`autoCompaction`、`autoRetry`、`systemPrompt`、`approvalMode`，只改给了的字段） | 新的整份设置 | 所有工作区共用，其他 gopi 进程下次运行前重新读 |
+| **`set_defaults`**（goPi） | `defaults`（`config.DefaultsUpdate`：`defaultProvider`、`defaultModel`、`defaultThinkingLevel`、`autoCompaction`、`autoRetry`、`systemPrompt`、`approvalMode`、`sessionTitles`，只改给了的字段） | 新的整份设置 | 所有工作区共用，其他 gopi 进程下次运行前重新读 |
 | **`put_provider`**（goPi） | `providerId`、`providerUpdate`（`name`、`api`、`baseUrl`、`apiKey`（空 = 保留原来的）、`clearApiKey`、`models[]`） | 新的整份设置 | 新建或整个替换，先校验整份结果再原子写入 |
 | **`delete_provider`**（goPi） | `providerId` | 新的整份设置 | 删除默认服务商时改选首个可用模型。如果没有可用模型，则清空默认选择。桌面端隐藏默认服务商的删除按钮 |
 | **`discover_models`**（goPi） | `providerId`、`api`、`baseUrl`、`apiKey`（空时用 `providerId` 已保存的 key） | `{models}` | 去服务商的 `/v1/models` 或 `/models` 查；等网络回来才回复，期间可以发别的命令 |
@@ -112,9 +116,9 @@ gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
 
 桌面端启动时传入 `-paged-history`。此时 `session_loaded` 只发送最新一页，通常 48 条。页首遇到工具结果时会向前扩展，确保包含对应的工具调用。消息中的图片和工具输出用 `detailIndex` 指向原始内容。默认 RPC 和 `get_messages` 仍返回完整消息。
 
-分页模式下，`get_state` 在 `stats` 字段中一并返回 `get_session_stats` 的结果。桌面端按 `sessionId` 校验后同时更新模型与上下文用量。独立的 `get_session_stats` 命令仍然可用。`messageCount` 统计当前分支中可显示的消息和压缩条目，`stats.totalMessages` 统计整个会话文件中的消息条目。
+分页模式下，`get_state` 在 `stats` 字段中一并返回 `get_session_stats` 的结果。桌面端按 `sessionId` 校验后同时更新模型与上下文用量。独立的 `get_session_stats` 命令仍然可用。`messageCount` 统计当前分支中可显示的消息和压缩条目，`stats.totalMessages` 统计整个会话文件中的消息条目。`stats.systemTokens` 是系统提示词和工具定义的估算 token 数（按字符估，模型还没返回用量时也计入 `contextTokens`），`stats.compactions` 是当前分支上的压缩次数，桌面端的上下文面板用它们拆分占用。
 
-分页返回的 `messages` 中，压缩条目使用 `{"role":"compaction","summary":"摘要正文"}`。该格式适用于 `session_loaded` 和 `history_page`。普通用户消息即使包含相同的摘要文本也保留 `user` 类型。使用分页的客户端应与后端一起更新。
+分页返回的 `messages` 中，压缩条目使用 `{"role":"compaction","summary":"摘要正文","tokensBefore":123456}`（`tokensBefore` 是压缩前的上下文大小，旧条目可能没有）。该格式适用于 `session_loaded` 和 `history_page`。普通用户消息即使包含相同的摘要文本也保留 `user` 类型。使用分页的客户端应与后端一起更新。
 
 - `history_page` 接收 `historyId` 和上一页返回的 `before`，按时间顺序返回更早的一页。返回的 `before` 为零时已经到达开头。
 - `history_detail` 接收 `historyId` 和 `index`（消息的 `detailIndex`），返回 `content` 数组。

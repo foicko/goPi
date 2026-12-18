@@ -41,10 +41,10 @@ impl DesktopApp {
             return div()
                 .w(px(self.metrics.rail))
                 .flex_none()
-                .bg(rgb(SIDEBAR))
+                .bg(rgb(pal().sidebar))
                 .h_full()
                 .border_r_1()
-                .border_color(rgb(BORDER))
+                .border_color(rgb(pal().border))
                 .py_3()
                 .flex()
                 .flex_col()
@@ -96,7 +96,7 @@ impl DesktopApp {
                     .px_2()
                     .py_2()
                     .text_label()
-                    .text_color(rgb(DANGER))
+                    .text_color(rgb(pal().danger))
                     .child(format!(
                         "{e}（修好或删掉这个文件后重启；在此之前不会写入它）"
                     )),
@@ -109,21 +109,21 @@ impl DesktopApp {
                     .mt_2()
                     .px_3()
                     .py_4()
-                    .rounded_lg()
+                    .r_card()
                     .border_1()
                     .border_dashed()
-                    .border_color(rgb(BORDER_STRONG))
+                    .border_color(rgb(pal().border_strong))
                     .flex()
                     .flex_col()
                     .items_center()
                     .gap_2()
                     .text_label()
-                    .text_color(rgb(MUTED))
-                    .child(icon_md(IconName::FolderPlus).text_color(rgb(FAINT)))
+                    .text_color(rgb(pal().muted))
+                    .child(icon_md(IconName::FolderPlus).text_color(rgb(pal().faint)))
                     .child("还没有工作区")
                     .child(
                         ghost("sidebar-add-folder", "添加文件夹")
-                            .text_color(rgb(ACCENT))
+                            .text_color(rgb(pal().accent))
                             .on_click(cx.listener(|app, _, _, cx| app.add_folder(cx))),
                     ),
             );
@@ -138,11 +138,11 @@ impl DesktopApp {
                     .gap_2()
                     .px_2()
                     .min_h(ROW)
-                    .rounded_md()
+                    .r_button()
                     .cursor_pointer()
-                    .text_color(rgb(TEXT))
-                    .hover(|s| s.bg(rgb(HOVER)))
-                    .child(icon_md(IconName::SquarePen).text_color(rgb(MUTED)))
+                    .text_color(rgb(pal().text))
+                    .hover(|s| s.bg(rgb(pal().hover)))
+                    .child(icon_md(IconName::SquarePen).text_color(rgb(pal().muted)))
                     .child(div().flex_1().child("新建会话"))
                     .child(kbd("Ctrl N"))
                     .on_click(cx.listener(move |app, _, _, cx| {
@@ -156,9 +156,9 @@ impl DesktopApp {
             .h_full()
             .flex()
             .flex_col()
-            .bg(rgb(SIDEBAR))
+            .bg(rgb(pal().sidebar))
             .border_r_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(pal().border))
             .child(
                 div()
                     .pl_3()
@@ -168,8 +168,8 @@ impl DesktopApp {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .text_label()
-                    .text_color(rgb(MUTED))
+                    .text_meta()
+                    .text_color(rgb(pal().muted))
                     .child(div().flex_1().font_weight(FontWeight::MEDIUM).child(
                         if self.show_archived {
                             "已归档会话"
@@ -216,7 +216,7 @@ impl DesktopApp {
                             .small()
                             .h(CONTROL)
                             .cleanable(true)
-                            .prefix(icon_sm(IconName::Search).text_color(rgb(FAINT))),
+                            .prefix(icon_sm(IconName::Search).text_color(rgb(pal().faint))),
                     ),
             )
             .child(list)
@@ -225,7 +225,7 @@ impl DesktopApp {
                     .px_2()
                     .py_2()
                     .border_t_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(rgb(pal().border))
                     .child(
                         div()
                             .id("open-settings")
@@ -234,10 +234,10 @@ impl DesktopApp {
                             .gap_2()
                             .px_2()
                             .min_h(ROW)
-                            .rounded_md()
+                            .r_button()
                             .cursor_pointer()
-                            .text_color(rgb(MUTED))
-                            .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+                            .text_color(rgb(pal().muted))
+                            .hover(|s| s.bg(rgb(pal().hover)).text_color(rgb(pal().text)))
                             .child(icon_md(IconName::Settings))
                             .child("设置")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -260,13 +260,13 @@ impl DesktopApp {
         let id = w.id;
         let missing = w.status == Status::Missing;
         let status = match &w.status {
-            Status::Starting => Some((WARN, "正在启动")),
-            Status::Missing => Some((DANGER, "文件夹不存在")),
-            Status::Failed(_) => Some((DANGER, "进程已退出")),
+            Status::Starting => Some((pal().faint, "正在启动")),
+            Status::Missing => Some((pal().danger, "文件夹不存在")),
+            Status::Failed(_) => Some((pal().danger, "进程已退出")),
             Status::Ready
                 if w.view.running && (!w.expanded || !w.sessions.iter().any(|s| w.is_open(s))) =>
             {
-                Some((ACCENT, "运行中"))
+                Some((pal().accent, "运行中"))
             }
             _ => None,
         };
@@ -315,8 +315,8 @@ impl DesktopApp {
             .gap_0p5()
             .min_h(ROW)
             .px_1()
-            .rounded_md()
-            .hover(|s| s.bg(rgb(HOVER)))
+            .r_button()
+            .hover(|s| s.bg(rgb(pal().hover)))
             .child(
                 icon_button(
                     "disclosure",
@@ -331,7 +331,7 @@ impl DesktopApp {
                         "展开会话"
                     },
                 )
-                .when(is_current, |b| b.text_color(rgb(ACCENT)))
+                .when(is_current, |b| b.text_color(rgb(pal().accent)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.toggle_expanded(id, cx);
                     cx.notify();
@@ -347,15 +347,11 @@ impl DesktopApp {
                     .gap_2()
                     .py_1()
                     .cursor_pointer()
-                    .text_color(rgb(if is_current { TEXT } else { MUTED }))
-                    .font_weight(if is_current {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
+                    .text_color(rgb(if is_current { pal().text } else { pal().muted }))
+                    .font_weight(FontWeight::MEDIUM)
                     .child(div().truncate().child(w.entry.name.clone()))
                     .when_some(status, |d, (color, _)| {
-                        if color == ACCENT {
+                        if color == pal().accent {
                             d.child(motion::pulse("ws-pulse", status_dot(color)))
                         } else {
                             d.child(status_dot(color))
@@ -400,7 +396,7 @@ impl DesktopApp {
                     .px_2()
                     .py_1()
                     .text_label()
-                    .text_color(rgb(FAINT))
+                    .text_color(rgb(pal().faint))
                     .child(text)
             };
             if visible.is_empty() && (w.status == Status::Starting || w.listing()) {
@@ -412,8 +408,8 @@ impl DesktopApp {
                         .px_2()
                         .py_1()
                         .text_label()
-                        .text_color(rgb(MUTED))
-                        .child(motion::spinner("sessions-loading", FAINT))
+                        .text_color(rgb(pal().muted))
+                        .child(motion::spinner("sessions-loading", pal().faint))
                         .child("正在加载会话…"),
                 );
             } else if visible.is_empty() && !query.is_empty() {
@@ -458,7 +454,7 @@ impl DesktopApp {
                     div()
                         .px_1()
                         .text_meta()
-                        .text_color(rgb(FAINT))
+                        .text_color(rgb(pal().faint))
                         .child("Enter 保存 · Esc 取消"),
                 )
                 .into_any_element();
@@ -477,11 +473,11 @@ impl DesktopApp {
             .filter(|_| active && !selected && !running)
             .map(|s| {
                 if s.aborted {
-                    ("已停止", MUTED)
+                    ("已停止", pal().muted)
                 } else if s.error_message.is_some() {
-                    ("出错", DANGER)
+                    ("出错", pal().danger)
                 } else {
-                    ("已完成", OK)
+                    ("已完成", pal().ok)
                 }
             });
         let open_path = session.path.clone();
@@ -567,13 +563,13 @@ impl DesktopApp {
                     )
             });
         let trailing: Option<AnyElement> = if show_opening {
-            Some(motion::spinner("row-opening", FAINT).into_any_element())
+            Some(motion::spinner("row-opening", pal().faint).into_any_element())
         } else if !running && session.modified > 0 {
             Some(
                 div()
                     .flex_none()
-                    .text_color(rgb(FAINT))
-                    .text_meta()
+                    .text_color(rgb(pal().faint))
+                    .coord()
                     .child(crate::display::modified_at(session.modified, now))
                     .into_any_element(),
             )
@@ -588,14 +584,14 @@ impl DesktopApp {
             .flex()
             .items_center()
             .min_h(CONTROL)
-            .rounded_md()
+            .r_button()
             .text_label()
-            .text_color(rgb(if selected { TEXT } else { MUTED }))
+            .text_color(rgb(if selected { pal().text } else { pal().muted }))
             .when(selected, |d| {
-                d.bg(rgb(SELECTED)).font_weight(FontWeight::MEDIUM)
+                d.bg(rgb(pal().selected)).font_weight(FontWeight::MEDIUM)
             })
             .when(!selected, |d| {
-                d.hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+                d.hover(|s| s.bg(rgb(pal().hover)).text_color(rgb(pal().text)))
             })
             .child(
                 div()
@@ -605,7 +601,7 @@ impl DesktopApp {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .pl_2()
+                    .pl_3()
                     .py_1()
                     // Without a trailing timestamp nothing reserves room for the
                     // overlaid actions button, so the title would run under it.
@@ -613,24 +609,28 @@ impl DesktopApp {
                     .cursor_pointer()
                     .when(running, |d| {
                         let dot = if workspace.view.approval_pending() {
-                            status_dot(WARN).into_any_element()
+                            status_ring().into_any_element()
                         } else {
-                            motion::pulse("row-pulse", status_dot(ACCENT)).into_any_element()
+                            motion::pulse("row-pulse", status_dot(pal().accent)).into_any_element()
                         };
                         d.child(dot).child(
                             div()
                                 .flex_none()
                                 .text_color(rgb(if workspace.view.approval_pending() {
-                                    WARN
+                                    pal().text
                                 } else {
-                                    MUTED
+                                    pal().muted
                                 }))
                                 .whitespace_nowrap()
                                 .child(workspace.phase().unwrap_or_default()),
                         )
                     })
                     .when(pinned, |d| {
-                        d.child(icon_sm(IconName::Pin).text_color(rgb(FAINT)).flex_none())
+                        d.child(
+                            icon_sm(IconName::Pin)
+                                .text_color(rgb(pal().faint))
+                                .flex_none(),
+                        )
                     })
                     .tooltip({
                         let full = title.clone();
@@ -671,10 +671,14 @@ impl DesktopApp {
                     .top_0()
                     .bottom_0()
                     .right_0()
-                    .pr_0p5()
+                    .pr_1()
                     .pl_1()
-                    .rounded_md()
-                    .bg(rgb(if selected { SELECTED } else { HOVER }))
+                    .r_button()
+                    .bg(rgb(if selected {
+                        pal().selected
+                    } else {
+                        pal().hover
+                    }))
                     .flex()
                     .items_center()
                     .when(!selected, |d| {

@@ -30,11 +30,11 @@ fn floating(key: impl Into<SharedString>, side: Side, body: Stateful<Div>) -> An
                     .max_h(rems(20.))
                     .overflow_y_scroll()
                     .p_1p5()
-                    .rounded_xl()
+                    .r_card()
                     .border_1()
-                    .border_color(rgb(BORDER_STRONG))
-                    .bg(rgb(RAISED))
-                    .shadow_lg(),
+                    .border_color(rgb(pal().border))
+                    .bg(rgb(pal().raised))
+                    .shadow(lift()),
             ),
         ))
         .into_any_element()
@@ -47,11 +47,11 @@ fn menu_row(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
         .flex()
         .items_center()
         .gap_2()
-        .px_2()
+        .px_2p5()
         .py_1p5()
-        .rounded_md()
+        .r_row()
         .text_label()
-        .when(selected, |d| d.bg(rgb(SELECTED)))
+        .when(selected, |d| d.bg(rgb(pal().selected)))
 }
 
 fn menu_heading(text: impl Into<SharedString>) -> Div {
@@ -61,7 +61,7 @@ fn menu_heading(text: impl Into<SharedString>) -> Div {
         .pb_0p5()
         .text_meta()
         .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(FAINT))
+        .text_color(rgb(pal().faint))
         .child(text.into())
 }
 
@@ -77,14 +77,14 @@ fn pill(
         .flex()
         .items_center()
         .gap_1p5()
-        .px_2()
+        .px_2p5()
         .min_h(CONTROL_SM)
-        .rounded_md()
+        .r_button()
         .text_label()
-        .text_color(rgb(if open { TEXT } else { MUTED }))
-        .when(open, |d| d.bg(rgb(HOVER)))
+        .text_color(rgb(if open { pal().text } else { pal().muted }))
+        .when(open, |d| d.bg(rgb(pal().hover)))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+        .hover(|s| s.bg(rgb(pal().hover)).text_color(rgb(pal().text)))
         .child(icon_sm(icon).flex_none())
         .child(label.into())
 }
@@ -141,19 +141,18 @@ impl DesktopApp {
                     .gap_2()
                     .px_3()
                     .py_1p5()
-                    .rounded_lg()
-                    .bg(rgb(PANEL))
-                    .border_1()
-                    .border_color(rgb(BORDER))
+                    .r_input()
+                    .bg(rgb(pal().panel))
                     .text_label()
                     .child(
                         div()
                             .flex_none()
-                            .px_1p5()
-                            .rounded_sm()
-                            .bg(rgb(HOVER))
+                            .px_2()
+                            .r_button()
+                            .border_1()
+                            .border_color(rgb(pal().border))
                             .text_meta()
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(pal().muted))
                             .child(format!("{kind} · 排队中")),
                     )
                     .child(
@@ -161,7 +160,7 @@ impl DesktopApp {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(pal().muted))
                             .child(text.to_string()),
                     ),
             );
@@ -179,10 +178,10 @@ impl DesktopApp {
             .map(|s| (s.context_tokens * 100 / s.context_window).min(100));
         let stop = |cx: &mut Context<Self>| {
             round("stop")
-                .bg(rgb(TEXT))
+                .bg(rgb(pal().text))
                 .cursor_pointer()
                 .hover(|s| s.opacity(0.85))
-                .child(div().size(rems(0.625)).rounded(px(2.)).bg(rgb(BG)))
+                .child(div().size(rems(0.625)).rounded(px(2.)).bg(rgb(pal().bg)))
                 .tooltip(|window, cx| Tooltip::new("停止  Esc").build(window, cx))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.abort();
@@ -195,15 +194,15 @@ impl DesktopApp {
         } else {
             round("send")
                 .when(can_send, |d| {
-                    d.bg(rgb(ACCENT))
+                    d.bg(rgb(pal().accent))
                         .cursor_pointer()
                         .hover(|s| s.opacity(0.88))
                 })
-                .when(!can_send, |d| d.bg(rgb(HOVER)))
+                .when(!can_send, |d| d.bg(rgb(pal().hover)))
                 .child(icon_sm(IconName::ArrowUp).text_color(rgb(if can_send {
-                    ACCENT_FG
+                    pal().accent_fg
                 } else {
-                    FAINT
+                    pal().faint
                 })))
                 .tooltip(move |window, cx| {
                     Tooltip::new(if running {
@@ -245,15 +244,16 @@ impl DesktopApp {
                     .id("model")
                     .flex()
                     .items_center()
-                    .px_2()
+                    .px_2p5()
                     .min_h(CONTROL_SM)
                     .gap_1()
-                    .text_label()
-                    .text_color(rgb(if model_open { TEXT } else { MUTED }))
-                    .when(model_open, |d| d.bg(rgb(HOVER)))
-                    .rounded_md()
+                    .mono()
+                    .text_meta()
+                    .text_color(rgb(if model_open { pal().text } else { pal().muted }))
+                    .when(model_open, |d| d.bg(rgb(pal().hover)))
+                    .r_button()
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+                    .hover(|s| s.bg(rgb(pal().hover)).text_color(rgb(pal().text)))
                     .child(
                         div()
                             .min_w_0()
@@ -287,22 +287,24 @@ impl DesktopApp {
                         .items_center()
                         .gap_1p5()
                         .text_meta()
-                        .text_color(rgb(FAINT))
-                        .child(motion::spinner("composer-busy", FAINT))
+                        .text_color(rgb(pal().faint))
+                        .child(motion::spinner("composer-busy", pal().faint))
                         .when(!compact, |d| d.child(text)),
                 )
             })
             .child(
                 pill(
                     "approval",
-                    if turbo {
-                        IconName::ShieldAlert
-                    } else {
-                        IconName::ShieldCheck
+                    match w.approval_mode.as_str() {
+                        "turbo" => IconName::ShieldAlert,
+                        "auto_edit" => IconName::FilePen,
+                        _ => IconName::ShieldCheck,
                     },
                     match (w.session_approval.is_some(), w.approval_mode.as_str()) {
                         (true, "turbo") => "本次免审批",
                         (false, "turbo") => "全局免审批",
+                        (true, "auto_edit") => "本次自动编辑",
+                        (false, "auto_edit") => "自动编辑",
                         (true, _) => "本次审批",
                         (false, "default") => "默认审批",
                         _ => "审批模式",
@@ -311,7 +313,10 @@ impl DesktopApp {
                 )
                 .flex_none()
                 .whitespace_nowrap()
-                .when(turbo, |d| d.text_color(rgb(WARN)))
+                .when(turbo, |d| d.text_color(rgb(pal().warn)))
+                .tooltip(|window, cx| {
+                    Tooltip::new("审批模式  Shift+Tab 切换自动编辑").build(window, cx)
+                })
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.menu = (this.menu != Some(Menu::Approval)).then_some(Menu::Approval);
                     cx.notify();
@@ -325,29 +330,36 @@ impl DesktopApp {
                     .items_center()
                     .justify_center()
                     .gap_1p5()
-                    .h(CONTROL)
-                    .px_1p5()
+                    .h(CONTROL_SM)
+                    .px_2()
                     .cursor_pointer()
-                    .rounded_md()
-                    .when(self.menu == Some(Menu::Context), |d| d.bg(rgb(HOVER)))
-                    .hover(|d| d.bg(rgb(HOVER)))
+                    .r_button()
+                    .when(self.menu == Some(Menu::Context), |d| d.bg(rgb(pal().hover)))
+                    .hover(|d| d.bg(rgb(pal().hover)))
                     // A bar with a number instead of a ring: a nearly empty ring
                     // reads as a loading spinner.
                     .child({
-                        let fill = if ctx.is_some_and(|p| p >= 85) { WARN } else { MUTED };
+                        let fill = match ctx {
+                            Some(p) if p >= 50 => context_level(p as f32 / 100.),
+                            _ => pal().muted,
+                        };
                         let used = ctx.unwrap_or_default().min(100) as f32 / 100.;
                         div()
                             .w(rems(1.25))
                             .h(px(4.))
                             .rounded_full()
-                            .bg(rgb(BORDER_STRONG))
-                            .child(div().h_full().w(relative(used)).rounded_full().bg(rgb(fill)))
+                            .bg(rgb(pal().border_strong))
+                            .child(div().h_full().w(relative(used)).r_button().bg(rgb(fill)))
                     })
                     .when_some(ctx, |d, p| {
                         d.child(
                             div()
-                                .text_xs()
-                                .text_color(rgb(if p >= 85 { WARN } else { FAINT }))
+                                .coord()
+                                .text_color(rgb(if p >= 50 {
+                                    context_level(p as f32 / 100.)
+                                } else {
+                                    pal().faint
+                                }))
                                 .child(format!("{p}%")),
                         )
                     })
@@ -382,12 +394,13 @@ impl DesktopApp {
                 .pt_2()
                 .pb_1p5()
                 .min_w_0()
-                .rounded(rems(1.25))
+                .r_input()
                 .border_1()
-                .border_color(rgb(if focused { BORDER_STRONG } else { BORDER }))
-                .bg(rgb(PANEL))
-                .when(focused, |d| d.shadow_md())
-                .drag_over::<ExternalPaths>(|s, _, _, _| s.border_color(rgb(ACCENT)).bg(rgb(HOVER)))
+                .border_color(rgb(pal().border))
+                .bg(rgb(pal().card))
+                .drag_over::<ExternalPaths>(|s, _, _, _| {
+                    s.border_color(rgb(pal().focus)).bg(rgb(pal().hover))
+                })
                 .when(w.composer.expanded, |d| d.flex_1())
                 .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                     this.composer_key(ev, window, cx)
@@ -423,6 +436,9 @@ impl DesktopApp {
                 !w.view.queue_steering.is_empty() || !w.view.queue_follow_up.is_empty(),
                 |d| d.child(queue),
             )
+            .when_some(w.view.question.as_ref(), |d, q| {
+                d.child(self.render_question(q, cx))
+            })
             .when_some(w.view.pending_tool(), |d, t| {
                 d.child(self.render_approval(t, cx))
             })
@@ -432,7 +448,12 @@ impl DesktopApp {
                     .flex()
                     .flex_col()
                     .when(w.composer.expanded, |d| d.flex_1().min_h_0())
-                    .child(input_box)
+                    .child(
+                        focus_ring(focused, 2., input_radius(), input_box)
+                            .flex()
+                            .flex_col()
+                            .when(w.composer.expanded, |d| d.flex_1().min_h_0()),
+                    )
                     .children(popover),
             )
             .when(running && !empty, |d| {
@@ -446,7 +467,7 @@ impl DesktopApp {
                             d.child(
                                 div()
                                     .text_meta()
-                                    .text_color(rgb(FAINT))
+                                    .text_color(rgb(pal().faint))
                                     .child("Enter 插话 · Esc 中断"),
                             )
                         })
@@ -493,13 +514,11 @@ impl DesktopApp {
                     .flex()
                     .items_center()
                     .gap_1p5()
-                    .pl_2()
-                    .rounded_lg()
-                    .bg(rgb(RAISED))
-                    .border_1()
-                    .border_color(rgb(BORDER))
+                    .pl_2p5()
+                    .r_button()
+                    .bg(rgb(pal().panel))
                     .text_label()
-                    .child(icon_sm(icon).text_color(rgb(MUTED)).flex_none())
+                    .child(icon_sm(icon).text_color(rgb(pal().muted)).flex_none())
                     .child(div().truncate().max_w(rems(13.)).child(f.label()))
                     .when(matches!(f, Attachment::Paste(_)), |d| {
                         d.child(ghost(("paste", i), "展开").on_click(cx.listener(
@@ -529,14 +548,14 @@ impl DesktopApp {
             body = body.child(
                 menu_row(("suggest", i), on)
                     .cursor_pointer()
-                    .hover(|d| d.bg(rgb(HOVER)))
+                    .hover(|d| d.bg(rgb(pal().hover)))
                     .child(
                         icon_sm(if s.command {
                             IconName::Slash
                         } else {
                             IconName::FileText
                         })
-                        .text_color(rgb(if on { ACCENT } else { FAINT }))
+                        .text_color(rgb(if on { pal().accent } else { pal().faint }))
                         .flex_none(),
                     )
                     .child(
@@ -544,7 +563,7 @@ impl DesktopApp {
                             .flex_none()
                             .max_w(relative(0.6))
                             .truncate()
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(pal().text))
                             .child(s.value.clone()),
                     )
                     .child(
@@ -552,7 +571,7 @@ impl DesktopApp {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(pal().muted))
                             .child(s.hint.clone()),
                     )
                     .on_click(
@@ -566,12 +585,140 @@ impl DesktopApp {
                 .px_2()
                 .pt_1p5()
                 .border_t_1()
-                .border_color(rgb(BORDER))
+                .border_color(rgb(pal().border))
                 .text_meta()
-                .text_color(rgb(FAINT))
+                .text_color(rgb(pal().faint))
                 .child("↑↓ 选择 · Tab / Enter 确认 · Esc 关闭"),
         );
         floating("suggestions", Side::Full, body)
+    }
+
+    fn render_question(&self, q: &Question, cx: &mut Context<Self>) -> AnyElement {
+        let mut options = div().flex().flex_col().gap_1();
+        for (i, (label, desc)) in q.options.iter().enumerate() {
+            let (call, answer) = (q.tool_call_id.clone(), label.clone());
+            options = options.child(
+                div()
+                    .id(SharedString::from(format!("q-opt-{}-{i}", q.tool_call_id)))
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .r_input()
+                    .border_1()
+                    .border_color(rgb(pal().border))
+                    .cursor_pointer()
+                    .hover(|d| {
+                        d.bg(rgb(pal().hover))
+                            .border_color(rgb(pal().border_strong))
+                    })
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(rems(1.25))
+                            .coord()
+                            .text_color(rgb(pal().faint))
+                            .child(format!("{}", i + 1)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(div().strong().child(label.clone()))
+                            .when(!desc.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .text_label()
+                                        .text_color(rgb(pal().muted))
+                                        .child(desc.clone()),
+                                )
+                            }),
+                    )
+                    .when(i == 0 && q.options.len() > 1, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_meta()
+                                .text_color(rgb(pal().faint))
+                                .child("推荐"),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.answer_question(&call, Some(&answer));
+                        cx.notify();
+                    })),
+            );
+        }
+        let skip = q.tool_call_id.clone();
+        motion::rise(
+            SharedString::from(format!("question-{}", q.tool_call_id)),
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .r_card()
+                .bg(rgb(pal().card))
+                .map(|d| {
+                    if is_dark() {
+                        d.border_1()
+                            .border_color(tint(pal().waiting, 0x80))
+                            .shadow(lift())
+                    } else {
+                        d.border_2().border_color(rgb(pal().waiting))
+                    }
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .child(status_ring().mt_1().flex_none())
+                        .child(
+                            div()
+                                .id("question-text")
+                                .flex_1()
+                                .min_w_0()
+                                .max_h(rems(8.))
+                                .overflow_y_scroll()
+                                .strong()
+                                .child(q.question.clone()),
+                        ),
+                )
+                .when(!q.options.is_empty(), |d| d.child(options))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_meta()
+                                .text_color(rgb(pal().faint))
+                                .child(if q.options.is_empty() {
+                                    "在下方输入回答，按 Enter 发送"
+                                } else {
+                                    "也可以在下方输入其他回答，按 Enter 发送"
+                                }),
+                        )
+                        .child(
+                            ghost(SharedString::from(format!("q-skip-{skip}")), "跳过")
+                                .min_h(CONTROL)
+                                .px_3()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.answer_question(&skip, None);
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        )
+        .into_any_element()
     }
 
     fn render_approval(&self, t: &ToolView, cx: &mut Context<Self>) -> AnyElement {
@@ -589,11 +736,17 @@ impl DesktopApp {
                 .flex_col()
                 .gap_2()
                 .p_3()
-                .rounded_xl()
-                .bg(rgb(PANEL))
-                .border_1()
-                .border_color(tint(WARN, 0x80))
-                .shadow_md()
+                .r_card()
+                .bg(rgb(pal().card))
+                .map(|d| {
+                    if is_dark() {
+                        d.border_1()
+                            .border_color(tint(pal().waiting, 0x80))
+                            .shadow(lift())
+                    } else {
+                        d.border_2().border_color(rgb(pal().waiting))
+                    }
+                })
                 .child(
                     div()
                         .flex()
@@ -601,7 +754,7 @@ impl DesktopApp {
                         .gap_2()
                         .child(
                             icon_sm(IconName::ShieldAlert)
-                                .text_color(rgb(WARN))
+                                .text_color(rgb(pal().waiting))
                                 .flex_none(),
                         )
                         .child(
@@ -624,11 +777,9 @@ impl DesktopApp {
                         .overflow_y_scroll()
                         .px_3()
                         .py_2()
-                        .rounded_lg()
-                        .bg(rgb(BG))
-                        .border_1()
-                        .border_color(rgb(BORDER))
-                        .font_family("Consolas")
+                        .r_input()
+                        .bg(rgb(pal().well))
+                        .mono()
                         .text_label()
                         .child(body),
                 )
@@ -677,8 +828,8 @@ impl DesktopApp {
                 body = body.child(
                     menu_row("attach", false)
                         .cursor_pointer()
-                        .hover(|d| d.bg(rgb(HOVER)))
-                        .child(icon_sm(IconName::Paperclip).text_color(rgb(MUTED)))
+                        .hover(|d| d.bg(rgb(pal().hover)))
+                        .child(icon_sm(IconName::Paperclip).text_color(rgb(pal().muted)))
                         .child(div().flex_1().child("添加图片或文件"))
                         .on_click(cx.listener(move |app, _, _, cx| {
                             app.menu = None;
@@ -693,8 +844,8 @@ impl DesktopApp {
                     body = body.child(
                         menu_row(label, false)
                             .cursor_pointer()
-                            .hover(|d| d.bg(rgb(HOVER)))
-                            .child(icon_sm(icon).text_color(rgb(MUTED)))
+                            .hover(|d| d.bg(rgb(pal().hover)))
+                            .child(icon_sm(icon).text_color(rgb(pal().muted)))
                             .child(div().flex_1().child(label))
                             .child(kbd(value))
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -720,7 +871,7 @@ impl DesktopApp {
                                 .px_2()
                                 .py_1p5()
                                 .text_label()
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(pal().muted))
                                 .child("请在任务结束后修改审批模式"),
                         ),
                     );
@@ -740,6 +891,12 @@ impl DesktopApp {
                         IconName::ShieldCheck,
                     ),
                     (
+                        "auto_edit",
+                        "自动编辑",
+                        "工作区内的文件修改直接执行；命令和区外写入仍会询问",
+                        IconName::FilePen,
+                    ),
+                    (
                         "turbo",
                         "全部允许",
                         "不再询问，包括执行命令和写入文件",
@@ -751,11 +908,11 @@ impl DesktopApp {
                         menu_row(mode, on)
                             .items_start()
                             .cursor_pointer()
-                            .hover(|d| d.bg(rgb(HOVER)))
+                            .hover(|d| d.bg(rgb(pal().hover)))
                             .child(icon_sm(icon).mt_0p5().text_color(rgb(if mode == "turbo" {
-                                WARN
+                                pal().warn
                             } else {
-                                MUTED
+                                pal().muted
                             })))
                             .child(
                                 div()
@@ -765,13 +922,17 @@ impl DesktopApp {
                                     .flex_col()
                                     .child(
                                         div()
-                                            .when(mode == "turbo", |d| d.text_color(rgb(WARN)))
+                                            .when(mode == "turbo", |d| {
+                                                d.text_color(rgb(pal().warn))
+                                            })
                                             .child(title),
                                     )
-                                    .child(div().text_meta().text_color(rgb(FAINT)).child(desc)),
+                                    .child(
+                                        div().text_meta().text_color(rgb(pal().faint)).child(desc),
+                                    ),
                             )
                             .when(on, |d| {
-                                d.child(icon_sm(IconName::Check).text_color(rgb(ACCENT)))
+                                d.child(icon_sm(IconName::Check).text_color(rgb(pal().accent)))
                             })
                             .on_click(cx.listener(move |app, _, _, cx| {
                                 app.set_session_approval(mode);
@@ -788,10 +949,10 @@ impl DesktopApp {
                             .px_2()
                             .pt_1p5()
                             .border_t_1()
-                            .border_color(rgb(BORDER))
+                            .border_color(rgb(pal().border))
                             .text_meta()
-                            .text_color(rgb(FAINT))
-                            .child("切换会话或重启后恢复全局设置；重新选择会清除本次工具授权。"),
+                            .text_color(rgb(pal().faint))
+                            .child("Shift+Tab 在询问与自动编辑之间切换。切换会话或重启后恢复全局设置；重新选择会清除本次工具授权。"),
                     ),
                 )
             }
@@ -804,7 +965,7 @@ impl DesktopApp {
                             .px_2()
                             .py_1p5()
                             .text_label()
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(pal().muted))
                             .child("没有配置模型（在左下角「设置」→ 模型服务商里添加）"),
                     );
                 }
@@ -820,12 +981,14 @@ impl DesktopApp {
                     let (p, id, has_key) = (m.provider.clone(), m.id.clone(), m.has_key);
                     body = body.child(
                         menu_row(SharedString::from(format!("m-{i}")), selected)
-                            .when(!has_key, |d| d.text_color(rgb(FAINT)))
-                            .when(has_key, |d| d.cursor_pointer().hover(|s| s.bg(rgb(HOVER))))
+                            .when(!has_key, |d| d.text_color(rgb(pal().faint)))
+                            .when(has_key, |d| {
+                                d.cursor_pointer().hover(|s| s.bg(rgb(pal().hover)))
+                            })
                             .child(div().flex_1().min_w_0().truncate().child(m.name.clone()))
                             .when(!has_key, |d| d.child(div().text_meta().child("缺 API key")))
                             .when(selected, |d| {
-                                d.child(icon_sm(IconName::Check).text_color(rgb(ACCENT)))
+                                d.child(icon_sm(IconName::Check).text_color(rgb(pal().accent)))
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if has_key {
@@ -851,8 +1014,8 @@ impl DesktopApp {
                         .flex_wrap()
                         .gap_0p5()
                         .p_0p5()
-                        .rounded_lg()
-                        .bg(rgb(PANEL));
+                        .r_button()
+                        .bg(rgb(pal().panel));
                     for level in ["off", "low", "medium", "high", "xhigh"] {
                         let on = w.thinking == level;
                         levels = levels.child(
@@ -860,15 +1023,19 @@ impl DesktopApp {
                                 .id(SharedString::from(format!("lv-{level}")))
                                 .flex()
                                 .items_center()
-                                .px_2()
+                                .px_2p5()
                                 .min_h(CONTROL_SM)
-                                .rounded_md()
-                                .text_label()
+                                .r_button()
+                                .mono()
+                                .text_meta()
                                 .cursor_pointer()
-                                .when(on, |d| d.bg(tint(ACCENT, 0x2a)).text_color(rgb(ACCENT)))
+                                .when(on, |d| {
+                                    d.bg(rgb(pal().accent)).text_color(rgb(pal().accent_fg))
+                                })
                                 .when(!on, |d| {
-                                    d.text_color(rgb(MUTED))
-                                        .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+                                    d.text_color(rgb(pal().muted)).hover(|s| {
+                                        s.bg(rgb(pal().hover)).text_color(rgb(pal().text))
+                                    })
                                 })
                                 .child(level)
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -882,7 +1049,7 @@ impl DesktopApp {
                             .mt_1()
                             .pt_1()
                             .border_t_1()
-                            .border_color(rgb(BORDER))
+                            .border_color(rgb(pal().border))
                             .flex()
                             .flex_col()
                             .gap_1()
@@ -901,80 +1068,188 @@ impl DesktopApp {
                         body.child(
                             div()
                                 .text_label()
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(pal().muted))
                                 .child("还没有用量数据"),
                         ),
                     );
                 };
-                let pct = if s.context_window > 0 {
-                    s.context_tokens as f32 / s.context_window as f32
-                } else {
-                    0.
-                };
-                let threshold = if s.context_window > 0 {
-                    s.context_window.saturating_sub(s.reserve_tokens) as f32
-                        / s.context_window as f32
-                } else {
-                    1.
+                let window = s.context_window.max(1) as f32;
+                let used = s.context_tokens.min(s.context_window);
+                let system = s.system_tokens.min(used);
+                let pct = s.context_tokens as f32 / window;
+                let threshold = s.context_window.saturating_sub(s.reserve_tokens);
+                let level = context_level(pct);
+                let seg = |share: f32, color: u32| {
+                    div()
+                        .h_full()
+                        .w(relative(share.clamp(0., 1.)))
+                        .bg(rgb(color))
                 };
                 let bar = div()
                     .relative()
-                    .h(px(6.))
+                    .h(px(8.))
                     .w_full()
                     .rounded_full()
-                    .bg(rgb(BORDER_STRONG))
+                    .overflow_hidden()
+                    .bg(rgb(pal().border))
                     .child(
                         div()
-                            .absolute()
-                            .h_full()
-                            .rounded_full()
-                            .bg(rgb(if pct >= 0.85 { WARN } else { ACCENT }))
-                            .w(relative(pct.min(1.))),
+                            .flex()
+                            .size_full()
+                            .child(seg(system as f32 / window, pal().border_strong))
+                            .child(seg((used - system) as f32 / window, level)),
                     )
+                    .when(s.auto_compaction && s.context_window > 0, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .w(px(2.))
+                                .bg(rgb(pal().text))
+                                .left(relative(threshold as f32 / window)),
+                        )
+                    });
+                let swatch = |color: u32| {
+                    div()
+                        .flex_none()
+                        .size(px(8.))
+                        .rounded(px(2.))
+                        .bg(rgb(color))
+                };
+                let line = |mark: Div, label: &'static str, value: String| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_label()
+                        .child(mark)
+                        .child(div().flex_1().text_color(rgb(pal().muted)).child(label))
+                        .child(div().coord().text_color(rgb(pal().text)).child(value))
+                };
+                let mut panel = body
                     .child(
-                        div()
-                            .absolute()
-                            .h(px(10.))
-                            .top(px(-2.))
-                            .w(px(2.))
-                            .rounded_full()
-                            .bg(rgb(WARN))
-                            .left(relative(threshold)),
-                    );
-                floating(
-                    "menu-context",
-                    Side::Right,
-                    body.child(
                         div()
                             .flex()
                             .items_baseline()
                             .gap_2()
                             .child(
                                 div()
-                                    .text_title()
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .heading_sm()
+                                    .text_color(rgb(if pct >= 0.5 { level } else { pal().text }))
                                     .child(format!("{:.0}%", pct * 100.)),
                             )
-                            .child(div().text_label().text_color(rgb(MUTED)).child(format!(
-                                "上下文已用 {} / {}",
-                                fmt_tokens(s.context_tokens),
-                                fmt_tokens(s.context_window),
-                            ))),
+                            .child(
+                                div()
+                                    .text_label()
+                                    .text_color(rgb(pal().muted))
+                                    .child(format!(
+                                        "上下文 {} / {}",
+                                        fmt_tokens(s.context_tokens),
+                                        fmt_tokens(s.context_window),
+                                    )),
+                            ),
                     )
                     .child(bar)
-                    .child(div().text_meta().text_color(rgb(FAINT)).child(format!(
-                        "超过 {} 时自动压缩（橙色刻度）",
-                        fmt_tokens(s.context_window.saturating_sub(s.reserve_tokens))
-                    )))
-                    .child(div().flex().justify_end().child(
-                        outline("compact", "立即压缩").on_click(cx.listener(|this, _, _, cx| {
-                            this.compact();
-                            cx.notify();
-                        })),
-                    )),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(line(
+                                swatch(pal().border_strong),
+                                "系统提示与工具",
+                                format!("≈{}", fmt_tokens(system)),
+                            ))
+                            .child(line(swatch(level), "对话", fmt_tokens(used - system)))
+                            .child(line(
+                                div()
+                                    .flex_none()
+                                    .w(px(8.))
+                                    .flex()
+                                    .justify_center()
+                                    .child(div().w(px(2.)).h(px(10.)).bg(rgb(pal().text))),
+                                "自动压缩",
+                                if s.auto_compaction {
+                                    format!("超过 {}", fmt_tokens(threshold))
+                                } else {
+                                    "已关闭".into()
+                                },
+                            )),
+                    );
+                let u = s.usage;
+                if u.sum() > 0 {
+                    let mut usage = div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(rgb(pal().border))
+                        .child(menu_heading("本会话用量").pt_0())
+                        .child(line(
+                            div(),
+                            "输入 / 输出",
+                            format!("{} / {}", fmt_tokens(u.input), fmt_tokens(u.output)),
+                        ));
+                    if let Some(rate) = u.cache_rate() {
+                        usage = usage
+                            .child(line(
+                                div(),
+                                "缓存读取 / 写入",
+                                format!(
+                                    "{} / {}",
+                                    fmt_tokens(u.cache_read),
+                                    fmt_tokens(u.cache_write)
+                                ),
+                            ))
+                            .child(line(div(), "缓存命中率", format!("{:.0}%", rate * 100.)));
+                    }
+                    panel = panel.child(usage);
+                }
+                floating(
+                    "menu-context",
+                    Side::Right,
+                    panel.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(rgb(pal().border))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_meta()
+                                    .text_color(rgb(pal().faint))
+                                    .child(if s.compactions > 0 {
+                                        format!("已压缩 {} 次", s.compactions)
+                                    } else {
+                                        "压缩会把较早的对话换成摘要".into()
+                                    }),
+                            )
+                            .child(outline("compact", "立即压缩").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.compact();
+                                    cx.notify();
+                                },
+                            ))),
+                    ),
                 )
             }
         }
+    }
+}
+
+/// Context meter color: neutral below half, warning to 80%, then danger.
+fn context_level(used: f32) -> u32 {
+    if used >= 0.8 {
+        pal().danger
+    } else if used >= 0.5 {
+        pal().warn
+    } else {
+        pal().accent
     }
 }
 

@@ -327,6 +327,20 @@ impl DesktopApp {
             }
             return false;
         }
+        if key == "tab"
+            && keystroke.modifiers.shift
+            && !keystroke.modifiers.control
+            && !keystroke.modifiers.alt
+            && self.menu.is_none()
+            && let Some(w) = self.current_ws()
+            && w.input
+                .as_ref()
+                .is_some_and(|(input, _)| input.focus_handle(cx).is_focused(window))
+        {
+            self.cycle_approval();
+            cx.notify();
+            return true;
+        }
         if !keystroke.modifiers.control {
             return false;
         }

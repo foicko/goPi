@@ -94,7 +94,7 @@ func TestNewWiresToolsAndPrompt(t *testing.T) {
 	for _, tool := range first.Tools {
 		names = append(names, tool.Name)
 	}
-	if strings.Join(names, ",") != "read,bash,edit,write" {
+	if strings.Join(names, ",") != "read,bash,edit,write,ask_user,process" {
 		t.Errorf("tools = %v", names)
 	}
 }

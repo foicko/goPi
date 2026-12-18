@@ -57,6 +57,9 @@ type Command struct {
 	// approve（goPi）
 	ToolCallID string `json:"toolCallId,omitempty"`
 	Decision   string `json:"decision,omitempty"` // once / always / deny
+	// answer（goPi）
+	Answer string `json:"answer,omitempty"`
+	Skip   bool   `json:"skip,omitempty"`
 }
 
 type Response struct {

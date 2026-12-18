@@ -8,18 +8,20 @@ mod display;
 mod file_index;
 #[cfg(windows)]
 mod instance;
+mod line_field;
 mod motion;
 mod rpc;
 mod scale;
 mod settings;
 mod state;
+mod theme;
 mod timeline;
 mod ui;
 mod workspaces;
 
 use futures::StreamExt;
 use gpui_kit::component::TitleBar;
-use gpui_kit::component::theme::{Theme, ThemeMode};
+
 use gpui_kit::*;
 
 fn main() {
@@ -50,8 +52,13 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             cx.set_app_identity("goPi.Desktop", "goPi");
-            Theme::change(ThemeMode::Dark, None, cx);
-            ui::apply_theme(cx);
+            // Pick the stored look before the window opens so a dark choice
+            // does not flash light; "system" is resolved once a window exists.
+            let stored = workspaces::DesktopConfig::load(&config)
+                .ok()
+                .and_then(|c| c.theme);
+            theme::set(stored.as_deref() == Some("dark"), None, cx);
+            cx.set_reduce_motion(motion::system_prefers_reduced());
             let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),

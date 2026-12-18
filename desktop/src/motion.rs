@@ -3,7 +3,8 @@
 //! The whole window is one view, so every animation frame re-renders all of it.
 //! Looping animations are therefore capped well below the display rate and are
 //! only rendered while something is actually in progress. All of them respect
-//! the platform's reduce-motion setting through `AnimationExt`.
+//! the platform's reduce-motion setting through `AnimationExt`, once `main`
+//! has copied it into the app with `system_prefers_reduced`.
 
 use std::time::Duration;
 
@@ -57,4 +58,29 @@ pub(crate) fn spinner(id: impl Into<ElementId>, color: u32) -> impl IntoElement 
                 .with_max_fps(LOOP_FPS),
             |icon, t| icon.transform(Transformation::rotate(percentage(t))),
         )
+}
+
+/// Whether the user turned animations off in the system settings (Windows:
+/// Settings > Accessibility > Visual effects > Animation effects).
+#[cfg(windows)]
+pub(crate) fn system_prefers_reduced() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    };
+    let mut enabled: i32 = 1;
+    // SAFETY: SPI_GETCLIENTAREAANIMATION writes one BOOL through the pointer.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut enabled as *mut i32).cast(),
+            0,
+        )
+    };
+    ok != 0 && enabled == 0
+}
+
+#[cfg(not(windows))]
+pub(crate) fn system_prefers_reduced() -> bool {
+    false
 }

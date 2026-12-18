@@ -32,6 +32,8 @@ var (
 type BashDetails struct {
 	Truncation     *Truncation `json:"truncation,omitempty"`
 	FullOutputPath string      `json:"fullOutputPath,omitempty"`
+	// Background is the process tool id of a command that is still running.
+	Background string `json:"background,omitempty"`
 }
 
 var bashSchema = json.RawMessage(`{
@@ -65,7 +67,7 @@ func NewShellTool(e env.Env, sh shell.Shell) *agent.Tool {
 			Name: cfg.name,
 			Description: fmt.Sprintf("Execute a %s command in the current working directory. Returns stdout and stderr. "+
 				"Output is truncated to last %d lines or %dKB (whichever is hit first). If truncated, full output is saved to a temp file. "+
-				"Optionally provide a timeout in seconds.", cfg.shellName, DefaultMaxLines, DefaultMaxBytes/1024),
+				"Optionally provide a timeout in seconds. A command still running after %s continues in the background; use the process tool to wait for it or stop it.", cfg.shellName, DefaultMaxLines, DefaultMaxBytes/1024, ShellYield),
 			Parameters: bashSchema,
 		},
 		Label: cfg.name,
@@ -114,13 +116,27 @@ func executeShell(ctx context.Context, e env.Env, sh shell.Shell, cfg shellToolC
 
 	req := shell.Request{
 		Command: command, Timeout: d, Shell: &sh, OnOutput: up.append,
-		MaxOutputBytes: 2 * DefaultMaxBytes, SpillPrefix: cfg.tempFilePrefix,
+		MaxOutputBytes: 2 * DefaultMaxBytes, SpillPrefix: cfg.tempFilePrefix, Yield: ShellYield,
 	}
 	res, err := e.Exec(ctx, req)
 	if err != nil {
 		return agent.ToolResult{}, err
 	}
 	up.flush()
+
+	if res.Job != nil {
+		id, err := background.add(res.Job, cfg)
+		if err != nil {
+			return agent.ToolResult{}, err
+		}
+		text, details := formatShellOutput(ctx, e, cfg, res, "(no output yet)")
+		if details == nil {
+			details = &BashDetails{}
+		}
+		details.Background = id
+		status := fmt.Sprintf("Still running after %s; continuing in the background as %s. Use the process tool to wait for it (process wait) or stop it (process stop).", res.Duration.Round(time.Second), id)
+		return agent.ToolResult{Content: []ai.Content{ai.TextContent{Text: appendStatus(text, status)}}, Details: details}, nil
+	}
 
 	switch {
 	case res.Cancelled:

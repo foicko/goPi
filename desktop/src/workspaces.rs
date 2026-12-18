@@ -57,6 +57,9 @@ pub struct DesktopConfig {
     pub idle_minutes: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_last: Option<bool>,
+    /// "light", "dark" or "system"; missing means light.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
 }
 
 pub fn user_config_dir() -> Option<PathBuf> {

@@ -11,6 +11,7 @@ import (
 	"gopi/ai"
 	"gopi/coding"
 	"gopi/config"
+	"gopi/protocol"
 	"gopi/rpc"
 	"gopi/session"
 )
@@ -32,11 +33,9 @@ func rpcMode(ctx context.Context, c options, store *config.Store) int {
 		return 1
 	}
 
-	needs := func(toolName string) bool {
-		if host.ApprovalMode() == config.ApprovalModeTurbo {
-			return false
-		}
-		return coding.NeedsApproval(toolName)
+	// The global mode is read on every call so settings changes apply at once.
+	needs := func(req protocol.ApprovalRequest) bool {
+		return coding.ApprovalPolicy(host.ApprovalMode(), c.cwd)(req)
 	}
 	if err := rpc.Run(ctx, rpc.Options{AllowSessionApproval: true, PagedHistory: c.pagedHistory, In: os.Stdin, Out: out, Runner: runner, Host: host, NeedsApproval: needs}); err != nil {
 		fmt.Fprintln(os.Stderr, "gopi: rpc:", err)
@@ -206,6 +205,10 @@ func (h *rpcHost) ApprovalMode() string {
 	}
 	return h.Store.ApprovalMode()
 }
+
+// SessionTitles is off in demo mode: a title request would consume one of
+// the scripted model replies.
+func (h *rpcHost) SessionTitles() bool { return !h.c.demo && h.Store.SessionTitles() }
 
 func (h *rpcHost) SetApprovalMode(mode string) error {
 	if h.c.demo {

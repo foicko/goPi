@@ -224,3 +224,67 @@ func TestDefaultShell(t *testing.T) {
 		t.Fatal("must not pick the WSL launcher")
 	}
 }
+
+func TestYieldDetachesAndJobFinishes(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	res, err := Run(ctx, Request{Command: "echo first; sleep 1; echo second", Shell: bash(t), Yield: 300 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Job == nil || !strings.Contains(res.Output, "first") {
+		t.Fatalf("result = %+v", res)
+	}
+	cancel() // the run ending must not stop a detached job
+	select {
+	case <-res.Job.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("job did not finish")
+	}
+	text, dropped := res.Job.Take()
+	if dropped || !strings.Contains(text, "second") || strings.Contains(text, "first") {
+		t.Fatalf("take = %q dropped=%v", text, dropped)
+	}
+	final, err := res.Job.Result()
+	if err != nil || final.ExitCode != 0 || final.Cancelled {
+		t.Fatalf("final = %+v, %v", final, err)
+	}
+	if again, _ := res.Job.Take(); again != "" {
+		t.Fatalf("second take = %q", again)
+	}
+}
+
+func TestJobStopAndTimeout(t *testing.T) {
+	res, err := Run(context.Background(), Request{Command: "sleep 30", Shell: bash(t), Yield: 100 * time.Millisecond})
+	if err != nil || res.Job == nil {
+		t.Fatalf("res = %+v, %v", res, err)
+	}
+	start := time.Now()
+	res.Job.Stop()
+	<-res.Job.Done()
+	if final, _ := res.Job.Result(); !final.Cancelled || time.Since(start) > 5*time.Second {
+		t.Fatalf("stop = %+v", final)
+	}
+
+	res, err = Run(context.Background(), Request{Command: "sleep 30", Shell: bash(t), Yield: 100 * time.Millisecond, Timeout: 600 * time.Millisecond})
+	if err != nil || res.Job == nil {
+		t.Fatalf("res = %+v, %v", res, err)
+	}
+	select {
+	case <-res.Job.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("timeout did not fire after detaching")
+	}
+	if final, _ := res.Job.Result(); !final.TimedOut {
+		t.Fatalf("timeout = %+v", final)
+	}
+}
+
+func TestCompleteUTF8HoldsBackPartialRune(t *testing.T) {
+	b := []byte("ab你")
+	if n := completeUTF8(b[:len(b)-1]); n != 2 {
+		t.Fatalf("partial rune kept: %d", n)
+	}
+	if n := completeUTF8(b); n != len(b) {
+		t.Fatalf("full rune cut: %d", n)
+	}
+}

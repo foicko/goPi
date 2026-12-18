@@ -39,6 +39,7 @@ type AgentSession struct {
 	lastModelRequest *compaction.RequestSnapshot
 	retryCancel      chan struct{}
 	busy             bool
+	titleClaimed     bool
 
 	queueMu       sync.Mutex
 	runIO         *protocol.RunIO

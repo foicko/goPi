@@ -89,6 +89,11 @@ pub struct Stats {
     pub context_tokens: u64,
     pub context_window: u64,
     pub reserve_tokens: u64,
+    pub system_tokens: u64,
+    pub compactions: u64,
+    pub auto_compaction: bool,
+    /// Token totals of the whole session file, all branches included.
+    pub usage: crate::state::TokenDetails,
 }
 
 impl Stats {
@@ -101,6 +106,10 @@ impl Stats {
             context_tokens: stats["contextTokens"].as_u64()?,
             context_window: stats["contextWindow"].as_u64()?,
             reserve_tokens: stats["reserveTokens"].as_u64()?,
+            system_tokens: stats["systemTokens"].as_u64().unwrap_or_default(),
+            compactions: stats["compactions"].as_u64().unwrap_or_default(),
+            auto_compaction: stats["autoCompaction"].as_bool().unwrap_or(true),
+            usage: crate::state::TokenDetails::read(&stats["tokens"]),
         })
     }
 }
@@ -167,6 +176,9 @@ pub struct DesktopApp {
     pub search: Entity<InputState>,
     pub rename: Option<(u64, String, Entity<InputState>)>,
     pub feedback: Option<String>,
+    /// Pointer entries into a line field card; each new value replays the
+    /// field's hover spring.
+    pub field_pulse: usize,
     feedback_timer: Option<Task<()>>,
     config_path: PathBuf,
     config_writer: crate::workspaces::ConfigWriter,
@@ -244,6 +256,9 @@ impl Workspace {
             return Some("正在停止");
         }
         if self.view.running {
+            if self.view.question.is_some() {
+                return Some("等待回答");
+            }
             if self.view.approval_pending() {
                 return Some("等待审批");
             }
@@ -442,6 +457,7 @@ impl DesktopApp {
             search,
             rename: None,
             feedback: None,
+            field_pulse: 0,
             feedback_timer: None,
             config_path,
             config_writer: Default::default(),
@@ -459,6 +475,13 @@ impl DesktopApp {
             app.push_workspace(entry);
         }
         app.config = config;
+        app.apply_theme_pref(window, cx);
+        cx.observe_window_appearance(window, |app, window, cx| {
+            if app.theme_pref() == crate::theme::Preference::System {
+                app.apply_theme_pref(window, cx);
+            }
+        })
+        .detach();
         app.config.font_delta = app
             .config
             .font_delta
@@ -598,6 +621,33 @@ impl DesktopApp {
         &self.config_path
     }
 
+    pub(crate) fn theme_pref(&self) -> crate::theme::Preference {
+        crate::theme::Preference::from_stored(self.config.theme.as_deref())
+    }
+
+    /// Applies the stored theme choice, resolving "system" against the
+    /// window's appearance.
+    pub(crate) fn apply_theme_pref(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dark = self.theme_pref().dark(window);
+        if crate::theme::set(dark, Some(window), cx) {
+            for w in &self.workspaces {
+                w.timeline.forget_markdown();
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_theme(
+        &mut self,
+        pref: crate::theme::Preference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.theme = Some(pref.stored().to_owned());
+        self.save_config();
+        self.apply_theme_pref(window, cx);
+    }
+
     pub(crate) fn save_config(&mut self) {
         self.config.workspaces = self.workspaces.iter().map(|w| w.entry.clone()).collect();
         // Keep the last confirmed location while a different session is loading.
@@ -645,6 +695,32 @@ impl DesktopApp {
             w.composer.expanded = false;
             input.update(cx, |s, cx| s.set_auto_grow(1, 8, cx));
         }
+        let has_image = draft
+            .files
+            .iter()
+            .any(|f| matches!(f, crate::composer::Attachment::Picture { .. }));
+        // While the agent waits on a question, Enter answers it. Images cannot
+        // be part of an answer, so a draft with images still steers.
+        if !follow_up
+            && !has_image
+            && let Some(q) = w.view.question.as_ref()
+        {
+            let tool_call_id = q.tool_call_id.clone();
+            let answer = draft.payload()["message"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            w.error = None;
+            self.send(
+                id,
+                "answer",
+                json!({ "toolCallId": tool_call_id, "answer": answer }),
+                Pending::Plain,
+            );
+            input.update(cx, |s, cx| s.set_value("", window, cx));
+            cx.notify();
+            return;
+        }
         let running = w.view.running;
         let ty = match (running, follow_up) {
             (false, _) => "prompt",
@@ -666,6 +742,17 @@ impl DesktopApp {
                 w.stopping = w.view.running;
             }
             self.send(id, "abort", Value::Null, Pending::Plain);
+        }
+    }
+
+    /// Answers the pending ask_user question; None skips it.
+    pub fn answer_question(&mut self, tool_call_id: &str, answer: Option<&str>) {
+        if let Some(id) = self.current {
+            let args = match answer {
+                Some(text) => json!({ "toolCallId": tool_call_id, "answer": text }),
+                None => json!({ "toolCallId": tool_call_id, "skip": true }),
+            };
+            self.send(id, "answer", args, Pending::Plain);
         }
     }
 
@@ -702,6 +789,17 @@ impl DesktopApp {
             );
             self.send(id, "get_state", Value::Null, Pending::State);
         }
+    }
+
+    /// Shift+Tab toggles this session between asking and auto edit. It never
+    /// turns on turbo, and from turbo it goes back to asking.
+    pub fn cycle_approval(&mut self) {
+        let Some(w) = self.current_ws() else { return };
+        let next = match w.approval_mode.as_str() {
+            "auto_edit" | "turbo" => "default",
+            _ => "auto_edit",
+        };
+        self.set_session_approval(next);
     }
 
     pub fn set_session_approval(&mut self, mode: &str) {

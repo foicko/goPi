@@ -24,6 +24,14 @@ func (e HistoryEntry) CompactionSummary() (string, bool) {
 	return e.source.Summary, true
 }
 
+// CompactionTokensBefore is the context size the compaction replaced, or 0.
+func (e HistoryEntry) CompactionTokensBefore() int {
+	if e.source == nil || e.source.Type != TypeCompaction {
+		return 0
+	}
+	return e.source.TokensBefore
+}
+
 func (e HistoryEntry) UserMessage() (*ai.UserMessage, bool) {
 	if _, summary := e.CompactionSummary(); summary {
 		return nil, false

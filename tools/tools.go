@@ -14,9 +14,9 @@ type PromptContribution struct {
 	Guidelines []string
 }
 
-var DefaultToolNames = []string{"read", "bash", "edit", "write"}
+var DefaultToolNames = []string{"read", "bash", "edit", "write", AskUserToolName}
 
-var AllToolNames = []string{"read", "bash", "edit", "write", "grep", "find", "ls"}
+var AllToolNames = []string{"read", "bash", "edit", "write", "grep", "find", "ls", ProcessToolName, AskUserToolName}
 
 func AllTools(e env.Env, sh shell.Shell, ro ReadOptions) map[string]*agent.Tool {
 	return map[string]*agent.Tool{
@@ -27,6 +27,9 @@ func AllTools(e env.Env, sh shell.Shell, ro ReadOptions) map[string]*agent.Tool 
 		"grep":  NewGrepTool(e),
 		"find":  NewFindTool(e),
 		"ls":    NewLsTool(e),
+
+		ProcessToolName: NewProcessTool(),
+		AskUserToolName: NewAskUserTool(),
 	}
 }
 
@@ -51,6 +54,10 @@ func Select(all map[string]*agent.Tool, names []string) ([]*agent.Tool, error) {
 		seen[n] = true
 		out = append(out, t)
 	}
+	// Background commands come from the shell tool, so the two go together.
+	if seen["bash"] && !seen[ProcessToolName] {
+		out = append(out, all[ProcessToolName])
+	}
 	return out, nil
 }
 
@@ -67,5 +74,7 @@ func Prompts(sh shell.Shell) map[string]PromptContribution {
 		"grep":            GrepPrompt,
 		"find":            FindPrompt,
 		"ls":              LsPrompt,
+		ProcessToolName:   ProcessPrompt,
+		AskUserToolName:   AskUserPrompt,
 	}
 }

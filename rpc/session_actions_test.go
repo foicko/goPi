@@ -7,6 +7,7 @@ import (
 
 	"gopi/ai"
 	"gopi/ai/providers/faux"
+	"gopi/protocol"
 	"gopi/session"
 )
 
@@ -62,7 +63,7 @@ func TestManageInactiveSession(t *testing.T) {
 
 func TestSessionApprovalScope(t *testing.T) {
 	active := newSession(t, faux.New())
-	m := &mode{needs: func(string) bool { return true }, allowSessionApproval: true}
+	m := &mode{needs: func(protocol.ApprovalRequest) bool { return true }, allowSessionApproval: true}
 	m.setRunnerLocked(active)
 	id := active.Session().ID()
 	if m.setSessionApproval("stale", "turbo") == nil || m.setSessionApproval(id, "invalid") == nil {
@@ -73,18 +74,18 @@ func TestSessionApprovalScope(t *testing.T) {
 		t.Fatal("changed while running")
 	}
 	m.running = false
-	if err := m.setSessionApproval(id, "turbo"); err != nil || m.gate.Needs("bash") || m.state().SessionApproval != "turbo" {
+	if err := m.setSessionApproval(id, "turbo"); err != nil || m.gate.Needs(protocol.ApprovalRequest{ToolName: "bash"}) || m.state().SessionApproval != "turbo" {
 		t.Fatal("override not applied", err)
 	}
 	prev := m.gate
-	if err := m.setSessionApproval(id, "inherit"); err != nil || !m.gate.Needs("bash") || prev == m.gate {
+	if err := m.setSessionApproval(id, "inherit"); err != nil || !m.gate.Needs(protocol.ApprovalRequest{ToolName: "bash"}) || prev == m.gate {
 		t.Fatal("grants not reset", err)
 	}
 	if err := m.setSessionApproval(id, "turbo"); err != nil {
 		t.Fatal(err)
 	}
 	m.setRunnerLocked(newSession(t, faux.New()))
-	if m.sessionApproval != "" || !m.gate.Needs("bash") {
+	if m.sessionApproval != "" || !m.gate.Needs(protocol.ApprovalRequest{ToolName: "bash"}) {
 		t.Fatal("approval leaked across sessions")
 	}
 }

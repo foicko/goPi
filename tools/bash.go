@@ -66,7 +66,7 @@ func NewShellTool(e env.Env, sh shell.Shell) *agent.Tool {
 		Tool: ai.Tool{
 			Name: cfg.name,
 			Description: fmt.Sprintf("Execute a %s command in the current working directory. Returns stdout and stderr. "+
-				"Output is truncated to last %d lines or %dKB (whichever is hit first). If truncated, full output is saved to a temp file. "+
+				"Output is truncated to last %d lines or %dKB (whichever is hit first). Truncated output is saved to a temp file up to 64 MiB. "+
 				"Optionally provide a timeout in seconds. A command still running after %s continues in the background; use the process tool to wait for it or stop it.", cfg.shellName, DefaultMaxLines, DefaultMaxBytes/1024, ShellYield),
 			Parameters: bashSchema,
 		},
@@ -125,7 +125,7 @@ func executeShell(ctx context.Context, e env.Env, sh shell.Shell, cfg shellToolC
 	up.flush()
 
 	if res.Job != nil {
-		id, err := background.add(res.Job, cfg)
+		id, err := background.add(res.Job, cfg, e)
 		if err != nil {
 			return agent.ToolResult{}, err
 		}

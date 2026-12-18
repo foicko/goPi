@@ -584,3 +584,23 @@ func TestContinueWhileBusyPreservesQueue(t *testing.T) {
 		t.Fatal(err, a.QueuedMessages())
 	}
 }
+
+func TestOnlyExplicitApprovalsPass(t *testing.T) {
+	a := &Agent{}
+	for _, d := range []protocol.Decision{"", protocol.DecisionAborted, protocol.DecisionDeny, protocol.DecisionOnce, protocol.DecisionAlways} {
+		check := a.beforeToolCall(func(context.Context, protocol.ApprovalRequest) (protocol.Decision, error) { return d, nil })
+		r, err := check(t.Context(), BeforeToolCallContext{})
+		if err != nil || r.Block == (d == protocol.DecisionOnce || d == protocol.DecisionAlways) {
+			t.Errorf("%q: %+v %v", d, r, err)
+		}
+	}
+}
+
+func TestDuplicatePendingCalls(t *testing.T) {
+	a := &Agent{}
+	a.state.PendingToolCalls = []string{"a", "a"}
+	a.processEvent(ToolExecutionEnd{ToolCallID: "a"}, nil, &runRecord{})
+	if len(a.State().PendingToolCalls) != 1 {
+		t.Fatal(a.State().PendingToolCalls)
+	}
+}

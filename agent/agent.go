@@ -150,12 +150,13 @@ func (a *Agent) SetMessages(msgs []ai.Message) error {
 }
 
 func (a *Agent) Reset() error {
-	if err := a.SetMessages(nil); err != nil {
-		return err
-	}
 	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.running {
+		return ErrAlreadyRunning
+	}
+	a.state.Messages = nil
 	a.state.ErrorMessage = ""
-	a.mu.Unlock()
 	a.ClearAllQueues()
 	return nil
 }
@@ -303,7 +304,7 @@ func (a *Agent) beforeToolCall(approve protocol.ApproveFunc) func(context.Contex
 		if err != nil {
 			return BeforeToolCallResult{}, err
 		}
-		if decision == protocol.DecisionDeny {
+		if decision != protocol.DecisionOnce && decision != protocol.DecisionAlways {
 			return BeforeToolCallResult{Block: true, Reason: DeniedReason}, nil
 		}
 		return BeforeToolCallResult{}, nil
@@ -323,7 +324,9 @@ func (a *Agent) processEvent(ev Event, out func(any), rec *runRecord) {
 	case ToolExecutionStart:
 		a.state.PendingToolCalls = append(a.state.PendingToolCalls, e.ToolCallID)
 	case ToolExecutionEnd:
-		a.state.PendingToolCalls = slices.DeleteFunc(slices.Clone(a.state.PendingToolCalls), func(id string) bool { return id == e.ToolCallID })
+		if i := slices.Index(a.state.PendingToolCalls, e.ToolCallID); i >= 0 {
+			a.state.PendingToolCalls = slices.Delete(slices.Clone(a.state.PendingToolCalls), i, i+1)
+		}
 	case TurnEnd:
 		if e.Message != nil && e.Message.ErrorMessage != "" {
 			a.state.ErrorMessage = e.Message.ErrorMessage

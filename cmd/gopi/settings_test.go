@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +14,7 @@ import (
 	"gopi/coding"
 	"gopi/config"
 	"gopi/protocol"
+	"gopi/rpc"
 	"gopi/tools/env"
 	"gopi/tools/shell"
 )
@@ -39,7 +42,7 @@ func TestSettingsRunnerUsesTheSessionsModel(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	p := faux.New(faux.Reply(faux.Message(faux.Text("one"))), faux.Reply(faux.Message(faux.Text("two"))))
+	p := faux.New(faux.Reply(faux.Message(faux.Text("one"))), faux.Reply(faux.Message(faux.Text("two"))), faux.Reply(faux.Message(faux.Text("title"))))
 	type call struct {
 		model ai.Model
 		opts  ai.StreamOptions
@@ -105,6 +108,10 @@ func TestSettingsRunnerUsesTheSessionsModel(t *testing.T) {
 		t.Fatalf("second run: %+v %+v %s", second.model, second.opts, second.key)
 	}
 
+	title, err := r.GenerateTitle(t.Context())
+	if err != nil || title != "title" || len(calls) != 3 || calls[2].key != second.key || calls[2].model.ID != second.model.ID {
+		t.Fatalf("title=%q err=%v calls=%d", title, err, len(calls))
+	}
 	child, _, err := r.Fork("", true)
 	if err != nil {
 		t.Fatal(err)
@@ -166,5 +173,32 @@ func TestInitialSessionResumesOnlyPersistedWorkspace(t *testing.T) {
 	opts.noSession = true
 	if len(open().Session().Transcript()) != 0 {
 		t.Fatal("no-session resumed saved history")
+	}
+}
+
+func TestDiscoveryCredentialsStayAtConfiguredEndpoint(t *testing.T) {
+	root := t.TempDir()
+	store, err := config.Load(filepath.Join(root, "settings.json"), config.Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Error("unexpected request to another endpoint") }))
+	defer other.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer fixture" {
+			t.Error("missing credential")
+		}
+		http.Redirect(w, r, other.URL, http.StatusFound)
+	}))
+	defer srv.Close()
+	if err = store.PutProvider("local", config.ProviderUpdate{API: ai.APIOpenAIResponses, BaseURL: srv.URL, APIKey: "fixture", Models: []config.Model{{ID: "m"}}}); err != nil {
+		t.Fatal(err)
+	}
+	host := rpcHost{Store: store}
+	for _, url := range []string{srv.URL, other.URL} {
+		_, err := host.DiscoverModels(t.Context(), rpc.DiscoverRequest{ProviderID: "local", API: ai.APIOpenAIResponses, BaseURL: url})
+		if err == nil {
+			t.Error("invalid discovery succeeded")
+		}
 	}
 }

@@ -58,7 +58,7 @@ func (s *AgentSession) Compact(ctx context.Context, customInstructions string, i
 		return agent.ErrAlreadyRunning
 	}
 	defer s.end()
-	if err := s.flushPending(); err != nil {
+	if err := s.prepareOperation(); err != nil {
 		return err
 	}
 	emit(io, protocol.CompactionStartEvent{Reason: protocol.CompactionManual})
@@ -127,7 +127,7 @@ func (s *AgentSession) checkCompaction(ctx context.Context, io protocol.RunIO, m
 		}
 	}
 
-	overflow := ai.IsContextOverflow(msg, model.ContextWindow)
+	overflow := ai.IsContextOverflow(msg, model.ContextWindow) || ai.IsRequestTooLarge(msg)
 	if overflow || ai.IsRecoverableLength(msg, model.MaxTokens) {
 		willRetry := msg.StopReason != ai.StopReasonStop
 		if !willRetry {
@@ -219,7 +219,7 @@ func (s *AgentSession) Branch(entryID string) (string, error) {
 		return "", agent.ErrAlreadyRunning
 	}
 	defer s.end()
-	if err := s.flushPending(); err != nil {
+	if err := s.prepareOperation(); err != nil {
 		return "", err
 	}
 	target, parent := s.session.BranchUser(entryID)

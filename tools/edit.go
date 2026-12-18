@@ -49,6 +49,7 @@ func NewEditTool(e env.Env) *agent.Tool {
 				"Do not include large unchanged regions just to connect distant changes.",
 			Parameters: editSchema,
 		},
+		ExecutionMode:    agent.ToolExecutionSequential,
 		Label:            "edit",
 		PrepareArguments: prepareEditArguments,
 		Execute: func(ctx context.Context, _ string, args json.RawMessage, _ agent.ToolUpdateFunc) (agent.ToolResult, error) {

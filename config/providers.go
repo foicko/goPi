@@ -308,3 +308,28 @@ func nameFor(id string) string {
 	}
 	return id
 }
+
+func (p Provider) checkEndpoint(target Provider) error {
+	if p.APIKey != "" && (p.API != target.API || strings.TrimRight(p.BaseURL, "/") != strings.TrimRight(target.BaseURL, "/")) {
+		return errors.New("接口地址或协议已更改，请重新填写 API key")
+	}
+	return nil
+}
+
+func (p Provider) checkOrigin(target Provider) error {
+	if p.APIKey == "" {
+		return nil
+	}
+	old, err := url.Parse(p.BaseURL)
+	if err != nil {
+		return err
+	}
+	next, err := url.Parse(target.BaseURL)
+	if err != nil {
+		return err
+	}
+	if old.Scheme != next.Scheme || !strings.EqualFold(old.Host, next.Host) {
+		return errors.New("接口主机已更改，请重新填写 API key")
+	}
+	return nil
+}

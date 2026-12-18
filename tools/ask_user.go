@@ -51,7 +51,8 @@ func NewAskUserTool() *agent.Tool {
 			Description: "Ask the user one question and wait for the answer. The user can pick a suggested option, type their own answer, or skip.",
 			Parameters:  askUserSchema,
 		},
-		Label: AskUserToolName,
+		Label:         AskUserToolName,
+		ExecutionMode: agent.ToolExecutionSequential,
 		Execute: func(ctx context.Context, toolCallID string, args json.RawMessage, _ agent.ToolUpdateFunc) (agent.ToolResult, error) {
 			var q protocol.Question
 			if err := json.Unmarshal(args, &q); err != nil {

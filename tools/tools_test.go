@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"image"
 	"image/png"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -583,5 +585,63 @@ func TestReadBitmapConvertsToPNG(t *testing.T) {
 	}
 	if img, ok := r.Content[1].(ai.ImageContent); !ok || img.MimeType != "image/png" || img.Data == "" {
 		t.Fatal(r)
+	}
+}
+
+func TestWorkspaceApprovalPaths(t *testing.T) {
+	for _, tool := range []*agent.Tool{NewEditTool(nil), NewWriteTool(nil)} {
+		if tool.ExecutionMode != agent.ToolExecutionSequential {
+			t.Fatal("file operations must recheck approval after earlier commands")
+		}
+	}
+	root := t.TempDir()
+	t.Chdir(root)
+	inside := func(path string) bool {
+		args, _ := json.Marshal(map[string]string{"path": path})
+		return EditsInsideWorkspace(".", args)
+	}
+	if !inside(filepath.Join(root, "new.txt")) || inside("../outside") || inside(".git/config") {
+		t.Fatal("workspace mismatch")
+	}
+	if runtime.GOOS == "windows" {
+		for _, p := range []string{".git./config", ".git /hooks/x", ".git:stream"} {
+			if inside(p) {
+				t.Error(p)
+			}
+		}
+	}
+}
+
+func TestReadAndGrepLimits(t *testing.T) {
+	e := env.NewMemory("/work", map[string]string{"huge": strings.Repeat("x", maxGrepLine+1) + "\nneedle\n", "binary": "abc\x00def"})
+	got := callText(t, NewGrepTool(e), map[string]any{"pattern": "needle"})
+	if !strings.Contains(got, "huge:2: needle") || !strings.Contains(got, "skipped") {
+		t.Fatal(got)
+	}
+	_, err := call(t, NewReadTool(e), map[string]any{"path": "binary"})
+	wantErr(t, err, "binary")
+	if validImageSize(image.Config{Width: 10000, Height: 10000}) || validImageSize(image.Config{Width: 1}) || !validImageSize(image.Config{Width: 8000, Height: 4000}) {
+		t.Fatal("pixel limit")
+	}
+}
+
+func TestExactBeforeFuzzy(t *testing.T) {
+	got, err := applyEditsToNormalizedContent("don't\ndon’t\nfoo\nfoo  ", []Edit{{OldText: "don't", NewText: "A"}, {OldText: "foo  ", NewText: "B"}}, "x")
+	if err != nil || got.newContent != "A\ndon’t\nfoo\nB" {
+		t.Fatal(got, err)
+	}
+}
+
+func TestGlobSegmentsAndLiteralIgnore(t *testing.T) {
+	if matchGlob(strings.Repeat("**/a/", 20)+"z", strings.Repeat("a/", 40)+"b", false) {
+		t.Fatal("unexpected glob match")
+	}
+	r, _ := parseIgnoreLine("{x,y}", "{a,b}/")
+	ig := ignoreRules{rules: []ignoreRule{r}}
+	if ig.ignored("a/x", false) || !ig.ignored("{a,b}/{x,y}", false) {
+		t.Fatal("braces expanded")
+	}
+	if runtime.GOOS == "windows" && !newGrepGlob("src\\*.go").matches("src/a.go") {
+		t.Fatal("backslash glob")
 	}
 }

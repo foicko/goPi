@@ -419,3 +419,34 @@ func TestSettingsReadersAllowReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestDiscoveryKey(t *testing.T) {
+	clearEnv(t)
+	s, _ := load(t, twoProviders, Overrides{})
+	const api = ai.APIOpenAIResponses
+	const base = "https://api.deepseek.com"
+	if key, err := s.DiscoveryKey("deepseek", api, base+"/", ""); err != nil || key != "sk-deepseek-1234567890" {
+		t.Fatal("stored key unavailable", err)
+	}
+	for _, url := range []string{"https://example.org", "not a url", base + "/other"} {
+		if key, err := s.DiscoveryKey("deepseek", api, url, ""); err == nil || key != "" {
+			t.Fatal("reused key", url)
+		}
+	}
+	t.Setenv("TEST_DISCOVERY", "fixture")
+	if key, err := s.DiscoveryKey("", api, base, "$TEST_DISCOVERY"); err != nil || key != "fixture" {
+		t.Fatal("env not resolved", err)
+	}
+	if err := s.PutProvider("deepseek", ProviderUpdate{API: api, BaseURL: "https://example.org"}); err == nil {
+		t.Fatal("moved credential")
+	}
+}
+
+func TestEmptyProvidersArray(t *testing.T) {
+	clearEnv(t)
+	s, _ := load(t, `{"providers":{}}`, Overrides{})
+	raw, err := json.Marshal(s.Public())
+	if err != nil || !strings.Contains(string(raw), `"providers":[]`) {
+		t.Fatalf("%s %v", raw, err)
+	}
+}

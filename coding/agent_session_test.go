@@ -192,3 +192,24 @@ func TestAgentSessionAbortDuringRetryWait(t *testing.T) {
 		t.Fatalf("last event = %s", last)
 	}
 }
+
+func TestConflictedSessionCanOnlyFlush(t *testing.T) {
+	s := newTestSession(t, faux.New(), nil, ai.RetryPolicy{})
+	s.conflictFile = "recovered.jsonl"
+	_, branch := s.Branch("entry")
+	_, _, fork := s.Fork("", true)
+	for _, err := range []error{branch, fork, s.Compact(t.Context(), "", protocol.RunIO{}), s.Run(t.Context(), prompt("hi"), protocol.RunIO{})} {
+		if err == nil || !strings.Contains(err.Error(), s.conflictFile) {
+			t.Errorf("unexpected conflict result: %v", err)
+		}
+	}
+	if err := s.FlushPending(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTemplateHugeLength(t *testing.T) {
+	if got := substituteArgs("${@:2:9223372036854775807}", []string{"first", "second"}); got != "second" {
+		t.Fatal(got)
+	}
+}

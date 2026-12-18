@@ -139,3 +139,11 @@ func TestTransformDowngradesImagesForTextOnlyModels(t *testing.T) {
 		t.Fatal("images dropped for a vision model")
 	}
 }
+
+func TestTransformOnlyKeepsPendingResults(t *testing.T) {
+	in := []Message{assistant("m1", StopReasonAborted, call("old")), result("old"), assistant("m1", StopReasonToolUse, call("a"), call("b")), result("b"), result("b"), result("other"), result("a"), user("next"), result("a")}
+	got := TransformMessages(in, targetModel, nil)
+	if roles(got) != "assistant,toolResult,toolResult,user" || got[1].(*ToolResultMessage).ToolCallID != "a" || got[2].(*ToolResultMessage).ToolCallID != "b" {
+		t.Fatal(got)
+	}
+}

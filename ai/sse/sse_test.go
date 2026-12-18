@@ -119,3 +119,10 @@ func TestParseReportsReadError(t *testing.T) {
 		t.Fatalf("events=%v err=%v", events, gotErr)
 	}
 }
+
+func TestBOMAndEmptyEvent(t *testing.T) {
+	got := collect(t, strings.NewReader("\ufeffdata: first\n\nevent: pending\n\ndata:\n\n"))
+	if !reflect.DeepEqual(got, []Event{{Data: "first"}, {}}) {
+		t.Fatal(got)
+	}
+}

@@ -58,10 +58,12 @@ func TransformMessages(msgs []Message, target Model, normalizeID func(string) st
 
 	result := make([]Message, 0, len(transformed))
 	var pending []ToolCall
-	answered := map[string]bool{}
+	answers := map[string]*ToolResultMessage{}
 	closePending := func() {
 		for _, tc := range pending {
-			if !answered[tc.ID] {
+			if answer := answers[tc.ID]; answer != nil {
+				result = append(result, answer)
+			} else {
 				result = append(result, &ToolResultMessage{
 					ToolCallID: tc.ID,
 					ToolName:   tc.Name,
@@ -72,7 +74,7 @@ func TransformMessages(msgs []Message, target Model, normalizeID func(string) st
 			}
 		}
 		pending = nil
-		answered = map[string]bool{}
+		clear(answers)
 	}
 
 	for _, msg := range transformed {
@@ -85,8 +87,9 @@ func TransformMessages(msgs []Message, target Model, normalizeID func(string) st
 			pending = m.ToolCalls()
 			result = append(result, m)
 		case *ToolResultMessage:
-			answered[m.ToolCallID] = true
-			result = append(result, m)
+			if answers[m.ToolCallID] == nil {
+				answers[m.ToolCallID] = m
+			}
 		case *UserMessage:
 			closePending()
 			result = append(result, m)

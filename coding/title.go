@@ -32,6 +32,10 @@ func (s *AgentSession) ClaimTitle() bool {
 // GenerateTitle asks the session's model for a title of the first exchange,
 // in the language of the user's message, without thinking.
 func (s *AgentSession) GenerateTitle(ctx context.Context) (string, error) {
+	return s.GenerateTitleFor(ctx, s.agent.Model())
+}
+
+func (s *AgentSession) GenerateTitleFor(ctx context.Context, model ai.Model) (string, error) {
 	var user, reply string
 	for _, m := range s.agent.State().Messages {
 		switch m := m.(type) {
@@ -67,7 +71,7 @@ func (s *AgentSession) GenerateTitle(ctx context.Context) (string, error) {
 		SystemPrompt: titleSystemPrompt,
 		Messages:     []ai.Message{&ai.UserMessage{Content: []ai.Content{ai.TextContent{Text: b.String()}}, Timestamp: time.Now().UnixMilli()}},
 	}
-	res := s.provider.Stream(ctx, s.agent.Model(), conv, ai.StreamOptions{MaxTokens: 256}).Result()
+	res := s.provider.Stream(ctx, model, conv, ai.StreamOptions{MaxTokens: 256}).Result()
 	if res == nil {
 		return "", errors.New("no response")
 	}

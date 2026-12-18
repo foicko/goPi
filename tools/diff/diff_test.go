@@ -184,3 +184,11 @@ func BenchmarkLargeFileSmallEdit(b *testing.B) {
 		Display(old, nw, 4)
 	}
 }
+
+func TestLargeReplacement(t *testing.T) {
+	a, b := strings.Repeat("before\n", 3000), strings.Repeat("after\n", 3000)
+	parts := Lines(a, b)
+	if len(parts) != 2 || parts[0].Kind != Delete || parts[1].Kind != Insert || len(parts[0].Lines) != 3000 || len(parts[1].Lines) != 3000 {
+		t.Fatal("incomplete replacement")
+	}
+}

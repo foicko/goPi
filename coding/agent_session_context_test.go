@@ -72,7 +72,13 @@ func TestAgentSessionCompactsOverThreshold(t *testing.T) {
 }
 
 func TestAgentSessionOverflowCompactsAndRetries(t *testing.T) {
-	overflow := faux.Error("HTTP 400 invalid_request_error: prompt is too long: 213462 tokens > 200000 maximum")
+	for _, msg := range []string{"HTTP 400 invalid_request_error: prompt is too long: 213462 tokens > 200000 maximum", "OpenAI Responses HTTP 413: request too large (1000000 bytes)"} {
+		t.Run(msg, func(t *testing.T) { testOverflowRecovery(t, msg) })
+	}
+}
+
+func testOverflowRecovery(t *testing.T, msg string) {
+	overflow := faux.Error(msg)
 	p := scripted(faux.Message(faux.Text("one")), overflow, faux.Message(faux.Text("after compaction")))
 	s, _ := compactingSession(t, p)
 	s.SetCompactionSettings(compaction.Settings{Enabled: true, ReserveTokens: 0, KeepRecentTokens: 5})

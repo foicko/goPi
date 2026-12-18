@@ -21,27 +21,27 @@ func matchGlob(pattern, name string, fold bool) bool {
 }
 
 func matchSegments(pat, segs []string, fold bool) bool {
-	for len(pat) > 0 {
-		if pat[0] == "**" {
-			for len(pat) > 1 && pat[1] == "**" {
-				pat = pat[1:]
-			}
-			if len(pat) == 1 {
-				return true
-			}
-			for i := 0; i <= len(segs); i++ {
-				if matchSegments(pat[1:], segs[i:], fold) {
-					return true
-				}
-			}
+	// Only the last ** needs to absorb additional segments.
+	i, j, star, mark := 0, 0, -1, 0
+	for j < len(segs) {
+		switch {
+		case i < len(pat) && pat[i] == "**":
+			star, mark = i, j
+			i++
+		case i < len(pat) && matchSegment(pat[i], segs[j], fold):
+			i++
+			j++
+		case star >= 0:
+			mark++
+			i, j = star+1, mark
+		default:
 			return false
 		}
-		if len(segs) == 0 || !matchSegment(pat[0], segs[0], fold) {
-			return false
-		}
-		pat, segs = pat[1:], segs[1:]
 	}
-	return len(segs) == 0
+	for i < len(pat) && pat[i] == "**" {
+		i++
+	}
+	return i == len(pat)
 }
 
 func matchSegment(pat, s string, fold bool) bool {
@@ -207,9 +207,9 @@ func splitTopLevel(s string) []string {
 var ignoreFileNames = []string{".gitignore", ".ignore", ".fdignore"}
 
 type ignoreRule struct {
-	patterns [][]string
-	negate   bool
-	dirOnly  bool
+	pattern []string
+	negate  bool
+	dirOnly bool
 }
 
 type ignoreRules struct {
@@ -244,11 +244,7 @@ func parseIgnoreLine(line, prefix string) (ignoreRule, bool) {
 	} else {
 		line = "**/" + line
 	}
-	expanded := expandBraces(prefix + line)
-	r.patterns = make([][]string, len(expanded))
-	for i, p := range expanded {
-		r.patterns[i] = strings.Split(p, "/")
-	}
+	r.pattern = strings.Split(prefix+line, "/")
 	return r, true
 }
 
@@ -296,11 +292,8 @@ func (ig *ignoreRules) ignored(rel string, isDir bool) bool {
 		if r.dirOnly && !isDir {
 			continue
 		}
-		for _, pat := range r.patterns {
-			if matchSegments(pat, segs, false) {
-				result = !r.negate
-				break
-			}
+		if matchSegments(r.pattern, segs, false) {
+			result = !r.negate
 		}
 	}
 	return result

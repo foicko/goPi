@@ -104,6 +104,7 @@ func run() int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	defer tools.StopBackgroundJobs()
 	return rpcMode(ctx, c, store)
 }
 

@@ -1,6 +1,9 @@
 package ai
 
-import "regexp"
+import (
+	"regexp"
+	"strings"
+)
 
 var overflowPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)prompt (?:is )?too long`), // Anthropic、z.ai
@@ -47,7 +50,7 @@ func IsContextOverflow(m *AssistantMessage, contextWindow int) bool {
 		matchAny(overflowPatterns, m.ErrorMessage) {
 		return true
 	}
-	input := m.Usage.Input + m.Usage.CacheRead
+	input := m.Usage.Input + m.Usage.CacheRead + m.Usage.CacheWrite
 	if contextWindow > 0 && m.StopReason == StopReasonStop && input > contextWindow {
 		return true
 	}
@@ -55,6 +58,11 @@ func IsContextOverflow(m *AssistantMessage, contextWindow int) bool {
 		return true
 	}
 	return false
+}
+
+// A gateway can reject the wire size even below the model's token limit.
+func IsRequestTooLarge(m *AssistantMessage) bool {
+	return m != nil && m.StopReason == StopReasonError && strings.HasPrefix(m.ErrorMessage, "OpenAI Responses HTTP 413:")
 }
 
 func IsRecoverableLength(m *AssistantMessage, desiredMaxOutput int) bool {

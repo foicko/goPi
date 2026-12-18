@@ -119,6 +119,17 @@ func (r *settingsRunner) Compact(ctx context.Context, instructions string, io pr
 	return r.AgentSession.Compact(context.WithValue(ctx, requestKey{}, res.Key), instructions, io)
 }
 
+func (r *settingsRunner) GenerateTitle(ctx context.Context) (string, error) {
+	res, _, err := r.store.Resolve(r.choiceNow())
+	if err != nil {
+		return "", err
+	}
+	if res.Key == "" {
+		return "", noKeyError(res)
+	}
+	return r.AgentSession.GenerateTitleFor(context.WithValue(ctx, requestKey{}, res.Key), modelFor(res))
+}
+
 func modelChoice(res config.Resolved, level ai.ThinkingLevel) protocol.ModelChoice {
 	return protocol.ModelChoice{Provider: res.ProviderID, Model: res.Model.ID, ThinkingLevel: string(level), Label: modelLabel(res)}
 }
@@ -189,18 +200,14 @@ func (r *settingsRunner) Fork(entryID string, clone bool) (coding.Runtime, strin
 }
 
 func (h *rpcHost) DiscoverModels(ctx context.Context, req rpc.DiscoverRequest) ([]config.Model, error) {
-	key := strings.TrimSpace(req.APIKey)
-	if key == "" && req.ProviderID != "" {
-		var err error
-		if key, err = h.Store.ProviderKey(req.ProviderID); err != nil {
-			return nil, err
-		}
+	key, err := h.Store.DiscoveryKey(req.ProviderID, req.API, req.BaseURL, req.APIKey)
+	if err != nil {
+		return nil, err
 	}
 	if key == "" {
 		return nil, errors.New("先填写 API key")
 	}
 	var infos []ai.ModelInfo
-	var err error
 	switch req.API {
 	case ai.APIAnthropicMessages:
 		infos, err = anthropic.ListModels(ctx, req.BaseURL, key)

@@ -153,3 +153,15 @@ func TestMissingProviderReturnsFailure(t *testing.T) {
 		t.Fatal(result)
 	}
 }
+
+func TestPrefixToolCallFallsBackToSummary(t *testing.T) {
+	model := ai.Model{API: ai.APIOpenAIResponses, ID: "m"}
+	msgs := []ai.Message{user("history")}
+	p := &Preparation{FirstKeptEntryID: "keep", prefix: msgs, MessagesToSummarize: msgs, FileOps: NewFileOps()}
+	prov := faux.New(faux.Reply(faux.Message(faux.ToolCallWithID("x", "read", map[string]any{}))), faux.Reply(faux.Message(faux.Text("recovered"))))
+	s := Summarizer{Model: model, Provider: prov, LastRequest: SnapshotRequest(model, ai.Context{Messages: msgs, Tools: []ai.Tool{{Name: "read"}}}, ai.StreamOptions{})}
+	res, err := s.Compact(t.Context(), p, "")
+	if err != nil || res.Summary != "recovered" || len(prov.Calls()) != 2 || len(prov.Calls()[1].Tools) != 0 {
+		t.Fatalf("%+v %v", res, err)
+	}
+}

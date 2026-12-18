@@ -2,8 +2,10 @@ package tools
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -18,7 +20,19 @@ func EditsInsideWorkspace(root string, args json.RawMessage) bool {
 	if json.Unmarshal(args, &p) != nil || strings.TrimSpace(p.Path) == "" || root == "" {
 		return false
 	}
+	root, err := filepath.Abs(root)
+	if err != nil {
+		return false
+	}
 	target := normalizePath(p.Path)
+	if runtime.GOOS == "windows" {
+		tail := strings.TrimPrefix(target, filepath.VolumeName(target))
+		for _, part := range strings.Split(filepath.ToSlash(tail), "/") {
+			if part != "." && part != ".." && (strings.TrimRight(part, " .") != part || strings.Contains(part, ":")) {
+				return false
+			}
+		}
+	}
 	if !filepath.IsAbs(target) {
 		target = filepath.Join(root, target)
 	}
@@ -48,16 +62,20 @@ func realPath(p string) (string, error) {
 	var tail []string
 	cur := p
 	for {
-		if _, err := os.Lstat(cur); err == nil {
+		_, err := os.Lstat(cur)
+		if err == nil {
 			resolved, err := filepath.EvalSymlinks(cur)
 			if err != nil {
 				return "", err
 			}
 			return filepath.Join(append([]string{resolved}, tail...)...), nil
 		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
-			return p, nil
+			return "", err
 		}
 		tail = append([]string{filepath.Base(cur)}, tail...)
 		cur = parent

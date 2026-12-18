@@ -34,7 +34,8 @@ func NewWriteTool(e env.Env) *agent.Tool {
 			Description: "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Automatically creates parent directories.",
 			Parameters:  writeSchema,
 		},
-		Label: "write",
+		ExecutionMode: agent.ToolExecutionSequential,
+		Label:         "write",
 		Execute: func(ctx context.Context, _ string, args json.RawMessage, _ agent.ToolUpdateFunc) (agent.ToolResult, error) {
 			var p struct {
 				Path    string `json:"path"`

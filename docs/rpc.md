@@ -16,7 +16,7 @@ gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
 - 只对这次运行生效：`-model`、`-api`、`-base-url`、`-effort`、`-max-tokens`。
 - 指定位置：`-settings`（默认 `<UserConfigDir>/gopi/settings.json`）、`-session-dir`。
 - 改写 system prompt：`-system-prompt`、`-append-system-prompt`。
-- 行为开关：`-yes` 不询问审批，`-raw` 把请求体打到 stderr，`-paged-history` 开启桌面分页。
+- 行为开关：`-yes` 不询问审批，`-raw` 把请求体打到 stderr，`-paged-history` 开启桌面分页，`-sequential-tools` 按顺序执行所有工具。含 `ask_user`、`write` 或 `edit` 的批次自动串行执行。
 
 缺少 API key 时照常启动，运行时通过 `agent_settled.errorMessage` 报错。
 
@@ -45,8 +45,8 @@ gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
 5. **提问**：模型调用 `ask_user` 时发 `user_question`，客户端回 `answer`。中断运行等于放弃回答。
 6. **后台命令**：bash 超过让出时间（30 秒，演示模式 3 秒）时，工具先返回已有输出和编号 `bgN`，命令留在后台。
    - 模型用 `process` 工具对它 `wait` / `stop` / `list`。
-   - 后台命令属于 gopi 进程，进程退出时一起结束。
-7. **会话标题**：开启 `sessionTitles` 时，第一次运行结束后后台请求一次当前模型生成标题，写进会话文件并发 `session_renamed`。
+   - 后台命令属于 gopi 进程，正常退出时一起结束。最多同时运行 8 个，最多保留 32 条任务记录，优先淘汰最早启动且已结束的任务。同一任务只允许一个等待者。单条命令的完整日志上限为 64 MiB，超过后只保留输出尾部。
+7. **会话标题**：开启 `sessionTitles` 时，首次成功回答后后台请求一次当前模型生成标题，写进会话文件并发 `session_renamed`。
    - 手动命名过、或期间切换了会话时放弃。
    - 演示模式不生成。
 8. **退出**：关闭 stdin 或收到退出信号后，后端中断当前操作，等命令结束后尝试补写会话，补写失败时以非零状态退出。需要重试机会的客户端先发 `prepare_close`，成功后再关 stdin。
@@ -85,7 +85,7 @@ gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
 | `approve` | `toolCallId`, `decision` | | `once` / `always` / `deny` |
 | `answer` | `toolCallId`，`answer` 或 `skip: true` | | 回答当前的 `user_question` |
 | `branch` | `entryId` | `{text}` | 在同一个会话文件里从那条消息重新开始 |
-| `fork_for_edit` | `entryId`（或 `editTimestamp`） | `{text, images}` | 切到分支，并返回待编辑的消息 |
+| `fork_for_edit` | `entryId`（或 `editTimestamp`） | `{text, images, cancelled: false}` | 切到分支，并返回待编辑的消息 |
 | `prepare_close` | `checkOnly?`、`cancelRunning?` | | `checkOnly` 只检查能否补写；默认拒绝关闭正在运行的会话，`cancelRunning` 先中断 |
 | `clear_queue` | | `{steering, followUp}` | 撤回排队的插话和追加 |
 | `reload_context` | | `{files}` | 重读 AGENTS.md / CLAUDE.md、技能、模板 |
@@ -99,14 +99,14 @@ gopi -rpc -cwd D:\proj -tools read,bash,edit,write,grep,find,ls
 | `set_session_approval` | `sessionId`、`mode` | | 只用于当前空闲会话：三档之一覆盖全局，`inherit` 恢复跟随；切换实例后重置 |
 | `get_settings` | | `config.Public` | **从不带 key 本身**，只有 `hasApiKey` / `apiKeyHint` / `apiKeyEnv` / `keyError` |
 | `set_defaults` | `defaults` | 新的设置 | 只改给出的字段：`defaultProvider`、`defaultModel`、`defaultThinkingLevel`、`autoCompaction`、`autoRetry`、`systemPrompt`、`approvalMode`、`sessionTitles` |
-| `put_provider` | `providerId`、`providerUpdate` | 新的设置 | 新建或整个替换服务商；`apiKey` 为空表示保留原值 |
+| `put_provider` | `providerId`、`providerUpdate` | 新的设置 | 新建或整个替换服务商；`apiKey` 为空时仅同源地址保留旧密钥，跨源需重新填写或用 `clearApiKey: true` 清除 |
 | `delete_provider` | `providerId` | 新的设置 | 删除默认服务商时改选第一个可用模型 |
-| `discover_models` | `providerId`、`api`、`baseUrl`、`apiKey?` | `{models}` | 请求服务商的 `/models`，最多等 30 秒 |
+| `discover_models` | `providerId`、`api`、`baseUrl`、`apiKey?` | `{models}` | 请求服务商的 `/models`，最多等 30 秒，不跟随重定向。仅当协议和地址与保存值一致时复用密钥，也支持显式填写 `$ENV` |
 | `list_system_prompts` | | `{active, overridden, dirs, presets}` | 系统提示词预设 |
 
 设置命令需要宿主实现 `rpc.SettingsHost`，没有实现时回 `success:false`。
 
-pi 有、goPi 没有实现的命令：`cycle_model`、`set_steering_mode`、`set_follow_up_mode`、`bash`、`abort_bash`、`export_html`、`get_entries`、`get_tree`、`extension_ui_*`。收到时回 `Command not supported by goPi: <type>`，完全不认识的命令回 `Unknown command: <type>`。
+pi 有、goPi 没有实现的命令：`cycle_model`、`set_steering_mode`、`set_follow_up_mode`、`bash`、`abort_bash`、`export_html`、`get_entries`、`get_tree`。收到时回 `Command not supported by goPi: <type>`，其他命令（含 `extension_ui_*`）回 `Unknown command: <type>`。
 
 ## 例子
 

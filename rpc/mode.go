@@ -315,7 +315,9 @@ func (m *mode) handle(ctx context.Context, cmd Command) (resp Response, ok bool)
 		if name == "" {
 			return fail(id, t, errors.New("Session name cannot be empty")), true
 		}
-		if err := m.session().SetSessionName(name); err != nil {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if err := m.runner.Core().SetSessionName(name); err != nil {
 			return fail(id, t, err), true
 		}
 		return success(id, t, nil), true
@@ -398,11 +400,16 @@ func (m *mode) setRunnerLocked(r coding.Runtime) {
 func (m *mode) startPrompt(text string, images []ai.ImageContent) error {
 	prompt := userMessage(text, images)
 	_, err := m.start(false, func(ctx context.Context, io protocol.RunIO, r coding.Runtime) error {
-		var delivered atomic.Bool
+		var delivered, answered atomic.Bool
 		emit := io.Emit
 		io.Emit = func(ev any) {
 			if start, ok := ev.(agent.MessageStart); ok && start.Message.Role() == ai.RoleUser {
 				delivered.Store(true)
+			}
+			if end, ok := ev.(agent.MessageEnd); ok {
+				if msg, ok := end.Message.(*ai.AssistantMessage); ok {
+					answered.Store(msg.StopReason != ai.StopReasonError && msg.StopReason != ai.StopReasonAborted)
+				}
 			}
 			emit(ev)
 		}
@@ -422,8 +429,8 @@ func (m *mode) startPrompt(text string, images []ai.ImageContent) error {
 			})
 		}
 		err := r.Run(ctx, protocol.RunRequest{Prompt: prompt}, io)
-		if delivered.Load() {
-			m.maybeTitle(r.Core())
+		if err == nil && ctx.Err() == nil && delivered.Load() && answered.Load() {
+			m.maybeTitle(r)
 		}
 		if err != nil && !delivered.Load() {
 			if m.history != nil {
@@ -639,7 +646,8 @@ func (m *mode) answer(toolCallID string, a protocol.Answer) error {
 // maybeTitle names an untitled session in the background after its first
 // delivered prompt. A title that arrives after a rename or a session switch
 // is dropped.
-func (m *mode) maybeTitle(core *coding.AgentSession) {
+func (m *mode) maybeTitle(r coding.Runtime) {
+	core := r.Core()
 	th, ok := m.host.(titleHost)
 	if !ok || !th.SessionTitles() || core.SessionName() != "" || !core.ClaimTitle() {
 		return
@@ -656,7 +664,7 @@ func (m *mode) maybeTitle(core *coding.AgentSession) {
 		defer m.async.Done()
 		ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 		defer cancel()
-		title, err := core.GenerateTitle(ctx)
+		title, err := r.GenerateTitle(ctx)
 		if err != nil {
 			return
 		}

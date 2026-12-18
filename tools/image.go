@@ -71,10 +71,14 @@ func normalizeImageMimeType(mime string) string {
 	return ""
 }
 
+func validImageSize(cfg image.Config) bool {
+	return cfg.Width > 0 && cfg.Height > 0 && cfg.Width <= 32_000_000/cfg.Height
+}
+
 func ProcessImage(data []byte, mime string, opts ImageResizeOptions) ProcessedImage {
 	if mime == "image/bmp" {
 		cfg, err := bmp.DecodeConfig(bytes.NewReader(data))
-		if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 32_000_000/cfg.Height {
+		if err != nil || !validImageSize(cfg) {
 			return ProcessedImage{Message: "[Image omitted: could not be converted to a supported inline image format.]"}
 		}
 		img, err := bmp.Decode(bytes.NewReader(data))
@@ -116,12 +120,18 @@ func base64Size(n int) int { return (n + 2) / 3 * 4 }
 func ResizeImage(data []byte, mime string, opts ImageResizeOptions) (ResizedImage, bool) {
 	o := opts.withDefaults()
 	cfg, _, cfgErr := image.DecodeConfig(bytes.NewReader(data))
+	if cfgErr == nil && !validImageSize(cfg) {
+		return ResizedImage{}, false
+	}
 	if cfgErr == nil && cfg.Width <= o.MaxWidth && cfg.Height <= o.MaxHeight && base64Size(len(data)) < o.MaxBytes {
 		return ResizedImage{Data: base64.StdEncoding.EncodeToString(data), MimeType: mime,
 			OriginalWidth: cfg.Width, OriginalHeight: cfg.Height, Width: cfg.Width, Height: cfg.Height}, true
 	}
 	if mime == "image/webp" && cfgErr != nil && base64Size(len(data)) < o.MaxBytes {
 		return ResizedImage{Data: base64.StdEncoding.EncodeToString(data), MimeType: mime}, true
+	}
+	if cfgErr != nil {
+		return ResizedImage{}, false
 	}
 	src, err := decodeImage(data, mime)
 	if err != nil {

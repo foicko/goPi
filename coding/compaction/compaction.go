@@ -520,34 +520,38 @@ func (s Summarizer) Compact(ctx context.Context, p *Preparation, customInstructi
 	s.sources = p.sources
 	if conv, opts, ok := s.prefixRequest(p, customInstructions); ok {
 		reply := s.completeContext(ctx, conv, opts)
-		if err := summarizationFailure(reply, "Summarization"); err != nil {
+		if err := summarizationFailure(reply, "Summarization"); err == nil {
+			summary, usage = textOf(reply.Content, "\n"), reply.Usage
+		} else if ctx.Err() != nil || (len(reply.ToolCalls()) == 0 && !ai.IsContextOverflow(reply, s.Model.ContextWindow) && !ai.IsRequestTooLarge(reply)) {
 			return Result{}, err
 		}
-		summary, usage = textOf(reply.Content, "\n"), reply.Usage
-	} else if p.IsSplitTurn && len(p.TurnPrefixMessages) > 0 {
-		history := p.PreviousSummary
-		if history == "" {
-			history = "No prior history."
-		}
-		if len(p.MessagesToSummarize) > 0 {
+	}
+	if summary == "" {
+		if p.IsSplitTurn && len(p.TurnPrefixMessages) > 0 {
+			history := p.PreviousSummary
+			if history == "" {
+				history = "No prior history."
+			}
+			if len(p.MessagesToSummarize) > 0 {
+				text, u, err := s.GenerateSummary(ctx, p.MessagesToSummarize, customInstructions, p.PreviousSummary)
+				if err != nil {
+					return Result{}, err
+				}
+				history, usage = text, u
+			}
+			prefix, u, err := s.generateTurnPrefixSummary(ctx, p.TurnPrefixMessages, customInstructions)
+			if err != nil {
+				return Result{}, err
+			}
+			summary = history + "\n\n---\n\n**Turn Context (split turn):**\n\n" + prefix
+			usage = addUsage(usage, u)
+		} else {
 			text, u, err := s.GenerateSummary(ctx, p.MessagesToSummarize, customInstructions, p.PreviousSummary)
 			if err != nil {
 				return Result{}, err
 			}
-			history, usage = text, u
+			summary, usage = text, u
 		}
-		prefix, u, err := s.generateTurnPrefixSummary(ctx, p.TurnPrefixMessages, customInstructions)
-		if err != nil {
-			return Result{}, err
-		}
-		summary = history + "\n\n---\n\n**Turn Context (split turn):**\n\n" + prefix
-		usage = addUsage(usage, u)
-	} else {
-		text, u, err := s.GenerateSummary(ctx, p.MessagesToSummarize, customInstructions, p.PreviousSummary)
-		if err != nil {
-			return Result{}, err
-		}
-		summary, usage = text, u
 	}
 	read, modified := ComputeFileLists(p.FileOps)
 	summary = p.sources.validate(summary) + FormatFileOperations(read, modified)

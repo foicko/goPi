@@ -195,7 +195,9 @@ func (m *mode) manageSession(ctx context.Context, cmd Command) Response {
 		if strings.TrimSpace(cmd.Name) == "" {
 			return fail(id, t, errors.New("会话名称不能为空"))
 		}
+		m.mu.Lock()
 		_, err = current.AppendSessionInfo(cmd.Name)
+		m.mu.Unlock()
 	case "archive":
 		if cmd.Archived == nil {
 			return fail(id, t, errors.New("archived is required"))

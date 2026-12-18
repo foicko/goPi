@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"gopi/ai"
+	"gopi/ai/providers/internal/streamhttp"
 )
 
 func ListModels(ctx context.Context, baseURL, apiKey string) ([]ai.ModelInfo, error) {
@@ -20,7 +21,7 @@ func ListModels(ctx context.Context, baseURL, apiKey string) ([]ai.ModelInfo, er
 		return nil, err
 	}
 	req.Header.Set("authorization", "Bearer "+apiKey)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := streamhttp.ModelListClient.Do(req)
 	if err != nil {
 		return nil, err
 	}

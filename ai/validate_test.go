@@ -103,3 +103,11 @@ func TestFormatPointer(t *testing.T) {
 		}
 	}
 }
+
+func TestRejectNonFinite(t *testing.T) {
+	for _, n := range []string{"NaN", "Inf", "-Inf"} {
+		if _, err := validate(t, `{"path":"x","limit":"`+n+`"}`); err == nil || !strings.Contains(err.Error(), "Validation failed") {
+			t.Error(n, err)
+		}
+	}
+}

@@ -48,27 +48,38 @@ func Finish(ctx context.Context, out *ai.AssistantMessage, err error, emit func(
 
 // Limit waits for headers and each individual body read, not total generation time.
 func doStream(client *http.Client, req *http.Request, timeout time.Duration) (*http.Response, error) {
-	ctx, cancel := context.WithCancel(req.Context())
-	timer := time.AfterFunc(timeout, cancel)
+	ctx, cancel := context.WithCancelCause(req.Context())
+	timer := time.AfterFunc(timeout, func() { cancel(context.DeadlineExceeded) })
 	resp, err := client.Do(req.WithContext(ctx))
 	timer.Stop()
 	if err != nil {
-		cancel()
+		if cause := context.Cause(ctx); cause != nil {
+			err = cause
+		}
+		cancel(nil)
 		return nil, err
 	}
-	resp.Body = &idleReader{ReadCloser: resp.Body, cancel: cancel, timeout: timeout}
+	resp.Body = &idleReader{ctx: ctx, ReadCloser: resp.Body, cancel: cancel, timeout: timeout}
 	return resp, nil
 }
 
 type idleReader struct {
 	io.ReadCloser
-	cancel  context.CancelFunc
+	ctx     context.Context
+	cancel  context.CancelCauseFunc
 	timeout time.Duration
 }
 
 func (r *idleReader) Read(p []byte) (int, error) {
-	timer := time.AfterFunc(r.timeout, r.cancel)
-	defer timer.Stop()
-	return r.ReadCloser.Read(p)
+	timer := time.AfterFunc(r.timeout, func() { r.cancel(context.DeadlineExceeded) })
+	n, err := r.ReadCloser.Read(p)
+	timer.Stop()
+	if cause := context.Cause(r.ctx); cause != nil {
+		err = cause
+	}
+	return n, err
 }
-func (r *idleReader) Close() error { r.cancel(); return r.ReadCloser.Close() }
+func (r *idleReader) Close() error { r.cancel(nil); return r.ReadCloser.Close() }
+
+// Discovery credentials belong only to the requested endpoint.
+var ModelListClient = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}

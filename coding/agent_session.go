@@ -52,6 +52,7 @@ type AgentSession struct {
 type Runtime interface {
 	protocol.Runner
 	Core() *AgentSession
+	GenerateTitle(context.Context) (string, error)
 	Compact(context.Context, string, protocol.RunIO) error
 	SessionStats() protocol.SessionStats
 	Fork(entryID string, clone bool) (Runtime, string, error)
@@ -141,6 +142,13 @@ func (s *AgentSession) FlushPending() error {
 	return s.flushPending()
 }
 
+func (s *AgentSession) prepareOperation() error {
+	if s.conflictFile != "" {
+		return fmt.Errorf("请打开冲突副本 %s 或切换会话", s.conflictFile)
+	}
+	return s.flushPending()
+}
+
 func (s *AgentSession) flushPending() error {
 	for len(s.unsaved) > 0 {
 		if _, err := s.unsaved[0].appendTo(s.session); err != nil {
@@ -164,7 +172,7 @@ func (s *AgentSession) saveConflict() error {
 	}
 	for _, record := range s.unsaved {
 		if _, err = record.appendTo(branch); err != nil {
-			return fmt.Errorf("冲突副本不完整，已保留待写记录：%w", err)
+			return fmt.Errorf("未能保存冲突副本，已保留待写记录：%w", errors.Join(err, session.Delete(branch.File())))
 		}
 	}
 	s.unsaved = nil
@@ -181,11 +189,8 @@ func (s *AgentSession) Run(ctx context.Context, req protocol.RunRequest, io prot
 	s.mu.Lock()
 	s.lastAssistant, s.persistErr = nil, nil
 	s.mu.Unlock()
-	if err := s.flushPending(); err != nil {
+	if err := s.prepareOperation(); err != nil {
 		return err
-	}
-	if s.conflictFile != "" {
-		return fmt.Errorf("请打开冲突副本 %s 或切换会话", s.conflictFile)
 	}
 	if err := s.recordSettings(); err != nil {
 		return err
@@ -200,6 +205,7 @@ func (s *AgentSession) Run(ctx context.Context, req protocol.RunRequest, io prot
 	startsRun := true
 	io.Emit = func(ev any) {
 		if end, ok := ev.(agent.MessageEnd); ok {
+			s.mu.Lock()
 			record := sessionMessage{message: end.Message}
 			if startsRun {
 				record.runPrompt, _ = end.Message.(*ai.UserMessage)
@@ -218,6 +224,7 @@ func (s *AgentSession) Run(ctx context.Context, req protocol.RunRequest, io prot
 			if s.persistErr != nil {
 				s.unsaved = append(s.unsaved, record)
 			}
+			s.mu.Unlock()
 		}
 		if output != nil {
 			output(ev)

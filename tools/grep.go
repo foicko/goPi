@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io/fs"
 	"math"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -18,6 +19,7 @@ import (
 )
 
 const grepDefaultLimit = 100
+const maxGrepLine = 1 << 20
 
 var GrepPrompt = PromptContribution{Snippet: "Search file contents for patterns (respects .gitignore)"}
 
@@ -77,6 +79,7 @@ type grepState struct {
 	matchCount        int
 	matchLimitReached bool
 	linesTruncated    bool
+	skipped           bool
 	limitHit          bool
 	trailingEnd       int
 	lastFile          string
@@ -140,7 +143,7 @@ func (g *grepState) searchFile(ctx context.Context, e env.Env, abs, display stri
 		return
 	}
 	defer f.Close()
-	r := bufio.NewReader(f)
+	r := bufio.NewReaderSize(f, 8192)
 	head, _ := r.Peek(8000)
 	if bytes.IndexByte(head, 0) >= 0 {
 		return
@@ -162,7 +165,13 @@ func (g *grepState) searchFile(ctx context.Context, e env.Env, abs, display stri
 		if g.done || ctx.Err() != nil {
 			return
 		}
-		line, err := r.ReadString('\n')
+		line, err := grepLine(ctx, r)
+		if err == bufio.ErrBufferFull {
+			g.skipped = true
+			lineNum++
+			beforeHead, beforeCount, afterRemaining = 0, 0, 0
+			continue
+		}
 		if line != "" || err == nil {
 			lineNum++
 			line = strings.TrimSuffix(line, "\n")
@@ -180,6 +189,9 @@ func (g *grepState) searchFile(ctx context.Context, e env.Env, abs, display stri
 				g.event(display, lineNum, line, false)
 				afterRemaining--
 			} else if len(before) > 0 {
+				if len(line) > 4*GrepMaxLineLength {
+					line = strings.Clone(line[:4*GrepMaxLineLength])
+				}
 				if beforeCount < len(before) {
 					before[(beforeHead+beforeCount)%len(before)] = numberedLine{num: lineNum, text: line}
 					beforeCount++
@@ -195,6 +207,28 @@ func (g *grepState) searchFile(ctx context.Context, e env.Env, abs, display stri
 	}
 }
 
+// Discard the rest of an overlong line before resuming the search.
+func grepLine(ctx context.Context, r *bufio.Reader) (string, error) {
+	var buf []byte
+	for ctx.Err() == nil {
+		part, err := r.ReadSlice('\n')
+		if len(buf)+len(part) > maxGrepLine {
+			for err == bufio.ErrBufferFull && ctx.Err() == nil {
+				_, err = r.ReadSlice('\n')
+			}
+			return "", bufio.ErrBufferFull
+		}
+		if len(buf) == 0 && err != bufio.ErrBufferFull {
+			return string(part), err
+		}
+		buf = append(buf, part...)
+		if err != bufio.ErrBufferFull {
+			return string(buf), err
+		}
+	}
+	return "", ctx.Err()
+}
+
 type grepGlob struct {
 	patterns [][]string
 	negate   bool
@@ -205,6 +239,7 @@ func newGrepGlob(glob string) *grepGlob {
 	if glob == "" {
 		return nil
 	}
+	glob = filepath.ToSlash(glob)
 	g := &grepGlob{}
 	if strings.HasPrefix(glob, "!") {
 		g.negate = true
@@ -302,15 +337,18 @@ func executeGrep(ctx context.Context, e env.Env, p grepParams) (agent.ToolResult
 	if ctx.Err() != nil {
 		return agent.ToolResult{}, errors.New("Operation aborted")
 	}
+	var notices []string
+	if g.skipped {
+		notices = append(notices, "Lines longer than 1 MiB were skipped")
+	}
 	if g.matchCount == 0 {
-		return agent.ToolResult{Content: []ai.Content{ai.TextContent{Text: "No matches found"}}}, nil
+		return limitedResult("No matches found", notices, GrepDetails{}, g.skipped), nil
 	}
 
 	tr := TruncateHead(strings.Join(g.lines, "\n"), TruncationOptions{MaxLines: math.MaxInt32})
 	tr.TotalLines = g.lineCount
 	tr.TotalBytes = g.outputBytes - 1
 	var details GrepDetails
-	var notices []string
 	if g.matchLimitReached {
 		notices = append(notices, fmt.Sprintf("%d matches limit reached. Use limit=%d for more, or refine pattern", g.limit, g.limit*2))
 		details.MatchLimitReached = g.limit

@@ -268,3 +268,15 @@ func TestEmptyFrontmatter(t *testing.T) {
 		}
 	}
 }
+
+func TestSkillDirectoryLoop(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "real", "SKILL.md"), "---\nname: real\ndescription: example\n---\ntext")
+	if err := os.Symlink(dir, filepath.Join(dir, "loop")); err != nil {
+		t.Skip(err)
+	}
+	got, d := LoadSkills([]string{dir})
+	if len(got) != 1 || len(d) != 0 {
+		t.Fatal(got, d)
+	}
+}

@@ -112,3 +112,35 @@ func toJSON(v any) string {
 	b, _ := json.Marshal(v)
 	return string(b)
 }
+
+func TestTwoQuestionsInOneTurn(t *testing.T) {
+	p := faux.New(faux.Reply(faux.Message(
+		faux.ToolCallWithID("a", "ask_user", map[string]any{"question": "First?"}),
+		faux.ToolCallWithID("b", "ask_user", map[string]any{"question": "Second?"}))),
+		faux.Reply(faux.Message(faux.Text("done"))))
+	c := startRPC(t, newSession(t, p), coding.NeedsApproval)
+	c.send(`{"type":"prompt","message":"ask"}`)
+	for _, id := range []string{"a", "b"} {
+		if q := c.until(isType("user_question")); q["toolCallId"] != id {
+			t.Fatalf("question %v", q)
+		}
+		c.send(`{"type":"answer","toolCallId":"` + id + `","answer":"yes"}`)
+		c.until(isType("user_question_resolved"))
+	}
+	c.until(isType("agent_settled"))
+	c.close()
+	c.checkEvents()
+}
+
+func TestFailedPromptDoesNotClaimTitle(t *testing.T) {
+	p := faux.New(faux.Reply(faux.Error("HTTP 400: invalid request")), faux.Reply(faux.Message(faux.Text("done"))), faux.Reply(faux.Message(faux.Text("next title"))))
+	s := newSession(t, p)
+	c := startRPCHost(t, s, coding.NeedsApproval, titleTestHost{on: true})
+	c.send(`{"type":"prompt","message":"first"}`)
+	c.until(isType("agent_settled"))
+	c.send(`{"type":"prompt","message":"second"}`)
+	if got := c.until(isType("session_renamed")); got["name"] != "next title" {
+		t.Fatal(got)
+	}
+	c.close()
+}

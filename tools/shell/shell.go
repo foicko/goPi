@@ -37,7 +37,7 @@ func (s Shell) argv(command string) []string {
 	switch s.Kind {
 	case PowerShell:
 		prefix := "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8; "
-		return append(append([]string{s.Path}, powerShellArgs...), prefix+command)
+		return append(append([]string{s.Path}, powerShellArgs...), prefix+command+"\nif (!$?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }")
 	default:
 		return []string{s.Path, "-c", command}
 	}
@@ -216,10 +216,10 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	}
 
 	start := time.Now()
-	if err := cmd.Start(); err != nil {
+	tree, err := startTree(cmd)
+	if err != nil {
 		return Result{}, fmt.Errorf("start %s: %w", sh.Path, err)
 	}
-	tree := attachTree(cmd.Process)
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	finish := func(waitErr error, cancelled, timedOut bool) (Result, error) {
@@ -246,11 +246,11 @@ func Run(ctx context.Context, req Request) (Result, error) {
 
 	var deadline, yield <-chan time.Time
 	if req.Timeout > 0 {
-		t := time.NewTimer(req.Timeout)
+		t := time.NewTimer(req.Timeout - time.Since(start))
 		defer t.Stop()
 		deadline = t.C
 	}
-	if req.Yield > 0 {
+	if req.Yield > 0 && (req.Timeout <= 0 || req.Yield < req.Timeout) {
 		t := time.NewTimer(req.Yield)
 		defer t.Stop()
 		yield = t.C
@@ -265,16 +265,26 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		tree.kill()
 		return finish(<-done, false, true)
 	case <-yield:
+		select {
+		case err := <-done:
+			return finish(err, false, false)
+		default:
+		}
+		cancelled := ctx.Err() != nil
+		if cancelled || req.Timeout > 0 && time.Since(start) >= req.Timeout {
+			tree.kill()
+			return finish(<-done, cancelled, !cancelled)
+		}
 	}
 
 	job := &Job{Command: req.Command, Started: start, out: out, done: make(chan struct{}), stop: make(chan struct{})}
 	res := Result{Shell: sh, ExitCode: -1, Duration: time.Since(start), Job: job}
-	res.Output, job.read = out.snapshot()
+	res.Output, job.read, res.OutputCapped = out.snapshot()
 	out.setOnOutput(nil)
 	go func() {
 		var timeout <-chan time.Time
 		if req.Timeout > 0 {
-			t := time.NewTimer(max0(req.Timeout - time.Since(start)))
+			t := time.NewTimer(req.Timeout - time.Since(start))
 			defer t.Stop()
 			timeout = t.C
 		}
@@ -296,13 +306,6 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		close(job.done)
 	}()
 	return res, nil
-}
-
-func max0(d time.Duration) time.Duration {
-	if d < 0 {
-		return 0
-	}
-	return d
 }
 
 // Job is a command that outlived Request.Yield. It owns its process tree
@@ -352,6 +355,8 @@ func (j *Job) Take() (text string, dropped bool) {
 	return text, dropped
 }
 
+const maxSpillBytes = 64 << 20
+
 type collector struct {
 	mu          sync.Mutex
 	raw         []byte
@@ -371,12 +376,17 @@ func (c *collector) Write(p []byte) (int, error) {
 	defer c.mu.Unlock()
 	if !c.capped && len(c.raw)+len(p) > c.max {
 		c.capped = true
-		if c.spillPrefix != "" {
+		if c.spillPrefix != "" && c.total+len(p) <= maxSpillBytes {
 			c.spill, c.spillErr = os.CreateTemp("", c.spillPrefix+"-*.log")
 			if c.spillErr == nil {
 				_, c.spillErr = c.spill.Write(c.raw)
 			}
 		}
+	}
+	if c.spill != nil && c.total+len(p) > maxSpillBytes {
+		c.spill.Close()
+		os.Remove(c.spill.Name())
+		c.spill = nil
 	}
 	if c.spill != nil && c.spillErr == nil {
 		_, c.spillErr = c.spill.Write(p)
@@ -393,8 +403,9 @@ func (c *collector) Write(p []byte) (int, error) {
 			c.onLine(c.clean(Decode(c.pending[:i+1])))
 			c.pending = append(c.pending[:0], c.pending[i+1:]...)
 		} else if len(c.pending) > 64<<10 {
-			c.onLine(c.clean(Decode(c.pending)))
-			c.pending = c.pending[:0]
+			n := completeText(c.pending)
+			c.onLine(c.clean(Decode(c.pending[:n])))
+			c.pending = append(c.pending[:0], c.pending[n:]...)
 		}
 	}
 	return len(p), nil
@@ -404,18 +415,17 @@ func (c *collector) setOnOutput(fn func(string)) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.onLine != nil && fn == nil && len(c.pending) > 0 {
-		c.onLine(c.clean(Decode(c.pending)))
+		c.onLine(c.clean(Decode(c.pending[:completeText(c.pending)])))
 	}
 	c.onLine = fn
 	c.pending = c.pending[:0]
 }
 
 // snapshot returns the retained output and the absolute offset it ends at.
-func (c *collector) snapshot() (string, int) {
-	text := c.text()
+func (c *collector) snapshot() (string, int, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return text, c.total
+	return c.decode(max(0, c.total-c.max), false, c.capped)
 }
 
 // since decodes the bytes written after the absolute offset off. Unless
@@ -427,17 +437,42 @@ func (c *collector) since(off int, final bool) (text string, next int, dropped b
 	if off < first {
 		off, dropped = first, true
 	}
-	b := c.raw[off-first:]
+	return c.decode(off, final, dropped)
+}
+
+func (c *collector) decode(off int, final, dropped bool) (string, int, bool) {
+	b := c.raw[off-(c.total-len(c.raw)):]
 	if !final {
-		b = b[:completeUTF8(b)]
+		b = b[:completeText(b)]
 	}
-	next = off + len(b)
+	next := off + len(b)
 	if dropped {
 		for len(b) > 0 && b[0]&0xc0 == 0x80 {
 			b = b[1:]
 		}
 	}
 	return c.clean(Decode(b)), next, dropped
+}
+
+func completeText(b []byte) int {
+	n := completeUTF8(b)
+	if legacyCodepage() != 936 {
+		return n
+	}
+	start := bytes.LastIndexByte(b, '\n') + 1
+	if utf8.Valid(b[start:n]) {
+		return n
+	}
+	// The last line is legacy text. A GBK trail byte can also look like a lead.
+	for i := start; i < len(b); i++ {
+		if b[i] >= 0x81 && b[i] <= 0xfe {
+			if i+1 == len(b) {
+				return i
+			}
+			i++
+		}
+	}
+	return len(b)
 }
 
 // completeUTF8 is len(b) minus a trailing, possibly incomplete multi-byte sequence.
@@ -466,13 +501,8 @@ func (c *collector) flush() {
 func (c *collector) text() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	raw := c.raw[max(0, len(c.raw)-c.max):]
-	if c.capped {
-		for len(raw) > 0 && raw[0]&0xc0 == 0x80 {
-			raw = raw[1:]
-		}
-	}
-	return c.clean(Decode(raw))
+	text, _, _ := c.decode(max(0, c.total-c.max), true, c.capped)
+	return text
 }
 
 func (c *collector) clean(s string) string {

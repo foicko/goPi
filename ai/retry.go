@@ -2,6 +2,7 @@ package ai
 
 import (
 	"context"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -38,13 +39,20 @@ type Header interface {
 	Get(key string) string
 }
 
+func retryDuration(n int, unit time.Duration) time.Duration {
+	if int64(n) > math.MaxInt64/int64(unit) {
+		return math.MaxInt64
+	}
+	return time.Duration(n) * unit
+}
+
 func RetryAfterHeader(headers Header) time.Duration {
 	if ms, err := strconv.Atoi(headers.Get("Retry-After-Ms")); err == nil && ms > 0 {
-		return time.Duration(ms) * time.Millisecond
+		return retryDuration(ms, time.Millisecond)
 	}
 	value := headers.Get("Retry-After")
 	if seconds, err := strconv.Atoi(value); err == nil && seconds > 0 {
-		return time.Duration(seconds) * time.Second
+		return retryDuration(seconds, time.Second)
 	}
 	if date, ok := parseHTTPDate(value); ok {
 		return max(0, time.Until(date))
@@ -68,7 +76,7 @@ func parseHTTPDate(value string) (time.Time, bool) {
 }
 
 func AssistantRetryDelay(p RetryPolicy, attempt int, m *AssistantMessage) (time.Duration, bool) {
-	if m.RetryAfter == 0 {
+	if m.RetryAfter <= 0 {
 		return RetryDelay(p, attempt), true
 	}
 	limit := p.MaxDelay
@@ -101,7 +109,7 @@ var retryableProviderErrorPattern = regexp.MustCompile(`(?i)` + join(
 	`model is at capacity`,
 	`rate.?limit`,
 	`too many requests`,
-	`(?:^|[^a-z0-9])(?:429|500|502|503|504|520|524|529)(?:[^a-z0-9]|$)`,
+	`(?:^|\bHTTP\s+|API error \()(?:429|500|502|503|504|520|524|529)\b`,
 	`service.?(?:is.?)?(?:temporarily.?)?unavailable`,
 	`server.?error`,
 	`internal.?error`,
@@ -129,6 +137,7 @@ var retryableProviderErrorPattern = regexp.MustCompile(`(?i)` + join(
 	`socket connection was closed`,
 	`timed? out`,
 	`timeout`,
+	`context deadline exceeded`,
 	`terminated`,
 	`websocket.?closed`,
 	`websocket.?error`,

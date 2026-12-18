@@ -99,6 +99,18 @@ func (t *translator) handle(ev sse.Event) error {
 	if err := json.Unmarshal([]byte(ev.Data), &w); err != nil {
 		return fmt.Errorf("invalid Responses event %q: %w", ev.Event, err)
 	}
+	var item wireItem
+	if w.Type == "response.output_item.added" || w.Type == "response.output_item.done" {
+		if err := json.Unmarshal(w.Item, &item); err != nil {
+			return fmt.Errorf("invalid %s: %w", w.Type, err)
+		}
+		if item.Type == "" {
+			return fmt.Errorf("missing item type in %s", w.Type)
+		}
+		if slot, seen := t.slots[w.OutputIndex]; seen && (slot == nil || w.Type == "response.output_item.added") {
+			return fmt.Errorf("duplicate output_index %d", w.OutputIndex)
+		}
+	}
 	switch w.Type {
 	case "response.created":
 		if w.Response != nil && w.Response.ID != "" {
@@ -106,8 +118,6 @@ func (t *translator) handle(ev sse.Event) error {
 		}
 
 	case "response.output_item.added":
-		var item wireItem
-		json.Unmarshal(w.Item, &item)
 		t.createSlot(w.OutputIndex, item)
 
 	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
@@ -138,8 +148,6 @@ func (t *translator) handle(ev sse.Event) error {
 		}
 
 	case "response.output_item.done":
-		var item wireItem
-		json.Unmarshal(w.Item, &item)
 		t.finishItem(w.OutputIndex, item, w.Item)
 
 	case "response.completed", "response.incomplete":
@@ -272,7 +280,7 @@ func (t *translator) finishItem(outputIndex int, item wireItem, raw json.RawMess
 	default:
 		return
 	}
-	delete(t.slots, outputIndex)
+	t.slots[outputIndex] = nil
 }
 
 func (t *translator) flush(s *slot) {
@@ -290,7 +298,9 @@ func (t *translator) flush(s *slot) {
 
 func (t *translator) flushOpen() {
 	for idx, s := range t.slots {
-		t.flush(s)
+		if s != nil {
+			t.flush(s)
+		}
 		delete(t.slots, idx)
 	}
 }

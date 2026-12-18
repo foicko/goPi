@@ -22,7 +22,9 @@ func TestJobOwnerLost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cmd.Start(); err != nil {
+	setProcAttr(cmd)
+	tree, err := startTree(cmd)
+	if err != nil {
 		t.Fatal(err)
 	}
 	defer cmd.Process.Kill()
@@ -30,7 +32,7 @@ func TestJobOwnerLost(t *testing.T) {
 	if _, err := io.ReadFull(stdout, ready[:]); err != nil || string(ready[:]) != "ready" {
 		t.Fatal(err, string(ready[:]))
 	}
-	tree := attachTree(cmd.Process)
+
 	if tree.job == 0 {
 		t.Fatal("failed to assign test process to job")
 	}

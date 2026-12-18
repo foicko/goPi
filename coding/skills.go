@@ -88,7 +88,7 @@ func LoadSkills(dirs []string) ([]Skill, []Diagnostic) {
 	byName := map[string]Skill{}
 	seenFiles := map[string]bool{}
 	for _, dir := range dirs {
-		found, d := loadSkillsFromDir(dir, dir, true)
+		found, d := loadSkillsFromDir(dir, true, map[string]bool{})
 		diags = append(diags, d...)
 		for _, s := range found {
 			real, err := filepath.EvalSymlinks(s.FilePath)
@@ -110,12 +110,17 @@ func LoadSkills(dirs []string) ([]Skill, []Diagnostic) {
 	return skills, diags
 }
 
-func loadSkillsFromDir(dir, root string, includeRootFiles bool) ([]Skill, []Diagnostic) {
+func loadSkillsFromDir(dir string, includeRootFiles bool, seen map[string]bool) ([]Skill, []Diagnostic) {
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil || seen[real] {
+		return nil, nil
+	}
+	seen[real] = true
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, nil
 	}
-	ignore := loadIgnoreRules(dir, root)
+	ignore := loadIgnoreRules(dir)
 	for _, e := range entries {
 		if e.Name() == "SKILL.md" {
 			p := filepath.Join(dir, e.Name())
@@ -145,7 +150,7 @@ func loadSkillsFromDir(dir, root string, includeRootFiles bool) ([]Skill, []Diag
 			continue
 		}
 		if st.IsDir() {
-			sub, d := loadSkillsFromDir(p, root, false)
+			sub, d := loadSkillsFromDir(p, false, seen)
 			skills = append(skills, sub...)
 			diags = append(diags, d...)
 			continue
@@ -284,7 +289,7 @@ type skillIgnore struct {
 	patterns []string
 }
 
-func loadIgnoreRules(dir, _ string) skillIgnore {
+func loadIgnoreRules(dir string) skillIgnore {
 	ig := skillIgnore{dir: dir}
 	for _, name := range skillIgnoreFileNames {
 		data, err := os.ReadFile(filepath.Join(dir, name))

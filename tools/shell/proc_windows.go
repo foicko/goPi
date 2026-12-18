@@ -23,49 +23,75 @@ type processTree struct {
 	job  windows.Handle
 }
 
-func attachTree(p *os.Process) *processTree {
-	t := &processTree{proc: p}
+// Start suspended so the shell cannot spawn children before joining the job.
+func startTree(cmd *exec.Cmd) (*processTree, error) {
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
-		return t
+		return nil, err
 	}
 	var limits windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
 	limits.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-	if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits))); err != nil {
+	if _, err = windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits))); err != nil {
 		windows.CloseHandle(job)
-		return t
+		return nil, err
 	}
-	h, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(p.Pid))
-	if err != nil {
+	cmd.SysProcAttr.CreationFlags |= windows.CREATE_SUSPENDED
+	if err = cmd.Start(); err != nil {
 		windows.CloseHandle(job)
-		return t
+		return nil, err
+	}
+	if err = attachAndResume(job, uint32(cmd.Process.Pid)); err != nil {
+		cmd.Process.Kill()
+		cmd.Wait()
+		windows.CloseHandle(job)
+		return nil, err
+	}
+	return &processTree{proc: cmd.Process, job: job}, nil
+}
+
+func attachAndResume(job windows.Handle, pid uint32) error {
+	h, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, pid)
+	if err != nil {
+		return err
 	}
 	defer windows.CloseHandle(h)
-	if err := windows.AssignProcessToJobObject(job, h); err != nil {
-		windows.CloseHandle(job)
-		return t
+	if err = windows.AssignProcessToJobObject(job, h); err != nil {
+		return err
 	}
-	t.job = job
-	return t
+	// os/exec closes the primary thread handle on return from Start.
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPTHREAD, 0)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(snap)
+	var entry windows.ThreadEntry32
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	for err = windows.Thread32First(snap, &entry); err == nil; err = windows.Thread32Next(snap, &entry) {
+		if entry.OwnerProcessID != pid {
+			continue
+		}
+		thread, err := windows.OpenThread(windows.THREAD_SUSPEND_RESUME, false, entry.ThreadID)
+		if err != nil {
+			return err
+		}
+		defer windows.CloseHandle(thread)
+		_, err = windows.ResumeThread(thread)
+		return err
+	}
+	return err
 }
 
 func (t *processTree) kill() {
-	if t.job != 0 {
-		if err := windows.TerminateJobObject(t.job, 1); err == nil {
-			return
-		}
+	if err := windows.TerminateJobObject(t.job, 1); err != nil {
+		_ = t.proc.Kill()
 	}
-	_ = t.proc.Kill()
 }
 
 func (t *processTree) close() {
-	if t.job != 0 {
-		// A completed command may have intentionally left background work.
-		var limits windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
-		_, _ = windows.SetInformationJobObject(t.job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits)))
-		windows.CloseHandle(t.job)
-		t.job = 0
-	}
+	// A completed command may have intentionally left background work.
+	var limits windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	_, _ = windows.SetInformationJobObject(t.job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits)))
+	windows.CloseHandle(t.job)
 }
 
 func systemCodepage() int { return int(windows.GetACP()) }

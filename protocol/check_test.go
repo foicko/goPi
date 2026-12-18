@@ -212,6 +212,11 @@ func TestCheckStreamRetryAndSessionRules(t *testing.T) {
 	}
 	retry := streamEvents(t, "retry")
 	success := index(retry, AutoRetryEnd, 0)
+	for _, event := range []string{`{"type":"request_phase","phase":"waiting"}`, `{"type":"session_renamed","sessionId":"id","name":"new"}`, `{"type":"prompt_returned","text":"draft"}`, `{"type":"queue_update","steering":[],"followUp":[]}`} {
+		if err := CheckStream(strings.NewReader(restream(insert(retry, success, json.RawMessage(event))))); err != nil {
+			t.Errorf("%s: %v", event, err)
+		}
+	}
 	cases := map[string]struct {
 		events []json.RawMessage
 		want   string

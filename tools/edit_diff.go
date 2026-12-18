@@ -163,20 +163,14 @@ func originalOffset(original, folded string, offset int) (int, error) {
 }
 
 func matchEdit(original, folded, old, path string, index, total int) (int, int, error) {
-	key := normalizeForFuzzyMatch(old)
-	i, err := uniqueIndex(folded, key, path, index, total)
-	if err != nil {
-		return -1, -1, err
-	}
-	if folded == original && key == old {
-		return i, i + len(old), nil
-	}
 	exact, err := uniqueIndex(original, old, path, index, total)
 	if err != nil || exact >= 0 {
 		return exact, exact + len(old), err
 	}
-	if i < 0 {
-		return -1, -1, nil
+	key := normalizeForFuzzyMatch(old)
+	i, err := uniqueIndex(folded, key, path, index, total)
+	if err != nil || i < 0 {
+		return -1, -1, err
 	}
 	start, err := originalOffset(original, folded, i)
 	if err != nil {
@@ -298,6 +292,6 @@ type EditDetails struct {
 }
 
 func generateEditDiff(path, base, newContent string) EditDetails {
-	d, first := diff.Display(base, newContent, 4)
-	return EditDetails{Diff: d, Patch: diff.Unified(path, base, newContent, 4), FirstChangedLine: first}
+	d, patch, first := diff.Render(path, base, newContent, 4)
+	return EditDetails{Diff: d, Patch: patch, FirstChangedLine: first}
 }

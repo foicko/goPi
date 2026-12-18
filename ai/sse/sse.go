@@ -27,7 +27,8 @@ func Parse(r io.Reader) iter.Seq2[Event, error] {
 			data    strings.Builder
 		)
 		flush := func() bool {
-			if event == "" && !hasData {
+			if !hasData {
+				event = ""
 				return true
 			}
 			ev := Event{Event: event, Data: data.String()}
@@ -36,8 +37,13 @@ func Parse(r io.Reader) iter.Seq2[Event, error] {
 			return yield(ev, nil)
 		}
 
+		first := true
 		for sc.Scan() {
 			line := sc.Text()
+			if first {
+				line = strings.TrimPrefix(line, "\ufeff")
+				first = false
+			}
 			if line == "" {
 				if !flush() {
 					return

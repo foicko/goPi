@@ -109,6 +109,8 @@ type RunIO struct {
 | `tool_approval_resolved` | `toolCallId`, `toolName`, `decision` | `once`、`always`、`deny`，或 `aborted`（等待时被中断） |
 | `user_question` | `toolCallId`, `toolName`, `question`, `options` | `ask_user` 工具开始等用户回答。`options` 是 `[{label, description?}]`（最多 4 个，可以为空数组） |
 | `user_question_resolved` | `toolCallId`, `toolName`, `answer?`, `skipped?`, `aborted?` | 用户回答（`answer`）、跳过（`skipped: true`），或等待时被中断（`aborted: true`），三者必有其一 |
+| `request_phase` | `phase` | 分页模式下的请求进度，取值为 `connecting` 或 `waiting` |
+| `prompt_returned` | `text`, `images?` | 分页模式下退回未送达的用户消息 |
 | `session_renamed` | `sessionId`, `name` | 后台生成的会话标题写进会话文件之后发。可以出现在任何位置，包括运行中和两次运行之间 |
 | `agent_settled` | `aborted`, `errorMessage?` | `Run` 返回之后发。`aborted` 表示 ctx 被取消过。没有对应运行、只带 `errorMessage` 的 `agent_settled` 表示 `Run` 一开始就失败了 |
 | `session_loaded` | `sessionId`, `messages` | RPC 启动或切换会话时发。`messages` 是当前分支的完整历史（桌面分页模式只返回最新一页），前端用它重建界面；收到它时前端替换已有的会话状态。分支（`branch`）之后也会发一次，带着分支点之前的消息。可选字段：`usage` / `compactionUsage`（整个会话及各次压缩的用量），`taskDurations`（对象，键是开始一个任务的用户消息的 `timestamp`，值是这个任务的用时毫秒，按会话文件里条目的写入时间算；对话里"用时"用它） |
@@ -189,13 +191,13 @@ type RunIO struct {
 **整条流**（`protocol.CheckStream`，检查运行时写出的 Envelope）
 
 24. `id` 从 1 开始连续，`at` 不倒退。
-25. 每次运行（`agent_start` … `agent_end`）之后紧跟一个 `agent_settled`，除非紧跟的是 `auto_retry_start`（规则 27）；两次运行之间只能有 `agent_settled`。
+25. 每次运行的 `agent_end` 后可以开始自动重试（规则 27）、压缩，或启动已排队的下一次运行。整个操作完成后发一次 `agent_settled`。
 26. `session_loaded` 带 `messages` 数组，只能是第一个事件（`id` 为 1），或者在两次操作之间（没有运行、没有压缩的时候；分支之后发）。（`must be the first event or come between operations`）
 
 **自动重试**（一轮重试从第一个 `auto_retry_start` 开始，到 `auto_retry_end` 结束，中间可能有好几次运行）
 
 27. `auto_retry_start` 紧跟在一次运行的 `agent_end` 之后，这次运行最后一个回合的 `stopReason` 是 `error`；`attempt` 从 1 开始逐次加 1，不超过 `maxAttempts`；`delayMs` 不为负。它后面只能是重试的那次运行的 `agent_start`，或者 `auto_retry_end {success: false}`（等待时被中断）。（`must directly follow an agent_end`、`stopReason error`、`attempt N, want M`）
-28. `auto_retry_end` 的 `attempt` 等于最近一次 `auto_retry_start` 的。`success: true` 紧跟在一条正常结束（不是 `error` / `aborted`）的 assistant 消息的 `message_end` 之后；`success: false` 在运行的 `agent_end` 之后。（`directly follow the message_end`）
+28. 判断相邻事件时忽略 `queue_update`、`session_renamed`、`request_phase` 和 `prompt_returned`。`auto_retry_end` 的 `attempt` 等于最近一次 `auto_retry_start` 的。`success: true` 紧跟在一条正常结束（不是 `error` / `aborted`）的 assistant 消息的 `message_end` 之后；`success: false` 在运行的 `agent_end` 之后。（`directly follow the message_end`）
 29. 一轮重试必须在 `agent_settled` 之前结束。（`auto_retry_end missing`）
 
 **压缩**

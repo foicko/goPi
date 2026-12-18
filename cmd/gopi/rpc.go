@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 
@@ -21,6 +22,12 @@ func rpcMode(ctx context.Context, c options, store *config.Store) int {
 	out := os.Stdout
 	os.Stdout = os.Stderr
 
+	cwd, err := filepath.Abs(c.cwd)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "gopi:", err)
+		return 1
+	}
+	c.cwd = cwd
 	dir, err := sessionDir(c)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gopi:", err)

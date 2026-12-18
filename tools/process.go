@@ -12,6 +12,7 @@ import (
 
 	"gopi/agent"
 	"gopi/ai"
+	"gopi/tools/env"
 	"gopi/tools/shell"
 )
 
@@ -25,6 +26,7 @@ const (
 	defaultProcessWait = 60 * time.Second
 	maxProcessWait     = 10 * time.Minute
 	maxBackground      = 8
+	maxRetainedJobs    = 32
 )
 
 var ProcessPrompt = PromptContribution{
@@ -45,7 +47,7 @@ var processSchema = json.RawMessage(`{
 }`)
 
 // The registry is per process, so one workspace's background commands stay
-// visible across its sessions. Job objects kill them when gopi exits.
+// visible across its sessions.
 var background = &backgroundJobs{jobs: map[string]*bgJob{}}
 
 type backgroundJobs struct {
@@ -55,18 +57,24 @@ type backgroundJobs struct {
 }
 
 type bgJob struct {
-	id    string
-	job   *shell.Job
-	shell shellToolConfig
+	id     string
+	job    *shell.Job
+	shell  shellToolConfig
+	env    env.Env
+	reader sync.Mutex
 }
 
-func (b *backgroundJobs) add(job *shell.Job, cfg shellToolConfig) (string, error) {
+func (b *backgroundJobs) add(job *shell.Job, cfg shellToolConfig, e env.Env) (string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	running := 0
+	var oldest *bgJob
 	for _, j := range b.jobs {
 		select {
 		case <-j.job.Done():
+			if oldest == nil || j.job.Started.Before(oldest.job.Started) {
+				oldest = j
+			}
 		default:
 			running++
 		}
@@ -75,9 +83,12 @@ func (b *backgroundJobs) add(job *shell.Job, cfg shellToolConfig) (string, error
 		job.Stop()
 		return "", fmt.Errorf("too many background commands (%d); stop one with the process tool first", maxBackground)
 	}
+	if len(b.jobs) >= maxRetainedJobs && oldest != nil {
+		delete(b.jobs, oldest.id)
+	}
 	b.next++
 	id := fmt.Sprintf("bg%d", b.next)
-	b.jobs[id] = &bgJob{id: id, job: job, shell: cfg}
+	b.jobs[id] = &bgJob{id: id, job: job, shell: cfg, env: e}
 	return id, nil
 }
 
@@ -106,6 +117,17 @@ func (b *backgroundJobs) list() []*bgJob {
 	}
 	slices.SortFunc(out, func(a, b *bgJob) int { return a.job.Started.Compare(b.job.Started) })
 	return out
+}
+
+func StopBackgroundJobs() {
+	jobs := background.list()
+	for _, j := range jobs {
+		j.job.Stop()
+	}
+	for _, j := range jobs {
+		<-j.job.Done()
+		background.remove(j.id)
+	}
 }
 
 type ProcessDetails struct {
@@ -145,8 +167,16 @@ func NewProcessTool() *agent.Tool {
 			if p.Action == "stop" {
 				j.job.Stop()
 				<-j.job.Done()
+				if !j.reader.TryLock() {
+					return agent.ToolResult{Content: []ai.Content{ai.TextContent{Text: "Command stopped. The active wait will return its output."}}}, nil
+				}
+				defer j.reader.Unlock()
 				return finishedResult(j), nil
 			}
+			if !j.reader.TryLock() {
+				return agent.ToolResult{}, fmt.Errorf("already waiting for %s", j.id)
+			}
+			defer j.reader.Unlock()
 			wait := defaultProcessWait
 			if p.Timeout != nil {
 				d, err := resolveTimeout(p.Timeout)
@@ -179,8 +209,7 @@ func waitBackground(ctx context.Context, j *bgJob, wait time.Duration, onUpdate 
 		r := finishedResult(j)
 		return agent.ToolResult{}, errors.New(resultText(r))
 	}
-	text, dropped := j.job.Take()
-	text = outputText(text, dropped, "(no new output)")
+	text := j.output("")
 	status := fmt.Sprintf("Background command %s is still running (%s). Call process wait again, or process stop to end it.", j.id, elapsed(j.job.Started))
 	return agent.ToolResult{
 		Content: []ai.Content{ai.TextContent{Text: appendStatus(text, status)}},
@@ -192,11 +221,7 @@ func waitBackground(ctx context.Context, j *bgJob, wait time.Duration, onUpdate 
 func finishedResult(j *bgJob) agent.ToolResult {
 	background.remove(j.id)
 	res, err := j.job.Result()
-	text, dropped := j.job.Take()
-	text = outputText(text, dropped, "(no new output)")
-	if dropped && res.FullOutputPath != "" {
-		text = appendStatus(text, "Full output: "+res.FullOutputPath)
-	}
+	text := j.output(res.FullOutputPath)
 	r := agent.ToolResult{Details: ProcessDetails{ID: j.id, Command: j.job.Command}}
 	took := elapsed(j.job.Started)
 	var status string
@@ -234,14 +259,22 @@ func listBackground() agent.ToolResult {
 	return agent.ToolResult{Content: []ai.Content{ai.TextContent{Text: strings.TrimRight(b.String(), "\n")}}}
 }
 
-func outputText(text string, dropped bool, empty string) string {
+func (j *bgJob) output(path string) string {
+	text, dropped := j.job.Take()
+	if path == "" && !dropped {
+		out, _ := formatShellOutput(context.Background(), j.env, j.shell, shell.Result{Output: text}, "(no new output)")
+		return out
+	}
 	tr := TruncateTail(text, TruncationOptions{})
 	out := tr.Content
 	if out == "" {
-		out = empty
+		out = "(no new output)"
 	}
 	if dropped || tr.Truncated {
 		out = "[Earlier output omitted]\n" + out
+	}
+	if path != "" {
+		out = appendStatus(out, "Full output: "+path)
 	}
 	return out
 }

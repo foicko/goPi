@@ -52,3 +52,11 @@ func TestRetryAssistantCall(t *testing.T) {
 		t.Fatalf("cancelled wait: got %v", got.StopReason)
 	}
 }
+
+func TestResponses413AndCacheWrite(t *testing.T) {
+	for _, m := range []*AssistantMessage{{StopReason: StopReasonError, ErrorMessage: "OpenAI Responses HTTP 413: request too large"}, {StopReason: StopReasonStop, Usage: Usage{Input: 90, CacheWrite: 11}}} {
+		if !IsContextOverflow(m, 100) && !IsRequestTooLarge(m) {
+			t.Errorf("missed overflow: %+v", m)
+		}
+	}
+}

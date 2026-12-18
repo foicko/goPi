@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -286,5 +287,61 @@ func TestCompleteUTF8HoldsBackPartialRune(t *testing.T) {
 	}
 	if n := completeUTF8(b); n != len(b) {
 		t.Fatalf("full rune cut: %d", n)
+	}
+}
+
+func TestSnapshotOffsetAndCap(t *testing.T) {
+	c := collector{max: 4}
+	c.Write([]byte("oldAB"))
+	c.Write([]byte("中")[:2])
+	first, n, capped := c.snapshot()
+	c.Write([]byte("中")[2:])
+	rest, _, lost := c.since(n, true)
+	if first != "AB" || rest != "中" || !capped || lost {
+		t.Fatalf("%q %q %v %v", first, rest, capped, lost)
+	}
+}
+
+func TestDeadlineBeforeYield(t *testing.T) {
+	d := 100 * time.Millisecond
+	res, err := Run(t.Context(), Request{Shell: bash(t), Command: "sleep 5", Timeout: d, Yield: d})
+	if err != nil || !res.TimedOut || res.Job != nil {
+		t.Fatal(res, err)
+	}
+}
+
+func TestNativePowerShellStatus(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows only")
+	}
+	ps, err := DetectPowerShell()
+	if err != nil {
+		t.Skip(err)
+	}
+	res, err := Run(t.Context(), Request{Shell: &ps, Command: "cmd.exe /c exit 7"})
+	if err != nil || res.ExitCode != 7 {
+		t.Fatal(res, err)
+	}
+}
+
+func TestLegacyChunkBoundary(t *testing.T) {
+	old := legacyCodepage
+	legacyCodepage = func() int { return 936 }
+	defer func() { legacyCodepage = old }()
+	var out strings.Builder
+	c := collector{max: 100000, onLine: func(s string) { out.WriteString(s) }}
+	encoded, _ := simplifiedchinese.GBK.NewEncoder().Bytes([]byte("中文"))
+	c.Write(append(bytes.Repeat([]byte("a"), 65536), encoded[:3]...))
+	c.Write(append(encoded[3:], '\n'))
+	if !strings.HasSuffix(out.String(), "中文\n") {
+		t.Error("GBK split inside a character")
+	}
+}
+
+func TestSpillLimit(t *testing.T) {
+	c := collector{max: 1, spillPrefix: "gopi-test", total: maxSpillBytes}
+	c.Write([]byte("ab"))
+	if c.spill != nil || !c.capped {
+		t.Fatal("log exceeded disk budget")
 	}
 }

@@ -158,7 +158,7 @@ func substituteArgs(content string, args []string) string {
 			end := len(args)
 			if sliceLen != "" {
 				n, _ := strconv.Atoi(sliceLen)
-				end = min(len(args), start+n)
+				end = start + min(len(args)-start, n)
 			}
 			return strings.Join(args[start:end], " ")
 		case simple == "ARGUMENTS" || simple == "@":

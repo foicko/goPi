@@ -14,7 +14,12 @@ func setProcAttr(cmd *exec.Cmd) {
 
 type processTree struct{ proc *os.Process }
 
-func attachTree(p *os.Process) *processTree { return &processTree{proc: p} }
+func startTree(cmd *exec.Cmd) (*processTree, error) {
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	return &processTree{proc: cmd.Process}, nil
+}
 
 func (t *processTree) kill() {
 	if err := syscall.Kill(-t.proc.Pid, syscall.SIGKILL); err != nil {

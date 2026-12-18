@@ -72,7 +72,9 @@ func CheckStream(r io.Reader) error {
 		}
 		prevID, prevAt = env.ID, env.At
 		wasOKEnd := prevOKEnd
-		prevOKEnd = false
+		if typ != RequestPhase && typ != SessionRenamed && typ != PromptReturned && typ != QueueUpdate {
+			prevOKEnd = false
+		}
 
 		switch typ {
 		case RequestPhase:

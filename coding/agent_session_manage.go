@@ -103,7 +103,7 @@ func (s *AgentSession) Fork(entryID string, clone bool) (Runtime, string, error)
 		return nil, "", agent.ErrAlreadyRunning
 	}
 	defer s.end()
-	if err := s.flushPending(); err != nil {
+	if err := s.prepareOperation(); err != nil {
 		return nil, "", err
 	}
 	leaf, text := s.session.LeafID(), ""

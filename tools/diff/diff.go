@@ -74,7 +74,7 @@ func myers(a, b []string) []edit {
 	if n == 0 && m == 0 {
 		return nil
 	}
-	max := n + m
+	max := min(n+m, 1024)
 	off := max + 1
 	v := make([]int, 2*max+3)
 	var trace [][]int
@@ -100,7 +100,15 @@ func myers(a, b []string) []edit {
 			}
 		}
 	}
-	panic("diff: unreachable")
+	// Fall back to replacing the changed region once the trace reaches 8 MiB.
+	out := make([]edit, 0, n+m)
+	for _, line := range a {
+		out = append(out, edit{Delete, line})
+	}
+	for _, line := range b {
+		out = append(out, edit{Insert, line})
+	}
+	return out
 }
 
 func backtrack(a, b []string, trace [][]int) []edit {
@@ -177,7 +185,17 @@ func group(es []edit) []Part {
 func countLines(s string) int { return strings.Count(s, "\n") + 1 }
 
 func Display(oldText, newText string, contextLines int) (diff string, firstChangedLine int) {
-	parts := Lines(oldText, newText)
+	return display(Lines(oldText, newText), oldText, newText, contextLines)
+}
+
+func Render(path, oldText, newText string, contextLines int) (string, string, int) {
+	es := edits(SplitLines(oldText), SplitLines(newText))
+	text, first := display(group(es), oldText, newText, contextLines)
+	return text, unified(path, es, contextLines), first
+}
+
+func display(parts []Part, oldText, newText string, contextLines int) (string, int) {
+	firstChangedLine := 0
 	width := len(strconv.Itoa(max(countLines(oldText), countLines(newText))))
 	num := func(n int) string { return fmt.Sprintf("%*d", width, n) }
 	ellipsis := " " + strings.Repeat(" ", width) + " ..."
@@ -253,7 +271,9 @@ func Display(oldText, newText string, contextLines int) (diff string, firstChang
 }
 
 func Unified(path, oldText, newText string, contextLines int) string {
-	es := edits(SplitLines(oldText), SplitLines(newText))
+	return unified(path, edits(SplitLines(oldText), SplitLines(newText)), contextLines)
+}
+func unified(path string, es []edit, contextLines int) string {
 	var b strings.Builder
 	b.WriteString("--- " + path + "\n+++ " + path + "\n")
 

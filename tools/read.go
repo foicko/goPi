@@ -2,6 +2,7 @@ package tools
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -128,6 +129,9 @@ func executeRead(ctx context.Context, e env.Env, o ReadOptions, path string, off
 		}}, nil
 	}
 
+	if bytes.IndexByte(header, 0) >= 0 {
+		return agent.ToolResult{}, errors.New("Cannot read binary file as text")
+	}
 	startLine := 0
 	if offset != nil && *offset != 0 {
 		startLine = max(0, int(math.Trunc(*offset))-1)

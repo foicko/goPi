@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -128,7 +129,7 @@ func coerce(v any, schema any) any {
 	case string:
 		t := strings.TrimSpace(val)
 		if (types["number"] || types["integer"]) && !types["string"] {
-			if _, err := strconv.ParseFloat(t, 64); err == nil {
+			if n, err := strconv.ParseFloat(t, 64); err == nil && !math.IsNaN(n) && !math.IsInf(n, 0) {
 				return json.Number(t)
 			}
 		}

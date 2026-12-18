@@ -135,3 +135,48 @@ func TestEditsInsideWorkspace(t *testing.T) {
 		t.Error("symlink leaving the workspace was treated as inside")
 	}
 }
+
+func TestBackgroundSingleReaderAndShutdown(t *testing.T) {
+	e, sh := realShell(t)
+	res, err := shell.Run(t.Context(), shell.Request{Command: "sleep 10", Shell: &sh, Yield: 100 * time.Millisecond})
+	if err != nil || res.Job == nil {
+		t.Fatal(err)
+	}
+	id, err := background.add(res.Job, configFor(sh), e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer StopBackgroundJobs()
+	j, _ := background.get(id)
+	j.reader.Lock()
+	_, err = NewProcessTool().Execute(t.Context(), "w", json.RawMessage(`{"action":"wait","id":"`+id+`"}`), nil)
+	j.reader.Unlock()
+	if err == nil || !strings.Contains(err.Error(), "already waiting") {
+		t.Fatal(err)
+	}
+	StopBackgroundJobs()
+	if r, _ := res.Job.Result(); !r.Cancelled {
+		t.Fatal("background job still active")
+	}
+}
+
+func TestBackgroundTruncatedDeltaSaved(t *testing.T) {
+	e, sh := realShell(t)
+	res, err := shell.Run(t.Context(), shell.Request{Command: "sleep 0.4; printf '%060000d' 0", Shell: &sh, Yield: 50 * time.Millisecond, MaxOutputBytes: 2 * DefaultMaxBytes})
+	if err != nil || res.Job == nil {
+		t.Fatal(err)
+	}
+	<-res.Job.Done()
+	j := bgJob{job: res.Job, env: e, shell: configFor(sh)}
+	text := j.output("")
+	_, path, ok := strings.Cut(text, "Full output: ")
+	if !ok {
+		t.Fatal("missing saved delta")
+	}
+	path = strings.TrimSuffix(path, "]")
+	defer os.Remove(path)
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) != 60000 {
+		t.Fatal(len(data), err)
+	}
+}

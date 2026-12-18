@@ -21,7 +21,7 @@ goPi 移植了 pi 的模型层（`packages/ai`）、agent 循环（`packages/age
   - 工具输出裁剪时保留首尾，借鉴 deepseek-harness。
   - 文件修改列表只统计成功的工具结果。
 - 摘要用 `[msg:ID]` 标出处，模型可以用 `read_session_message` 回读原文。
-- OpenAI Responses 单次请求的图片超过 16 MiB 时丢掉最早的图片；HTTP 413 给出可读的错误。
+- OpenAI Responses 单次请求的图片超过 16 MiB 时丢掉最早的图片；HTTP 413 保留请求字节数，开启自动压缩且有可压缩历史时尝试压缩后重试一次。
 
 ## 故意不做
 

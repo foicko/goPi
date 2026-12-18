@@ -399,7 +399,15 @@ func (s *Store) Resolve(c Choice) (Resolved, ai.ThinkingLevel, error) {
 	}, level, nil
 }
 
-func (s *Store) ProviderKey(id string) (string, error) {
+func (s *Store) DiscoveryKey(id, api, base, raw string) (string, error) {
+	target := Provider{ID: "discovery", API: api, BaseURL: base}
+	if err := target.validate(); err != nil {
+		return "", err
+	}
+	if key := strings.TrimSpace(raw); key != "" {
+		return resolveKey(key)
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.reloadLocked(); err != nil {
@@ -409,6 +417,9 @@ func (s *Store) ProviderKey(id string) (string, error) {
 	p, ok := s.providersLocked().Get(id)
 	if !ok {
 		return "", nil
+	}
+	if err := p.checkEndpoint(target); err != nil {
+		return "", err
 	}
 	return resolveKey(p.APIKey)
 }
@@ -445,7 +456,7 @@ func (s *Store) Public() Public {
 	defer s.mu.Unlock()
 	reloadErr := s.reloadLocked()
 	def := s.defaultLocked()
-	out := Public{Path: s.path, Overrides: s.overrides, DefaultProvider: def.Provider, DefaultModel: def.Model, DefaultThinkingLevel: def.ThinkingLevel,
+	out := Public{Providers: []PublicProvider{}, Path: s.path, Overrides: s.overrides, DefaultProvider: def.Provider, DefaultModel: def.Model, DefaultThinkingLevel: def.ThinkingLevel,
 		AutoCompaction: s.saved.Compaction.on(), AutoRetry: s.saved.Retry.on(), SessionTitles: s.saved.SessionTitles.on(),
 		SystemPrompt: s.saved.SystemPrompt, ApprovalMode: normalizeApprovalMode(s.saved.ApprovalMode)}
 	if reloadErr != nil {
@@ -548,14 +559,15 @@ func (s *Store) PutProvider(id string, u ProviderUpdate) error {
 			p.Models = append(p.Models, m)
 		}
 		i := slices.IndexFunc(next.Providers, func(q Provider) bool { return q.ID == id })
-		if i >= 0 {
-			p.APIKey = next.Providers[i].APIKey
-		}
-		switch {
-		case u.ClearAPIKey:
-			p.APIKey = ""
-		case strings.TrimSpace(u.APIKey) != "":
+		if !u.ClearAPIKey {
 			p.APIKey = strings.TrimSpace(u.APIKey)
+			if i >= 0 && p.APIKey == "" {
+				old := next.Providers[i]
+				if err := old.checkOrigin(p); err != nil {
+					return err
+				}
+				p.APIKey = old.APIKey
+			}
 		}
 		if i >= 0 {
 			next.Providers[i] = p

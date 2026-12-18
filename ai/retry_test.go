@@ -19,9 +19,12 @@ func TestRetryDelay(t *testing.T) {
 
 func TestIsRetryableAssistantError(t *testing.T) {
 	cases := map[string]bool{
-		"HTTP 529 overloaded_error: Overloaded":                                                                       true,
-		"HTTP 429 rate_limit_error: Number of request tokens exceeded":                                                true,
-		"HTTP 503 api_error: Service Unavailable":                                                                     true,
+		"HTTP 400: parameter must be below 500":                        false,
+		"OpenAI Responses HTTP 502: bad gateway":                       true,
+		"context canceled":                                             false,
+		"HTTP 529 overloaded_error: Overloaded":                        true,
+		"HTTP 429 rate_limit_error: Number of request tokens exceeded": true,
+		"HTTP 503 api_error: Service Unavailable":                      true,
 		`Post "https://api.deepseek.com/anthropic/v1/messages": dial tcp: lookup api.deepseek.com: no such host`:      true,
 		"read tcp 10.0.0.2:5050->1.2.3.4:443: wsarecv: An existing connection was forcibly closed (connection reset)": true,
 		"unexpected EOF": true,
@@ -38,5 +41,17 @@ func TestIsRetryableAssistantError(t *testing.T) {
 	}
 	if IsRetryableAssistantError(&AssistantMessage{StopReason: StopReasonAborted, ErrorMessage: "HTTP 529"}) {
 		t.Error("aborted messages must not be retried")
+	}
+}
+
+type retryHeaders map[string]string
+
+func (h retryHeaders) Get(k string) string { return h[k] }
+func TestRetryAfterOverflow(t *testing.T) {
+	for _, name := range []string{"Retry-After", "Retry-After-Ms"} {
+		d := RetryAfterHeader(retryHeaders{name: "9223372036854775807"})
+		if _, ok := AssistantRetryDelay(DefaultRetryPolicy, 1, &AssistantMessage{RetryAfter: d}); ok || d < 0 {
+			t.Fatalf("%s: %s", name, d)
+		}
 	}
 }

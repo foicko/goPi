@@ -116,12 +116,15 @@ desktop/
 
 ### 外观
 
-- **主题**：设置 → 通用 → 外观：「浅色 · 量化线场」（默认）、「深色」、「跟随系统」，立即生效。颜色、圆角和阴影都在 [`theme.rs`](../desktop/src/theme.rs)。
+- **主题**：设置 → 通用 → 外观：「浅色 · 量化线场」（默认）、「深色 · macOS 毛玻璃」、「跟随系统」，立即生效。颜色、圆角和阴影都在 [`theme.rs`](../desktop/src/theme.rs)。
 - **浅色主题**：
   - 采用 [StyleKit](https://www.stylekit.top) 的「量化线场」规范：纸面底、墨色字、发丝边框。
   - 电光蓝是唯一的彩色填充，检测蓝只用来画 2 px 以内的线，信号红是唯一的警示色。
   - 首次启动页和空会话页的线场卡由 [`line_field.rs`](../desktop/src/line_field.rs) 绘制，π 标记用四级线宽（1–4 px）的竖线拼出。
-- **深色主题**：中性深灰分层，Go 蓝强调色；有单元测试检查两套配色的文字对比度。
+- **深色主题**：
+  - 采用 [StyleKit](https://www.stylekit.top) 的「macOS 毛玻璃」（`macos-vibrancy`）规范：三层深灰（`#1c1c1e` / `#2c2c2e` / `#3a3a3c`）、系统四色（蓝 `#0a84ff`、绿 `#30d158`、橙 `#ff9f0a`、红 `#ff453a`）、1 px 8%–12% 白色细分隔线、圆角 10 / 6 / 6 / 14 px（面板不超过 14 px）、Georgia 衬线大标题（40 / 32 / 24 px）、40 px 紧凑标题栏（左侧与半透明侧栏无缝衔接，右侧与 `#1c1c1e` 主区融合配 8% 白细线及 13 px 居中无衬线标题，避免 Windows 下 13 px 宋体锯齿）与 240 px 半透明侧栏（80% 不透明 `#1c1c1e`）。
+  - 通过 GPUI 的 `WindowBackgroundAppearance::Blurred`（Windows 上对应 DWM Acrylic）在窗口级提供毛玻璃背景；GPUI 不支持窗口内单个元素的 CSS `backdrop-filter`，也不支持悬停 `transition` 时长和字距（tracking），Windows 仍保留原生右侧窗口控制按钮而非伪造红黄绿圆点。
+  - 深色模式下浮层入场取消位移，改为 200 ms cubic ease-out 淡入；有单元测试检查两套配色的文字对比度（`#0a84ff` 配白字按规范原值保留，对比度 3.65:1）。
 - **字体**：
   - 规范的字体没有打包，用替代字体：标题 Georgia（中文回退 Noto Serif SC / 宋体），界面用系统无衬线。
   - 时间、耗时、模型名、百分比用 11 px 的 Consolas。
@@ -155,4 +158,4 @@ desktop/
 
 ---
 
-*设计参考：工作区与子进程模型借鉴 [deepseek-harness](https://github.com/deepseek-ai/deepseek-harness)；自动编辑审批档、后台命令、提问、会话标题、上下文分级与压缩检查点借鉴 [LiveAgent](https://github.com/Stack-Cairn/LiveAgent)（未复用代码）；浅色主题采用 [StyleKit](https://www.stylekit.top) 的「量化线场」规范。*
+*设计参考：工作区与子进程模型借鉴 [deepseek-harness](https://github.com/deepseek-ai/deepseek-harness)；自动编辑审批档、后台命令、提问、会话标题、上下文分级与压缩检查点借鉴 [LiveAgent](https://github.com/Stack-Cairn/LiveAgent)（未复用代码）；浅色主题采用 [StyleKit](https://www.stylekit.top) 的「量化线场」规范，深色主题采用「macOS 毛玻璃」（`macos-vibrancy`）规范。*

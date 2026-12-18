@@ -5,7 +5,10 @@ use serde_json::{Map, Value, json};
 
 use crate::app::{DesktopApp, Pending, Status, View, Workspace};
 use crate::scale::{CONTROL_SM, ROW, TextScale as _};
-use crate::theme::{Preference, Shape as _, is_dark, pal};
+use crate::theme::{
+    LIGHT_GREY, Preference, Shape as _, hairline, is_dark, pal, segment_shadow, segment_track_bg,
+    selected_bg, sidebar_bg, sidebar_hover_bg, with_alpha,
+};
 use crate::ui::{Removal, ghost, primary, status_dot, tint};
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -161,6 +164,7 @@ fn switch(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
 }
 
 fn segment(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
+    let dark = is_dark();
     div()
         .id(id)
         .flex()
@@ -168,10 +172,22 @@ fn segment(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -
         .min_h(CONTROL_SM)
         .px_3()
         .r_button()
-        .text_label()
+        .map(|d| {
+            if dark {
+                d.text_size(rems(0.6875)).font_weight(FontWeight::MEDIUM)
+            } else {
+                d.text_label()
+            }
+        })
         .cursor_pointer()
         .when(on, |d| {
-            d.bg(rgb(pal().selected)).text_color(rgb(pal().text))
+            if dark {
+                d.bg(rgb(LIGHT_GREY))
+                    .text_color(rgb(pal().text))
+                    .shadow(segment_shadow())
+            } else {
+                d.bg(rgb(pal().selected)).text_color(rgb(pal().text))
+            }
         })
         .when(!on, |d| {
             d.text_color(rgb(pal().muted))
@@ -181,13 +197,22 @@ fn segment(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -
 }
 
 fn segments() -> Div {
+    let dark = is_dark();
     div()
         .flex()
         .gap_0p5()
         .p_0p5()
-        .r_button()
-        .border_1()
-        .border_color(rgb(pal().border))
+        .map(|d| {
+            if dark {
+                d.h(px(28.))
+                    .rounded(px(8.))
+                    .bg(segment_track_bg())
+                    .border_1()
+                    .border_color(with_alpha(0xffffff, 0x14))
+            } else {
+                d.r_button().border_1().border_color(rgb(pal().border))
+            }
+        })
 }
 
 fn field(label: &'static str, control: impl IntoElement) -> Div {
@@ -519,7 +544,7 @@ impl DesktopApp {
 
         let tab = self.settings.tab;
         let mut nav = div()
-            .w(px(self.metrics.sidebar))
+            .w(px(self.sidebar_width()))
             .h_full()
             .flex_shrink_0()
             .flex()
@@ -527,9 +552,9 @@ impl DesktopApp {
             .gap_0p5()
             .px_3()
             .py_3()
-            .bg(rgb(pal().sidebar))
+            .bg(sidebar_bg())
             .border_r_1()
-            .border_color(rgb(pal().border))
+            .border_color(hairline())
             .child(
                 crate::ui::ghost_icon(
                     "settings-back",
@@ -554,11 +579,11 @@ impl DesktopApp {
                     .r_button()
                     .cursor_pointer()
                     .when(t == tab, |d| {
-                        d.bg(rgb(pal().selected)).font_weight(FontWeight::MEDIUM)
+                        d.bg(selected_bg()).font_weight(FontWeight::MEDIUM)
                     })
                     .when(t != tab, |d| {
                         d.text_color(rgb(pal().muted))
-                            .hover(|s| s.bg(rgb(pal().hover)).text_color(rgb(pal().text)))
+                            .hover(|s| s.bg(sidebar_hover_bg()).text_color(rgb(pal().text)))
                     })
                     .child(t.label())
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -632,6 +657,7 @@ impl DesktopApp {
                     .flex_1()
                     .min_w_0()
                     .h_full()
+                    .bg(rgb(pal().bg))
                     .overflow_y_scroll()
                     .child(page),
             )
@@ -979,7 +1005,7 @@ impl DesktopApp {
             .px_5()
             .py_5()
             .r_card()
-            .border_2()
+            .map(|d| if is_dark() { d.border_1() } else { d.border_2() })
             .border_color(rgb(pal().focus))
             .bg(rgb(pal().card))
             .child(div().heading_sm().child(match &ed.id {
@@ -1320,7 +1346,7 @@ impl DesktopApp {
                 .text_label()
                 .text_color(rgb(pal().muted))
                 .child(if is_dark() {
-                    "深色：中性深灰配柔和的 Go 蓝强调色。"
+                    "深色：StyleKit「macOS 毛玻璃」风格，三层深灰、半透明毛玻璃侧栏、衬线标题与系统强调色。"
                 } else {
                     "浅色：StyleKit「量化线场」风格，纸面底色、衬线标题与竖线线场。"
                 }),

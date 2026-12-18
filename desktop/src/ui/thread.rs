@@ -184,7 +184,7 @@ impl DesktopApp {
                             .rounded_full()
                             .bg(rgb(pal().raised))
                             .border_1()
-                            .border_color(rgb(pal().border))
+                            .border_color(hairline())
                             .shadow(lift())
                             .text_label()
                             .cursor_pointer()
@@ -277,7 +277,12 @@ impl DesktopApp {
                             .mb_4(),
                         )
                     } else {
-                        d.child(logo(rems(2.75)).text_title().mb_3())
+                        d.child(
+                            logo(rems(2.75))
+                                .when(is_dark(), |d| d.r_panel())
+                                .text_title()
+                                .mb_3(),
+                        )
                     }
                 })
                 .child(div().heading().child(w.entry.name.clone()))
@@ -398,7 +403,11 @@ impl DesktopApp {
                         .max_w(px(640. + self.metrics.extra * 48.))
                         .px_4()
                         .py_2p5()
-                        .rounded(if is_dark() { px(18.) } else { card_radius() })
+                        .rounded(if is_dark() {
+                            panel_radius()
+                        } else {
+                            card_radius()
+                        })
                         .bg(rgb(pal().bubble))
                         .line_height(relative(1.6))
                         .child(if text.is_empty() {

@@ -12,27 +12,42 @@ use gpui_kit::assets::IconName;
 use gpui_kit::*;
 
 use crate::scale::icon_sm;
+use crate::theme::is_dark;
 
 const LOOP_FPS: f32 = 30.;
 
-/// Fades an element in while it rises a few pixels into place. Used for
-/// popovers and panels that appear on demand; the element id decides when the
-/// animation replays, so give each distinct panel its own id.
+fn ease_out_cubic(t: f32) -> f32 {
+    1. - (1. - t).powi(3)
+}
+
+/// Fades an element in while it rises a few pixels into place. In dark mode
+/// (macOS Vibrancy), motion forbids translation and scale, so it fades in place
+/// over 200 ms ease-out. The element id decides when the animation replays, so
+/// give each distinct panel its own id.
 pub(crate) fn rise(id: impl Into<ElementId>, el: Div) -> AnimationElement<Div> {
-    el.relative().with_animation(
-        id,
-        Animation::new(Duration::from_millis(170)).with_easing(ease_out_quint()),
-        |el, t| el.opacity(t).top(px(6. * (1. - t))),
-    )
+    let dark = is_dark();
+    let anim = if dark {
+        Animation::new(Duration::from_millis(200)).with_easing(ease_out_cubic)
+    } else {
+        Animation::new(Duration::from_millis(170)).with_easing(ease_out_quint())
+    };
+    el.relative().with_animation(id, anim, move |el, t| {
+        if dark {
+            el.opacity(t)
+        } else {
+            el.opacity(t).top(px(6. * (1. - t)))
+        }
+    })
 }
 
 /// Fades an element in without moving it.
 pub(crate) fn fade(id: impl Into<ElementId>, el: Div) -> AnimationElement<Div> {
-    el.with_animation(
-        id,
-        Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
-        |el, t| el.opacity(t),
-    )
+    let anim = if is_dark() {
+        Animation::new(Duration::from_millis(200)).with_easing(ease_out_cubic)
+    } else {
+        Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint())
+    };
+    el.with_animation(id, anim, |el, t| el.opacity(t))
 }
 
 /// A slow breathing pulse for "work in progress" dots and labels.

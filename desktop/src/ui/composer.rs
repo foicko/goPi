@@ -30,11 +30,11 @@ fn floating(key: impl Into<SharedString>, side: Side, body: Stateful<Div>) -> An
                     .max_h(rems(20.))
                     .overflow_y_scroll()
                     .p_1p5()
-                    .r_card()
+                    .r_panel()
                     .border_1()
-                    .border_color(rgb(pal().border))
+                    .border_color(hairline())
                     .bg(rgb(pal().raised))
-                    .shadow(lift()),
+                    .shadow(panel_shadow()),
             ),
         ))
         .into_any_element()
@@ -51,7 +51,7 @@ fn menu_row(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
         .py_1p5()
         .r_row()
         .text_label()
-        .when(selected, |d| d.bg(rgb(pal().selected)))
+        .when(selected, |d| d.bg(selected_bg()))
 }
 
 fn menu_heading(text: impl Into<SharedString>) -> Div {
@@ -82,9 +82,9 @@ fn pill(
         .r_button()
         .text_label()
         .text_color(rgb(if open { pal().text } else { pal().muted }))
-        .when(open, |d| d.bg(rgb(pal().hover)))
+        .when(open, |d| d.bg(sidebar_hover_bg()))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(pal().hover)).text_color(rgb(pal().text)))
+        .hover(|s| s.bg(sidebar_hover_bg()).text_color(rgb(pal().text)))
         .child(icon_sm(icon).flex_none())
         .child(label.into())
 }
@@ -661,13 +661,13 @@ impl DesktopApp {
                 .flex_col()
                 .gap_2()
                 .p_3()
-                .r_card()
+                .r_panel()
                 .bg(rgb(pal().card))
                 .map(|d| {
                     if is_dark() {
                         d.border_1()
                             .border_color(tint(pal().waiting, 0x80))
-                            .shadow(lift())
+                            .shadow(panel_shadow())
                     } else {
                         d.border_2().border_color(rgb(pal().waiting))
                     }
@@ -736,13 +736,13 @@ impl DesktopApp {
                 .flex_col()
                 .gap_2()
                 .p_3()
-                .r_card()
+                .r_panel()
                 .bg(rgb(pal().card))
                 .map(|d| {
                     if is_dark() {
                         d.border_1()
                             .border_color(tint(pal().waiting, 0x80))
-                            .shadow(lift())
+                            .shadow(panel_shadow())
                     } else {
                         d.border_2().border_color(rgb(pal().waiting))
                     }
@@ -1009,13 +1009,19 @@ impl DesktopApp {
                     })
                     .is_some_and(|m| m.reasoning);
                 if reasoning {
+                    let dark = is_dark();
                     let mut levels = div()
                         .flex()
                         .flex_wrap()
                         .gap_0p5()
                         .p_0p5()
-                        .r_button()
-                        .bg(rgb(pal().panel));
+                        .map(|d| {
+                            if dark {
+                                d.rounded(px(8.)).bg(segment_track_bg())
+                            } else {
+                                d.r_button().bg(rgb(pal().panel))
+                            }
+                        });
                     for level in ["off", "low", "medium", "high", "xhigh"] {
                         let on = w.thinking == level;
                         levels = levels.child(
@@ -1029,12 +1035,17 @@ impl DesktopApp {
                                 .mono()
                                 .text_meta()
                                 .cursor_pointer()
-                                .when(on, |d| {
+                                .when(on && dark, |d| {
+                                    d.bg(rgb(LIGHT_GREY))
+                                        .text_color(rgb(pal().text))
+                                        .shadow(segment_shadow())
+                                })
+                                .when(on && !dark, |d| {
                                     d.bg(rgb(pal().accent)).text_color(rgb(pal().accent_fg))
                                 })
                                 .when(!on, |d| {
                                     d.text_color(rgb(pal().muted)).hover(|s| {
-                                        s.bg(rgb(pal().hover)).text_color(rgb(pal().text))
+                                        s.bg(sidebar_hover_bg()).text_color(rgb(pal().text))
                                     })
                                 })
                                 .child(level)

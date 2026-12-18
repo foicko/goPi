@@ -19,30 +19,45 @@ use crate::scale::{
     nav_button,
 };
 use crate::state::{Block, Item, Tone, ToolStatus, Question, ToolView};
-pub(crate) use crate::theme::{Shape as _, card_radius, input_radius, is_dark, lift, pal};
+pub(crate) use crate::theme::{
+    LIGHT_GREY, SYS_BLUE_ACTIVE, SYS_BLUE_HOVER, Shape as _, card_radius, hairline,
+    hairline_subtle, input_radius, is_dark, lift, pal, panel_radius, panel_shadow,
+    segment_shadow, segment_track_bg, selected_bg, sidebar_bg, sidebar_hover_bg, with_alpha,
+};
 
 /// `color` with the given alpha, for tinted backgrounds and borders.
 pub(crate) fn tint(color: u32, alpha: u8) -> Rgba {
-    rgba((color << 8) | alpha as u32)
+    with_alpha(color, alpha)
 }
 
-/// Wraps a control in the focus ring: 2 px of the focus color drawn `gap` px
-/// outside it. The ring's room is always reserved, so focusing never moves or
-/// resizes anything.
+/// Wraps a control in the focus ring drawn `gap` px outside it. The ring's
+/// room is always reserved, so focusing never moves or resizes anything.
+/// Dark mode (macOS Vibrancy) keeps borders strictly 1 px and uses a soft halo.
 pub(crate) fn focus_ring(
     focused: bool,
     gap: f32,
     radius: Pixels,
     control: impl IntoElement,
 ) -> Div {
+    let dark = is_dark();
+    let width = if dark { 1. } else { 2. };
     div()
         .p(px(gap))
-        .border_2()
-        .rounded(radius + px(gap + 2.))
+        .map(|d| if dark { d.border_1() } else { d.border_2() })
+        .rounded(radius + px(gap + width))
         .border_color(if focused {
             rgb(pal().focus)
         } else {
             tint(pal().focus, 0)
+        })
+        .when(dark && focused, |d| {
+            d.shadow(vec![BoxShadow {
+                color: tint(pal().focus, 0x59).into(),
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(0.),
+                spread_radius: px(2.),
+                inset: false,
+            }])
         })
         .child(control)
 }
@@ -56,35 +71,47 @@ pub(crate) fn apply_theme(cx: &mut App) {
     let alpha = |c: u32, a: u8| -> Hsla { tint(c, a).into() };
     Theme::update(cx, |t| {
         let k = &mut t.colors;
+        let dark = is_dark();
+        let line: Hsla = hairline().into();
+        let hover_fill: Hsla = sidebar_hover_bg().into();
+        let sel_fill: Hsla = selected_bg().into();
         k.background = solid(pal().bg);
         k.foreground = solid(pal().text);
-        k.border = solid(pal().border);
-        k.window_border = solid(pal().border);
-        k.input = solid(pal().border);
+        k.border = line;
+        k.window_border = line;
+        k.input = line;
         k.ring = solid(pal().focus);
-        k.caret = solid(if is_dark() { pal().accent } else { pal().text });
-        k.selection = alpha(pal().accent, if is_dark() { 0x48 } else { 0x30 });
-        k.accent = solid(pal().hover);
+        k.caret = solid(if dark { pal().accent } else { pal().text });
+        k.selection = alpha(pal().accent, if dark { 0x2e } else { 0x30 });
+        k.accent = hover_fill;
         k.accent_foreground = solid(pal().text);
         k.muted = solid(pal().panel);
         k.muted_foreground = solid(pal().muted);
         k.popover = solid(pal().raised);
         k.popover_foreground = solid(pal().text);
         k.primary = solid(pal().accent);
-        k.primary_hover = alpha(pal().accent, 0xe6);
-        k.primary_active = alpha(pal().accent, 0xcc);
+        k.primary_hover = if dark {
+            solid(SYS_BLUE_HOVER)
+        } else {
+            alpha(pal().accent, 0xe6)
+        };
+        k.primary_active = if dark {
+            solid(SYS_BLUE_ACTIVE)
+        } else {
+            alpha(pal().accent, 0xcc)
+        };
         k.primary_foreground = solid(pal().accent_fg);
         k.button_primary = solid(pal().accent);
-        k.button_primary_hover = alpha(pal().accent, 0xe6);
-        k.button_primary_active = alpha(pal().accent, 0xcc);
+        k.button_primary_hover = k.primary_hover;
+        k.button_primary_active = k.primary_active;
         k.button_primary_foreground = solid(pal().accent_fg);
-        k.secondary = solid(pal().bg);
-        k.secondary_hover = solid(pal().hover);
-        k.secondary_active = solid(pal().selected);
+        k.secondary = solid(if dark { pal().panel } else { pal().bg });
+        k.secondary_hover = hover_fill;
+        k.secondary_active = sel_fill;
         k.secondary_foreground = solid(pal().text);
-        k.button = solid(pal().bg);
-        k.button_hover = solid(pal().hover);
-        k.button_active = solid(pal().selected);
+        k.button = solid(if dark { pal().panel } else { pal().bg });
+        k.button_hover = hover_fill;
+        k.button_active = sel_fill;
         k.button_foreground = solid(pal().text);
         k.danger = solid(pal().danger);
         k.danger_hover = alpha(pal().danger, 0xe6);
@@ -101,8 +128,8 @@ pub(crate) fn apply_theme(cx: &mut App) {
         k.link_hover = alpha(pal().accent, 0xd0);
         k.link_active = alpha(pal().accent, 0xb0);
         k.list = solid(pal().bg);
-        k.list_hover = solid(pal().hover);
-        k.list_active = solid(pal().selected);
+        k.list_hover = hover_fill;
+        k.list_active = sel_fill;
         k.list_active_border = solid(pal().focus);
         k.list_even = solid(pal().bg);
         k.list_head = solid(pal().panel);
@@ -110,8 +137,12 @@ pub(crate) fn apply_theme(cx: &mut App) {
         k.table_head = solid(pal().panel);
         k.table_head_foreground = solid(pal().muted);
         k.table_even = solid(pal().bg);
-        k.table_hover = solid(pal().hover);
-        k.table_row_border = solid(pal().border);
+        k.table_hover = hover_fill;
+        k.table_row_border = if dark {
+            hairline_subtle().into()
+        } else {
+            line
+        };
         k.switch = solid(pal().border_strong);
         k.switch_thumb = solid(0xffffff);
         k.slider_bar = solid(pal().accent);
@@ -119,7 +150,7 @@ pub(crate) fn apply_theme(cx: &mut App) {
         k.progress_bar = solid(pal().accent);
         k.skeleton = solid(pal().panel);
         k.tab_bar = solid(pal().bg);
-        k.tab_active = solid(pal().bg);
+        k.tab_active = solid(if dark { LIGHT_GREY } else { pal().bg });
         k.tab_active_foreground = solid(pal().text);
         k.tab_foreground = solid(pal().muted);
         k.group_box = solid(pal().panel);
@@ -127,19 +158,23 @@ pub(crate) fn apply_theme(cx: &mut App) {
         k.description_list_label = solid(pal().panel);
         k.description_list_label_foreground = solid(pal().muted);
         k.drag_border = solid(pal().focus);
-        k.drop_target = alpha(pal().accent, 0x14);
+        k.drop_target = alpha(pal().accent, if dark { 0x2e } else { 0x14 });
         k.scrollbar = alpha(0x000000, 0);
-        k.scrollbar_thumb = alpha(pal().contrast, if is_dark() { 0x1c } else { 0x26 });
-        k.scrollbar_thumb_hover = alpha(pal().contrast, if is_dark() { 0x36 } else { 0x45 });
+        k.scrollbar_thumb = alpha(pal().contrast, if dark { 0x24 } else { 0x26 });
+        k.scrollbar_thumb_hover = alpha(pal().contrast, if dark { 0x40 } else { 0x45 });
         k.title_bar = solid(pal().bg);
-        k.title_bar_border = solid(pal().border);
-        k.overlay = if is_dark() {
-            alpha(0x000000, 0x99)
+        k.title_bar_border = if dark {
+            hairline_subtle().into()
+        } else {
+            line
+        };
+        k.overlay = if dark {
+            alpha(0x000000, 0x80)
         } else {
             alpha(pal().text, 0x52)
         };
-        t.radius = if is_dark() { px(8.) } else { input_radius() };
-        t.radius_lg = card_radius();
+        t.radius = input_radius();
+        t.radius_lg = if dark { panel_radius() } else { card_radius() };
         t.mono_font_family = MONO.into();
         t.focus_ring = true;
     });
@@ -184,7 +219,7 @@ fn ghost_base(id: impl Into<ElementId>) -> Stateful<Div> {
         .text_label()
         .text_color(rgb(pal().muted))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(pal().hover)).text_color(rgb(pal().text)))
+        .hover(|s| s.bg(sidebar_hover_bg()).text_color(rgb(pal().text)))
 }
 
 pub(crate) fn ghost(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
@@ -214,16 +249,16 @@ pub(crate) fn outline(id: impl Into<ElementId>, label: impl Into<SharedString>) 
         .px_4()
         .r_button()
         .border_1()
-        .border_color(rgb(if dark {
-            pal().border_strong
+        .border_color(if dark {
+            with_alpha(0xffffff, 0x1f)
         } else {
-            pal().border
-        }))
+            rgb(pal().border)
+        })
         .text_label()
         .cursor_pointer()
         .hover(move |s| {
             if dark {
-                s.bg(rgb(pal().hover))
+                s.bg(sidebar_hover_bg())
             } else {
                 s.border_color(rgb(pal().focus))
             }
@@ -232,20 +267,38 @@ pub(crate) fn outline(id: impl Into<ElementId>, label: impl Into<SharedString>) 
 }
 
 pub(crate) fn primary(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    let dark = is_dark();
     div()
         .id(id)
         .flex()
         .items_center()
         .gap_1p5()
-        .min_h(CONTROL)
-        .px_4()
+        .map(|d| {
+            if dark {
+                d.px(px(14.)).py(px(6.)).font_weight(FontWeight::MEDIUM)
+            } else {
+                d.min_h(CONTROL).px_4().strong()
+            }
+        })
         .r_button()
         .text_label()
-        .strong()
         .bg(rgb(pal().accent))
         .text_color(rgb(pal().accent_fg))
         .cursor_pointer()
-        .hover(|s| s.opacity(0.9))
+        .hover(move |s| {
+            if dark {
+                s.bg(rgb(SYS_BLUE_HOVER))
+            } else {
+                s.opacity(0.9)
+            }
+        })
+        .active(move |s| {
+            if dark {
+                s.bg(rgb(SYS_BLUE_ACTIVE))
+            } else {
+                s.opacity(0.8)
+            }
+        })
         .child(label.into())
 }
 
@@ -253,14 +306,14 @@ pub(crate) fn status_dot(color: u32) -> Div {
     div().flex_none().size(DOT).rounded_full().bg(rgb(color))
 }
 
-/// A hollow 2 px ring: "waiting for you". In the light style Detection Blue
-/// only ever draws lines, so this is the dot's outlined counterpart.
+/// A hollow ring: "waiting for you". Light uses 2 px Detection Blue; dark stays
+/// strictly 1 px to follow macOS Vibrancy's hairline rule.
 pub(crate) fn status_ring() -> Div {
     div()
         .flex_none()
         .size(DOT)
         .rounded_full()
-        .border_2()
+        .map(|d| if is_dark() { d.border_1() } else { d.border_2() })
         .border_color(rgb(pal().waiting))
 }
 
@@ -414,7 +467,10 @@ impl Render for DesktopApp {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(pal().bg))
+            // Leave the root transparent in dark mode so the blurred window
+            // backdrop shows through the translucent sidebar; the content pane
+            // paints its own opaque `pal().bg`.
+            .when(!is_dark(), |d| d.bg(rgb(pal().bg)))
             .text_color(rgb(pal().text))
             .text_body()
             .child(zoom)
@@ -433,11 +489,34 @@ impl Render for DesktopApp {
 }
 
 impl DesktopApp {
+    /// Sidebar width: 240 px base in dark mode (macOS Vibrancy), 260 px base in
+    /// light mode (from `Metrics`).
+    pub(crate) fn sidebar_width(&self) -> f32 {
+        if is_dark() {
+            240. + self.metrics.extra * 20.
+        } else {
+            self.metrics.sidebar
+        }
+    }
+
+    pub(crate) fn left_width(&self, collapsed: bool) -> f32 {
+        if collapsed {
+            self.metrics.rail
+        } else {
+            self.sidebar_width()
+        }
+    }
+
     fn render_title_bar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let dark = is_dark();
         let controls = 3. * f32::from(gpui_kit::component::TITLE_BAR_HEIGHT);
         let collapsed = self.view == View::Chat && self.config.sidebar_collapsed;
-        let left_w = self.metrics.left(collapsed);
-        let right_w = (f32::from(window.viewport_size().width) - left_w - controls).max(0.);
+        let left_w = self.left_width(collapsed);
+        let bar_h = 40. + self.metrics.extra * 2.;
+        let main_w = (f32::from(window.viewport_size().width) - left_w).max(0.);
+        let right_w = (main_w - controls).max(0.);
+        let center_title = dark && main_w >= 540.;
+        let mut centered: Option<(SharedString, bool)> = None;
         let mut right = div()
             .w(px(right_w))
             .flex_none()
@@ -459,21 +538,32 @@ impl DesktopApp {
                     .py_0p5()
                     .rounded_full()
                     .border_1()
-                    .border_color(rgb(pal().border))
-                    .bg(rgb(pal().raised))
+                    .border_color(hairline())
+                    .bg(rgb(if dark { pal().panel } else { pal().raised }))
                     .whitespace_nowrap()
                     .text_label()
                     .text_color(rgb(pal().text))
                     .child(text),
             )
         });
+        let has_feedback = feedback.is_some();
         if self.view == View::Settings {
-            right = right
-                .child(div().heading_sm().child("设置"))
-                .child(div().flex_1())
-                .children(feedback);
+            if center_title {
+                centered = Some(("设置".into(), has_feedback));
+                right = right.child(div().flex_1()).children(feedback);
+            } else if dark {
+                right = right
+                    .child(div().text_label().font_weight(FontWeight::MEDIUM).child("设置"))
+                    .child(div().flex_1())
+                    .children(feedback);
+            } else {
+                right = right
+                    .child(div().heading_sm().child("设置"))
+                    .child(div().flex_1())
+                    .children(feedback);
+            }
         } else if let Some(w) = self.current_ws() {
-            let title = w
+            let title: SharedString = w
                 .session_name
                 .clone()
                 .or_else(|| {
@@ -482,7 +572,8 @@ impl DesktopApp {
                         .find(|s| w.is_open(s))
                         .map(|s| s.title.clone())
                 })
-                .unwrap_or_else(|| "新会话".into());
+                .unwrap_or_else(|| "新会话".into())
+                .into();
             let waiting = w.view.retry.is_some() || w.view.approval_pending();
             let state = if w.view.question.is_some() {
                 "等待你回答".into()
@@ -497,67 +588,89 @@ impl DesktopApp {
             } else {
                 String::new()
             };
-            right = right
-                .child(
-                    div()
-                        .flex_none()
-                        .max_w(px((right_w * 0.32).min(160. + self.metrics.extra * 18.)))
-                        .truncate()
-                        .text_color(rgb(pal().muted))
-                        .child(w.entry.name.clone()),
-                )
-                .child(icon_sm(IconName::ChevronRight).text_color(rgb(pal().faint)))
-                .child(
-                    div()
-                        .min_w_0()
-                        .font_weight(FontWeight::MEDIUM)
-                        .truncate()
-                        .child(title),
-                )
-                .child(div().flex_1())
-                .children(feedback)
-                .when(!state.is_empty(), |d| {
-                    let retry = w.view.retry.is_some() && !w.view.approval_pending();
-                    d.child(
+            let has_badge = has_feedback || !state.is_empty();
+            let state_pill = (!state.is_empty()).then(|| {
+                let retry = w.view.retry.is_some() && !w.view.approval_pending();
+                div()
+                    .id("title-state")
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2p5()
+                    .py_0p5()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(hairline())
+                    .whitespace_nowrap()
+                    .text_label()
+                    .text_color(rgb(if retry { pal().warn } else { pal().text }))
+                    .map(|d| {
+                        if retry {
+                            d.child(status_dot(pal().warn))
+                        } else if waiting {
+                            d.child(status_ring())
+                        } else {
+                            d.child(motion::pulse("title-pulse", status_dot(pal().accent)))
+                        }
+                    })
+                    .child(state)
+            });
+            if center_title {
+                centered = Some((title, has_badge));
+                right = right
+                    .child(
                         div()
-                            .id("title-state")
                             .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .px_2p5()
-                            .py_0p5()
-                            .rounded_full()
-                            .border_1()
-                            .border_color(rgb(pal().border))
-                            .whitespace_nowrap()
+                            .max_w(px((main_w * 0.22).min(160.)))
+                            .truncate()
                             .text_label()
-                            .text_color(rgb(if retry { pal().warn } else { pal().text }))
-                            .map(|d| {
-                                if retry {
-                                    d.child(status_dot(pal().warn))
-                                } else if waiting {
-                                    d.child(status_ring())
-                                } else {
-                                    d.child(motion::pulse("title-pulse", status_dot(pal().accent)))
-                                }
-                            })
-                            .child(state),
+                            .text_color(rgb(pal().faint))
+                            .child(w.entry.name.clone()),
                     )
-                });
+                    .child(div().flex_1())
+                    .children(feedback)
+                    .children(state_pill);
+            } else {
+                right = right
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w(px((right_w * 0.32).min(160. + self.metrics.extra * 18.)))
+                            .truncate()
+                            .text_color(rgb(pal().muted))
+                            .child(w.entry.name.clone()),
+                    )
+                    .child(icon_sm(IconName::ChevronRight).text_color(rgb(pal().faint)))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .font_weight(FontWeight::MEDIUM)
+                            .truncate()
+                            .child(title),
+                    )
+                    .child(div().flex_1())
+                    .children(feedback)
+                    .children(state_pill);
+            }
         } else {
             right = right.child(div().flex_1()).children(feedback);
         }
-        TitleBar::new()
+        let bar = TitleBar::new()
             .on_close_window(cx.listener(|app, _, window, cx| {
                 if app.request_exit(window.window_handle(), cx) {
                     window.remove_window();
                 }
             }))
-            .h(px(40. + self.metrics.extra * 2.))
+            .h(px(bar_h))
             .pl(px(0.))
-            .bg(rgb(pal().bg))
-            .border_color(rgb(pal().border))
+            .map(|b| {
+                if dark {
+                    b.bg(with_alpha(0x000000, 0)).border_b_0()
+                } else {
+                    b.bg(rgb(pal().bg)).border_color(rgb(pal().border))
+                }
+            })
             .child(
                 div()
                     .w(px(left_w))
@@ -568,13 +681,59 @@ impl DesktopApp {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .bg(rgb(pal().sidebar))
+                    .when(!dark, |d| d.bg(rgb(pal().sidebar)))
                     .border_r_1()
-                    .border_color(rgb(pal().border))
+                    .border_color(hairline())
                     .child(logo(LOGO).text_label())
                     .when(!collapsed, |d| d.child(div().wordmark().child("goPi"))),
             )
-            .child(right)
+            .child(right);
+        if !dark {
+            return bar.into_any_element();
+        }
+        let show_bottom_line = self.view == View::Settings || self.current_ws().is_some();
+        // Unified backdrop strip behind the transparent TitleBar: left merges
+        // with the translucent vibrancy sidebar, right sits seamlessly on
+        // `pal().bg` with an 8% hairline so there is no harsh grey slab.
+        div()
+            .relative()
+            .flex_shrink_0()
+            .w_full()
+            .h(px(bar_h))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .child(div().w(px(left_w)).h_full().bg(sidebar_bg()))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .h_full()
+                            .bg(rgb(pal().bg))
+                            .when(show_bottom_line, |d| {
+                                d.border_b_1().border_color(hairline_subtle())
+                            })
+                            .when_some(centered, |d, (title, has_badge)| {
+                                // Geometrically centered across the full main
+                                // pane, bounded so it never touches the left
+                                // workspace label or right status/window controls.
+                                let reserve = if has_badge { 260. } else { 190. };
+                                let max_w = (main_w - 2. * reserve).max(80.);
+                                d.flex().items_center().justify_center().child(
+                                    div()
+                                        .max_w(px(max_w))
+                                        .truncate()
+                                        .text_label()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(pal().text))
+                                        .child(title),
+                                )
+                            }),
+                    ),
+            )
+            .child(bar)
             .into_any_element()
     }
 
@@ -585,16 +744,18 @@ impl DesktopApp {
         if is_dark() {
             return div()
                 .flex_1()
+                .h_full()
+                .bg(rgb(pal().bg))
                 .flex()
                 .flex_col()
                 .items_center()
                 .justify_center()
                 .gap_3()
-                .child(logo(rems(3.)).rounded_xl().text_title().mb_2())
+                .child(logo(rems(3.)).r_panel().text_title().mb_2())
                 .child(div().heading().child("欢迎使用 goPi"))
                 .child(
                     div()
-                        .max_w(rems(26.))
+                        .max_w(rems(30.))
                         .text_center()
                         .text_color(rgb(pal().muted))
                         .child("添加一个文件夹作为工作区，goPi 会在里面读写文件、运行命令。"),
@@ -662,7 +823,7 @@ impl DesktopApp {
             return self.render_first_run(window, cx);
         };
         let id = w.id;
-        let sidebar = self.metrics.left(self.config.sidebar_collapsed);
+        let sidebar = self.left_width(self.config.sidebar_collapsed);
         let layout = ChatLayout {
             max_width: self
                 .metrics
@@ -727,7 +888,9 @@ impl DesktopApp {
             if w.view.items.is_empty() && (w.show_open_hint() || w.slow_open()) {
                 return div()
                     .flex_1()
+                    .h_full()
                     .min_w_0()
+                    .bg(rgb(pal().bg))
                     .flex()
                     .flex_col()
                     .items_center()
@@ -851,6 +1014,8 @@ impl DesktopApp {
         if w.composer.expanded {
             return div()
                 .flex_1()
+                .h_full()
+                .bg(rgb(pal().bg))
                 .flex()
                 .flex_col()
                 .min_w_0()
@@ -863,6 +1028,7 @@ impl DesktopApp {
         div()
             .flex_1()
             .h_full()
+            .bg(rgb(pal().bg))
             .flex()
             .flex_col()
             .min_w_0()

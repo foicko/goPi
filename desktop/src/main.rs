@@ -57,12 +57,14 @@ fn main() {
             let stored = workspaces::DesktopConfig::load(&config)
                 .ok()
                 .and_then(|c| c.theme);
-            theme::set(stored.as_deref() == Some("dark"), None, cx);
+            let initial_dark = stored.as_deref() == Some("dark");
+            theme::set(initial_dark, None, cx);
             cx.set_reduce_motion(motion::system_prefers_reduced());
             let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(760.), px(480.))),
+                window_background: theme::window_background(initial_dark),
                 ..TitleBar::window_options()
             };
             let opening = gpui_kit::open_window(options, cx, move |window, cx| {

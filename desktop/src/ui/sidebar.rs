@@ -41,10 +41,10 @@ impl DesktopApp {
             return div()
                 .w(px(self.metrics.rail))
                 .flex_none()
-                .bg(rgb(pal().sidebar))
+                .bg(sidebar_bg())
                 .h_full()
                 .border_r_1()
-                .border_color(rgb(pal().border))
+                .border_color(hairline())
                 .py_3()
                 .flex()
                 .flex_col()
@@ -84,7 +84,8 @@ impl DesktopApp {
             .flex_col()
             .flex_1()
             .overflow_y_scroll()
-            .px_2()
+            .when(is_dark(), |d| d.px_3())
+            .when(!is_dark(), |d| d.px_2())
             .pb_2()
             .gap_1();
         for w in &self.workspaces {
@@ -141,7 +142,7 @@ impl DesktopApp {
                     .r_button()
                     .cursor_pointer()
                     .text_color(rgb(pal().text))
-                    .hover(|s| s.bg(rgb(pal().hover)))
+                    .hover(|s| s.bg(sidebar_hover_bg()))
                     .child(icon_md(IconName::SquarePen).text_color(rgb(pal().muted)))
                     .child(div().flex_1().child("新建会话"))
                     .child(kbd("Ctrl N"))
@@ -151,14 +152,14 @@ impl DesktopApp {
                     }))
             });
         div()
-            .w(px(self.metrics.sidebar))
+            .w(px(self.sidebar_width()))
             .flex_shrink_0()
             .h_full()
             .flex()
             .flex_col()
-            .bg(rgb(pal().sidebar))
+            .bg(sidebar_bg())
             .border_r_1()
-            .border_color(rgb(pal().border))
+            .border_color(hairline())
             .child(
                 div()
                     .pl_3()
@@ -205,7 +206,8 @@ impl DesktopApp {
             )
             .child(
                 div()
-                    .px_2()
+                    .when(is_dark(), |d| d.px_3())
+                    .when(!is_dark(), |d| d.px_2())
                     .pb_2()
                     .flex()
                     .flex_col()
@@ -222,10 +224,11 @@ impl DesktopApp {
             .child(list)
             .child(
                 div()
-                    .px_2()
+                    .when(is_dark(), |d| d.px_3())
+                    .when(!is_dark(), |d| d.px_2())
                     .py_2()
                     .border_t_1()
-                    .border_color(rgb(pal().border))
+                    .border_color(hairline())
                     .child(
                         div()
                             .id("open-settings")
@@ -237,7 +240,7 @@ impl DesktopApp {
                             .r_button()
                             .cursor_pointer()
                             .text_color(rgb(pal().muted))
-                            .hover(|s| s.bg(rgb(pal().hover)).text_color(rgb(pal().text)))
+                            .hover(|s| s.bg(sidebar_hover_bg()).text_color(rgb(pal().text)))
                             .child(icon_md(IconName::Settings))
                             .child("设置")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -316,7 +319,7 @@ impl DesktopApp {
             .min_h(ROW)
             .px_1()
             .r_button()
-            .hover(|s| s.bg(rgb(pal().hover)))
+            .hover(|s| s.bg(sidebar_hover_bg()))
             .child(
                 icon_button(
                     "disclosure",
@@ -588,10 +591,10 @@ impl DesktopApp {
             .text_label()
             .text_color(rgb(if selected { pal().text } else { pal().muted }))
             .when(selected, |d| {
-                d.bg(rgb(pal().selected)).font_weight(FontWeight::MEDIUM)
+                d.bg(selected_bg()).font_weight(FontWeight::MEDIUM)
             })
             .when(!selected, |d| {
-                d.hover(|s| s.bg(rgb(pal().hover)).text_color(rgb(pal().text)))
+                d.hover(|s| s.bg(sidebar_hover_bg()).text_color(rgb(pal().text)))
             })
             .child(
                 div()

@@ -396,12 +396,22 @@ impl DesktopApp {
                 .min_w_0()
                 .r_input()
                 .border_1()
-                .border_color(rgb(pal().border))
+                .border_color(if is_dark() {
+                    if focused {
+                        with_alpha(0xffffff, 0x24)
+                    } else {
+                        hairline()
+                    }
+                } else if focused {
+                    rgb(pal().border_strong)
+                } else {
+                    rgb(pal().border)
+                })
                 .bg(rgb(pal().card))
                 .drag_over::<ExternalPaths>(|s, _, _, _| {
                     s.border_color(rgb(pal().focus)).bg(rgb(pal().hover))
                 })
-                .when(w.composer.expanded, |d| d.flex_1())
+                .when(w.composer.expanded, |d| d.flex_1().min_h_0())
                 .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                     this.composer_key(ev, window, cx)
                 }))
@@ -448,12 +458,7 @@ impl DesktopApp {
                     .flex()
                     .flex_col()
                     .when(w.composer.expanded, |d| d.flex_1().min_h_0())
-                    .child(
-                        focus_ring(focused, 2., input_radius(), input_box)
-                            .flex()
-                            .flex_col()
-                            .when(w.composer.expanded, |d| d.flex_1().min_h_0()),
-                    )
+                    .child(input_box)
                     .children(popover),
             )
             .when(running && !empty, |d| {

@@ -30,38 +30,6 @@ pub(crate) fn tint(color: u32, alpha: u8) -> Rgba {
     with_alpha(color, alpha)
 }
 
-/// Wraps a control in the focus ring drawn `gap` px outside it. The ring's
-/// room is always reserved, so focusing never moves or resizes anything.
-/// Dark mode (macOS Vibrancy) keeps borders strictly 1 px and uses a soft halo.
-pub(crate) fn focus_ring(
-    focused: bool,
-    gap: f32,
-    radius: Pixels,
-    control: impl IntoElement,
-) -> Div {
-    let dark = is_dark();
-    let width = if dark { 1. } else { 2. };
-    div()
-        .p(px(gap))
-        .map(|d| if dark { d.border_1() } else { d.border_2() })
-        .rounded(radius + px(gap + width))
-        .border_color(if focused {
-            rgb(pal().focus)
-        } else {
-            tint(pal().focus, 0)
-        })
-        .when(dark && focused, |d| {
-            d.shadow(vec![BoxShadow {
-                color: tint(pal().focus, 0x59).into(),
-                offset: point(px(0.), px(0.)),
-                blur_radius: px(0.),
-                spread_radius: px(2.),
-                inset: false,
-            }])
-        })
-        .child(control)
-}
-
 /// Aligns the component library (inputs, menus, tooltips, dialogs, scrollbars)
 /// with the palette above. Call after the theme mode is loaded: switching mode
 /// reloads the stock colors.

@@ -101,6 +101,35 @@ fn round(id: &'static str) -> Stateful<Div> {
         .justify_center()
 }
 
+fn thinking_label(level: &str) -> &str {
+    match level {
+        "off" => "关",
+        "low" => "低",
+        "medium" => "中",
+        "high" => "高",
+        "xhigh" => "超高",
+        other => other,
+    }
+}
+
+/// Model name without its provider prefix, matching the rows inside the picker.
+fn short_model(w: &Workspace) -> String {
+    if let Some((provider, id)) = &w.model_key {
+        if let Some(m) = w
+            .models
+            .iter()
+            .find(|m| &m.provider == provider && &m.id == id)
+        {
+            return m.name.clone();
+        }
+        return id.clone();
+    }
+    w.model_label
+        .as_deref()
+        .map(|s| s.rsplit_once(" · ").map_or(s, |(_, name)| name).to_owned())
+        .unwrap_or_else(|| "选择模型".into())
+}
+
 impl DesktopApp {
     pub(super) fn render_composer(
         &mut self,
@@ -166,10 +195,11 @@ impl DesktopApp {
             );
         }
 
-        let model = w.model_label.clone().unwrap_or_else(|| "选择模型".into());
+        let model = short_model(w);
+        let full_model = w.model_label.clone().unwrap_or_else(|| model.clone());
         let thinking = match w.thinking.as_str() {
             "" | "off" => String::new(),
-            l => format!(" · 思考 {l}"),
+            l => format!(" · {}", thinking_label(l)),
         };
         let ctx = w
             .stats
@@ -269,7 +299,7 @@ impl DesktopApp {
                         .flex_none(),
                     )
                     .tooltip(move |window, cx| {
-                        Tooltip::new(format!("{model}{thinking}")).build(window, cx)
+                        Tooltip::new(format!("{full_model}{thinking}")).build(window, cx)
                     })
                     .flex_shrink(1.)
                     .min_w_0()
@@ -1016,8 +1046,8 @@ impl DesktopApp {
                 if reasoning {
                     let dark = is_dark();
                     let mut levels = div()
+                        .w_full()
                         .flex()
-                        .flex_wrap()
                         .gap_0p5()
                         .p_0p5()
                         .map(|d| {
@@ -1032,28 +1062,35 @@ impl DesktopApp {
                         levels = levels.child(
                             div()
                                 .id(SharedString::from(format!("lv-{level}")))
+                                .flex_1()
                                 .flex()
                                 .items_center()
-                                .px_2p5()
+                                .justify_center()
+                                .px_1p5()
                                 .min_h(CONTROL_SM)
                                 .r_button()
-                                .mono()
                                 .text_meta()
+                                .whitespace_nowrap()
                                 .cursor_pointer()
                                 .when(on && dark, |d| {
-                                    d.bg(rgb(LIGHT_GREY))
+                                    // Popover itself is LIGHT_GREY, so raise the active
+                                    // segment above it instead of blending in.
+                                    d.bg(with_alpha(0xffffff, 0x22))
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(pal().text))
                                         .shadow(segment_shadow())
                                 })
                                 .when(on && !dark, |d| {
-                                    d.bg(rgb(pal().accent)).text_color(rgb(pal().accent_fg))
+                                    d.bg(rgb(pal().accent))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(pal().accent_fg))
                                 })
                                 .when(!on, |d| {
                                     d.text_color(rgb(pal().muted)).hover(|s| {
                                         s.bg(sidebar_hover_bg()).text_color(rgb(pal().text))
                                     })
                                 })
-                                .child(level)
+                                .child(thinking_label(level))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.set_thinking(level);
                                     cx.notify();
@@ -1065,7 +1102,7 @@ impl DesktopApp {
                             .mt_1()
                             .pt_1()
                             .border_t_1()
-                            .border_color(rgb(pal().border))
+                            .border_color(hairline())
                             .flex()
                             .flex_col()
                             .gap_1()
@@ -1073,7 +1110,7 @@ impl DesktopApp {
                             .child(div().px_1().pb_1().child(levels)),
                     );
                 }
-                floating("menu-model", Side::Left, body)
+                floating("menu-model", Side::Left, body.w(rems(16.)).max_w_full())
             }
             Menu::Context => {
                 let body = div().id("menu-context").flex().flex_col().gap_2().p_1p5();

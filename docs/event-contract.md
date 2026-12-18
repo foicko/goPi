@@ -29,6 +29,7 @@ err := myAgent.Run(ctx, protocol.RunRequest{Prompt: prompt}, protocol.RunIO{Emit
 | `message_update` | 进程内带 `message`（partial 快照）；JSON 模式去掉它，加上 `usage` | 只有 `assistantMessageEvent`（goPi 的 `ai.Event` 本来就只带增量） |
 | `toolcall_start` | JSON 模式在增量事件上补 `id`、`toolName` | `assistantMessageEvent.toolCall` 带 `{id, name}`（`ai.Event` 原样） |
 | 审批 | 没有内置审批，靠扩展在 `beforeToolCall` 里实现 | `tool_approval_request` / `tool_approval_resolved`，由运行时发出 |
+| 向用户提问 | 没有 | `user_question` / `user_question_resolved`，由运行时发出 |
 | 运行结束 | `agent_end` 后 `agent_settled` | 相同；goPi 的 `agent_settled` 多一个可选的 `errorMessage` |
 | 自动重试 | `auto_retry_start` / `auto_retry_end`；被中断的回复（aborted）也算"重试成功" | 同名同字段，由 `coding.AgentSession` 发出；被中断的不算成功，发 `auto_retry_end {success: false, finalError: "Retry cancelled"}` |
 | 压缩 | `compaction_start` / `compaction_end`；在运行前后和回合之间检查阈值；摘要是单独的 `compactionSummary` 消息角色 | 同名同字段，同样在运行前后及回合之间检查；超长重试用尽时成对发 `compaction_start` / `compaction_end`；摘要是一条带固定前缀的 user 消息，会话文件里仍然是 `compaction` 条目 |
@@ -67,7 +68,7 @@ type RunIO struct {
 - **中断 = 取消 ctx**。`Run` 必须尽快返回，并且仍然发完整的事件序列（见下文"中断"）。
 - 模型出错**不是** `Run` 的错误：它表现为 `stopReason: "error"` 的 assistant 消息，`Run` 返回 nil。`Run` 只在根本没法开始时返回 error，这时一个事件都不发。
 - `Emit` 同步返回，顺序即调用顺序，可以并发调用（并行执行的工具、运行中到来的插话都会从别的 goroutine 发事件）。
-- `agent_settled` 和审批事件由运行时发，agent 不发。
+- `agent_settled`、审批和提问事件由运行时发，agent 不发。
 - `Approve` 为空时默认允许。`PrepareNextTurn` 可以在两轮之间替换上下文，`OnModelRequest` 用于观察模型请求。
 - RPC 通过 `coding.Runtime.Core()` 取得 `AgentSession`，直接调用 `Steer` 和 `FollowUp`。会话空闲时返回 `ErrNotRunning`，RPC 将输入作为新 prompt 处理。
 
@@ -106,7 +107,7 @@ type RunIO struct {
 |---|---|---|
 | `tool_approval_request` | `toolCallId`, `toolName`, `args` | 运行时的 `Approve` 开始等用户。已经"总是允许"的工具不发 |
 | `tool_approval_resolved` | `toolCallId`, `toolName`, `decision` | `once`、`always`、`deny`，或 `aborted`（等待时被中断） |
-| `user_question` | `toolCallId`, `toolName`, `question`, `options` | `ask_user` 工具开始等用户回答。`options` 是 `[{label, description?}]`（最多 4 个，可以为空数组）。思路借鉴 LiveAgent 的 AskUserQuestion |
+| `user_question` | `toolCallId`, `toolName`, `question`, `options` | `ask_user` 工具开始等用户回答。`options` 是 `[{label, description?}]`（最多 4 个，可以为空数组） |
 | `user_question_resolved` | `toolCallId`, `toolName`, `answer?`, `skipped?`, `aborted?` | 用户回答（`answer`）、跳过（`skipped: true`），或等待时被中断（`aborted: true`），三者必有其一 |
 | `session_renamed` | `sessionId`, `name` | 后台生成的会话标题写进会话文件之后发。可以出现在任何位置，包括运行中和两次运行之间 |
 | `agent_settled` | `aborted`, `errorMessage?` | `Run` 返回之后发。`aborted` 表示 ctx 被取消过。没有对应运行、只带 `errorMessage` 的 `agent_settled` 表示 `Run` 一开始就失败了 |
@@ -212,8 +213,7 @@ type RunIO struct {
 
 - **模型输出到一半**：provider 返回 `stopReason: "aborted"` 的消息（带已收到的部分内容），agent 照常发 `message_end` 和 `turn_end`（`toolResults: []`），然后 `agent_end`。
 - **等待审批时**：`Approve` 返回 `ctx.Err()`；运行时发 `tool_approval_resolved {decision: "aborted"}`；agent 发 `tool_execution_end {isError: true}` 和一条 toolResult 消息（例如 "Tool execution was aborted."），本回合其余未执行的工具调用同样处理；然后 `turn_end`、`agent_end`。
-- **工具执行中**：工具的 ctx 被取消（bash 会杀掉整棵进程树），工具返回中断结果，之后同上。
-
+- **工具执行中**：工具的 ctx 被取消（bash 会杀掉整棵进程树；已转后台的命令不受影响，由 `process` 管理），工具返回中断结果，之后同上。
 - **等待回答时**：`ask_user` 返回错误；运行时发 `user_question_resolved {aborted: true}`，之后同上。
 
 不管哪种，事件序列都必须完整，并且满足规则 15。样例见 `abort.jsonl`。

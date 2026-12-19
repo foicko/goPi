@@ -12,31 +12,31 @@ enum Side {
 /// Wraps a menu body in a card that floats above the composer. Floating
 /// instead of pushing the composer up keeps the timeline from reflowing every
 /// time a menu opens or a completion list changes length.
-fn floating(key: impl Into<SharedString>, side: Side, body: Stateful<Div>) -> AnyElement {
-    let key = key.into();
+fn floating(side: Side, body: Stateful<Div>) -> AnyElement {
+    let border = if is_dark() {
+        with_alpha(0xffffff, 0x26)
+    } else {
+        rgb(pal().border_strong)
+    };
     div()
         .absolute()
         .bottom_full()
         .pb_2()
         .map(|d| match side {
-            Side::Left => d.left_0().w(rems(21.)).max_w_full(),
-            Side::Right => d.right_0().w(rems(21.)).max_w_full(),
+            Side::Left => d.left_0().max_w_full(),
+            Side::Right => d.right_0().max_w_full(),
             Side::Full => d.left_0().right_0(),
         })
-        .child(motion::rise(
-            key,
-            div().child(
-                body.occlude()
-                    .max_h(rems(20.))
-                    .overflow_y_scroll()
-                    .p_1p5()
-                    .r_panel()
-                    .border_1()
-                    .border_color(hairline())
-                    .bg(rgb(pal().raised))
-                    .shadow(panel_shadow()),
-            ),
-        ))
+        .child(
+            body.occlude()
+                .max_h(rems(20.))
+                .overflow_y_scroll()
+                .p_1p5()
+                .r_panel()
+                .border_1()
+                .border_color(border)
+                .bg(rgb(pal().raised)),
+        )
         .into_any_element()
 }
 
@@ -625,7 +625,7 @@ impl DesktopApp {
                 .text_color(rgb(pal().faint))
                 .child("↑↓ 选择 · Tab / Enter 确认 · Esc 关闭"),
         );
-        floating("suggestions", Side::Full, body)
+        floating(Side::Full, body)
     }
 
     fn render_question(&self, q: &Question, cx: &mut Context<Self>) -> AnyElement {
@@ -688,72 +688,67 @@ impl DesktopApp {
             );
         }
         let skip = q.tool_call_id.clone();
-        motion::rise(
-            SharedString::from(format!("question-{}", q.tool_call_id)),
-            div()
-                .flex_none()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .p_3()
-                .r_panel()
-                .bg(rgb(pal().card))
-                .map(|d| {
-                    if is_dark() {
-                        d.border_1()
-                            .border_color(tint(pal().waiting, 0x80))
-                            .shadow(panel_shadow())
-                    } else {
-                        d.border_2().border_color(rgb(pal().waiting))
-                    }
-                })
-                .child(
-                    div()
-                        .flex()
-                        .items_start()
-                        .gap_2()
-                        .child(status_ring().mt_1().flex_none())
-                        .child(
-                            div()
-                                .id("question-text")
-                                .flex_1()
-                                .min_w_0()
-                                .max_h(rems(8.))
-                                .overflow_y_scroll()
-                                .strong()
-                                .child(q.question.clone()),
-                        ),
-                )
-                .when(!q.options.is_empty(), |d| d.child(options))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_meta()
-                                .text_color(rgb(pal().faint))
-                                .child(if q.options.is_empty() {
-                                    "在下方输入回答，按 Enter 发送"
-                                } else {
-                                    "也可以在下方输入其他回答，按 Enter 发送"
-                                }),
-                        )
-                        .child(
-                            ghost(SharedString::from(format!("q-skip-{skip}")), "跳过")
-                                .min_h(CONTROL)
-                                .px_3()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.answer_question(&skip, None);
-                                    cx.notify();
-                                })),
-                        ),
-                ),
-        )
-        .into_any_element()
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .r_panel()
+            .bg(rgb(pal().card))
+            .map(|d| {
+                if is_dark() {
+                    d.border_1().border_color(tint(pal().waiting, 0x80))
+                } else {
+                    d.border_2().border_color(rgb(pal().waiting))
+                }
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .child(status_ring().mt_1().flex_none())
+                    .child(
+                        div()
+                            .id("question-text")
+                            .flex_1()
+                            .min_w_0()
+                            .max_h(rems(8.))
+                            .overflow_y_scroll()
+                            .strong()
+                            .child(q.question.clone()),
+                    ),
+            )
+            .when(!q.options.is_empty(), |d| d.child(options))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_meta()
+                            .text_color(rgb(pal().faint))
+                            .child(if q.options.is_empty() {
+                                "在下方输入回答，按 Enter 发送"
+                            } else {
+                                "也可以在下方输入其他回答，按 Enter 发送"
+                            }),
+                    )
+                    .child(
+                        ghost(SharedString::from(format!("q-skip-{skip}")), "跳过")
+                            .min_h(CONTROL)
+                            .px_3()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.answer_question(&skip, None);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn render_approval(&self, t: &ToolView, cx: &mut Context<Self>) -> AnyElement {
@@ -763,95 +758,90 @@ impl DesktopApp {
             Some(command) => format!("$ {command}"),
             None => t.args_text.clone(),
         };
-        motion::rise(
-            SharedString::from(format!("approval-{}", t.id)),
-            div()
-                .flex_none()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .p_3()
-                .r_panel()
-                .bg(rgb(pal().card))
-                .map(|d| {
-                    if is_dark() {
-                        d.border_1()
-                            .border_color(tint(pal().waiting, 0x80))
-                            .shadow(panel_shadow())
-                    } else {
-                        d.border_2().border_color(rgb(pal().waiting))
-                    }
-                })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            icon_sm(IconName::ShieldAlert)
-                                .text_color(rgb(pal().waiting))
-                                .flex_none(),
-                        )
-                        .child(
-                            div()
-                                .id("approval-name")
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(format!("允许 goPi 使用 {name}？"))
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(name.clone()).build(window, cx)
-                                }),
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .r_panel()
+            .bg(rgb(pal().card))
+            .map(|d| {
+                if is_dark() {
+                    d.border_1().border_color(tint(pal().waiting, 0x80))
+                } else {
+                    d.border_2().border_color(rgb(pal().waiting))
+                }
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        icon_sm(IconName::ShieldAlert)
+                            .text_color(rgb(pal().waiting))
+                            .flex_none(),
+                    )
+                    .child(
+                        div()
+                            .id("approval-name")
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(format!("允许 goPi 使用 {name}？"))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(name.clone()).build(window, cx)
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("approval-args-{}", t.id)))
+                    .max_h(rems(7.))
+                    .overflow_y_scroll()
+                    .px_3()
+                    .py_2()
+                    .r_input()
+                    .bg(rgb(pal().well))
+                    .mono()
+                    .text_label()
+                    .child(body),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        ghost(SharedString::from(format!("no-{c}")), "拒绝")
+                            .min_h(CONTROL)
+                            .px_3()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.approve(&c, "deny");
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        outline(SharedString::from(format!("al-{b}")), "本会话允许此工具")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.approve(&b, "always");
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        primary(SharedString::from(format!("ok-{a}")), "允许一次").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.approve(&a, "once");
+                                cx.notify();
+                            }),
                         ),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("approval-args-{}", t.id)))
-                        .max_h(rems(7.))
-                        .overflow_y_scroll()
-                        .px_3()
-                        .py_2()
-                        .r_input()
-                        .bg(rgb(pal().well))
-                        .mono()
-                        .text_label()
-                        .child(body),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_end()
-                        .gap_2()
-                        .child(
-                            ghost(SharedString::from(format!("no-{c}")), "拒绝")
-                                .min_h(CONTROL)
-                                .px_3()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.approve(&c, "deny");
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            outline(SharedString::from(format!("al-{b}")), "本会话允许此工具")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.approve(&b, "always");
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            primary(SharedString::from(format!("ok-{a}")), "允许一次").on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.approve(&a, "once");
-                                    cx.notify();
-                                }),
-                            ),
-                        ),
-                ),
-        )
-        .into_any_element()
+                    ),
+            )
+            .into_any_element()
     }
 
     fn render_menu(&self, m: Menu, cx: &mut Context<Self>) -> AnyElement {
@@ -888,7 +878,7 @@ impl DesktopApp {
                             })),
                     );
                 }
-                floating("menu-add", Side::Left, body.w(rems(15.)))
+                floating(Side::Left, body.w(rems(15.)).max_w_full())
             }
             Menu::Approval => {
                 let mut body = div()
@@ -899,9 +889,8 @@ impl DesktopApp {
                     .child(menu_heading("审批模式"));
                 if w.view.running || !w.can_submit() {
                     return floating(
-                        "menu-approval",
                         Side::Right,
-                        body.w(rems(16.)).max_w_full().ml_auto().child(
+                        body.w(rems(16.)).max_w_full().child(
                             div()
                                 .px_2()
                                 .py_1p5()
@@ -955,11 +944,7 @@ impl DesktopApp {
                             })),
                     );
                 }
-                floating(
-                    "menu-approval",
-                    Side::Right,
-                    body.w(rems(16.)).max_w_full().ml_auto(),
-                )
+                floating(Side::Right, body.w(rems(16.)).max_w_full())
             }
             Menu::Model => {
                 let mut body = div().id("menu-model").flex().flex_col().gap_0p5();
@@ -1048,7 +1033,6 @@ impl DesktopApp {
                                     d.bg(with_alpha(0xffffff, 0x22))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(pal().text))
-                                        .shadow(segment_shadow())
                                 })
                                 .when(on && !dark, |d| {
                                     d.bg(rgb(pal().accent))
@@ -1080,13 +1064,19 @@ impl DesktopApp {
                             .child(div().px_1().pb_1().child(levels)),
                     );
                 }
-                floating("menu-model", Side::Left, body.w(rems(16.)).max_w_full())
+                floating(Side::Left, body.w(rems(16.)).max_w_full())
             }
             Menu::Context => {
-                let body = div().id("menu-context").flex().flex_col().gap_2().p_1p5();
+                let body = div()
+                    .id("menu-context")
+                    .w(rems(21.))
+                    .max_w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_1p5();
                 let Some(s) = w.stats.as_ref() else {
                     return floating(
-                        "menu-context",
                         Side::Right,
                         body.child(
                             div()
@@ -1231,7 +1221,6 @@ impl DesktopApp {
                     panel = panel.child(usage);
                 }
                 floating(
-                    "menu-context",
                     Side::Right,
                     panel.child(
                         div()

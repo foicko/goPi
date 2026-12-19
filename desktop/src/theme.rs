@@ -331,61 +331,6 @@ pub(crate) trait Shape: Styled + Sized {
 
 impl<T: Styled> Shape for T {}
 
-/// Elevation for popovers and floating panels. Light: 8% ink shadow. Dark:
-/// macOS Vibrancy popover shadow (`0 12px 32px rgba(0,0,0,0.55)`).
-pub(crate) fn lift() -> Vec<BoxShadow> {
-    let (color, y, blur) = if is_dark() {
-        (hsla(0., 0., 0., 0.55), 12., 32.)
-    } else {
-        (hsla(120. / 360., 0.03, 0.13, 0.08), 12., 32.)
-    };
-    vec![BoxShadow {
-        color,
-        offset: point(px(0.), px(y)),
-        blur_radius: px(blur),
-        spread_radius: px(0.),
-        inset: false,
-    }]
-}
-
-/// Elevation for floating panels (approval, question, popover menus) in dark
-/// mode: `0 1px 0 rgba(255,255,255,0.08) inset, 0 20px 48px rgba(0,0,0,0.5)`.
-pub(crate) fn panel_shadow() -> Vec<BoxShadow> {
-    if !is_dark() {
-        return lift();
-    }
-    vec![
-        BoxShadow {
-            color: hsla(0., 0., 1., 0.08),
-            offset: point(px(0.), px(1.)),
-            blur_radius: px(0.),
-            spread_radius: px(0.),
-            inset: true,
-        },
-        BoxShadow {
-            color: hsla(0., 0., 0., 0.5),
-            offset: point(px(0.), px(20.)),
-            blur_radius: px(48.),
-            spread_radius: px(0.),
-            inset: false,
-        },
-    ]
-}
-
-/// Subtle top highlight on the active segment in dark mode.
-pub(crate) fn segment_shadow() -> Vec<BoxShadow> {
-    if !is_dark() {
-        return Vec::new();
-    }
-    vec![BoxShadow {
-        color: hsla(0., 0., 1., 0.06),
-        offset: point(px(0.), px(1.)),
-        blur_radius: px(0.),
-        spread_radius: px(0.),
-        inset: true,
-    }]
-}
-
 #[cfg(test)]
 mod tests {
     use super::{DARK, LIGHT, Preference};

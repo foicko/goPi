@@ -163,6 +163,11 @@ impl DesktopApp {
                 .child(div().min_w_0().truncate().child(label));
         }
         let jump = (!state.is_following_tail() && !w.view.items.is_empty()).then(|| {
+            let border = if is_dark() {
+                with_alpha(0xffffff, 0x26)
+            } else {
+                rgb(pal().border_strong)
+            };
             div()
                 .absolute()
                 .left_0()
@@ -170,33 +175,29 @@ impl DesktopApp {
                 .bottom(rems(if phase.is_some() { 2.25 } else { 0.75 }))
                 .flex()
                 .justify_center()
-                .child(motion::rise(
-                    "jump-latest",
-                    div().child(
-                        div()
-                            .id("latest")
-                            .occlude()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .px_3()
-                            .py_1()
-                            .rounded_full()
-                            .bg(rgb(pal().raised))
-                            .border_1()
-                            .border_color(hairline())
-                            .shadow(lift())
-                            .text_label()
-                            .cursor_pointer()
-                            .hover(|s| s.border_color(rgb(pal().focus)))
-                            .child(icon_sm(IconName::ArrowDown))
-                            .child("回到最新")
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                state.set_follow_mode(FollowMode::Tail);
-                                cx.notify();
-                            })),
-                    ),
-                ))
+                .child(
+                    div()
+                        .id("latest")
+                        .occlude()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_3()
+                        .py_1()
+                        .rounded_full()
+                        .bg(rgb(pal().raised))
+                        .border_1()
+                        .border_color(border)
+                        .text_label()
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(rgb(pal().focus)))
+                        .child(icon_sm(IconName::ArrowDown))
+                        .child("回到最新")
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            state.set_follow_mode(FollowMode::Tail);
+                            cx.notify();
+                        })),
+                )
         });
         panel.child(status).children(jump).into_any_element()
     }
@@ -253,58 +254,45 @@ impl DesktopApp {
                     ),
             );
         }
-        motion::fade(
-            SharedString::from(format!("welcome-{}", w.id)),
-            div()
-                .w_full()
-                .min_w_0()
-                .text_center()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap_2()
-                .map(|d| {
-                    if field_h >= 160. {
-                        d.child(
-                            hero_card(
-                                "hero-workspace",
-                                Surface::Pale,
-                                field_h,
-                                "π",
-                                self.field_pulse,
-                                cx,
-                            )
-                            .mb_4(),
-                        )
-                    } else {
-                        d.child(
-                            logo(rems(2.75))
-                                .when(is_dark(), |d| d.r_panel())
-                                .text_title()
-                                .mb_3(),
-                        )
-                    }
-                })
-                .child(div().heading().child(w.entry.name.clone()))
-                .child(
-                    div()
-                        .max_w_full()
-                        .truncate()
-                        .coord()
-                        .text_color(rgb(pal().faint))
-                        .child(w.entry.path.display().to_string()),
-                )
-                .child(
-                    div()
-                        .pt_2()
-                        .max_w(rems(30.))
-                        .text_color(rgb(pal().muted))
-                        .line_height(relative(1.6))
-                        .child(hint),
-                )
-                .when(ready, |d| d.child(starters)),
-        )
-        .into_any_element()
+        div()
+            .w_full()
+            .min_w_0()
+            .text_center()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_2()
+            .map(|d| {
+                if field_h >= 160. {
+                    d.child(hero_card("hero-workspace", Surface::Pale, field_h, "π").mb_4())
+                } else {
+                    d.child(
+                        logo(rems(2.75))
+                            .when(is_dark(), |d| d.r_panel())
+                            .text_title()
+                            .mb_3(),
+                    )
+                }
+            })
+            .child(div().heading().child(w.entry.name.clone()))
+            .child(
+                div()
+                    .max_w_full()
+                    .truncate()
+                    .coord()
+                    .text_color(rgb(pal().faint))
+                    .child(w.entry.path.display().to_string()),
+            )
+            .child(
+                div()
+                    .pt_2()
+                    .max_w(rems(30.))
+                    .text_color(rgb(pal().muted))
+                    .line_height(relative(1.6))
+                    .child(hint),
+            )
+            .when(ready, |d| d.child(starters))
+            .into_any_element()
     }
 
     fn render_timeline_row(

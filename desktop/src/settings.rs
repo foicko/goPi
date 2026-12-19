@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 use crate::app::{DesktopApp, Pending, Status, View, Workspace};
 use crate::scale::{CONTROL_SM, ROW, TextScale as _};
 use crate::theme::{
-    LIGHT_GREY, Preference, Shape as _, hairline, is_dark, pal, segment_shadow, segment_track_bg,
+    LIGHT_GREY, Preference, Shape as _, hairline, is_dark, pal, segment_track_bg,
     selected_bg, sidebar_bg, sidebar_hover_bg, with_alpha,
 };
 use crate::ui::{Removal, ghost, primary, status_dot, tint};
@@ -182,9 +182,7 @@ fn segment(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -
         .cursor_pointer()
         .when(on, |d| {
             if dark {
-                d.bg(rgb(LIGHT_GREY))
-                    .text_color(rgb(pal().text))
-                    .shadow(segment_shadow())
+                d.bg(rgb(LIGHT_GREY)).text_color(rgb(pal().text))
             } else {
                 d.bg(rgb(pal().selected)).text_color(rgb(pal().text))
             }
@@ -784,7 +782,6 @@ impl DesktopApp {
             .border_1()
             .border_color(rgb(if has_key { pal().border } else { pal().warn }))
             .bg(rgb(pal().card))
-            .hover(|s| s.shadow(crate::ui::lift()))
             .child(
                 div()
                     .flex()

@@ -177,9 +177,6 @@ pub struct DesktopApp {
     pub search: Entity<InputState>,
     pub rename: Option<(u64, String, Entity<InputState>)>,
     pub feedback: Option<String>,
-    /// Pointer entries into a line field card; each new value replays the
-    /// field's hover spring.
-    pub field_pulse: usize,
     feedback_timer: Option<Task<()>>,
     config_path: PathBuf,
     config_writer: crate::workspaces::ConfigWriter,
@@ -462,7 +459,6 @@ impl DesktopApp {
             search,
             rename: None,
             feedback: None,
-            field_pulse: 0,
             feedback_timer: None,
             config_path,
             config_writer: Default::default(),

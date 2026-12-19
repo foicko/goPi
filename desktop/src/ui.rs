@@ -21,8 +21,8 @@ use crate::scale::{
 use crate::state::{Block, Item, Tone, ToolStatus, Question, ToolView};
 pub(crate) use crate::theme::{
     LIGHT_GREY, SYS_BLUE_ACTIVE, SYS_BLUE_HOVER, Shape as _, card_radius, hairline,
-    hairline_subtle, input_radius, is_dark, lift, pal, panel_radius, panel_shadow,
-    segment_shadow, segment_track_bg, selected_bg, sidebar_bg, sidebar_hover_bg, with_alpha,
+    hairline_subtle, input_radius, is_dark, pal, panel_radius, segment_track_bg, selected_bg,
+    sidebar_bg, sidebar_hover_bg, with_alpha,
 };
 
 /// `color` with the given alpha, for tinted backgrounds and borders.
@@ -339,16 +339,13 @@ pub(crate) fn logo(size: Rems) -> Div {
         .child("π")
 }
 
-/// A Line Field Card: the π mark rebuilt from quantized vertical lines on one
-/// of the three card surfaces, at the style's fixed 0.70 aspect ratio. Hovering
-/// it kicks the field with a decaying spring and lifts the card.
+/// A static Line Field Card: the π mark rebuilt from quantized vertical lines
+/// on one of the three card surfaces, at the style's fixed 0.70 aspect ratio.
 pub(crate) fn hero_card(
     id: &'static str,
     surface: Surface,
     height: f32,
     label: impl Into<SharedString>,
-    pulse: usize,
-    cx: &mut Context<DesktopApp>,
 ) -> Stateful<Div> {
     let fg = surface.ink();
     div()
@@ -360,14 +357,7 @@ pub(crate) fn hero_card(
         .rounded(line_field::RADIUS)
         .overflow_hidden()
         .bg(rgb(surface.bg()))
-        .hover(|s| s.shadow(lift()))
-        .on_hover(cx.listener(|app, hovered: &bool, _, cx| {
-            if *hovered {
-                app.field_pulse += 1;
-                cx.notify();
-            }
-        }))
-        .child(line_field::field(id, surface, pulse))
+        .child(line_field::field(surface))
         .child(
             div()
                 .absolute()
@@ -495,24 +485,21 @@ impl DesktopApp {
             .items_center()
             .gap_2();
         let feedback = self.feedback.clone().map(|text| {
-            motion::fade(
-                SharedString::from(format!("feedback-{text}")),
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .px_2p5()
-                    .py_0p5()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(hairline())
-                    .bg(rgb(if dark { pal().panel } else { pal().raised }))
-                    .whitespace_nowrap()
-                    .text_label()
-                    .text_color(rgb(pal().text))
-                    .child(text),
-            )
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .px_2p5()
+                .py_0p5()
+                .rounded_full()
+                .border_1()
+                .border_color(hairline())
+                .bg(rgb(if dark { pal().panel } else { pal().raised }))
+                .whitespace_nowrap()
+                .text_label()
+                .text_color(rgb(pal().text))
+                .child(text)
         });
         let has_feedback = feedback.is_some();
         if self.view == View::Settings {
@@ -779,8 +766,6 @@ impl DesktopApp {
                 Surface::Electric,
                 card_h,
                 "goPi",
-                self.field_pulse,
-                cx,
             ))
             .child(text)
             .into_any_element()

@@ -12,7 +12,7 @@ Conventions:
 - Claude writes all of goPi. Prefer clear hand-written code over convenience libraries (providers are hand-written over `net/http` + SSE, no vendor SDKs).
 - Use pi as the reference for agent behavior and model-facing text. Prefer idiomatic Go and Rust. Keep source comments in English and reserve them for contracts, invariants and non-obvious decisions.
 - For desktop and workspace lifecycle ideas, consult deepseek-harness (dsh, deepseek-ai/deepseek-harness). Credit borrowed ideas in the relevant documentation. Do not copy code.
-- **After every commit, run `go install ./cmd/gopi`** so `C:\Users\48174\go\bin\gopi.exe` (on PATH) matches the commit, and report whether it worked. Desktop installs always use Release (`desktop/install.ps1` builds `--release`). Don't kill the user's gopi processes. Still commit only when asked.
+- **After every completed and verified change, commit and install automatically**: commit the change, run `go install ./cmd/gopi` so `C:\Users\48174\go\bin\gopi.exe` (on PATH) matches the commit, and when `desktop/` changed (or for full installs) build and install Release `gopi-desktop.exe` (`desktop/install.ps1` uses `--release`). Report whether installation succeeded. Don't kill the user's running gopi processes.
 - Never write API keys into the repository.
 
 ## Reference source

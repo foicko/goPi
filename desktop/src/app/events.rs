@@ -127,7 +127,7 @@ impl DesktopApp {
             "prompt_returned" => w.composer.recover(Draft::edited(&ev)),
             "session_loaded" => {
                 w.details.clear();
-                w.expanded_items.clear();
+                w.fold_state.clear();
                 w.navigation.dismiss_failure();
                 let session = ev["sessionId"].as_str().unwrap_or_default().to_owned();
                 let file = ev["sessionFile"]

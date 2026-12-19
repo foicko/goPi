@@ -342,34 +342,104 @@ impl DesktopApp {
                 w.timeline.stable(*first),
                 range.start
             );
-            let open = w.expanded_items.contains(&key);
-            line = line.child(
-                div().flex().child(
-                    div()
-                        .id(SharedString::from(key.clone()))
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .min_h(CONTROL_SM)
-                        .px_2()
-                        .ml(rems(-0.5))
-                        .r_button()
-                        .cursor_pointer()
-                        .text_label()
-                        .text_color(rgb(pal().muted))
-                        .hover(|s| s.bg(rgb(pal().hover)).text_color(rgb(pal().text)))
-                        .child(icon_sm(IconName::CircleCheck).text_color(rgb(pal().faint)))
-                        .child(summary)
-                        .child(disclosure(open).text_color(rgb(pal().faint)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle(row_ix, &key);
-                            cx.notify();
-                        })),
-                ),
+            let open = w.is_item_open(&key, false);
+            let duration = row.duration_ms(&w.view);
+            let mut children = Vec::new();
+            let mut details = Vec::new();
+            let mut any_closed = false;
+            for (i, part) in &row.parts {
+                let Item::Assistant { blocks, .. } = &w.view.items[*i] else {
+                    continue;
+                };
+                for j in part.clone() {
+                    match &blocks[j] {
+                        Block::Thinking { text, done } if !(*done && text.trim().is_empty()) => {
+                            let ck = thinking_key(w, *i, j);
+                            if !w.is_item_open(&ck, thinking_default_open(*done)) {
+                                any_closed = true;
+                            }
+                            children.push(ck);
+                        }
+                        Block::Tool { tool_call_id } => {
+                            if let Some(t) = w.view.tools.get(tool_call_id) {
+                                let ck = tool_key(w, &t.id);
+                                if !w.is_item_open(&ck, tool_default_open(t.status)) {
+                                    any_closed = true;
+                                }
+                                children.push(ck);
+                                if let Some(detail) = t.detail {
+                                    details.push(detail);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let k = key.clone();
+            let mut header = div().flex().items_center().gap_1().child(
+                div()
+                    .id(SharedString::from(key))
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .min_h(CONTROL_SM)
+                    .px_2()
+                    .ml(rems(-0.5))
+                    .r_button()
+                    .cursor_pointer()
+                    .text_label()
+                    .text_color(rgb(pal().muted))
+                    .hover(|s| s.bg(rgb(pal().hover)).text_color(rgb(pal().text)))
+                    .child(icon_sm(IconName::CircleCheck).text_color(rgb(pal().faint)))
+                    .child(summary)
+                    .when(duration > 0, |d| {
+                        d.child(
+                            div()
+                                .coord()
+                                .text_color(rgb(pal().faint))
+                                .child(format!("· {}", fmt_ms(duration))),
+                        )
+                    })
+                    .child(disclosure(open).text_color(rgb(pal().faint)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle(row_ix, &k, false);
+                        cx.notify();
+                    })),
             );
+            if open && !children.is_empty() {
+                let target = any_closed;
+                let batch_id = format!("activity-all-{id}-{}-{}-{}", w.view.history_id, w.timeline.stable(*first), range.start);
+                let entries: Vec<(String, bool)> =
+                    children.into_iter().map(|ck| (ck, target)).collect();
+                let load_details = if target { details } else { Vec::new() };
+                header = header.child(
+                    ghost(
+                        SharedString::from(batch_id),
+                        if target { "展开全部" } else { "收起全部" },
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_folds(row_ix, entries.clone(), load_details.clone());
+                        cx.notify();
+                    })),
+                );
+            }
+            line = line.child(header);
             if !open {
                 return row_root.child(line).into_any_element();
             }
+            let mut body = div()
+                .ml(rems(0.5))
+                .pl_3()
+                .border_l_1()
+                .border_color(hairline())
+                .flex()
+                .flex_col()
+                .gap_1p5();
+            for (i, range) in &row.parts {
+                body = body.child(self.render_item(w, row_ix, *i, range.clone(), true, cx));
+            }
+            return row_root.child(line.child(body)).into_any_element();
         }
         for (i, range) in &row.parts {
             line = line.child(self.render_item(w, row_ix, *i, range.clone(), grouped, cx));
@@ -477,20 +547,10 @@ impl DesktopApp {
                         Block::Text { text, revision, .. } => {
                             w.timeline.markdown(i, j, text, *revision, cx)
                         }
-                        Block::Thinking { text, done } => render_thinking(
-                            w,
-                            row_ix,
-                            format!(
-                                "th-{}-{}-{}-{j}",
-                                w.id,
-                                w.view.history_id,
-                                w.timeline.stable(i)
-                            ),
-                            text,
-                            *done,
-                            grouped,
-                            cx,
-                        ),
+                        Block::Thinking { text, done: true } if text.trim().is_empty() => continue,
+                        Block::Thinking { text, done } => {
+                            render_thinking(w, row_ix, thinking_key(w, i, j), text, *done, cx)
+                        }
                         Block::Tool { tool_call_id } => match w.view.tools.get(tool_call_id) {
                             Some(t) => self.render_tool(w, row_ix, t, grouped, cx),
                             None => div().into_any_element(),
@@ -566,7 +626,7 @@ impl DesktopApp {
                     Tone::Error => (pal().danger, IconName::CircleAlert),
                 };
                 let key = format!("nt-{}-{}-{}", w.id, w.view.history_id, w.timeline.stable(i));
-                let open = w.expanded_items.contains(&key);
+                let open = w.is_item_open(&key, false);
                 let mut row = div()
                     .flex()
                     .flex_wrap()
@@ -587,7 +647,7 @@ impl DesktopApp {
                         )
                         .child(disclosure(open))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle(row_ix, &k);
+                            this.toggle(row_ix, &k, false);
                             cx.notify();
                         })),
                     );
@@ -623,7 +683,7 @@ impl DesktopApp {
                 retry,
             } => {
                 let key = format!("cp-{}-{}-{}", w.id, w.view.history_id, w.timeline.stable(i));
-                let open = w.expanded_items.contains(&key);
+                let open = w.is_item_open(&key, false);
                 let mut label = String::from("上下文检查点");
                 if let Some(r) = reason {
                     label.push_str(&format!(" · {r}"));
@@ -660,7 +720,7 @@ impl DesktopApp {
                             Tooltip::new("较早的对话已换成摘要，点击查看").build(window, cx)
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle(row_ix, &k);
+                            this.toggle(row_ix, &k, false);
                             cx.notify();
                         }));
                 }
@@ -798,10 +858,24 @@ impl DesktopApp {
         grouped: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let key = format!("tool-{grouped}-{}-{}-{}", w.id, w.view.history_id, t.id);
-        let open = grouped != w.expanded_items.contains(&key);
+        let key = tool_key(w, &t.id);
+        let default_open = tool_default_open(t.status);
+        let open = w.is_item_open(&key, default_open);
         let k = key.clone();
         let detail_index = t.detail;
+        let line_hint = (!open
+            && t.status == ToolStatus::Success
+            && matches!(t.name.as_str(), "bash" | "powershell"))
+        .then(|| {
+            if !t.result_text.is_empty() {
+                output_line_hint(&t.result_text)
+            } else {
+                t.detail
+                    .and_then(|idx| w.detail(idx))
+                    .and_then(|e| output_line_hint(&e.text))
+            }
+        })
+        .flatten();
         let status: AnyElement = match t.status {
             ToolStatus::Pending => div()
                 .text_meta()
@@ -850,6 +924,7 @@ impl DesktopApp {
         let border = match t.status {
             ToolStatus::Waiting => rgb(pal().waiting),
             ToolStatus::Error => tint(pal().danger, 0x80),
+            _ if grouped && !open => hairline(),
             _ => rgb(pal().border),
         };
         let mut card = div()
@@ -862,12 +937,16 @@ impl DesktopApp {
             .bg(rgb(pal().card))
             .child(
                 div()
-                    .id(SharedString::from(key))
+                    .id(SharedString::from(key.clone()))
                     .flex()
                     .items_center()
                     .gap_2()
-                    .px_3()
-                    .min_h(rems(2.25))
+                    .px(px(if grouped && !open { 10. } else { 12. }))
+                    .min_h(if grouped && !open {
+                        rems(2.)
+                    } else {
+                        rems(2.25)
+                    })
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(pal().hover)))
                     .child(
@@ -886,6 +965,15 @@ impl DesktopApp {
                             .text_color(rgb(pal().muted))
                             .child(tool_summary(t)),
                     )
+                    .when_some(line_hint, |d, hint| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .coord()
+                                .text_color(rgb(pal().faint))
+                                .child(hint),
+                        )
+                    })
                     .when_some(t.duration_ms, |d, ms| {
                         d.child(
                             div()
@@ -898,7 +986,7 @@ impl DesktopApp {
                     .child(div().flex_none().flex().items_center().child(status))
                     .child(disclosure(open).text_color(rgb(pal().faint)).flex_none())
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_tool(row_ix, &k, detail_index, grouped);
+                        this.toggle_tool(row_ix, &k, default_open, detail_index);
                         cx.notify();
                     })),
             );
@@ -917,7 +1005,11 @@ impl DesktopApp {
         };
         card = card
             .child(tool_section(args_label, None).child(code_text(clip(&args, 4000), pal().muted)));
+        let mut long_body = is_long_block(&args, 12, 600);
         if let Some(index) = t.detail {
+            if let Some(entry) = w.detail(index) {
+                long_body |= is_long_block(&entry.text, 12, 600);
+            }
             let copy = failed
                 .then(|| w.detail(index).filter(|e| !e.text.is_empty()))
                 .flatten()
@@ -928,6 +1020,7 @@ impl DesktopApp {
             );
         }
         if !output.is_empty() {
+            long_body |= is_long_block(output, 12, 600);
             let copy = (failed && t.detail.is_none())
                 .then(|| copy_error(&t.id, output, cx).into_any_element());
             card = card.child(
@@ -935,6 +1028,28 @@ impl DesktopApp {
                     clip(output, 12000),
                     if failed { pal().danger } else { pal().text },
                 )),
+            );
+        }
+        if long_body {
+            let k2 = key.clone();
+            let collapse_id = format!("{key}-collapse");
+            card = card.child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .px_2()
+                    .py_0p5()
+                    .border_t_1()
+                    .border_color(hairline())
+                    .bg(rgb(pal().well))
+                    .child(
+                        ghost(SharedString::from(collapse_id), "收起")
+                            .child(icon_sm(IconName::ChevronUp))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_tool(row_ix, &k2, default_open, detail_index);
+                                cx.notify();
+                            })),
+                    ),
             );
         }
         card.into_any_element()
@@ -993,35 +1108,99 @@ fn tool_icon(name: &str) -> IconName {
     }
 }
 
+fn thinking_key(w: &Workspace, item_ix: usize, block_ix: usize) -> String {
+    format!(
+        "th-{}-{}-{}-{block_ix}",
+        w.id,
+        w.view.history_id,
+        w.timeline.stable(item_ix)
+    )
+}
+
+fn tool_key(w: &Workspace, tool_id: &str) -> String {
+    format!("tool-{}-{}-{tool_id}", w.id, w.view.history_id)
+}
+
+fn thinking_default_open(done: bool) -> bool {
+    !done
+}
+
+fn tool_default_open(status: ToolStatus) -> bool {
+    matches!(
+        status,
+        ToolStatus::Waiting | ToolStatus::Running | ToolStatus::Error
+    )
+}
+
+fn thinking_preview(text: &str, done: bool) -> Option<String> {
+    let mut non_empty = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = non_empty.next()?;
+    let (line, more) = if done {
+        (first, non_empty.next().is_some())
+    } else {
+        let mut last = first;
+        let mut count = 1;
+        for l in non_empty {
+            last = l;
+            count += 1;
+        }
+        (last, count > 1)
+    };
+    let mut chars = line.chars();
+    let preview: String = chars.by_ref().take(64).collect();
+    let truncated = chars.next().is_some();
+    if truncated || more {
+        Some(format!("{preview}…"))
+    } else {
+        Some(preview)
+    }
+}
+
+fn output_line_hint(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(format!("{} 行", trimmed.lines().count()))
+}
+
+fn is_long_block(text: &str, max_lines: usize, max_chars: usize) -> bool {
+    text.chars().take(max_chars + 1).count() > max_chars
+        || text.lines().take(max_lines + 1).count() > max_lines
+}
+
 fn render_thinking(
     w: &Workspace,
     row_ix: usize,
     key: String,
     text: &str,
     done: bool,
-    grouped: bool,
     cx: &mut Context<DesktopApp>,
 ) -> AnyElement {
-    let key = if grouped { format!("group-{key}") } else { key };
-    let open = !done || (grouped != w.expanded_items.contains(&key));
+    let default_open = thinking_default_open(done);
+    let open = w.is_item_open(&key, default_open);
     let k = key.clone();
+    let preview = (!open).then(|| thinking_preview(text, done)).flatten();
     let label = if done {
-        div().child("思考过程").into_any_element()
+        div().flex_none().child("思考过程").into_any_element()
     } else {
         motion::pulse(
             SharedString::from(format!("{key}-pulse")),
-            div().child("思考中…"),
+            div().flex_none().child("思考中…"),
         )
         .into_any_element()
     };
+    let long = open && is_long_block(text, 8, 360);
     div()
         .flex()
         .flex_col()
         .gap_1()
         .child(
-            div().flex().child(
+            div().flex().min_w_0().child(
                 div()
-                    .id(SharedString::from(key))
+                    .id(SharedString::from(key.clone()))
+                    .min_w_0()
+                    .max_w_full()
                     .text_label()
                     .text_color(rgb(pal().muted))
                     .cursor_pointer()
@@ -1033,30 +1212,56 @@ fn render_thinking(
                     .ml(rems(-0.5))
                     .r_button()
                     .hover(|s| s.bg(rgb(pal().hover)).text_color(rgb(pal().text)))
-                    .child(icon_sm(IconName::Brain).text_color(rgb(if done {
+                    .child(icon_sm(IconName::Brain).flex_none().text_color(rgb(if done {
                         pal().faint
                     } else {
                         pal().accent
                     })))
                     .child(label)
-                    .child(disclosure(open).text_color(rgb(pal().faint)))
+                    .when_some(preview, |d, snippet| {
+                        d.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(rgb(pal().faint))
+                                .child(snippet),
+                        )
+                    })
+                    .child(disclosure(open).flex_none().text_color(rgb(pal().faint)))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle(row_ix, &k);
+                        this.toggle(row_ix, &k, default_open);
                         cx.notify();
                     })),
             ),
         )
         .when(open, |d| {
-            d.child(
-                div()
-                    .ml(rems(0.25))
-                    .pl_3()
-                    .border_l_1()
-                    .border_color(rgb(pal().border_strong))
-                    .text_label()
-                    .text_color(rgb(pal().muted))
-                    .child(clip(text, 20000)),
-            )
+            let mut body = div()
+                .ml(rems(0.25))
+                .pl_3()
+                .border_l_1()
+                .border_color(rgb(pal().border_strong))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .text_label()
+                .text_color(rgb(pal().muted))
+                .line_height(relative(1.55))
+                .child(clip(text, 20000));
+            if long {
+                let k2 = key.clone();
+                let collapse_id = format!("{key}-collapse");
+                body = body.child(
+                    div().flex().child(
+                        ghost(SharedString::from(collapse_id), "收起思考")
+                            .child(icon_sm(IconName::ChevronUp))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle(row_ix, &k2, default_open);
+                                cx.notify();
+                            })),
+                    ),
+                );
+            }
+            d.child(body)
         })
         .into_any_element()
 }
@@ -1121,7 +1326,17 @@ fn tool_summary(t: &ToolView) -> String {
     }
     for k in ["path", "command", "pattern"] {
         if let Some(v) = t.args.get(k).and_then(|v| v.as_str()) {
-            return v.lines().next().unwrap_or("").chars().take(80).collect();
+            let mut non_empty = v.lines().map(str::trim).filter(|l| !l.is_empty());
+            let first = non_empty.next().unwrap_or("");
+            let has_more = non_empty.next().is_some();
+            let mut chars = first.chars();
+            let head: String = chars.by_ref().take(80).collect();
+            let truncated = chars.next().is_some();
+            return if truncated || has_more {
+                format!("{head}…")
+            } else {
+                head
+            };
         }
     }
     String::new()
@@ -1129,12 +1344,61 @@ fn tool_summary(t: &ToolView) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::fmt_count;
+    use super::{fmt_count, is_long_block, output_line_hint, thinking_preview, tool_summary};
+    use crate::state::{ToolStatus, ToolView};
+    use serde_json::json;
+
     #[test]
     fn counts_group_thousands() {
         assert_eq!(fmt_count(0), "0");
         assert_eq!(fmt_count(999), "999");
         assert_eq!(fmt_count(1000), "1,000");
         assert_eq!(fmt_count(1234567), "1,234,567");
+    }
+
+    #[test]
+    fn thinking_preview_picks_first_done_and_last_streaming_line() {
+        assert_eq!(thinking_preview("   \n\t", true), None);
+        assert_eq!(thinking_preview("single line", true).as_deref(), Some("single line"));
+        assert_eq!(
+            thinking_preview("\nfirst thought\nsecond thought\n", true).as_deref(),
+            Some("first thought…")
+        );
+        assert_eq!(
+            thinking_preview("first thought\nlatest step\n", false).as_deref(),
+            Some("latest step…")
+        );
+    }
+
+    #[test]
+    fn tool_summary_marks_multiline_commands() {
+        let t = ToolView {
+            id: "t1".into(),
+            name: "powershell".into(),
+            args_text: String::new(),
+            args: json!({ "command": "  \nGet-ChildItem\nWhere-Object { $_ }" }),
+            status: ToolStatus::Success,
+            approval: None,
+            result_text: String::new(),
+            detail: None,
+            partial_text: String::new(),
+            duration_ms: None,
+            background: None,
+        };
+        assert_eq!(tool_summary(&t), "Get-ChildItem…");
+    }
+
+    #[test]
+    fn output_line_hint_counts_lines() {
+        assert_eq!(output_line_hint("   \n"), None);
+        assert_eq!(output_line_hint("ok\n").as_deref(), Some("1 行"));
+        assert_eq!(output_line_hint("a\nb\nc\n").as_deref(), Some("3 行"));
+    }
+
+    #[test]
+    fn is_long_block_checks_lines_and_chars() {
+        assert!(!is_long_block("a\nb\nc", 5, 20));
+        assert!(is_long_block("a\nb\nc\nd\ne\nf", 5, 20));
+        assert!(is_long_block("123456789012345678901", 5, 20));
     }
 }

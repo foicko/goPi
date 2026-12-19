@@ -50,7 +50,12 @@ impl Row {
             };
             for block in &blocks[range.clone()] {
                 match block {
-                    Block::Thinking { .. } => thinking += 1,
+                    Block::Thinking { text, done } => {
+                        if *done && text.trim().is_empty() {
+                            continue;
+                        }
+                        thinking += 1;
+                    }
                     Block::Tool { tool_call_id } => {
                         let t = view.tools.get(tool_call_id)?;
                         match t.name.as_str() {
@@ -89,6 +94,23 @@ impl Row {
             labels.push(format!("修改 {} 个文件", files.len()));
         }
         Some(labels.join(" · "))
+    }
+
+    pub fn duration_ms(&self, view: &SessionView) -> u64 {
+        let mut total = 0;
+        for (i, range) in &self.parts {
+            let Item::Assistant { blocks, .. } = &view.items[*i] else {
+                continue;
+            };
+            for block in &blocks[range.clone()] {
+                if let Block::Tool { tool_call_id } = block
+                    && let Some(ms) = view.tools.get(tool_call_id).and_then(|t| t.duration_ms)
+                {
+                    total += ms;
+                }
+            }
+        }
+        total
     }
 }
 
@@ -462,5 +484,36 @@ mod tests {
         assert_eq!(timeline.row_for_detail(&view, 5), Some(2));
         assert_eq!(timeline.row_for_detail(&view, 6), Some(3));
         assert_eq!(timeline.row_for_detail(&view, 99), None);
+    }
+
+    #[test]
+    fn summary_skips_blank_thinking_and_sums_tool_duration() {
+        let mut view = SessionView::default();
+        view.apply(
+            &json!({
+                "type": "session_loaded",
+                "messages": [
+                    {"role": "assistant", "content": [
+                        {"type": "thinking", "thinking": "   "},
+                        {"type": "thinking", "thinking": "plan"},
+                        {"type": "toolCall", "id": "a", "name": "bash", "arguments": {"command": "echo 1"}},
+                        {"type": "toolCall", "id": "b", "name": "bash", "arguments": {"command": "echo 2"}}
+                    ]},
+                    {"role": "toolResult", "toolCallId": "a"},
+                    {"role": "toolResult", "toolCallId": "b"}
+                ]
+            }),
+            0,
+        );
+        view.tools.get_mut("a").unwrap().duration_ms = Some(1200);
+        view.tools.get_mut("b").unwrap().duration_ms = Some(800);
+        let mut timeline = Timeline::default();
+        timeline.event(&view, "session_loaded");
+        assert_eq!(timeline.rows.len(), 1);
+        assert_eq!(
+            timeline.rows[0].summary(&view).unwrap(),
+            "思考 1 次 · 执行 2 条命令"
+        );
+        assert_eq!(timeline.rows[0].duration_ms(&view), 2000);
     }
 }

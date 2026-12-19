@@ -4,7 +4,7 @@ mod navigation;
 mod session_actions;
 use navigation::Navigation;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -122,7 +122,8 @@ pub struct Workspace {
     pub timeline: crate::timeline::Timeline,
     pub stopping: bool,
     pub details: VecDeque<DetailEntry>,
-    pub expanded_items: HashSet<String>,
+    /// Explicit open/closed overrides keyed by stable timeline item id.
+    pub fold_state: HashMap<String, bool>,
 
     pub id: u64,
     pub entry: WorkspaceEntry,
@@ -216,7 +217,7 @@ impl Workspace {
             stopping: false,
             composer: Composer::new(config, entry.path.clone()),
             details: VecDeque::new(),
-            expanded_items: HashSet::new(),
+            fold_state: HashMap::new(),
             id,
             entry,
             status,
@@ -336,6 +337,10 @@ impl Workspace {
 
     pub fn has_process(&self) -> bool {
         self.client.is_some() || self.spawning
+    }
+
+    pub fn is_item_open(&self, key: &str, default: bool) -> bool {
+        self.fold_state.get(key).copied().unwrap_or(default)
     }
 
     pub fn is_open(&self, s: &SessionInfo) -> bool {
@@ -873,24 +878,33 @@ impl DesktopApp {
         self.sync_editor(window, cx);
     }
 
-    pub fn toggle(&mut self, row: usize, key: &str) {
+    pub fn toggle(&mut self, row: usize, key: &str, default: bool) {
         let Some(id) = self.current else { return };
         let Some(w) = self.ws_mut(id) else { return };
         w.timeline.list.remeasure_items(row..row + 1);
-        if !w.expanded_items.remove(key) {
-            w.expanded_items.insert(key.to_string());
+        let next = !w.is_item_open(key, default);
+        w.fold_state.insert(key.to_string(), next);
+    }
+
+    pub fn toggle_tool(&mut self, row: usize, key: &str, default: bool, detail: Option<u64>) {
+        let Some(id) = self.current else { return };
+        let Some(w) = self.ws_mut(id) else { return };
+        w.timeline.list.remeasure_items(row..row + 1);
+        let next = !w.is_item_open(key, default);
+        w.fold_state.insert(key.to_string(), next);
+        if next && let Some(index) = detail {
+            self.load_detail(index);
         }
     }
 
-    pub fn toggle_tool(&mut self, row: usize, key: &str, detail: Option<u64>, grouped: bool) {
+    pub fn set_folds(&mut self, row: usize, entries: Vec<(String, bool)>, details: Vec<u64>) {
         let Some(id) = self.current else { return };
         let Some(w) = self.ws_mut(id) else { return };
         w.timeline.list.remeasure_items(row..row + 1);
-        if !w.expanded_items.remove(key) {
-            w.expanded_items.insert(key.to_string());
+        for (key, open) in entries {
+            w.fold_state.insert(key, open);
         }
-        let open = grouped != w.expanded_items.contains(key);
-        if open && let Some(index) = detail {
+        for index in details {
             self.load_detail(index);
         }
     }

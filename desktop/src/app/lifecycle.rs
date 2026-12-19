@@ -234,7 +234,7 @@ impl DesktopApp {
             w.navigation.restore(w.session_file.clone());
             w.view = SessionView::default();
             w.timeline = Default::default();
-            w.expanded_items.clear();
+            w.fold_state.clear();
             w.disconnect();
             w.flush_draft();
         }

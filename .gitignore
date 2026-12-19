@@ -7,6 +7,7 @@ reference/
 
 # desktop (Rust) build output
 /desktop/target/
+/dist/
 
 # local caches
 .cache/

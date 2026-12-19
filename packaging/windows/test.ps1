@@ -1,0 +1,47 @@
+#Requires -Version 7.2
+param([string]$Compiler = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe")
+$ErrorActionPreference='Stop'
+$root = (Resolve-Path "$PSScriptRoot\..\..").Path
+$id = [guid]::NewGuid().ToString('N')
+$qa = Join-Path $root "desktop\target\qa-$id"
+$dest = Join-Path $qa '测试 安装'
+$stage = Join-Path $root 'desktop\target\package-stage'
+$version = (Select-String -Path "$root\desktop\Cargo.toml" -Pattern '^version = "(\d+\.\d+\.\d+)"$').Matches[0].Groups[1].Value
+$zip = "$root\dist\goPi-Portable-$version-x64.zip"
+$setup = "$qa\goPi-Setup-$version-x64.exe"
+function Invoke-SetupTest($file,$options) {
+    $proc=Start-Process -FilePath $file -ArgumentList "/VERYSILENT /SP- /NORESTART /SUPPRESSMSGBOXES $options" -WindowStyle Hidden -Wait -PassThru
+    if ($proc.ExitCode) { throw "Installer returned $($proc.ExitCode)" }
+}
+function Test-Payload($path) {
+    foreach ($name in 'gopi.exe','gopi-desktop.exe') {
+        if ((Get-FileHash "$stage\$name").Hash -ne (Get-FileHash "$path\$name").Hash) { throw "$name mismatch" }
+    }
+    & "$path\gopi.exe" -version
+    if ($LASTEXITCODE) { throw 'CLI failed' }
+}
+New-Item -ItemType Directory -Path $qa | Out-Null
+Expand-Archive -LiteralPath $zip -DestinationPath "$qa\zip"
+if ((Get-ChildItem "$qa\zip" -Force).Count -ne 2) { throw 'Unexpected ZIP contents' }
+Test-Payload "$qa\zip"
+foreach ($line in Get-Content "$root\dist\SHA256SUMS.txt") {
+    $hash,$name = $line -split '  ',2
+    if ((Get-FileHash "$root\dist\$name").Hash -ne $hash) { throw "Invalid $name" }
+}
+# Isolate uninstall records and shell integration from any existing user installation.
+& $Compiler /Q "/DSmoke=$id" "/DVersion=$version" "/DStage=$stage" "/O$qa" "$PSScriptRoot\setup.iss"
+if ($LASTEXITCODE) { throw 'QA installer failed to build' }
+$uninstaller="$dest\unins000.exe"
+try {
+    Invoke-SetupTest $setup "/DIR=""$dest"" /LOG=""$qa\install.log"""
+    Test-Payload $dest
+    Set-Content "$dest\keep.txt" 'user file'
+    Invoke-SetupTest $setup "/DIR=""$dest"" /LOG=""$qa\upgrade.log"""
+    Test-Payload $dest
+} finally {
+    if (Test-Path $uninstaller) { Invoke-SetupTest $uninstaller "/LOG=""$qa\uninstall.log""" }
+}
+if ((Test-Path "$dest\gopi.exe") -or (Test-Path "$dest\gopi-desktop.exe") -or (Get-Content "$dest\keep.txt") -ne 'user file') {
+    throw 'Uninstall verification failed'
+}
+"PASS portable, install, reinstall, uninstall, retained user file. Logs: $qa"

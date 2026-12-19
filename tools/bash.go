@@ -70,7 +70,8 @@ func NewShellTool(e env.Env, sh shell.Shell) *agent.Tool {
 				"Optionally provide a timeout in seconds. A command still running after %s continues in the background; use the process tool to wait for it or stop it.", cfg.shellName, DefaultMaxLines, DefaultMaxBytes/1024, ShellYield),
 			Parameters: bashSchema,
 		},
-		Label: cfg.name,
+		ExecutionMode: agent.ToolExecutionSequential,
+		Label:         cfg.name,
 		Execute: func(ctx context.Context, _ string, args json.RawMessage, onUpdate agent.ToolUpdateFunc) (agent.ToolResult, error) {
 			var p struct {
 				Command string   `json:"command"`

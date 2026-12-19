@@ -71,7 +71,10 @@ func (s *AgentSession) GenerateTitleFor(ctx context.Context, model ai.Model) (st
 		SystemPrompt: titleSystemPrompt,
 		Messages:     []ai.Message{&ai.UserMessage{Content: []ai.Content{ai.TextContent{Text: b.String()}}, Timestamp: time.Now().UnixMilli()}},
 	}
-	res := s.provider.Stream(ctx, model, conv, ai.StreamOptions{MaxTokens: 256}).Result()
+	retryPolicy := ai.RetryPolicy{Enabled: true, MaxRetries: 2, BaseDelay: time.Second, MaxDelay: 4 * time.Second}
+	res := ai.RetryAssistantCall(ctx, func() *ai.AssistantMessage {
+		return s.provider.Stream(ctx, model, conv, ai.StreamOptions{MaxTokens: 256}).Result()
+	}, retryPolicy, ai.RetryCallbacks{})
 	if res == nil {
 		return "", errors.New("no response")
 	}

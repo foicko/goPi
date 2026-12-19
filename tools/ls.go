@@ -98,11 +98,15 @@ func executeLs(ctx context.Context, e env.Env, path string, limit *float64) (age
 			break
 		}
 		suffix := ""
-		info, err := e.Stat(ctx, joinPath(dirPath, d.Name()))
-		if err != nil {
-			continue
-		}
-		if info.IsDir() {
+		if d.Type()&fs.ModeSymlink != 0 {
+			info, err := e.Stat(ctx, joinPath(dirPath, d.Name()))
+			if err != nil {
+				continue
+			}
+			if info.IsDir() {
+				suffix = "/"
+			}
+		} else if d.IsDir() {
 			suffix = "/"
 		}
 		results = append(results, d.Name()+suffix)

@@ -93,6 +93,7 @@ type LoopConfig struct {
 	OnModelRequest  func(ai.Model, ai.Context, ai.StreamOptions)
 
 	HasQueuedMessages   func() bool
+	HasSteeringMessages func() bool
 	GetSteeringMessages func() []ai.Message
 	GetFollowUpMessages func() []ai.Message
 

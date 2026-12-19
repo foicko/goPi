@@ -90,7 +90,11 @@ func (s *AgentSession) prepareThresholdCompaction(model ai.Model) *compaction.Pr
 		return nil
 	}
 	path := s.session.GetBranch("")
-	tokens := compaction.EstimateSessionContextTokens(path).Tokens
+	est := compaction.EstimateSessionContextTokens(path)
+	tokens := est.Tokens
+	if est.LastUsageIndex < 0 {
+		tokens += s.systemTokens()
+	}
 	if compaction.ShouldCompact(tokens, model.ContextWindow, c) {
 		return compaction.PrepareCompaction(path, c)
 	}
@@ -98,6 +102,12 @@ func (s *AgentSession) prepareThresholdCompaction(model ai.Model) *compaction.Pr
 }
 
 func (s *AgentSession) compactBeforeNextTurn(ctx context.Context, io protocol.RunIO, model ai.Model, reasoning ai.ThinkingLevel) []ai.Message {
+	s.mu.Lock()
+	hasPersistErr := s.persistErr != nil
+	s.mu.Unlock()
+	if hasPersistErr {
+		return nil
+	}
 	p := s.prepareThresholdCompaction(model)
 	if p == nil {
 		return nil

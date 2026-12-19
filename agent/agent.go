@@ -279,6 +279,7 @@ func (a *Agent) createLoopConfig(io protocol.RunIO, skipInitialSteeringPoll bool
 		GetSteeringMessages: steering,
 		GetFollowUpMessages: func() []ai.Message { return a.drain(true) },
 		HasQueuedMessages:   a.HasQueuedMessages,
+		HasSteeringMessages: a.HasSteeringMessages,
 		ToolExecution:       a.opts.ToolExecution,
 		BeforeToolCall:      a.beforeToolCall(io.Approve),
 		AfterToolCall:       a.opts.AfterToolCall,
@@ -404,6 +405,17 @@ func (a *Agent) HasQueuedMessages() bool {
 	a.queueMu.Lock()
 	defer a.queueMu.Unlock()
 	return len(a.queue) > 0
+}
+
+func (a *Agent) HasSteeringMessages() bool {
+	a.queueMu.Lock()
+	defer a.queueMu.Unlock()
+	for _, q := range a.queue {
+		if !q.FollowUp {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *Agent) QueuedMessages() []QueuedMessage {

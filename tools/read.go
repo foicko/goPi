@@ -158,16 +158,24 @@ func executeRead(ctx context.Context, e env.Env, o ReadOptions, path string, off
 		endLineDisplay := startLineDisplay + tr.OutputLines - 1
 		nextOffset := endLineDisplay + 1
 		text = tr.Content
+		totalDesc := fmt.Sprintf("of %d", sel.totalFileLines)
+		if sel.moreLinesBeyondScan {
+			totalDesc = fmt.Sprintf("of %d+", sel.totalFileLines)
+		}
 		if tr.TruncatedBy == TruncatedByLines {
-			text += fmt.Sprintf("\n\n[Showing lines %d-%d of %d. Use offset=%d to continue.]", startLineDisplay, endLineDisplay, sel.totalFileLines, nextOffset)
+			text += fmt.Sprintf("\n\n[Showing lines %d-%d %s. Use offset=%d to continue.]", startLineDisplay, endLineDisplay, totalDesc, nextOffset)
 		} else {
-			text += fmt.Sprintf("\n\n[Showing lines %d-%d of %d (%s limit). Use offset=%d to continue.]", startLineDisplay, endLineDisplay, sel.totalFileLines, FormatSize(DefaultMaxBytes), nextOffset)
+			text += fmt.Sprintf("\n\n[Showing lines %d-%d %s (%s limit). Use offset=%d to continue.]", startLineDisplay, endLineDisplay, totalDesc, FormatSize(DefaultMaxBytes), nextOffset)
 		}
 		details = ReadDetails{Truncation: &tr}
-	case sel.userLimitedLines >= 0 && startLine+sel.userLimitedLines < sel.totalFileLines:
-		remaining := sel.totalFileLines - (startLine + sel.userLimitedLines)
+	case sel.userLimitedLines >= 0 && (sel.moreLinesBeyondScan || startLine+sel.userLimitedLines < sel.totalFileLines):
 		nextOffset := startLine + sel.userLimitedLines + 1
-		text = fmt.Sprintf("%s\n\n[%d more lines in file. Use offset=%d to continue.]", tr.Content, remaining, nextOffset)
+		if sel.moreLinesBeyondScan {
+			text = fmt.Sprintf("%s\n\n[More lines in file (%d+ total). Use offset=%d to continue.]", tr.Content, sel.totalFileLines, nextOffset)
+		} else {
+			remaining := sel.totalFileLines - (startLine + sel.userLimitedLines)
+			text = fmt.Sprintf("%s\n\n[%d more lines in file. Use offset=%d to continue.]", tr.Content, remaining, nextOffset)
+		}
 	default:
 		text = tr.Content
 	}
@@ -179,15 +187,20 @@ func executeRead(ctx context.Context, e env.Env, o ReadOptions, path string, off
 	return r, nil
 }
 
+const readLineCountScanCap = 4 * 1024 * 1024
+
 type selectedLines struct {
-	totalFileLines   int
-	truncation       Truncation
-	firstLineBytes   int
-	userLimitedLines int
+	totalFileLines      int
+	moreLinesBeyondScan bool
+	truncation          Truncation
+	firstLineBytes      int
+	userLimitedLines    int
 }
 
 func selectLines(ctx context.Context, reader *bufio.Reader, startLine int, limit *float64) (selectedLines, error) {
 	lines, selected, lineBytes, firstLineBytes, totalBytes := 0, 0, 0, 0, 0
+	postSelectionBytes := 0
+	moreLinesBeyondScan := false
 	var prefix strings.Builder
 	for {
 		if err := ctx.Err(); err != nil {
@@ -197,7 +210,8 @@ func selectLines(ctx context.Context, reader *bufio.Reader, startLine int, limit
 		if err != nil && err != bufio.ErrBufferFull && err != io.EOF {
 			return selectedLines{}, err
 		}
-		if lines >= startLine && (limit == nil || float64(selected) < math.Trunc(*limit)) {
+		withinLimit := limit == nil || float64(selected) < math.Trunc(*limit)
+		if lines >= startLine && withinLimit {
 			text := part
 			if err == nil {
 				text = part[:len(part)-1]
@@ -220,11 +234,17 @@ func selectLines(ctx context.Context, reader *bufio.Reader, startLine int, limit
 				selected++
 				lineBytes = 0
 			}
+		} else if lines >= startLine && (selected > DefaultMaxLines || !withinLimit || prefix.Len() > DefaultMaxBytes) {
+			postSelectionBytes += len(part)
 		}
 		if err != bufio.ErrBufferFull {
 			lines++
 		}
 		if err == io.EOF {
+			break
+		}
+		if postSelectionBytes >= readLineCountScanCap {
+			moreLinesBeyondScan = true
 			break
 		}
 	}
@@ -238,7 +258,13 @@ func selectLines(ctx context.Context, reader *bufio.Reader, startLine int, limit
 	if limit != nil {
 		userLimited = selected
 	}
-	return selectedLines{totalFileLines: lines, truncation: tr, firstLineBytes: firstLineBytes, userLimitedLines: userLimited}, nil
+	return selectedLines{
+		totalFileLines:      lines,
+		moreLinesBeyondScan: moreLinesBeyondScan,
+		truncation:          tr,
+		firstLineBytes:      firstLineBytes,
+		userLimitedLines:    userLimited,
+	}, nil
 }
 
 func detectImageMimeType(data []byte) string {

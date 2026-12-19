@@ -51,6 +51,11 @@ type wireEvent struct {
 	Response    *wireResponse   `json:"response"`
 	Code        string          `json:"code"`
 	Message     string          `json:"message"`
+	Error       *struct {
+		Code    string `json:"code"`
+		Type    string `json:"type"`
+		Message string `json:"message"`
+	} `json:"error"`
 }
 
 type wireItem struct {
@@ -158,7 +163,15 @@ func (t *translator) handle(ev sse.Event) error {
 		}
 
 	case "error":
-		return fmt.Errorf("Error Code %s: %s", w.Code, w.Message)
+		code, msg := w.Code, w.Message
+		if w.Error != nil {
+			code = or(code, w.Error.Code, w.Error.Type)
+			msg = or(msg, w.Error.Message)
+		}
+		if code == "" && msg == "" {
+			return errors.New(strings.TrimSpace(ev.Data))
+		}
+		return fmt.Errorf("Error Code %s: %s", code, msg)
 
 	case "response.failed":
 		t.terminal = true

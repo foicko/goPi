@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"syscall"
@@ -51,7 +52,7 @@ func main() {
 }
 
 func run() int {
-	if runtime.GOOS == "windows" && (len(os.Args) == 1 || len(os.Args) == 2 && os.Args[1] == ".") {
+	if runtime.GOOS == "windows" && shouldLaunchDesktop(os.Args[1:]) {
 		if err := launchDesktop(); err != nil {
 			fmt.Fprintln(os.Stderr, "gopi: 启动桌面端失败：", err)
 			return 1
@@ -59,7 +60,9 @@ func run() int {
 		return 0
 	}
 	var c options
+	var showVersion bool
 	defaultPath, _ := config.DefaultPath()
+	flag.BoolVar(&showVersion, "version", false, "打印版本信息")
 	flag.StringVar(&c.model, "model", "", "用哪个模型：设置里的 模型ID 或 服务商ID/模型ID（默认是设置里的默认模型）")
 	flag.StringVar(&c.baseURL, "base-url", "", "临时指定接口地址（和 -api、-model 一起组成一个只在这次启动里有效的服务商）")
 	flag.StringVar(&c.api, "api", "", "临时指定接口协议：anthropic-messages 或 openai-responses（同 -base-url）")
@@ -83,9 +86,17 @@ func run() int {
 	flag.BoolVar(&rpc, "rpc", false, "RPC 模式（pi 的 --mode rpc）：从 stdin 读 JSONL 命令，往 stdout 写回应和事件，供桌面端、IDE 插件等宿主程序驱动")
 	flag.Parse()
 
+	if showVersion {
+		fmt.Println(buildVersion())
+		return 0
+	}
 	if !rpc {
-		fmt.Fprintln(os.Stderr, "gopi: 用法：gopi 打开桌面端，gopi -rpc 启动 JSONL 子进程")
+		fmt.Fprintln(os.Stderr, "gopi: 用法：gopi [目录] 打开桌面端，gopi -rpc 启动 JSONL 子进程")
 		flag.PrintDefaults()
+		return 2
+	}
+	if c.maxTokens < 0 {
+		fmt.Fprintf(os.Stderr, "gopi: -max-tokens 不能为负数（%d）\n", c.maxTokens)
 		return 2
 	}
 	for _, n := range toolList(c) {
@@ -106,6 +117,47 @@ func run() int {
 
 	defer tools.StopBackgroundJobs()
 	return rpcMode(ctx, c, store)
+}
+
+func shouldLaunchDesktop(args []string) bool {
+	if len(args) == 0 {
+		return true
+	}
+	if len(args) == 1 && !strings.HasPrefix(args[0], "-") {
+		if args[0] == "." {
+			return true
+		}
+		if info, err := os.Stat(args[0]); err == nil && info.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+func buildVersion() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return "gopi (dev)"
+	}
+	var rev, dirty string
+	for _, s := range info.Settings {
+		switch s.Key {
+		case "vcs.revision":
+			if len(s.Value) > 7 {
+				rev = s.Value[:7]
+			} else {
+				rev = s.Value
+			}
+		case "vcs.modified":
+			if s.Value == "true" {
+				dirty = "-dirty"
+			}
+		}
+	}
+	if rev != "" {
+		return fmt.Sprintf("gopi %s%s (%s)", rev, dirty, runtime.Version())
+	}
+	return fmt.Sprintf("gopi %s (%s)", info.Main.Version, runtime.Version())
 }
 
 func launchDesktop() error {

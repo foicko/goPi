@@ -302,11 +302,15 @@ func (m *mode) handle(ctx context.Context, cmd Command) (resp Response, ok bool)
 		if cmd.Archived == nil {
 			return fail(id, t, errors.New("archived is required")), true
 		}
-		core := m.session()
+		m.mu.Lock()
+		core := m.runner.Core()
 		if cmd.SessionID == "" || core.Session().ID() != cmd.SessionID {
+			m.mu.Unlock()
 			return fail(id, t, errors.New("会话已经切换，请重试")), true
 		}
-		if err := core.SetArchived(*cmd.Archived); err != nil {
+		err := core.SetArchived(*cmd.Archived)
+		m.mu.Unlock()
+		if err != nil {
 			return fail(id, t, err), true
 		}
 		return success(id, t, nil), true

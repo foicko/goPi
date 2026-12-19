@@ -97,3 +97,14 @@ func TestTextSignatureRoundTrip(t *testing.T) {
 		t.Fatalf("legacy = %s %s", id, phase)
 	}
 }
+
+func TestPromptCacheKeyAndReasoningNoneOmission(t *testing.T) {
+	o3 := ai.Model{ID: "o3-mini", API: ai.APIOpenAIResponses, Provider: "openai", Reasoning: true}
+	req := buildRequest(o3, ai.Context{}, ai.StreamOptions{SessionID: "sess_123"})
+	if req.PromptCacheKey != "sess_123" {
+		t.Fatalf("prompt_cache_key = %q, want sess_123", req.PromptCacheKey)
+	}
+	if req.Reasoning != nil {
+		t.Fatalf("o3-mini with ThinkingOff should omit reasoning, got %+v", req.Reasoning)
+	}
+}

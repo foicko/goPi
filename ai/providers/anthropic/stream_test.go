@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"gopi/ai"
+	"gopi/ai/sse"
 )
 
 func runTranslator(t *testing.T, file string) (*ai.AssistantMessage, []ai.Event) {
@@ -151,5 +152,28 @@ func TestMapStopReason(t *testing.T) {
 	}
 	if _, _, err := mapStopReason("something_new"); err == nil {
 		t.Error("unknown stop reason should be an error")
+	}
+}
+
+func TestFallbackToDataTypeWithoutSSEEventHeader(t *testing.T) {
+	out := &ai.AssistantMessage{}
+	tr := newTranslator(out, func(ai.Event) bool { return true })
+	for _, data := range []string{
+		`{"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":10,"output_tokens":0}}}`,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}`,
+		`{"type":"content_block_stop","index":0}`,
+		`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}`,
+		`{"type":"message_stop"}`,
+	} {
+		if err := tr.handle(sse.Event{Data: data}); err != nil {
+			t.Fatalf("handle(%s): %v", data, err)
+		}
+	}
+	if err := tr.finish(); err != nil {
+		t.Fatalf("finish: %v", err)
+	}
+	if out.Text() != "hi" || out.StopReason != ai.StopReasonStop {
+		t.Fatalf("out = %+v", out)
 	}
 }

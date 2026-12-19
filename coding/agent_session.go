@@ -81,7 +81,9 @@ func NewSession(o Options, sm *session.Manager, retry ai.RetryPolicy) (*AgentSes
 	ctx := sm.BuildSessionContext()
 	saved := o
 	saved.Messages = nil
+	saved.SessionID = ""
 	o.Messages = ctx.Messages
+	o.SessionID = sm.ID()
 	a, prompt, err := newAgent(o, newSessionMessageTool(sm))
 	if err != nil {
 		return nil, err

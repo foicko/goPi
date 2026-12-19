@@ -21,6 +21,7 @@ type Options struct {
 
 	ThinkingLevel ai.ThinkingLevel
 	MaxTokens     int
+	SessionID     string
 	ToolExecution agent.ToolExecutionMode
 	Messages      []ai.Message
 	Tools         []string
@@ -166,7 +167,7 @@ func newAgent(o Options, historyTool *agent.Tool) (*agent.Agent, SystemPromptOpt
 		Tools:         toolList,
 		Messages:      o.Messages,
 		Provider:      o.Provider,
-		StreamOptions: ai.StreamOptions{MaxTokens: o.MaxTokens},
+		StreamOptions: ai.StreamOptions{MaxTokens: o.MaxTokens, SessionID: o.SessionID},
 		ToolExecution: o.ToolExecution,
 	})
 	return a, prompt, nil

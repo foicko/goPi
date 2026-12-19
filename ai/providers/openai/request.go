@@ -20,6 +20,7 @@ type request struct {
 	Input           []any      `json:"input"`
 	Stream          bool       `json:"stream"`
 	Store           bool       `json:"store"`
+	PromptCacheKey  string     `json:"prompt_cache_key,omitempty"`
 	MaxOutputTokens int        `json:"max_output_tokens,omitempty"`
 	Tools           []tool     `json:"tools,omitempty"`
 	Reasoning       *reasoning `json:"reasoning,omitempty"`
@@ -81,10 +82,11 @@ type functionCallOutput struct {
 
 func buildRequest(model ai.Model, c ai.Context, opts ai.StreamOptions) *request {
 	req := &request{
-		Model:  model.ID,
-		Input:  convertMessages(model, c),
-		Stream: true,
-		Store:  false,
+		Model:          model.ID,
+		Input:          convertMessages(model, c),
+		Stream:         true,
+		Store:          false,
+		PromptCacheKey: opts.SessionID,
 	}
 	if n := firstPositive(opts.MaxTokens, model.MaxTokens); n > 0 {
 		req.MaxOutputTokens = max(n, minOutputTokens)
@@ -96,11 +98,21 @@ func buildRequest(model ai.Model, c ai.Context, opts ai.StreamOptions) *request 
 		if opts.Reasoning != "" && opts.Reasoning != ai.ThinkingOff {
 			req.Reasoning = &reasoning{Effort: string(opts.Reasoning), Summary: "auto"}
 			req.Include = []string{"reasoning.encrypted_content"}
-		} else {
+		} else if supportsReasoningNone(model.ID) {
 			req.Reasoning = &reasoning{Effort: "none"}
 		}
 	}
 	return req
+}
+
+func supportsReasoningNone(modelID string) bool {
+	id := strings.ToLower(strings.TrimSpace(modelID))
+	for _, prefix := range []string{"o1", "o3", "o4"} {
+		if id == prefix || strings.HasPrefix(id, prefix+"-") {
+			return false
+		}
+	}
+	return true
 }
 
 func convertMessages(model ai.Model, c ai.Context) []any {

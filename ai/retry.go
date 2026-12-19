@@ -109,7 +109,7 @@ var retryableProviderErrorPattern = regexp.MustCompile(`(?i)` + join(
 	`model is at capacity`,
 	`rate.?limit`,
 	`too many requests`,
-	`(?:^|\bHTTP\s+|API error \()(?:429|500|502|503|504|520|524|529)\b`,
+	`(?:^|\bHTTP\s+|API error \()(?:408|429|500|502|503|504|520|522|524|529)\b`,
 	`service.?(?:is.?)?(?:temporarily.?)?unavailable`,
 	`server.?error`,
 	`internal.?error`,

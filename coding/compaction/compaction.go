@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"unicode/utf8"
 
 	"gopi/ai"
 	"gopi/session"
@@ -107,7 +106,7 @@ func contentChars(content []ai.Content) int {
 	for _, c := range content {
 		switch c := c.(type) {
 		case ai.TextContent:
-			n += utf8.RuneCountInString(c.Text)
+			n += len(c.Text)
 		case ai.ImageContent:
 			n += estimatedImageChars
 		}
@@ -126,11 +125,11 @@ func EstimateTokens(m ai.Message) int {
 		for _, c := range m.Content {
 			switch c := c.(type) {
 			case ai.TextContent:
-				chars += utf8.RuneCountInString(c.Text)
+				chars += len(c.Text)
 			case ai.ThinkingContent:
-				chars += utf8.RuneCountInString(c.Thinking)
+				chars += len(c.Thinking)
 			case ai.ToolCall:
-				chars += utf8.RuneCountInString(c.Name) + len(c.Arguments)
+				chars += len(c.Name) + len(c.Arguments)
 			}
 		}
 	}

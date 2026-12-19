@@ -123,6 +123,15 @@ func TestPromptTemplates(t *testing.T) {
 			t.Fatalf("description = %q", tpl.Description)
 		}
 	}
+
+	projDir := filepath.Join(t.TempDir(), "proj")
+	globalDir := filepath.Join(t.TempDir(), "global")
+	writeFile(t, filepath.Join(projDir, ".gopi", "prompts", "dup.md"), "project version")
+	writeFile(t, filepath.Join(globalDir, "prompts", "dup.md"), "global version")
+	deduped, diags := LoadPromptTemplates(PromptTemplateDirs(projDir, globalDir))
+	if len(deduped) != 1 || deduped[0].Content != "project version" || len(diags) != 1 {
+		t.Fatalf("deduped = %+v diags = %+v", deduped, diags)
+	}
 }
 
 func TestAgentSessionExpandsInputAndKeepsImages(t *testing.T) {

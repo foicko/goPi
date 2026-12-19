@@ -92,11 +92,24 @@ type apiError struct {
 }
 
 func (t *translator) handle(ev sse.Event) error {
-	switch ev.Event {
+	var w wireEvent
+	eventType := ev.Event
+	if eventType == "" {
+		if strings.TrimSpace(ev.Data) == "" {
+			return nil
+		}
+		if err := json.Unmarshal([]byte(ev.Data), &w); err != nil {
+			return fmt.Errorf("could not parse Anthropic SSE event: %w; data=%s", err, ev.Data)
+		}
+		eventType = w.Type
+	}
+	switch eventType {
 	case "message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop":
 	case "error":
-		var w wireEvent
-		if json.Unmarshal([]byte(ev.Data), &w) == nil && w.Error != nil {
+		if ev.Event != "" {
+			_ = json.Unmarshal([]byte(ev.Data), &w)
+		}
+		if w.Error != nil {
 			return fmt.Errorf("%s: %s", w.Error.Type, w.Error.Message)
 		}
 		return errors.New(ev.Data)
@@ -104,12 +117,13 @@ func (t *translator) handle(ev sse.Event) error {
 		return nil
 	}
 
-	var w wireEvent
-	if err := json.Unmarshal([]byte(ev.Data), &w); err != nil {
-		return fmt.Errorf("could not parse Anthropic SSE event %s: %w; data=%s", ev.Event, err, ev.Data)
+	if ev.Event != "" {
+		if err := json.Unmarshal([]byte(ev.Data), &w); err != nil {
+			return fmt.Errorf("could not parse Anthropic SSE event %s: %w; data=%s", eventType, err, ev.Data)
+		}
 	}
 
-	switch ev.Event {
+	switch eventType {
 	case "message_start":
 		t.sawStart = true
 		if w.Message != nil {

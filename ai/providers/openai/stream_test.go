@@ -22,3 +22,11 @@ func TestInvalidOutputItem(t *testing.T) {
 		t.Fatal("duplicate index")
 	}
 }
+
+func TestNestedErrorEvent(t *testing.T) {
+	tr := newTranslator(&ai.AssistantMessage{}, func(ai.Event) bool { return true })
+	err := tr.handle(sse.Event{Data: `{"type":"error","error":{"code":"rate_limit_exceeded","message":"Slow down"}}`})
+	if err == nil || err.Error() != "Error Code rate_limit_exceeded: Slow down" {
+		t.Fatalf("got %v", err)
+	}
+}

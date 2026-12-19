@@ -67,7 +67,7 @@ func settingsProvider(showRaw bool) ai.Provider {
 }
 
 func noKeyError(r config.Resolved) error {
-	return fmt.Errorf("服务商 %s 还没有 API key：点左下角的「设置」填写", r.ProviderName)
+	return fmt.Errorf("服务商 %s 还没有 API key：请在「设置」或 settings.json 中填写", r.ProviderName)
 }
 
 // Only operations that depend on live model settings override AgentSession methods.
@@ -221,7 +221,30 @@ func (h *rpcHost) DiscoverModels(ctx context.Context, req rpc.DiscoverRequest) (
 	}
 	out := make([]config.Model, 0, len(infos))
 	for _, in := range infos {
-		out = append(out, config.Model{ID: in.ID, Name: in.Name, ContextWindow: in.ContextWindow, MaxTokens: in.MaxTokens, Input: in.Input})
+		out = append(out, config.Model{
+			ID:            in.ID,
+			Name:          in.Name,
+			Reasoning:     likelyReasoningModel(in.ID),
+			ContextWindow: in.ContextWindow,
+			MaxTokens:     in.MaxTokens,
+			Input:         in.Input,
+		})
 	}
 	return out, nil
+}
+
+func likelyReasoningModel(id string) bool {
+	s := strings.ToLower(strings.TrimSpace(id))
+	for _, prefix := range []string{
+		"o1", "o3", "o4",
+		"gpt-5", "gpt-6",
+		"claude-3-7", "claude-3.7", "claude-4", "claude-sonnet-4", "claude-opus-4", "claude-opus-5", "claude-haiku-4",
+		"deepseek-r1", "deepseek-reasoner", "deepseek-v4",
+		"qwq", "qwen3", "gemini-2.5", "gemini-3",
+	} {
+		if s == prefix || strings.HasPrefix(s, prefix+"-") || strings.HasPrefix(s, prefix+".") || strings.Contains(s, "reasoner") || strings.Contains(s, "thinking") {
+			return true
+		}
+	}
+	return false
 }

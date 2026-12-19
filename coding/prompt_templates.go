@@ -18,11 +18,11 @@ type PromptTemplate struct {
 }
 
 func PromptTemplateDirs(cwd, agentDir string) []string {
-	var dirs []string
+	dirs := []string{filepath.Join(cwd, ".gopi", "prompts")}
 	if agentDir != "" {
 		dirs = append(dirs, filepath.Join(agentDir, "prompts"))
 	}
-	return append(dirs, filepath.Join(cwd, ".gopi", "prompts"))
+	return dirs
 }
 
 func LoadPromptTemplates(dirs []string) ([]PromptTemplate, []Diagnostic) {
@@ -47,9 +47,9 @@ func LoadPromptTemplates(dirs []string) ([]PromptTemplate, []Diagnostic) {
 			}
 			if first, ok := seen[t.Name]; ok {
 				diags = append(diags, Diagnostic{Message: "name \"" + t.Name + "\" collision (using " + first + ")", Path: p})
-			} else {
-				seen[t.Name] = p
+				continue
 			}
+			seen[t.Name] = p
 			out = append(out, t)
 		}
 	}

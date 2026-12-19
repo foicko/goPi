@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"gopi/ai"
 	"gopi/internal/filelock"
@@ -122,6 +123,13 @@ var ThinkingLevels = []ai.ThinkingLevel{ai.ThinkingOff, ai.ThinkingLow, ai.Think
 
 func validThinking(l ai.ThinkingLevel) bool { return slices.Contains(ThinkingLevels, l) }
 
+type statCache struct {
+	valid    bool
+	size     int64
+	modTime  time.Time
+	loadedAt time.Time
+}
+
 type Store struct {
 	path      string
 	ov        Overrides
@@ -130,6 +138,7 @@ type Store struct {
 	mu    sync.Mutex
 	saved Settings
 	cli   *Provider
+	cache statCache
 }
 
 func DefaultPath() (string, error) {
@@ -183,10 +192,20 @@ func lockSettings(path string) (*os.File, error) {
 // On Windows even a short-lived reader can prevent atomic replacement.
 // The writer already holds the same lock across its read-modify-write.
 func (s *Store) reloadLocked() error {
+	info, statErr := os.Stat(s.path)
+	if errors.Is(statErr, fs.ErrNotExist) {
+		s.cache = statCache{}
+		return s.loadSnapshot(nil, statErr)
+	}
+	// Skip locking and reparsing when the file's size and mtime match and
+	// the previous load happened well after mtime (avoids racy same-tick writes).
+	if statErr == nil && s.cache.valid &&
+		info.Size() == s.cache.size &&
+		info.ModTime().Equal(s.cache.modTime) &&
+		s.cache.loadedAt.Sub(info.ModTime()) >= time.Second {
+		return nil
+	}
 	if runtime.GOOS == "windows" {
-		if _, err := os.Stat(s.path); errors.Is(err, fs.ErrNotExist) {
-			return s.loadSnapshot(nil, err)
-		}
 		lock, err := lockSettings(s.path)
 		if err == nil {
 			defer lock.Close()
@@ -194,7 +213,18 @@ func (s *Store) reloadLocked() error {
 			return err
 		}
 	}
-	return s.loadSnapshot(os.ReadFile(s.path))
+	info, _ = os.Stat(s.path)
+	data, err := os.ReadFile(s.path)
+	if err := s.loadSnapshot(data, err); err != nil {
+		s.cache = statCache{}
+		return err
+	}
+	if info != nil {
+		s.cache = statCache{valid: true, size: info.Size(), modTime: info.ModTime(), loadedAt: time.Now()}
+	} else {
+		s.cache = statCache{}
+	}
+	return nil
 }
 
 func (s *Store) loadSnapshot(data []byte, err error) error {
@@ -279,7 +309,7 @@ func envProvider() Provider {
 
 func defaultBaseURL(api string) string {
 	if api == ai.APIOpenAIResponses {
-		return "https://api.openai.com/v1"
+		return strings.TrimRight(envOr("OPENAI_BASE_URL", "https://api.openai.com/v1"), "/")
 	}
 	return strings.TrimRight(envOr("ANTHROPIC_BASE_URL", "https://api.anthropic.com"), "/")
 }
@@ -436,6 +466,7 @@ type Public struct {
 	SessionTitles        bool             `json:"sessionTitles"`
 	SystemPrompt         string           `json:"systemPrompt"`
 	ApprovalMode         string           `json:"approvalMode"`
+	LoadError            string           `json:"loadError,omitempty"`
 }
 
 type PublicProvider struct {
@@ -461,6 +492,7 @@ func (s *Store) Public() Public {
 		SystemPrompt: s.saved.SystemPrompt, ApprovalMode: normalizeApprovalMode(s.saved.ApprovalMode)}
 	if reloadErr != nil {
 		out.ApprovalMode = ApprovalModeDefault
+		out.LoadError = reloadErr.Error()
 	}
 	for _, p := range s.providersLocked() {
 		pp := PublicProvider{ID: p.ID, Name: p.DisplayName(), API: p.API, BaseURL: p.BaseURL, Transient: p.ID == cliProviderID, APIKeyEnv: envName(p.APIKey)}
@@ -616,6 +648,11 @@ func (s *Store) update(change func(next *Settings) error) error {
 		return fmt.Errorf("保存设置文件失败：%w", err)
 	}
 	s.saved = next
+	if info, err := os.Stat(s.path); err == nil {
+		s.cache = statCache{valid: true, size: info.Size(), modTime: info.ModTime(), loadedAt: time.Now()}
+	} else {
+		s.cache = statCache{}
+	}
 	if s.cli != nil {
 		if p, err := s.cliProvider(); err == nil {
 			s.cli = &p

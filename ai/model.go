@@ -50,6 +50,7 @@ const (
 type StreamOptions struct {
 	MaxTokens int
 	Reasoning ThinkingLevel
+	SessionID string
 
 	OnRequest func(body []byte)
 }

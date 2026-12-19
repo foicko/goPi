@@ -604,3 +604,53 @@ func TestDuplicatePendingCalls(t *testing.T) {
 		t.Fatal(a.State().PendingToolCalls)
 	}
 }
+
+func TestParallelSegmentAndSteeringShortCircuit(t *testing.T) {
+	// Two parallel read tools before a sequential tool must still run concurrently,
+	// and a steering message queued during the sequential tool must skip remaining calls.
+	readBStarted := make(chan struct{})
+	readA := funcTool("read_a", func(ctx context.Context, _ json.RawMessage, _ ToolUpdateFunc) (ToolResult, error) {
+		select {
+		case <-readBStarted:
+		case <-time.After(time.Second):
+			return ToolResult{}, errors.New("read_a and read_b did not run in parallel")
+		}
+		return text("A"), nil
+	})
+	readB := funcTool("read_b", func(ctx context.Context, _ json.RawMessage, _ ToolUpdateFunc) (ToolResult, error) {
+		close(readBStarted)
+		return text("B"), nil
+	})
+	var a *Agent
+	seq2Ran := false
+	seq1 := funcTool("seq1", func(ctx context.Context, _ json.RawMessage, _ ToolUpdateFunc) (ToolResult, error) {
+		a.Steer(userMsg("change direction"))
+		return text("S1"), nil
+	})
+	seq1.ExecutionMode = ToolExecutionSequential
+	seq2 := funcTool("seq2", func(ctx context.Context, _ json.RawMessage, _ ToolUpdateFunc) (ToolResult, error) {
+		seq2Ran = true
+		return text("S2"), nil
+	})
+	seq2.ExecutionMode = ToolExecutionSequential
+
+	p := faux.New(
+		faux.Reply(faux.Message(
+			faux.ToolCall("read_a", nil),
+			faux.ToolCall("read_b", nil),
+			faux.ToolCall("seq1", nil),
+			faux.ToolCall("seq2", nil),
+		)),
+		faux.Reply(faux.Message(faux.Text("redirected"))),
+	)
+	a = newAgent(p, readA, readB, seq1, seq2)
+	rec := runChecked(t, context.Background(), a, "go", nil)
+	if seq2Ran {
+		t.Fatal("seq2 should have been skipped after steering")
+	}
+	rs := toolResults(t, rec)
+	if len(rs) != 4 || rs[0].IsError || rs[1].IsError || rs[2].IsError || !rs[3].IsError || resultText(rs[3]) != msgSkippedSteering {
+		t.Fatalf("unexpected tool results: %+v", rs)
+	}
+	assertNoOrphanToolCalls(t, a.State().Messages)
+}

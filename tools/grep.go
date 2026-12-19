@@ -161,37 +161,40 @@ func (g *grepState) searchFile(ctx context.Context, e env.Env, abs, display stri
 	afterRemaining := 0
 	lineNum := 0
 
+	var lineBuf []byte
 	for {
 		if g.done || ctx.Err() != nil {
 			return
 		}
-		line, err := grepLine(ctx, r)
+		raw, err := grepLineBytes(ctx, r, lineBuf[:0])
 		if err == bufio.ErrBufferFull {
 			g.skipped = true
 			lineNum++
 			beforeHead, beforeCount, afterRemaining = 0, 0, 0
 			continue
 		}
-		if line != "" || err == nil {
+		if len(raw) > 0 || err == nil {
 			lineNum++
-			line = strings.TrimSuffix(line, "\n")
-			line = strings.TrimSuffix(line, "\r")
+			raw = bytes.TrimSuffix(raw, []byte{'\n'})
+			raw = bytes.TrimSuffix(raw, []byte{'\r'})
 
-			if re.MatchString(line) {
+			if re.Match(raw) {
 				for k := 0; k < beforeCount; k++ {
 					bl := before[(beforeHead+k)%len(before)]
 					g.event(display, bl.num, bl.text, false)
 				}
 				beforeHead, beforeCount = 0, 0
-				g.event(display, lineNum, line, true)
+				g.event(display, lineNum, string(raw), true)
 				afterRemaining = g.context
 			} else if afterRemaining > 0 {
-				g.event(display, lineNum, line, false)
+				g.event(display, lineNum, string(raw), false)
 				afterRemaining--
 			} else if len(before) > 0 {
-				if len(line) > 4*GrepMaxLineLength {
-					line = strings.Clone(line[:4*GrepMaxLineLength])
+				kept := raw
+				if len(kept) > 4*GrepMaxLineLength {
+					kept = kept[:4*GrepMaxLineLength]
 				}
+				line := string(kept)
 				if beforeCount < len(before) {
 					before[(beforeHead+beforeCount)%len(before)] = numberedLine{num: lineNum, text: line}
 					beforeCount++
@@ -201,6 +204,9 @@ func (g *grepState) searchFile(ctx context.Context, e env.Env, abs, display stri
 				}
 			}
 		}
+		if cap(raw) <= 64*1024 {
+			lineBuf = raw
+		}
 		if err != nil {
 			return
 		}
@@ -208,25 +214,24 @@ func (g *grepState) searchFile(ctx context.Context, e env.Env, abs, display stri
 }
 
 // Discard the rest of an overlong line before resuming the search.
-func grepLine(ctx context.Context, r *bufio.Reader) (string, error) {
-	var buf []byte
+func grepLineBytes(ctx context.Context, r *bufio.Reader, buf []byte) ([]byte, error) {
 	for ctx.Err() == nil {
 		part, err := r.ReadSlice('\n')
 		if len(buf)+len(part) > maxGrepLine {
 			for err == bufio.ErrBufferFull && ctx.Err() == nil {
 				_, err = r.ReadSlice('\n')
 			}
-			return "", bufio.ErrBufferFull
+			return nil, bufio.ErrBufferFull
 		}
 		if len(buf) == 0 && err != bufio.ErrBufferFull {
-			return string(part), err
+			return part, err
 		}
 		buf = append(buf, part...)
 		if err != bufio.ErrBufferFull {
-			return string(buf), err
+			return buf, err
 		}
 	}
-	return "", ctx.Err()
+	return nil, ctx.Err()
 }
 
 type grepGlob struct {
@@ -321,7 +326,13 @@ func executeGrep(ctx context.Context, e env.Env, p grepParams) (agent.ToolResult
 				}
 				return nil
 			}
-			if !d.Type().IsRegular() || filter != nil && filter.matches(rel) == filter.negate {
+			isRegular := d.Type().IsRegular()
+			if !isRegular && d.Type()&fs.ModeSymlink != 0 {
+				if st, stErr := e.Stat(ctx, joinPath(searchPath, rel)); stErr == nil && st.Mode().IsRegular() {
+					isRegular = true
+				}
+			}
+			if !isRegular || filter != nil && filter.matches(rel) == filter.negate {
 				return nil
 			}
 			g.searchFile(ctx, e, joinPath(searchPath, rel), rel, re)

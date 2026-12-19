@@ -184,29 +184,37 @@ func (m *mode) manageSession(ctx context.Context, cmd Command) Response {
 		}
 	}
 	m.mu.Lock()
-	running := m.running
-	m.mu.Unlock()
-	if running {
+	if m.running {
+		m.mu.Unlock()
 		return fail(id, t, errRunning)
+	}
+	if m.runner.Core().Session() != current {
+		m.mu.Unlock()
+		return fail(id, t, errors.New("会话已经切换，请重试"))
 	}
 	var err error
 	switch cmd.Action {
 	case "rename":
 		if strings.TrimSpace(cmd.Name) == "" {
+			m.mu.Unlock()
 			return fail(id, t, errors.New("会话名称不能为空"))
 		}
-		m.mu.Lock()
 		_, err = current.AppendSessionInfo(cmd.Name)
 		m.mu.Unlock()
 	case "archive":
 		if cmd.Archived == nil {
+			m.mu.Unlock()
 			return fail(id, t, errors.New("archived is required"))
 		}
 		_, err = current.AppendArchived(*cmd.Archived)
+		m.mu.Unlock()
 	case "export":
 		// Markdown includes user and assistant text only. Keep tool results paged.
-		return success(id, t, map[string]string{"markdown": conversationMarkdown(current.Transcript())})
+		md := conversationMarkdown(current.Transcript())
+		m.mu.Unlock()
+		return success(id, t, map[string]string{"markdown": md})
 	default:
+		m.mu.Unlock()
 		return fail(id, t, errors.New("unknown session action"))
 	}
 	if err != nil {

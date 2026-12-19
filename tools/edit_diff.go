@@ -162,11 +162,12 @@ func originalOffset(original, folded string, offset int) (int, error) {
 	return start, nil
 }
 
-func matchEdit(original, folded, old, path string, index, total int) (int, int, error) {
+func matchEdit(original string, getFolded func() string, old, path string, index, total int) (int, int, error) {
 	exact, err := uniqueIndex(original, old, path, index, total)
 	if err != nil || exact >= 0 {
 		return exact, exact + len(old), err
 	}
+	folded := getFolded()
 	key := normalizeForFuzzyMatch(old)
 	i, err := uniqueIndex(folded, key, path, index, total)
 	if err != nil || i < 0 {
@@ -241,14 +242,22 @@ type appliedEdits struct {
 }
 
 func applyEditsToNormalizedContent(normalized string, edits []Edit, path string) (appliedEdits, error) {
-	folded := normalizeForFuzzyMatch(normalized)
+	var folded string
+	var foldedReady bool
+	getFolded := func() string {
+		if !foldedReady {
+			folded = normalizeForFuzzyMatch(normalized)
+			foldedReady = true
+		}
+		return folded
+	}
 	matched := make([]matchedEdit, 0, len(edits))
 	for i, e := range edits {
 		old := normalizeToLF(e.OldText)
 		if old == "" {
 			return appliedEdits{}, emptyOldTextError(path, i, len(edits))
 		}
-		start, end, err := matchEdit(normalized, folded, old, path, i, len(edits))
+		start, end, err := matchEdit(normalized, getFolded, old, path, i, len(edits))
 		if err != nil {
 			return appliedEdits{}, err
 		}

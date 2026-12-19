@@ -13,6 +13,7 @@ import (
 const (
 	msgOperationAborted = "Operation aborted"
 	msgToolBlocked      = "Tool execution was blocked"
+	msgSkippedSteering  = "Skipped due to queued user steering message."
 	msgTruncatedCall    = `Tool call "%s" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.`
 )
 
@@ -60,37 +61,105 @@ func failToolCallsFromTruncatedMessage(toolCalls []ai.ToolCall, emit EmitFunc) e
 
 func executeToolCalls(ctx context.Context, cur *Context, msg *ai.AssistantMessage, cfg *LoopConfig, emit EmitFunc) executedToolCallBatch {
 	toolCalls := msg.ToolCalls()
-	sequential := cfg.ToolExecution == ToolExecutionSequential
-	for _, tc := range toolCalls {
-		if t := findTool(cur.Tools, tc.Name); t != nil && t.ExecutionMode == ToolExecutionSequential {
-			sequential = true
-		}
-	}
-	if sequential {
+	if cfg.ToolExecution == ToolExecutionSequential {
 		return executeToolCallsSequential(ctx, cur, msg, toolCalls, cfg, emit)
 	}
-	return executeToolCallsParallel(ctx, cur, msg, toolCalls, cfg, emit)
+	// Partition consecutive parallel-capable calls from sequential ones so read-only
+	// calls run concurrently while stateful calls (shell, edit, write, ask_user)
+	// preserve ordering and recheck approval after prior calls finish.
+	var finals []finalizedOutcome
+	var messages []*ai.ToolResultMessage
+	i := 0
+	for i < len(toolCalls) {
+		if i > 0 && hasSteering(cfg) {
+			sk := skipRemainingToolCalls(toolCalls[i:], emit)
+			finals = append(finals, sk.finals...)
+			messages = append(messages, sk.messages...)
+			break
+		}
+		if isSequentialTool(cur.Tools, toolCalls[i].Name) {
+			fin, m := runSingleToolCall(ctx, cur, msg, toolCalls[i], cfg, emit)
+			finals = append(finals, fin)
+			messages = append(messages, m)
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(toolCalls) && !isSequentialTool(cur.Tools, toolCalls[j].Name) {
+			j++
+		}
+		if j-i == 1 {
+			fin, m := runSingleToolCall(ctx, cur, msg, toolCalls[i], cfg, emit)
+			finals = append(finals, fin)
+			messages = append(messages, m)
+		} else {
+			seg := executeToolCallsParallelSegment(ctx, cur, msg, toolCalls[i:j], cfg, emit)
+			finals = append(finals, seg.finals...)
+			messages = append(messages, seg.messages...)
+		}
+		i = j
+	}
+	return executedToolCallBatch{messages: messages, terminate: shouldTerminateToolBatch(finals)}
+}
+
+func isSequentialTool(tools []*Tool, name string) bool {
+	t := findTool(tools, name)
+	return t != nil && t.ExecutionMode == ToolExecutionSequential
+}
+
+func hasSteering(cfg *LoopConfig) bool {
+	return cfg.HasSteeringMessages != nil && cfg.HasSteeringMessages()
+}
+
+type toolSegmentResult struct {
+	finals   []finalizedOutcome
+	messages []*ai.ToolResultMessage
+}
+
+func skipRemainingToolCalls(toolCalls []ai.ToolCall, emit EmitFunc) toolSegmentResult {
+	var res toolSegmentResult
+	for _, tc := range toolCalls {
+		emit(ToolExecutionStart{ToolCallID: tc.ID, ToolName: tc.Name, Args: tc.Arguments})
+		fin := finalizedOutcome{toolCall: tc, result: createErrorToolResult(msgSkippedSteering), isError: true}
+		emitToolExecutionEnd(fin, emit)
+		m := createToolResultMessage(fin)
+		emitToolResultMessage(m, emit)
+		res.finals = append(res.finals, fin)
+		res.messages = append(res.messages, m)
+	}
+	return res
+}
+
+func runSingleToolCall(ctx context.Context, cur *Context, msg *ai.AssistantMessage, tc ai.ToolCall, cfg *LoopConfig, emit EmitFunc) (finalizedOutcome, *ai.ToolResultMessage) {
+	emit(ToolExecutionStart{ToolCallID: tc.ID, ToolName: tc.Name, Args: tc.Arguments})
+
+	var fin finalizedOutcome
+	prepared, immediate := prepareToolCall(ctx, cur, msg, tc, cfg)
+	if immediate != nil {
+		fin = finalizedOutcome{toolCall: tc, result: immediate.result, isError: immediate.isError}
+	} else {
+		executed := executePreparedToolCall(ctx, prepared, toolUpdateEmitter(tc, emit))
+		fin = finalizeExecutedToolCall(ctx, cur, msg, prepared, executed, cfg)
+	}
+
+	emitToolExecutionEnd(fin, emit)
+	m := createToolResultMessage(fin)
+	emitToolResultMessage(m, emit)
+	return fin, m
 }
 
 func executeToolCallsSequential(ctx context.Context, cur *Context, msg *ai.AssistantMessage, toolCalls []ai.ToolCall, cfg *LoopConfig, emit EmitFunc) executedToolCallBatch {
 	var finals []finalizedOutcome
 	var messages []*ai.ToolResultMessage
 
-	for _, tc := range toolCalls {
-		emit(ToolExecutionStart{ToolCallID: tc.ID, ToolName: tc.Name, Args: tc.Arguments})
-
-		var fin finalizedOutcome
-		prepared, immediate := prepareToolCall(ctx, cur, msg, tc, cfg)
-		if immediate != nil {
-			fin = finalizedOutcome{toolCall: tc, result: immediate.result, isError: immediate.isError}
-		} else {
-			executed := executePreparedToolCall(ctx, prepared, toolUpdateEmitter(tc, emit))
-			fin = finalizeExecutedToolCall(ctx, cur, msg, prepared, executed, cfg)
+	for i, tc := range toolCalls {
+		if i > 0 && hasSteering(cfg) {
+			sk := skipRemainingToolCalls(toolCalls[i:], emit)
+			finals = append(finals, sk.finals...)
+			messages = append(messages, sk.messages...)
+			break
 		}
-
-		emitToolExecutionEnd(fin, emit)
-		m := createToolResultMessage(fin)
-		emitToolResultMessage(m, emit)
+		fin, m := runSingleToolCall(ctx, cur, msg, tc, cfg, emit)
 		finals = append(finals, fin)
 		messages = append(messages, m)
 	}
@@ -98,7 +167,7 @@ func executeToolCallsSequential(ctx context.Context, cur *Context, msg *ai.Assis
 	return executedToolCallBatch{messages: messages, terminate: shouldTerminateToolBatch(finals)}
 }
 
-func executeToolCallsParallel(ctx context.Context, cur *Context, msg *ai.AssistantMessage, toolCalls []ai.ToolCall, cfg *LoopConfig, emit EmitFunc) executedToolCallBatch {
+func executeToolCallsParallelSegment(ctx context.Context, cur *Context, msg *ai.AssistantMessage, toolCalls []ai.ToolCall, cfg *LoopConfig, emit EmitFunc) toolSegmentResult {
 	finals := make([]finalizedOutcome, len(toolCalls))
 	var runs []func()
 
@@ -148,7 +217,7 @@ func executeToolCallsParallel(ctx context.Context, cur *Context, msg *ai.Assista
 		messages[i] = createToolResultMessage(fin)
 		emitToolResultMessage(messages[i], emit)
 	}
-	return executedToolCallBatch{messages: messages, terminate: shouldTerminateToolBatch(finals)}
+	return toolSegmentResult{finals: finals, messages: messages}
 }
 
 func shouldTerminateToolBatch(finals []finalizedOutcome) bool {

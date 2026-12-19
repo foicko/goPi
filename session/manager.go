@@ -447,6 +447,7 @@ func Delete(path string) error {
 	rmErr := os.Remove(path)
 	release()
 	_ = os.Remove(path + ".lock")
+	RemoveListIndex(path)
 	if os.IsNotExist(rmErr) {
 		return nil
 	}

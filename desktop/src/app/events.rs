@@ -89,6 +89,16 @@ impl DesktopApp {
 
         let ty = ev["type"].as_str().unwrap_or("").to_string();
         let notify = ty == "agent_settled" && background && w.view.task_started_at.is_some();
+        if ty == "session_loaded" {
+            if let Some(file) = w.session_file.clone() {
+                let list = &w.timeline.list;
+                let pos = (!list.is_following_tail()).then(|| list.logical_scroll_top());
+                w.saved_threads.retain(|(f, ..)| *f != file);
+                w.saved_threads
+                    .push_front((file, std::mem::take(&mut w.fold_state), pos));
+                w.saved_threads.truncate(24);
+            }
+        }
         w.view.apply(&ev, now_ms());
         if notify
             && let Some(settled) = &w.view.last_settled
@@ -152,6 +162,18 @@ impl DesktopApp {
                 w.sync_input = true;
                 if w.session_approval.take().is_some() {
                     w.approval_mode.clear();
+                }
+                if let Some(ix) = w
+                    .saved_threads
+                    .iter()
+                    .position(|(f, ..)| Some(f) == file.as_ref())
+                    && let Some((_, folds, pos)) = w.saved_threads.remove(ix)
+                {
+                    w.fold_state = folds;
+                    if let Some(pos) = pos.filter(|p| p.item_ix < w.timeline.rows.len()) {
+                        w.timeline.list.pause_following_tail();
+                        w.timeline.list.scroll_to(pos);
+                    }
                 }
                 w.session_file = file;
                 w.session_name = None;

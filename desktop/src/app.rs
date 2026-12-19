@@ -124,6 +124,7 @@ pub struct Workspace {
     pub details: VecDeque<DetailEntry>,
     /// Explicit open/closed overrides keyed by stable timeline item id.
     pub fold_state: HashMap<String, bool>,
+    saved_threads: std::collections::VecDeque<(String, HashMap<String, bool>, Option<ListOffset>)>,
 
     pub id: u64,
     pub entry: WorkspaceEntry,
@@ -177,9 +178,8 @@ impl Dirty {
     pub(crate) const THREAD: Self = Self(1 << 2);
     pub(crate) const COMPOSER: Self = Self(1 << 3);
     pub(crate) const STATUS: Self = Self(1 << 4);
-    pub(crate) const ALL: Self = Self(
-        Self::CHROME.0 | Self::SIDEBAR.0 | Self::THREAD.0 | Self::COMPOSER.0 | Self::STATUS.0,
-    );
+    pub(crate) const ALL: Self =
+        Self(Self::CHROME.0 | Self::SIDEBAR.0 | Self::THREAD.0 | Self::COMPOSER.0 | Self::STATUS.0);
 
     pub(crate) fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
@@ -247,6 +247,7 @@ impl Workspace {
             composer: Composer::new(config, entry.path.clone()),
             details: VecDeque::new(),
             fold_state: HashMap::new(),
+            saved_threads: Default::default(),
             id,
             entry,
             status,

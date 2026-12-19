@@ -26,7 +26,10 @@ fn command_churn() {
             assert_eq!(timeline.list.item_count(), timeline.rows.len());
         }
     }
-    eprintln!("50 commands: {contractions} contractions in {:?}", started.elapsed());
-    assert_eq!(contractions, 50);
+    eprintln!(
+        "50 commands: {contractions} contractions in {:?}",
+        started.elapsed()
+    );
+    assert_eq!(contractions, 0);
     assert_eq!(timeline.rows.len(), 1);
 }

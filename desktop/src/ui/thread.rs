@@ -56,8 +56,9 @@ impl DesktopApp {
                         .text_label()
                         .text_color(rgb(pal().muted))
                         .when(!loading, |d| {
-                            d.cursor_pointer()
-                                .hover(|s| s.border_color(rgb(pal().focus)).text_color(rgb(pal().text)))
+                            d.cursor_pointer().hover(|s| {
+                                s.border_color(rgb(pal().focus)).text_color(rgb(pal().text))
+                            })
                         })
                         .map(|d| {
                             if loading {
@@ -343,14 +344,7 @@ impl DesktopApp {
         let row_key = row
             .parts
             .first()
-            .map(|(first, range)| {
-                format!(
-                    "row-{}-{}-{}",
-                    w.view.history_id,
-                    w.timeline.stable(*first),
-                    range.start
-                )
-            })
+            .map(|(first, range)| format!("row-{}-{}", w.timeline.stable(*first), range.start))
             .unwrap_or_else(|| format!("row-{row_ix}"));
         let row_root = div()
             .id(SharedString::from(row_key))
@@ -367,12 +361,12 @@ impl DesktopApp {
         if let Some(summary) = summary {
             let (first, range) = &row.parts[0];
             let key = format!(
-                "activity-{id}-{}-{}-{}",
-                w.view.history_id,
+                "activity-{id}-{}-{}",
                 w.timeline.stable(*first),
                 range.start
             );
             let open = w.is_item_open(&key, false);
+            let active = summary.starts_with("正在");
             let duration = row.duration_ms(&w.view);
             let mut children = Vec::new();
             let mut details = Vec::new();
@@ -421,7 +415,14 @@ impl DesktopApp {
                     .text_label()
                     .text_color(rgb(pal().muted))
                     .hover(|s| s.bg(rgb(pal().hover)).text_color(rgb(pal().text)))
-                    .child(icon_sm(IconName::CircleCheck).text_color(rgb(pal().faint)))
+                    .child(if active {
+                        self.indicators
+                            .spinner("activity-spinner", pal().accent, cx)
+                    } else {
+                        icon_sm(IconName::CircleCheck)
+                            .text_color(rgb(pal().faint))
+                            .into_any_element()
+                    })
                     .child(summary)
                     .when(duration > 0, |d| {
                         d.child(
@@ -439,14 +440,22 @@ impl DesktopApp {
             );
             if open && !children.is_empty() {
                 let target = any_closed;
-                let batch_id = format!("activity-all-{id}-{}-{}-{}", w.view.history_id, w.timeline.stable(*first), range.start);
+                let batch_id = format!(
+                    "activity-all-{id}-{}-{}",
+                    w.timeline.stable(*first),
+                    range.start
+                );
                 let entries: Vec<(String, bool)> =
                     children.into_iter().map(|ck| (ck, target)).collect();
                 let load_details = if target { details } else { Vec::new() };
                 header = header.child(
                     ghost(
                         SharedString::from(batch_id),
-                        if target { "展开全部" } else { "收起全部" },
+                        if target {
+                            "展开全部"
+                        } else {
+                            "收起全部"
+                        },
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_folds(row_ix, entries.clone(), load_details.clone());
@@ -546,7 +555,10 @@ impl DesktopApp {
                                 let ts = *timestamp;
                                 d.child(
                                     icon_button(
-                                        SharedString::from(format!("edit-{}", w.timeline.stable(i))),
+                                        SharedString::from(format!(
+                                            "edit-{}",
+                                            w.timeline.stable(i)
+                                        )),
                                         IconName::Pencil,
                                         "编辑并分支",
                                     )
@@ -578,17 +590,15 @@ impl DesktopApp {
                             w.timeline.markdown(i, j, text, *revision, cx)
                         }
                         Block::Thinking { text, done: true } if text.trim().is_empty() => continue,
-                        Block::Thinking { text, done } => {
-                            render_thinking(
-                                &self.indicators,
-                                w,
-                                row_ix,
-                                thinking_key(w, i, j),
-                                text,
-                                *done,
-                                cx,
-                            )
-                        }
+                        Block::Thinking { text, done } => render_thinking(
+                            &self.indicators,
+                            w,
+                            row_ix,
+                            thinking_key(w, i, j),
+                            text,
+                            *done,
+                            cx,
+                        ),
                         Block::Tool { tool_call_id } => match w.view.tools.get(tool_call_id) {
                             Some(t) => self.render_tool(w, row_ix, t, grouped, cx),
                             None => div().into_any_element(),
@@ -633,7 +643,11 @@ impl DesktopApp {
                         callout(pal().danger, IconName::CircleAlert)
                             .mt_0()
                             .child(div().flex_1().min_w_0().child(format!("出错：{e}")))
-                            .child(copy_error(&format!("assistant-{}", w.timeline.stable(i)), e, cx)),
+                            .child(copy_error(
+                                &format!("assistant-{}", w.timeline.stable(i)),
+                                e,
+                                cx,
+                            )),
                     );
                 } else if stop_reason.as_deref() == Some("aborted") {
                     col = col.child(
@@ -667,7 +681,7 @@ impl DesktopApp {
                     Tone::Warn => (pal().warn, IconName::TriangleAlert),
                     Tone::Error => (pal().danger, IconName::CircleAlert),
                 };
-                let key = format!("nt-{}-{}-{}", w.id, w.view.history_id, w.timeline.stable(i));
+                let key = format!("nt-{}-{}", w.id, w.timeline.stable(i));
                 let open = w.is_item_open(&key, false);
                 let mut row = div()
                     .flex()
@@ -724,7 +738,7 @@ impl DesktopApp {
                 summary,
                 retry,
             } => {
-                let key = format!("cp-{}-{}-{}", w.id, w.view.history_id, w.timeline.stable(i));
+                let key = format!("cp-{}-{}", w.id, w.timeline.stable(i));
                 let open = w.is_item_open(&key, false);
                 let mut label = String::from("上下文检查点");
                 if let Some(r) = reason {
@@ -1067,17 +1081,14 @@ impl DesktopApp {
             if let Some(entry) = w.detail(index) {
                 long_body |= is_long_block(&entry.text, 12, 600);
             }
-            let copy = w
-                .detail(index)
-                .filter(|e| !e.text.is_empty())
-                .map(|entry| {
-                    if failed {
-                        copy_error(&t.id, &entry.text, cx).into_any_element()
-                    } else {
-                        copy_text_button(&format!("detail-{}", t.id), "复制", &entry.text, cx)
-                            .into_any_element()
-                    }
-                });
+            let copy = w.detail(index).filter(|e| !e.text.is_empty()).map(|entry| {
+                if failed {
+                    copy_error(&t.id, &entry.text, cx).into_any_element()
+                } else {
+                    copy_text_button(&format!("detail-{}", t.id), "复制", &entry.text, cx)
+                        .into_any_element()
+                }
+            });
             card = card.child(
                 tool_section(if failed { "错误" } else { "结果" }, copy)
                     .child(self.render_detail(w, index, cx)),
@@ -1179,27 +1190,19 @@ fn tool_icon(name: &str) -> IconName {
 }
 
 fn thinking_key(w: &Workspace, item_ix: usize, block_ix: usize) -> String {
-    format!(
-        "th-{}-{}-{}-{block_ix}",
-        w.id,
-        w.view.history_id,
-        w.timeline.stable(item_ix)
-    )
+    format!("th-{}-{}-{block_ix}", w.id, w.timeline.stable(item_ix))
 }
 
 fn tool_key(w: &Workspace, tool_id: &str) -> String {
-    format!("tool-{}-{}-{tool_id}", w.id, w.view.history_id)
+    format!("tool-{}-{tool_id}", w.id)
 }
 
-fn thinking_default_open(done: bool) -> bool {
-    !done
+fn thinking_default_open(_done: bool) -> bool {
+    false
 }
 
 fn tool_default_open(status: ToolStatus) -> bool {
-    matches!(
-        status,
-        ToolStatus::Waiting | ToolStatus::Running | ToolStatus::Error
-    )
+    matches!(status, ToolStatus::Waiting | ToolStatus::Error)
 }
 
 fn thinking_preview(text: &str, done: bool) -> Option<String> {
@@ -1279,11 +1282,11 @@ fn render_thinking(
                     .ml(rems(-0.5))
                     .r_button()
                     .hover(|s| s.bg(rgb(pal().hover)).text_color(rgb(pal().text)))
-                    .child(icon_sm(IconName::Brain).flex_none().text_color(rgb(if done {
-                        pal().faint
-                    } else {
-                        pal().accent
-                    })))
+                    .child(
+                        icon_sm(IconName::Brain)
+                            .flex_none()
+                            .text_color(rgb(if done { pal().faint } else { pal().accent })),
+                    )
                     .child(label)
                     .when_some(preview, |d, snippet| {
                         d.child(
@@ -1316,7 +1319,12 @@ fn render_thinking(
                 .child(clip(text, 20000));
             let mut footer = div().flex().items_center().gap_2();
             if !text.trim().is_empty() {
-                footer = footer.child(copy_text_button(&format!("{key}-copy"), "复制思考", text, cx));
+                footer = footer.child(copy_text_button(
+                    &format!("{key}-copy"),
+                    "复制思考",
+                    text,
+                    cx,
+                ));
             }
             if long {
                 let k2 = key.clone();
@@ -1398,7 +1406,12 @@ pub(super) fn render_args_preview(
                     tint(pal().danger, 0x26),
                 )
             } else {
-                (0x166534, tint(0x16a34a, 0x16), pal().danger, tint(pal().danger, 0x14))
+                (
+                    0x166534,
+                    tint(0x16a34a, 0x16),
+                    pal().danger,
+                    tint(pal().danger, 0x14),
+                )
             };
             let mut col = div().flex().flex_col().gap_0p5().mono().text_label();
             if !path.is_empty() {
@@ -1421,12 +1434,7 @@ pub(super) fn render_args_preview(
                 if h_ix > 0 {
                     raw.push_str("---\n");
                     if rendered < max_diff_lines {
-                        col = col.child(
-                            div()
-                                .my_0p5()
-                                .h(px(1.))
-                                .bg(hairline()),
-                        );
+                        col = col.child(div().my_0p5().h(px(1.)).bg(hairline()));
                     }
                 }
                 for line in old.lines() {
@@ -1475,7 +1483,12 @@ pub(super) fn render_args_preview(
                         .child(format!("… 还有 {omitted} 行变更")),
                 );
             }
-            return ("更改", col.into_any_element(), raw, rendered > 12 || omitted > 0);
+            return (
+                "更改",
+                col.into_any_element(),
+                raw,
+                rendered > 12 || omitted > 0,
+            );
         }
     }
     if tool_name == "write"
@@ -1491,7 +1504,11 @@ pub(super) fn render_args_preview(
                     .child(format!("{path} · {} 行", content.lines().count())),
             );
         }
-        col = col.child(div().text_color(rgb(pal().text)).child(clip(content, max_chars)));
+        col = col.child(
+            div()
+                .text_color(rgb(pal().text))
+                .child(clip(content, max_chars)),
+        );
         let long = is_long_block(content, 12, 600);
         return ("写入", col.into_any_element(), content.to_string(), long);
     }
@@ -1597,7 +1614,10 @@ mod tests {
     #[test]
     fn thinking_preview_picks_first_done_and_last_streaming_line() {
         assert_eq!(thinking_preview("   \n\t", true), None);
-        assert_eq!(thinking_preview("single line", true).as_deref(), Some("single line"));
+        assert_eq!(
+            thinking_preview("single line", true).as_deref(),
+            Some("single line")
+        );
         assert_eq!(
             thinking_preview("\nfirst thought\nsecond thought\n", true).as_deref(),
             Some("first thought…")

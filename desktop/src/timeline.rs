@@ -35,144 +35,8 @@ impl Default for Timeline {
     }
 }
 
-#[derive(Debug, PartialEq)]
-pub struct Row {
-    pub parts: Vec<(usize, Range<usize>)>,
-    activity: bool,
-}
-
-impl Row {
-    pub fn summary(&self, view: &SessionView) -> Option<String> {
-        if !self.activity || (self.parts.len() == 1 && self.parts[0].1.len() < 2) {
-            return None;
-        }
-        let mut steps = 0;
-        let mut thinking = 0;
-        let mut commands = 0;
-        let mut tools = 0;
-        let mut files = std::collections::HashSet::new();
-        for (i, range) in &self.parts {
-            let Item::Assistant { blocks, .. } = &view.items[*i] else {
-                continue;
-            };
-            for block in &blocks[range.clone()] {
-                match block {
-                    Block::Thinking { text, done } => {
-                        if *done && text.trim().is_empty() {
-                            continue;
-                        }
-                        thinking += 1;
-                    }
-                    Block::Tool { tool_call_id } => {
-                        let t = view.tools.get(tool_call_id)?;
-                        match t.name.as_str() {
-                            "powershell" | "bash" => commands += 1,
-                            "edit" | "write" => {
-                                if let Some(path) =
-                                    t.args["path"].as_str().filter(|p| !p.is_empty())
-                                {
-                                    files.insert(path);
-                                } else {
-                                    tools += 1;
-                                }
-                            }
-                            _ => tools += 1,
-                        }
-                    }
-                    Block::Text { .. } => continue,
-                }
-                steps += 1;
-            }
-        }
-        if steps < 2 {
-            return None;
-        }
-        let mut labels = Vec::new();
-        if thinking > 0 {
-            labels.push(format!("思考 {thinking} 次"));
-        }
-        if commands > 0 {
-            labels.push(format!("执行 {commands} 条命令"));
-        }
-        if tools > 0 {
-            labels.push(format!("调用工具 {tools} 次"));
-        }
-        if !files.is_empty() {
-            labels.push(format!("修改 {} 个文件", files.len()));
-        }
-        Some(labels.join(" · "))
-    }
-
-    pub fn duration_ms(&self, view: &SessionView) -> u64 {
-        let mut total = 0;
-        for (i, range) in &self.parts {
-            let Item::Assistant { blocks, .. } = &view.items[*i] else {
-                continue;
-            };
-            for block in &blocks[range.clone()] {
-                if let Block::Tool { tool_call_id } = block
-                    && let Some(ms) = view.tools.get(tool_call_id).and_then(|t| t.duration_ms)
-                {
-                    total += ms;
-                }
-            }
-        }
-        total
-    }
-}
-
-fn append_rows(result: &mut Vec<Row>, view: &SessionView, range: Range<usize>) {
-    for i in range {
-        let Item::Assistant {
-            blocks,
-            stop_reason,
-            error_message,
-            ..
-        } = &view.items[i]
-        else {
-            result.push(Row {
-                parts: vec![(i, 0..0)],
-                activity: false,
-            });
-            continue;
-        };
-        if blocks.is_empty()
-            || error_message.is_some()
-            || matches!(stop_reason.as_deref(), Some("error" | "aborted" | "length"))
-        {
-            result.push(Row {
-                parts: vec![(i, 0..blocks.len())],
-                activity: false,
-            });
-            continue;
-        }
-        let completed = |block: &Block| match block {
-            Block::Thinking { done, .. } => *done,
-            Block::Tool { tool_call_id } => view.tools.get(tool_call_id).is_some_and(|t| {
-                t.status == ToolStatus::Success
-                    && !matches!(t.approval.as_deref(), Some("pending" | "deny" | "aborted"))
-            }),
-            Block::Text { text, done, .. } => *done && text.trim().is_empty(),
-        };
-        let mut start = 0;
-        while start < blocks.len() {
-            let activity = completed(&blocks[start]);
-            let mut end = start + 1;
-            while end < blocks.len() && completed(&blocks[end]) == activity {
-                end += 1;
-            }
-            if activity && let Some(prev) = result.last_mut().filter(|r| r.activity) {
-                prev.parts.push((i, start..end));
-            } else {
-                result.push(Row {
-                    parts: vec![(i, start..end)],
-                    activity,
-                });
-            }
-            start = end;
-        }
-    }
-}
+mod projection;
+use projection::{Row, append_rows};
 
 impl Timeline {
     pub fn bind_scroll(&self, owner: WeakEntity<crate::app::DesktopApp>) {
@@ -391,7 +255,7 @@ mod tests {
     }
 
     #[test]
-    fn live_group_waits_for_success_and_matches_replay() {
+    fn live_group_includes_running_commands_and_matches_replay() {
         let mut view = SessionView::default();
         let mut timeline = Timeline::default();
         for ev in [
@@ -415,9 +279,12 @@ mod tests {
             replay.event(&view, "session_loaded");
             assert_eq!(timeline.rows, replay.rows);
             assert_eq!(timeline.list.item_count(), timeline.rows.len());
-            if matches!(ty, "tool_approval_request" | "tool_execution_start") {
+            if ty == "tool_approval_request" {
                 assert!(!timeline.rows.last().unwrap().activity);
                 assert_eq!(timeline.rows.len(), 2);
+            }
+            if ty == "tool_execution_start" {
+                assert_eq!(timeline.rows.len(), 1);
             }
             if ty == "tool_execution_end" {
                 assert_eq!(timeline.rows.len(), 1);
@@ -472,6 +339,9 @@ mod tests {
             100,
         );
         timeline.event(&view, "message_start");
+        assert_eq!(timeline.list.item_count(), 1048); // empty start has no layout
+        view.apply(&json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_start","contentIndex":0}}),101);
+        timeline.event(&view,"message_update");
         assert_eq!(timeline.list.item_count(), 1049);
         assert_eq!(timeline.list.logical_scroll_top().item_ix, 548);
     }

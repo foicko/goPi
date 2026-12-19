@@ -15,6 +15,7 @@ impl Row {
         let mut thinking = 0;
         let mut commands = 0;
         let mut tools = 0;
+        let mut reads = 0;
         let mut files = std::collections::HashSet::new();
         for (i, range) in &self.parts {
             let Item::Assistant { blocks, .. } = &view.items[*i] else {
@@ -34,10 +35,24 @@ impl Row {
                     Block::Tool { tool_call_id } => {
                         let t = view.tools.get(tool_call_id)?;
                         if matches!(t.status, ToolStatus::Running | ToolStatus::Pending) {
-                            active = Some(format!("正在执行 {}", t.name));
+                            let target = t.args["command"]
+                                .as_str()
+                                .or_else(|| t.args["path"].as_str())
+                                .unwrap_or(&t.name);
+                            active = Some(format!(
+                                "正在执行 {}",
+                                target
+                                    .lines()
+                                    .next()
+                                    .unwrap_or_default()
+                                    .chars()
+                                    .take(60)
+                                    .collect::<String>()
+                            ));
                         }
                         match t.name.as_str() {
                             "powershell" | "bash" => commands += 1,
+                            "read" => reads += 1,
                             "edit" | "write" => {
                                 if let Some(path) =
                                     t.args["path"].as_str().filter(|p| !p.is_empty())
@@ -67,6 +82,9 @@ impl Row {
         }
         if commands > 0 {
             labels.push(format!("执行 {commands} 条命令"));
+        }
+        if reads > 0 {
+            labels.push(format!("读取文件 {reads} 次"));
         }
         if tools > 0 {
             labels.push(format!("调用工具 {tools} 次"));

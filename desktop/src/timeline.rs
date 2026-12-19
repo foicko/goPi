@@ -310,7 +310,7 @@ mod tests {
         let mut timeline = Timeline::default();
         timeline.event(&view, "session_loaded");
         assert_eq!(timeline.rows.len(), 3);
-        assert_eq!(timeline.rows[0].summary(&view).unwrap(), "调用工具 2 次");
+        assert_eq!(timeline.rows[0].summary(&view).unwrap(), "读取文件 1 次 · 调用工具 1 次");
         assert_eq!(timeline.rows[1].parts, vec![(2, 0..1)]);
         assert!(!timeline.rows[1].activity);
         assert_eq!(timeline.rows[2].parts.len(), 2);

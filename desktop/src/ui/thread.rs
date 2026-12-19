@@ -1,3 +1,4 @@
+mod terminal;
 use super::*;
 
 /// Starter prompts offered on an empty conversation. Clicking one fills the
@@ -423,7 +424,7 @@ impl DesktopApp {
                             .text_color(rgb(pal().faint))
                             .into_any_element()
                     })
-                    .child(summary)
+                    .child(div().min_w_0().truncate().child(summary))
                     .when(duration > 0, |d| {
                         d.child(
                             div()
@@ -878,7 +879,11 @@ impl DesktopApp {
         let mut col = div().flex().flex_col().gap_2();
         if let Some(entry) = w.detail(index) {
             if !entry.text.is_empty() {
-                col = col.child(div().mono().text_label().child(clip(&entry.text, 12000)));
+                col = col.child(terminal::output(
+                    format!("detail-output-{index}"),
+                    &entry.text,
+                    false,
+                ));
             }
             for image in &entry.images {
                 col = col.child(
@@ -980,7 +985,7 @@ impl DesktopApp {
                 ))
                 .into_any_element(),
             ToolStatus::Success => icon_sm(IconName::Check)
-                .text_color(rgb(pal().ok))
+                .text_color(rgb(pal().faint))
                 .into_any_element(),
             ToolStatus::Error => div()
                 .flex()
@@ -1003,21 +1008,18 @@ impl DesktopApp {
             .flex_col()
             .r_input()
             .overflow_hidden()
-            .border_1()
-            .border_color(border)
-            .bg(rgb(pal().card))
+            .when(
+                open || matches!(t.status, ToolStatus::Waiting | ToolStatus::Error),
+                |d| d.border_1().border_color(border).bg(rgb(pal().card)),
+            )
             .child(
                 div()
                     .id(SharedString::from(key.clone()))
                     .flex()
                     .items_center()
                     .gap_2()
-                    .px(px(if grouped && !open { 10. } else { 12. }))
-                    .min_h(if grouped && !open {
-                        rems(2.)
-                    } else {
-                        rems(2.25)
-                    })
+                    .px(px(if grouped { 6. } else { 8. }))
+                    .min_h(CONTROL_SM)
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(pal().hover)))
                     .child(
@@ -1025,7 +1027,13 @@ impl DesktopApp {
                             .text_color(rgb(pal().muted))
                             .flex_none(),
                     )
-                    .child(div().flex_none().mono().text_label().child(t.name.clone()))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_label()
+                            .text_color(rgb(pal().muted))
+                            .child(terminal::action(t)),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -1076,6 +1084,15 @@ impl DesktopApp {
             copy_text_button(&format!("args-{}", t.id), "复制", &args_raw, cx).into_any_element()
         });
         card = card.child(tool_section(args_label, copy_args).child(args_el));
+        if let Some(label) = terminal::outcome(t) {
+            card = card.child(
+                div()
+                    .px_3()
+                    .text_meta()
+                    .text_color(rgb(pal().muted))
+                    .child(label),
+            );
+        }
         let mut long_body = args_long;
         if let Some(index) = t.detail {
             if let Some(entry) = w.detail(index) {
@@ -1104,12 +1121,11 @@ impl DesktopApp {
                         .into_any_element()
                 }
             });
-            card = card.child(
-                tool_section(if failed { "错误" } else { "输出" }, copy).child(code_text(
-                    clip(output, 12000),
-                    if failed { pal().danger } else { pal().text },
-                )),
-            );
+            card =
+                card.child(
+                    tool_section(if failed { "错误" } else { "输出" }, copy)
+                        .child(terminal::output(format!("output-{}", t.id), output, failed)),
+                );
         }
         if long_body {
             let k2 = key.clone();
@@ -1205,20 +1221,10 @@ fn tool_default_open(status: ToolStatus) -> bool {
     matches!(status, ToolStatus::Waiting | ToolStatus::Error)
 }
 
-fn thinking_preview(text: &str, done: bool) -> Option<String> {
-    let mut non_empty = text.lines().map(str::trim).filter(|l| !l.is_empty());
-    let first = non_empty.next()?;
-    let (line, more) = if done {
-        (first, non_empty.next().is_some())
-    } else {
-        let mut last = first;
-        let mut count = 1;
-        for l in non_empty {
-            last = l;
-            count += 1;
-        }
-        (last, count > 1)
-    };
+fn thinking_preview(text: &str) -> Option<String> {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let line = lines.next()?;
+    let more = lines.next().is_some();
     let mut chars = line.chars();
     let preview: String = chars.by_ref().take(64).collect();
     let truncated = chars.next().is_some();
@@ -1254,11 +1260,11 @@ fn render_thinking(
     let default_open = thinking_default_open(done);
     let open = w.is_item_open(&key, default_open);
     let k = key.clone();
-    let preview = (!open).then(|| thinking_preview(text, done)).flatten();
+    let preview = (!open && done).then(|| thinking_preview(text)).flatten();
     let label = if done {
-        div().flex_none().child("思考过程").into_any_element()
+        div().flex_none().child("已思考").into_any_element()
     } else {
-        indicators.pulse_label("thinking-pulse", "思考中…", cx)
+        indicators.pulse_label("thinking-pulse", "正在思考…", cx)
     };
     let long = open && is_long_block(text, 8, 360);
     div()
@@ -1612,19 +1618,19 @@ mod tests {
     }
 
     #[test]
-    fn thinking_preview_picks_first_done_and_last_streaming_line() {
-        assert_eq!(thinking_preview("   \n\t", true), None);
+    fn thinking_preview_keeps_first_line() {
+        assert_eq!(thinking_preview("   \n\t"), None);
         assert_eq!(
-            thinking_preview("single line", true).as_deref(),
+            thinking_preview("single line").as_deref(),
             Some("single line")
         );
         assert_eq!(
-            thinking_preview("\nfirst thought\nsecond thought\n", true).as_deref(),
+            thinking_preview("\nfirst thought\nsecond thought\n").as_deref(),
             Some("first thought…")
         );
         assert_eq!(
-            thinking_preview("first thought\nlatest step\n", false).as_deref(),
-            Some("latest step…")
+            thinking_preview("first thought\nlatest step\n").as_deref(),
+            Some("first thought…")
         );
     }
 

@@ -1,64 +1,126 @@
-# goPi
+<div align="center">
+  <img src="docs/images/hero.png" alt="goPi" width="840" />
 
-goPi 是用 Go 重写的 [Pi 编码 agent](https://github.com/badlogic/pi-mono)（`pi-mono`），核心循环沿用 pi 的设计。界面是 `desktop/` 里的原生桌面端（Rust + GPUI），每个工作区文件夹对应一个 `gopi -rpc` 子进程。宣传视频：[docs/goPi-promo.mp4](docs/goPi-promo.mp4)。
+  <h1>goPi</h1>
+  <p><strong>轻快、透明、可控的原生桌面编码 Agent</strong></p>
 
-## 能做什么
+  <p>
+    <a href="https://github.com/foicko/goPi/releases"><img src="https://img.shields.io/github/v/release/foicko/goPi?label=Release&color=2563eb" alt="Release" /></a>
+    <img src="https://img.shields.io/badge/Platform-Windows%20x64-111827" alt="Windows x64" />
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-16a34a" alt="MIT License" /></a>
+  </p>
 
-- **模型**：手写 `net/http` + SSE 对接 Anthropic Messages 和 OpenAI Responses，不用厂商 SDK；多服务商、多模型，会话中途可以换协议。
-- **Agent 循环**：并行 / 顺序执行工具、运行中插话与追加、全链路中断、自动重试。
-- **工具**：`read` / `write` / `edit` / `bash`（Windows 下用 Git Bash，没有就用 PowerShell）、`ask_user`，可选只读的 `grep` / `find` / `ls`。长命令会转到后台，由 `process` 工具等待或停止。
-- **审批**：三档：执行前询问、自动编辑（工作区内的修改直接执行）、全部允许。
-- **会话与上下文**：只追加的 JSONL 会话树，支持分支、fork / clone；自动压缩；加载 `AGENTS.md` / `CLAUDE.md`、skills、提示词模板和系统提示词预设；自动生成会话标题。
+  <p>
+    <a href="#下载与安装">下载安装</a> ·
+    <a href="#核心功能">核心功能</a> ·
+    <a href="#常用快捷键">常用快捷键</a> ·
+    <a href="docs/goPi-promo.mp4">90 秒宣传视频</a>
+  </p>
+</div>
 
-## 安装与运行
+---
 
-Windows 用户可以运行安装包，或解压便携包后启动 `gopi-desktop.exe`。便携版的数据独立保存在程序旁的 `data` 目录，迁移时请关闭程序并复制整个文件夹。构建、签名和升级流程见 [Windows 发布说明](packaging/README.md)。
+**goPi** 是一款面向日常开发的原生桌面编码助手（基于 [Pi](https://github.com/badlogic/pi-mono) 的核心循环设计，采用 Go 引擎 + Rust / GPUI 原生界面）。把本地项目文件夹加为工作区，就能让模型读代码、改文件、跑命令、做验证；每一步操作都透明可见，关键改动和命令执行由你把关。
 
-需要 Go 1.27；桌面端另需 Rust ≥ 1.100（MSVC 工具链）。
+## 核心功能
+
+### 思考与操作全程透明
+
+从定位问题到修改验证，模型的思考过程、并行读取文件与工具调用结果都实时呈现，支持按需折叠或展开，避免黑盒操作。
+
+<img src="docs/images/workflow-chat.png" alt="思考与工具调用实时可见" width="840" />
+
+### 先看 Diff 再落盘，三档审批可控
+
+写文件与改代码前提供红绿行内 Diff 预览，执行终端命令前展示完整命令。内置 **执行前询问**、**自动编辑**、**全部允许** 三档模式，并支持键盘快捷键 `Y`（允许一次）/ `A`（本会话允许）/ `N`（拒绝）秒级确认。
+
+<img src="docs/images/approval-diff.png" alt="行内 Diff 审批卡片" width="840" />
+
+### 关键决策主动问你，长命令后台运行
+
+遇到方案分歧时，模型会弹出选项卡片向你确认（按 `1`–`4` 快速选择或自由补充）。耗时超过 30 秒的命令会自动转入后台运行，不阻塞后续交流。
+
+<img src="docs/images/ask-user.png" alt="主动提问决策卡片" width="840" />
+
+### 浅色与深色双主题
+
+内置「浅色 · 量化线场」与「深色 · macOS 毛玻璃」两套视觉风格，支持跟随系统自动切换，并提供紧凑、实时、完整三种思考显示模式。
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/images/theme-light.png" alt="浅色主题：量化线场" /></td>
+    <td width="50%"><img src="docs/images/theme-dark.png" alt="深色主题：macOS 毛玻璃" /></td>
+  </tr>
+  <tr>
+    <td align="center">浅色 · 量化线场</td>
+    <td align="center">深色 · macOS 毛玻璃</td>
+  </tr>
+</table>
+
+### 更多贴心特性
+
+- **多工作区并行**：每个项目文件夹独立运行，多项目同时推进互不干扰。
+- **多模型自由切换**：原生支持 Anthropic 与 OpenAI 协议，可自由配置服务商，同一会话中途也能随时切换模型。
+- **可分支的本地会话**：对话完整保存在本地，支持从任意历史消息「编辑并分支」、全局搜索、置顶、归档与导出 Markdown。
+- **自动压缩与用量透明**：长对话自动压缩上下文，底部直观展示上下文占用与缓存命中率。
+- **读懂项目约定**：自动加载项目内的 `AGENTS.md` / `CLAUDE.md`、Skills 与提示词模板；支持 `@` 模糊引用文件、粘贴截图与长文本折叠。
+
+## 下载与安装
+
+前往 [GitHub Releases](https://github.com/foicko/goPi/releases) 下载最新 Windows x64 版本：
+
+| 版本 | 文件 | 适用场景 |
+|---|---|---|
+| **安装版（推荐）** | `goPi-Setup-*-x64.exe` | 向导式安装，数据存于 `%APPDATA%\gopi`，卸载保留历史，支持检查更新 |
+| **便携版** | `goPi-Portable-*-x64.zip` | 解压即用，配置与历史全部保存在程序旁的 `data/` 目录，方便 U 盘或跨机迁移 |
+
+### 快速上手
+
+1. 启动 **goPi**，打开 **设置 → 模型服务商**，填写你的 API 地址与密钥。
+2. 在左侧栏点击 **添加工作区** 选择本地项目目录（也可在任意目录的终端中运行 `gopi .` 直接唤起）。
+3. 输入需求开始协作，按需审批文件修改或命令执行即可。
+
+## 常用快捷键
+
+| 快捷键 | 功能 |
+|---|---|
+| `@` | 模糊搜索并引用工作区内的文件 |
+| `/` | 唤出内置命令（`/new`、`/model`、`/compact` 等）与工作区技能 |
+| `Y` / `A` / `N` | 审批卡片快捷键：允许一次 / 本会话允许 / 拒绝 |
+| `Shift+Tab` | 切换「执行前询问」与「自动编辑」审批模式 |
+| `Enter` / `Ctrl+Enter` | 运行中插话 / 排到当前任务完成后追加 |
+| `Esc` | 依次关闭菜单与浮层，或立即中断正在运行的任务 |
+| `Ctrl+K` / `Ctrl+N` / `Ctrl+B` | 搜索会话 / 新建会话 / 展开或收起侧栏 |
+
+## 从源码构建
+
+<details>
+<summary>面向开发者：查看本地编译、打包与进阶文档</summary>
+
+环境要求：Go 1.27+、Rust 1.100+（Windows MSVC 工具链）。
 
 ```powershell
-./desktop/install.ps1     # 构建 Release 桌面端，装进 Go 的 bin 目录，并创建「goPi」桌面快捷方式
-gopi .                    # 打开桌面端并把当前目录设为工作区（窗口已开时复用）
-gopi -rpc -demo           # RPC 模式 + 假模型，不联网
+# 构建 Release 桌面端并安装到 Go bin 目录，同时创建桌面快捷方式
+./desktop/install.ps1
+
+# 离线演示模式（使用内置演示模型，不联网）
+gopi -rpc -demo
 ```
 
-RPC 模式的命令、事件和参数见 [docs/rpc.md](docs/rpc.md)。
+更多说明：
 
-## 目录
+- [桌面端使用与设计说明](docs/desktop.md)
+- [Windows 打包、签名与更新说明](packaging/README.md)
+- [RPC 协议文档](docs/rpc.md)
 
-| 目录 | 内容 |
-|---|---|
-| `ai/` | 消息与事件类型、`TransformMessages`、重试、SSE；`providers/` 下是 anthropic、openai 和 faux 假模型 |
-| `agent/` | 主循环、工具执行、事件、`Agent` |
-| `tools/` | 工具实现、截断、图片处理；`env`、`shell`、`diff` |
-| `coding/` | system prompt、资源加载、`compaction/`、`AgentSession` |
-| `session/` | JSONL v3 会话树 |
-| `config/` | `settings.json` |
-| `protocol/` | 事件契约、`Runner`、审批门、`Check` 和 golden 事件流 |
-| `rpc/` | RPC 命令、运行控制、会话切换、历史分页、设置命令 |
-| `cmd/gopi/` | 桌面启动器和 RPC 入口 |
-| `desktop/` | GPUI 桌面端 |
-| `system-prompts/` | 系统提示词预设 |
-| `internal/filelock/` | 跨进程文件锁 |
-
-## 文档
-
-- [现状与取舍](docs/roadmap.md)：goPi 加了什么、故意不做什么
-- [桌面端](docs/desktop.md)：使用方法、结构和已知限制
-- [RPC 模式](docs/rpc.md)：命令、生命周期、历史分页
-- [事件契约](docs/event-contract.md)：事件格式和顺序规则
-
-## 测试
-
-```bash
-go build ./... && go vet ./... && go test ./...
-cargo +stable-x86_64-pc-windows-msvc test --release --manifest-path desktop/Cargo.toml
-```
-
-Web UI、交互教程和学习资料已在 2026-12-11 移出主线，保存在标签 `archive/web-and-tutorials`。
+</details>
 
 ## Contributors
 
 - [foicko](https://github.com/foicko)
 - Gemini Neon
 - GPT Astra
+
+## License
+
+基于 [MIT License](LICENSE) 开源。

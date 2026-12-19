@@ -52,6 +52,16 @@ func main() {
 }
 
 func run() int {
+	if len(os.Args) == 2 {
+		switch mode := os.Args[1]; mode {
+		case "-check-update", "-update", "-update-ui":
+			if err := runUpdate(mode); err != nil {
+				updateNotice(mode, err.Error())
+				return 1
+			}
+			return 0
+		}
+	}
 	if runtime.GOOS == "windows" && shouldLaunchDesktop(os.Args[1:]) {
 		if err := launchDesktop(); err != nil {
 			fmt.Fprintln(os.Stderr, "gopi: 启动桌面端失败：", err)
@@ -135,6 +145,9 @@ func shouldLaunchDesktop(args []string) bool {
 }
 
 func buildVersion() string {
+	if releaseVersion != "" {
+		return fmt.Sprintf("gopi %s (%s)", releaseVersion, runtime.Version())
+	}
 	info, ok := debug.ReadBuildInfo()
 	if !ok {
 		return "gopi (dev)"

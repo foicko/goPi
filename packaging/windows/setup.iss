@@ -4,6 +4,10 @@ AppId=goPi.QA.{#Smoke}
 #else
 AppId=goPi.Desktop
 #endif
+#ifdef Signed
+SignTool=release
+SignedUninstaller=yes
+#endif
 AppName=goPi
 AppVersion={#Version}
 VersionInfoVersion={#Version}.0

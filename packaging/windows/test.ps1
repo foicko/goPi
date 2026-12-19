@@ -17,7 +17,8 @@ function Test-Payload($path) {
     foreach ($name in 'gopi.exe','gopi-desktop.exe') {
         if ((Get-FileHash "$stage\$name").Hash -ne (Get-FileHash "$path\$name").Hash) { throw "$name mismatch" }
     }
-    & "$path\gopi.exe" -version
+    $reported = & "$path\gopi.exe" -version
+    if ($reported -notlike "gopi $version *") { throw "Version mismatch: $reported" }
     if ($LASTEXITCODE) { throw 'CLI failed' }
 }
 New-Item -ItemType Directory -Path $qa | Out-Null

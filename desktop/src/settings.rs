@@ -1397,6 +1397,22 @@ impl DesktopApp {
                 "版本",
                 format!("goPi 桌面端 {}", env!("CARGO_PKG_VERSION")),
             ))
+            .child(div().flex().child(ghost("check-update", "检查更新").on_click(
+                cx.listener(|this, _, _, cx| {
+                    let mut cmd = std::process::Command::new(crate::rpc::gopi_bin());
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        cmd.creation_flags(0x0800_0000);
+                    }
+                    match cmd.arg("-update-ui").spawn() {
+                        Ok(mut child) => {
+                            std::thread::spawn(move || { let _ = child.wait(); });
+                        }
+                        Err(e) => this.flash(&format!("检查更新失败：{e}"), cx),
+                    }
+                }),
+            )))
             .child(row("gopi", crate::rpc::gopi_bin().display().to_string()))
             .child(row("settings.json", settings_path))
             .child(row(

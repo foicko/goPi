@@ -84,24 +84,28 @@ impl DesktopApp {
                 }
             };
 
-            // Pace high-frequency streaming deltas up to ~240 fps for high-refresh
-            // displays (GPUI's vsync naturally caps lower-refresh screens) while
-            // keeping the first token and control events immediate.
-            const FRAME_BUDGET: Duration = Duration::from_millis(4);
-            let mut last_notify = Instant::now() - FRAME_BUDGET;
+            // Pace high-frequency streaming deltas up to ~240 fps for short blocks
+            // and back off to 20 ms for long Markdown blocks (>4 KB) to avoid
+            // quadratic re-parsing on the UI thread.
+            const FAST_BUDGET: Duration = Duration::from_millis(4);
+            const LARGE_BUDGET: Duration = Duration::from_millis(20);
+            let mut budget = FAST_BUDGET;
+            let mut last_notify = Instant::now() - FAST_BUDGET;
             while let Some(first) = rx.next().await {
                 let first_is_delta = is_stream_delta(&first);
                 if first_is_delta {
                     let elapsed = last_notify.elapsed();
-                    if elapsed < FRAME_BUDGET {
-                        cx.background_executor().timer(FRAME_BUDGET - elapsed).await;
+                    if elapsed < budget {
+                        cx.background_executor().timer(budget - elapsed).await;
                     }
                 }
                 let mut batch = vec![first];
                 let mut all_deltas = first_is_delta;
+                let mut has_response = matches!(batch[0], Incoming::Response { .. });
                 while batch.len() < 256 {
                     let Ok(rec) = rx.try_recv() else { break };
                     all_deltas &= is_stream_delta(&rec);
+                    has_response |= matches!(rec, Incoming::Response { .. });
                     batch.push(rec);
                 }
                 let alive = this.update(cx, |app, cx| {
@@ -110,19 +114,39 @@ impl DesktopApp {
                         app.handle(id, generation, rec, cx);
                     }
                     let phase_changed = app.ws(id).and_then(Workspace::phase) != phase_before;
-                    if app.current == Some(id) && all_deltas && !phase_changed {
-                        app.notify(Dirty::THREAD, cx);
-                        true
-                    } else if app.current == Some(id) || !all_deltas || phase_changed {
-                        app.notify(Dirty::ALL, cx);
-                        true
+                    let large_active = app.ws(id).is_some_and(|w| {
+                        matches!(
+                            w.view.items.last(),
+                            Some(crate::state::Item::Assistant { blocks, .. })
+                                if blocks.last().is_some_and(|b| matches!(b, crate::state::Block::Text { text, .. } if text.len() > 4096))
+                        )
+                    });
+                    let next_budget = if large_active { LARGE_BUDGET } else { FAST_BUDGET };
+                    if app.current == Some(id) {
+                        if all_deltas && !phase_changed {
+                            app.notify(Dirty::THREAD, cx);
+                        } else {
+                            app.notify(Dirty::ALL, cx);
+                        }
+                        (true, next_budget)
+                    } else if app.view == View::Settings && has_response {
+                        app.notify(Dirty::CHROME | Dirty::SIDEBAR, cx);
+                        (true, next_budget)
+                    } else if !all_deltas || phase_changed {
+                        app.notify(Dirty::SIDEBAR, cx);
+                        (true, next_budget)
                     } else {
-                        false
+                        (false, next_budget)
                     }
                 });
                 match alive {
-                    Ok(true) => last_notify = Instant::now(),
-                    Ok(false) => {}
+                    Ok((true, next_budget)) => {
+                        budget = next_budget;
+                        last_notify = Instant::now();
+                    }
+                    Ok((false, next_budget)) => {
+                        budget = next_budget;
+                    }
                     Err(_) => break,
                 }
             }
@@ -158,7 +182,24 @@ impl DesktopApp {
         }
         self.persist_config(true);
         self.exiting = Some(window);
-        self.advance_exit(CloseAction::Check, cx)
+        if self.advance_exit(CloseAction::Check, cx) {
+            return true;
+        }
+        // Force-close after a bounded timeout so a wedged child cannot trap window exit.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(4))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if let Some(win) = app.exiting.take() {
+                    cx.defer(move |cx| {
+                        let _ = win.update(cx, |_, window, _| window.remove_window());
+                    });
+                }
+            });
+        })
+        .detach();
+        false
     }
 
     pub(crate) fn exiting(&self) -> bool {
@@ -330,7 +371,7 @@ impl DesktopApp {
                 self.workspaces[index].expanded = true;
                 self.workspaces[index].id
             }
-            None => self.push_workspace(WorkspaceEntry::new(path)),
+            None => self.push_workspace(WorkspaceEntry::new(path), cx),
         };
         self.select(id, cx);
         self.notify(Dirty::ALL, cx);
@@ -352,6 +393,7 @@ impl DesktopApp {
     }
 
     fn forget_workspace(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.indicators.forget_workspace(id);
         self.workspaces.retain(|w| w.id != id);
         if self.rename.as_ref().is_some_and(|(ws, _, _)| *ws == id) {
             self.rename = None;

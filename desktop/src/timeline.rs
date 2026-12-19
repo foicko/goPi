@@ -2,7 +2,12 @@ use crate::state::{Block, Item, SessionView, ToolStatus};
 use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::{Sizable, Size};
 use gpui_kit::*;
-use std::{cell::RefCell, collections::VecDeque, ops::Range};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    ops::Range,
+    rc::Rc,
+};
 
 struct CachedBlock {
     key: (i64, usize),
@@ -168,6 +173,16 @@ fn append_rows(result: &mut Vec<Row>, view: &SessionView, range: Range<usize>) {
 }
 
 impl Timeline {
+    pub fn bind_scroll(&self, owner: WeakEntity<crate::app::DesktopApp>) {
+        let list = self.list.clone();
+        let edges = Rc::new(Cell::new((true, true)));
+        self.list.set_scroll_handler(move |_, _, cx| {
+            let next = (list.logical_scroll_top().item_ix <= 2, list.is_following_tail());
+            if edges.replace(next) != next {
+                let _ = owner.update(cx, |app, cx| app.notify(crate::app::Dirty::THREAD, cx));
+            }
+        });
+    }
     pub fn stable(&self, i: usize) -> i64 {
         self.base + i as i64
     }
@@ -211,7 +226,9 @@ impl Timeline {
     }
     pub fn event(&mut self, view: &SessionView, ty: &str) {
         if ty == "session_loaded" {
-            *self = Self::default();
+            self.rows.clear();
+            self.base = 0;
+            self.cache.borrow_mut().clear();
             append_rows(&mut self.rows, view, 0..view.items.len());
             self.list.reset(self.rows.len());
             self.list.set_follow_mode(FollowMode::Tail);

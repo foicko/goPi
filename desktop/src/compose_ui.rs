@@ -18,7 +18,7 @@ impl DesktopApp {
                     .update(cx, |app, cx| {
                         app.persist_config(false);
                         let mut chrome = false;
-                        let mut thread = false;
+                        let mut status = false;
                         for w in &mut app.workspaces {
                             if let Err(err) = w.composer.autosave() {
                                 w.error = Some(format!("草稿保存失败：{err}"));
@@ -26,15 +26,15 @@ impl DesktopApp {
                             }
                             if Some(w.id) == app.current {
                                 chrome |= w.slow_open();
-                                thread |= w.view.running;
+                                status |= w.view.running;
                             }
                         }
-                        if chrome && thread {
-                            app.notify(Dirty::CHROME | Dirty::THREAD, cx);
+                        if chrome && status {
+                            app.notify(Dirty::CHROME | Dirty::STATUS, cx);
                         } else if chrome {
                             app.notify(Dirty::CHROME, cx);
-                        } else if thread {
-                            app.notify(Dirty::THREAD, cx);
+                        } else if status {
+                            app.notify(Dirty::STATUS, cx);
                         }
                     })
                     .is_err()
@@ -170,15 +170,17 @@ impl DesktopApp {
         if text.get(s.start..s.end).is_none() {
             return;
         }
+        let trailing_space = text[s.end..].starts_with(' ');
+        let pad = if trailing_space { "" } else { " " };
         let value = if s.command {
-            format!("{} ", s.value)
+            format!("{}{pad}", s.value)
         } else if s.value.contains(char::is_whitespace) {
-            format!("@\"{}\" ", s.value)
+            format!("@\"{}\"{pad}", s.value)
         } else {
-            format!("@{} ", s.value)
+            format!("@{}{pad}", s.value)
         };
         text.replace_range(s.start..s.end, &value);
-        let pos = s.start + value.len();
+        let pos = s.start + value.len() + usize::from(trailing_space);
         w.composer.change().text = text;
         self.sync_editor(window, cx);
         if let Some(w) = self.current_ws() {
@@ -225,11 +227,16 @@ impl DesktopApp {
                 .iter()
                 .any(|(name, _)| text.trim().strip_prefix('/') == Some(*name))
             {
+                let cmd = text.trim().to_string();
+                if matches!(cmd.as_str(), "/new" | "/compact") && w.view.running {
+                    self.flash("运行中，请先停止当前任务", cx);
+                    return;
+                }
                 if let Some(w) = self.ws_mut(id) {
                     w.composer.change().text.clear();
                 }
                 self.sync_editor(window, cx);
-                match text.trim() {
+                match cmd.as_str() {
                     "/new" => self.new_session(id, cx),
                     "/compact" => self.compact(),
                     "/model" => self.menu = Some(Menu::Model),
@@ -269,6 +276,9 @@ impl DesktopApp {
                     }
                     self.settings.editor = None;
                     self.settings.error = None;
+                    self.settings.confirm_delete = None;
+                } else if self.settings.confirm_delete.take().is_some() {
+                    // Cancel inline provider delete confirmation first.
                 } else {
                     self.view = View::Chat;
                 }
@@ -289,6 +299,41 @@ impl DesktopApp {
                 self.session_action(id, &sid, Some(input.read(cx).value().to_string()), cx);
                 self.notify(Dirty::SIDEBAR, cx);
                 return true;
+            }
+        }
+        let search_focused = self.search.focus_handle(cx).is_focused(window);
+        if search_focused && !self.search.read(cx).is_composing() {
+            if plain && key == "escape" {
+                let had_query = !self.search.read(cx).value().is_empty();
+                if had_query {
+                    self.search.update(cx, |s, cx| s.set_value("", window, cx));
+                }
+                if let Some(w) = self.current_ws()
+                    && w.input.is_some()
+                {
+                    w.input().update(cx, |s, cx| s.focus(window, cx));
+                } else {
+                    window.blur(cx);
+                }
+                self.notify(Dirty::SIDEBAR, cx);
+                return true;
+            }
+            if plain && key == "enter" {
+                let query = self.search.read(cx).value().trim().to_lowercase();
+                let hit = self.workspaces.iter().find_map(|w| {
+                    w.sessions
+                        .iter()
+                        .find(|s| {
+                            s.archived == self.show_archived
+                                && (query.is_empty() || s.title.to_lowercase().contains(&query))
+                        })
+                        .map(|s| (w.id, s.path.clone()))
+                });
+                if let Some((ws_id, path)) = hit {
+                    self.open_session(ws_id, path, cx);
+                    self.notify(Dirty::ALL, cx);
+                    return true;
+                }
             }
         }
         if plain && key == "escape" {
@@ -347,6 +392,49 @@ impl DesktopApp {
             self.cycle_approval();
             self.notify(Dirty::THREAD | Dirty::COMPOSER, cx);
             return true;
+        }
+        if plain
+            && !search_focused
+            && self.rename.is_none()
+            && self.menu.is_none()
+            && let Some(w) = self.current_ws()
+        {
+            let input_empty = w
+                .input
+                .as_ref()
+                .is_none_or(|(input, _)| !input.read(cx).is_composing() && input.read(cx).value().is_empty());
+            let input_focused = w
+                .input
+                .as_ref()
+                .is_some_and(|(input, _)| input.focus_handle(cx).is_focused(window));
+            if input_empty || !input_focused {
+                if let Some(q) = w.view.question.clone()
+                    && let Some(idx) = match key {
+                        "1" => Some(0),
+                        "2" => Some(1),
+                        "3" => Some(2),
+                        "4" => Some(3),
+                        _ => None,
+                    }
+                    && let Some((label, _)) = q.options.get(idx)
+                {
+                    self.answer_question(&q.tool_call_id, Some(label));
+                    self.notify(Dirty::ALL, cx);
+                    return true;
+                }
+                if let Some(call_id) = w.view.pending_tool().map(|t| t.id.clone())
+                    && let Some(decision) = match key {
+                        "y" => Some("once"),
+                        "a" => Some("always"),
+                        "n" => Some("deny"),
+                        _ => None,
+                    }
+                {
+                    self.approve(&call_id, decision);
+                    self.notify(Dirty::ALL, cx);
+                    return true;
+                }
+            }
         }
         if !keystroke.modifiers.control {
             return false;
@@ -506,7 +594,11 @@ impl DesktopApp {
         if let Some(w) = self.ws_mut(id) {
             let draft = w.composer.change();
             if value == "/" {
-                draft.text.insert_str(0, "/ ");
+                if draft.text.is_empty() {
+                    draft.text.push('/');
+                } else {
+                    draft.text.insert_str(0, "/ ");
+                }
             } else {
                 if !draft.text.is_empty() && !draft.text.ends_with(char::is_whitespace) {
                     draft.text.push(' ')

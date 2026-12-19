@@ -156,15 +156,19 @@ impl DesktopApp {
             .flex()
             .flex_col()
             .gap_1();
-        let queued = w
+        let queued: Vec<(&str, &String)> = w
             .view
             .queue_steering
             .iter()
             .map(|s| ("插话", s))
-            .chain(w.view.queue_follow_up.iter().map(|s| ("追加", s)));
-        for (kind, text) in queued {
+            .chain(w.view.queue_follow_up.iter().map(|s| ("追加", s)))
+            .collect();
+        let has_queue = !queued.is_empty();
+        for (q_ix, (kind, text)) in queued.into_iter().enumerate() {
+            let full = text.clone();
             queue = queue.child(
                 div()
+                    .id(SharedString::from(format!("queued-{q_ix}")))
                     .flex()
                     .items_center()
                     .gap_2()
@@ -173,6 +177,7 @@ impl DesktopApp {
                     .r_input()
                     .bg(rgb(pal().panel))
                     .text_label()
+                    .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
                     .child(
                         div()
                             .flex_none()
@@ -191,7 +196,20 @@ impl DesktopApp {
                             .truncate()
                             .text_color(rgb(pal().muted))
                             .child(text.to_string()),
-                    ),
+                    )
+                    .when(q_ix == 0 && has_queue, |d| {
+                        d.child(ghost("clear-queue", "撤回").on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.send(
+                                    id,
+                                    "clear_queue",
+                                    serde_json::Value::Null,
+                                    crate::app::Pending::Plain,
+                                );
+                                this.notify(Dirty::COMPOSER, cx);
+                            },
+                        )))
+                    }),
             );
         }
 
@@ -539,21 +557,38 @@ impl DesktopApp {
             .max_h(rems(5.5))
             .overflow_y_scroll();
         for (i, f) in files.iter().enumerate() {
-            let icon = match f {
-                Attachment::Picture { .. } => IconName::Image,
-                Attachment::Paste(_) => IconName::FileText,
-                Attachment::Reference(_) => IconName::Paperclip,
+            let leading: AnyElement = match f {
+                Attachment::Picture {
+                    thumb: Some(thumb), ..
+                } => img(thumb.0.clone())
+                    .size(px(20.))
+                    .rounded_sm()
+                    .object_fit(ObjectFit::Cover)
+                    .flex_none()
+                    .into_any_element(),
+                Attachment::Picture { .. } => icon_sm(IconName::Image)
+                    .text_color(rgb(pal().muted))
+                    .flex_none()
+                    .into_any_element(),
+                Attachment::Paste(_) => icon_sm(IconName::FileText)
+                    .text_color(rgb(pal().muted))
+                    .flex_none()
+                    .into_any_element(),
+                Attachment::Reference(_) => icon_sm(IconName::Paperclip)
+                    .text_color(rgb(pal().muted))
+                    .flex_none()
+                    .into_any_element(),
             };
             list = list.child(
                 div()
                     .flex()
                     .items_center()
                     .gap_1p5()
-                    .pl_2p5()
+                    .pl_2()
                     .r_button()
                     .bg(rgb(pal().panel))
                     .text_label()
-                    .child(icon_sm(icon).text_color(rgb(pal().muted)).flex_none())
+                    .child(leading)
                     .child(div().truncate().max_w(rems(13.)).child(f.label()))
                     .when(matches!(f, Attachment::Paste(_)), |d| {
                         d.child(ghost(("paste", i), "展开").on_click(cx.listener(
@@ -735,7 +770,7 @@ impl DesktopApp {
                             .child(if q.options.is_empty() {
                                 "在下方输入回答，按 Enter 发送"
                             } else {
-                                "也可以在下方输入其他回答，按 Enter 发送"
+                                "按 1–4 快捷选择，或在下方输入其他回答按 Enter 发送"
                             }),
                     )
                     .child(
@@ -754,10 +789,9 @@ impl DesktopApp {
     fn render_approval(&self, t: &ToolView, cx: &mut Context<Self>) -> AnyElement {
         let (a, b, c) = (t.id.clone(), t.id.clone(), t.id.clone());
         let name = t.name.clone();
-        let body = match t.args.get("command").and_then(|v| v.as_str()) {
-            Some(command) => format!("$ {command}"),
-            None => t.args_text.clone(),
-        };
+        let is_file_edit = matches!(t.name.as_str(), "edit" | "write");
+        let (_, preview, _, _) =
+            super::thread::render_args_preview(&t.name, &t.args, &t.args_text, 4000, 60);
         div()
             .flex_none()
             .flex()
@@ -799,15 +833,13 @@ impl DesktopApp {
             .child(
                 div()
                     .id(SharedString::from(format!("approval-args-{}", t.id)))
-                    .max_h(rems(7.))
+                    .max_h(rems(if is_file_edit { 11. } else { 7. }))
                     .overflow_y_scroll()
                     .px_3()
                     .py_2()
                     .r_input()
                     .bg(rgb(pal().well))
-                    .mono()
-                    .text_label()
-                    .child(body),
+                    .child(preview),
             )
             .child(
                 div()
@@ -820,6 +852,7 @@ impl DesktopApp {
                         ghost(SharedString::from(format!("no-{c}")), "拒绝")
                             .min_h(CONTROL)
                             .px_3()
+                            .child(kbd("N"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.approve(&c, "deny");
                                 this.notify(Dirty::ALL, cx);
@@ -827,18 +860,29 @@ impl DesktopApp {
                     )
                     .child(
                         outline(SharedString::from(format!("al-{b}")), "本会话允许此工具")
+                            .child(kbd("A"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.approve(&b, "always");
                                 this.notify(Dirty::ALL, cx);
                             })),
                     )
                     .child(
-                        primary(SharedString::from(format!("ok-{a}")), "允许一次").on_click(
-                            cx.listener(move |this, _, _, cx| {
+                        primary(SharedString::from(format!("ok-{a}")), "允许一次")
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(with_alpha(pal().accent_fg, 0x66))
+                                    .coord()
+                                    .text_color(rgb(pal().accent_fg))
+                                    .child("Y"),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                 this.approve(&a, "once");
                                 this.notify(Dirty::ALL, cx);
-                            }),
-                        ),
+                            })),
                     ),
             )
             .into_any_element()

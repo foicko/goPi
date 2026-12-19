@@ -263,19 +263,31 @@ impl DesktopApp {
         let id = w.id;
         let missing = w.status == Status::Missing;
         let status = match &w.status {
-            Status::Starting => Some((pal().faint, "正在启动")),
-            Status::Missing => Some((pal().danger, "文件夹不存在")),
-            Status::Failed(_) => Some((pal().danger, "进程已退出")),
+            Status::Starting => Some((pal().faint, "正在启动", false)),
+            Status::Missing => Some((pal().danger, "文件夹不存在", false)),
+            Status::Failed(_) => Some((pal().danger, "进程已退出", false)),
+            Status::Ready
+                if w.view.approval_pending()
+                    && (!w.expanded || !w.sessions.iter().any(|s| w.is_open(s))) =>
+            {
+                Some((pal().waiting, "等待审批", true))
+            }
+            Status::Ready
+                if w.view.question.is_some()
+                    && (!w.expanded || !w.sessions.iter().any(|s| w.is_open(s))) =>
+            {
+                Some((pal().waiting, "等待回答", true))
+            }
             Status::Ready
                 if w.view.running && (!w.expanded || !w.sessions.iter().any(|s| w.is_open(s))) =>
             {
-                Some((pal().accent, "运行中"))
+                Some((pal().accent, "运行中", false))
             }
             _ => None,
         };
         let path = w.entry.path.display().to_string();
         let tip = match status {
-            Some((_, label)) => format!("{label}\n{path}"),
+            Some((_, label, _)) => format!("{label}\n{path}"),
             None => path,
         };
         let group_name = SharedString::from(format!("workspace-{id}"));
@@ -353,8 +365,10 @@ impl DesktopApp {
                     .text_color(rgb(if is_current { pal().text } else { pal().muted }))
                     .font_weight(FontWeight::MEDIUM)
                     .child(div().truncate().child(w.entry.name.clone()))
-                    .when_some(status, |d, (color, _)| {
-                        if color == pal().accent {
+                    .when_some(status, |d, (color, _, ring)| {
+                        if ring {
+                            d.child(status_ring())
+                        } else if color == pal().accent {
                             d.child(self.indicators.pulse_dot(
                                 SharedString::from(format!("ws-pulse-{id}")),
                                 color,
@@ -422,6 +436,27 @@ impl DesktopApp {
                             cx,
                         ))
                         .child("正在加载会话…"),
+                );
+            } else if visible.is_empty()
+                && !query.is_empty()
+                && w.status == Status::Stopped
+                && w.sessions.is_empty()
+            {
+                sessions = sessions.child(
+                    div()
+                        .id(SharedString::from(format!("load-ws-{id}")))
+                        .px_2()
+                        .py_1()
+                        .r_button()
+                        .cursor_pointer()
+                        .text_label()
+                        .text_color(rgb(pal().muted))
+                        .hover(|s| s.bg(sidebar_hover_bg()).text_color(rgb(pal().text)))
+                        .child("未启动 · 点击加载会话")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.start(id, cx);
+                            this.notify(Dirty::SIDEBAR, cx);
+                        })),
                 );
             } else if visible.is_empty() && !query.is_empty() {
                 sessions = sessions.child(empty("无匹配会话"));
@@ -689,11 +724,11 @@ impl DesktopApp {
                     .pr_1()
                     .pl_1()
                     .r_button()
-                    .bg(rgb(if selected {
-                        pal().selected
+                    .bg(if selected {
+                        selected_bg()
                     } else {
-                        pal().hover
-                    }))
+                        sidebar_hover_bg()
+                    })
                     .flex()
                     .items_center()
                     .when(!selected, |d| {

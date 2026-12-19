@@ -26,50 +26,54 @@ impl DesktopApp {
             && (w.view.items.is_empty()
                 || w.loading_page()
                 || state.logical_scroll_top().item_ix <= 2);
-        let mut col = layout
-            .column()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap_2()
-            .py_1();
-        if show_older {
+        let older_pill = show_older.then(|| {
             let loading = w.loading_page();
-            col = col.child(
-                div()
-                    .id("history-page")
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .px_3()
-                    .py_1()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(rgb(pal().border))
-                    .text_label()
-                    .text_color(rgb(pal().muted))
-                    .when(!loading, |d| {
-                        d.cursor_pointer()
-                            .hover(|s| s.bg(rgb(pal().hover)).text_color(rgb(pal().text)))
-                    })
-                    .map(|d| {
-                        if loading {
-                            d.child(self.indicators.spinner("history-spinner", pal().muted, cx))
-                                .child("正在加载…")
-                        } else {
-                            d.child(icon_sm(IconName::ArrowUp))
-                                .child(format!("加载更早的消息（还有 {} 条）", w.view.before))
-                        }
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.load_older_history();
-                        this.notify(Dirty::THREAD, cx);
-                    })),
-            );
-        }
-        if w.view.items.is_empty() {
-            col = col.child(self.render_welcome(w, layout, cx));
-        }
+            let border = if is_dark() {
+                with_alpha(0xffffff, 0x26)
+            } else {
+                rgb(pal().border_strong)
+            };
+            div()
+                .absolute()
+                .top_2()
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .id("history-page")
+                        .occlude()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_3()
+                        .py_1()
+                        .rounded_full()
+                        .bg(rgb(pal().raised))
+                        .border_1()
+                        .border_color(border)
+                        .text_label()
+                        .text_color(rgb(pal().muted))
+                        .when(!loading, |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.border_color(rgb(pal().focus)).text_color(rgb(pal().text)))
+                        })
+                        .map(|d| {
+                            if loading {
+                                d.child(self.indicators.spinner("history-spinner", pal().muted, cx))
+                                    .child("正在加载…")
+                            } else {
+                                d.child(icon_sm(IconName::ArrowUp))
+                                    .child(format!("加载更早的消息（还有 {} 条）", w.view.before))
+                            }
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.load_older_history();
+                            this.notify(Dirty::THREAD, cx);
+                        })),
+                )
+        });
         let mut panel = div()
             .relative()
             .flex_1()
@@ -84,10 +88,20 @@ impl DesktopApp {
                     }
                 }),
             );
-        if show_older || w.view.items.is_empty() {
-            panel = panel.child(col.when(w.view.items.is_empty(), |d| {
-                d.flex_1().min_h_0().justify_center().overflow_hidden()
-            }));
+        if w.view.items.is_empty() {
+            let col = layout
+                .column()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2()
+                .py_1()
+                .flex_1()
+                .min_h_0()
+                .justify_center()
+                .overflow_hidden()
+                .child(self.render_welcome(w, layout, cx));
+            panel = panel.child(col);
         }
         if !w.view.items.is_empty() {
             panel = panel.child(
@@ -123,6 +137,59 @@ impl DesktopApp {
                 ),
             );
         }
+        let phase = w.phase().filter(|_| !w.view.approval_pending());
+        let jump = (!state.is_following_tail() && !w.view.items.is_empty()).then(|| {
+            let border = if is_dark() {
+                with_alpha(0xffffff, 0x26)
+            } else {
+                rgb(pal().border_strong)
+            };
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom(rems(if phase.is_some() { 2.25 } else { 0.75 }))
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .id("latest")
+                        .occlude()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_3()
+                        .py_1()
+                        .rounded_full()
+                        .bg(rgb(pal().raised))
+                        .border_1()
+                        .border_color(border)
+                        .text_label()
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(rgb(pal().focus)))
+                        .child(icon_sm(IconName::ArrowDown))
+                        .child("回到最新")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            state.set_follow_mode(FollowMode::Tail);
+                            this.notify(Dirty::THREAD, cx);
+                        })),
+                )
+        });
+        panel
+            .child(self.status_view.clone())
+            .children(older_pill)
+            .children(jump)
+            .into_any_element()
+    }
+
+    pub(super) fn render_status_bar(
+        &self,
+        layout: ChatLayout,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(w) = self.current_ws() else {
+            return div().into_any_element();
+        };
         let mut status = layout
             .column()
             .flex()
@@ -162,44 +229,7 @@ impl DesktopApp {
                 })
                 .child(div().min_w_0().truncate().child(label));
         }
-        let jump = (!state.is_following_tail() && !w.view.items.is_empty()).then(|| {
-            let border = if is_dark() {
-                with_alpha(0xffffff, 0x26)
-            } else {
-                rgb(pal().border_strong)
-            };
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .bottom(rems(if phase.is_some() { 2.25 } else { 0.75 }))
-                .flex()
-                .justify_center()
-                .child(
-                    div()
-                        .id("latest")
-                        .occlude()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .px_3()
-                        .py_1()
-                        .rounded_full()
-                        .bg(rgb(pal().raised))
-                        .border_1()
-                        .border_color(border)
-                        .text_label()
-                        .cursor_pointer()
-                        .hover(|s| s.border_color(rgb(pal().focus)))
-                        .child(icon_sm(IconName::ArrowDown))
-                        .child("回到最新")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            state.set_follow_mode(FollowMode::Tail);
-                            this.notify(Dirty::THREAD, cx);
-                        })),
-                )
-        });
-        panel.child(status).children(jump).into_any_element()
+        status.into_any_element()
     }
 
     fn render_welcome(
@@ -310,8 +340,20 @@ impl DesktopApp {
         };
         let summary = row.summary(&w.view);
         let grouped = summary.is_some();
+        let row_key = row
+            .parts
+            .first()
+            .map(|(first, range)| {
+                format!(
+                    "row-{}-{}-{}",
+                    w.view.history_id,
+                    w.timeline.stable(*first),
+                    range.start
+                )
+            })
+            .unwrap_or_else(|| format!("row-{row_ix}"));
         let row_root = div()
-            .id(("row", row_ix))
+            .id(SharedString::from(row_key))
             .group(ROW_GROUP)
             .w_full()
             .flex()
@@ -493,7 +535,7 @@ impl DesktopApp {
                                 .child(crate::display::clock(*timestamp)),
                         )
                         .when(!text.is_empty(), |d| {
-                            d.child(copy_button(i, text.clone(), cx))
+                            d.child(copy_button(w.timeline.stable(i), text.clone(), cx))
                         })
                         .when(
                             (entry_id.is_some() || *timestamp > 0)
@@ -504,7 +546,7 @@ impl DesktopApp {
                                 let ts = *timestamp;
                                 d.child(
                                     icon_button(
-                                        SharedString::from(format!("edit-{i}")),
+                                        SharedString::from(format!("edit-{}", w.timeline.stable(i))),
                                         IconName::Pencil,
                                         "编辑并分支",
                                     )
@@ -573,7 +615,11 @@ impl DesktopApp {
                             .text_color(rgb(pal().faint))
                             .invisible()
                             .group_hover(ROW_GROUP, |s| s.visible())
-                            .child(copy_button(format!("{i}-{}", range.start), body, cx))
+                            .child(copy_button(
+                                format!("{}-{}", w.timeline.stable(i), range.start),
+                                body,
+                                cx,
+                            ))
                             .child(
                                 div()
                                     .ml_1()
@@ -587,7 +633,7 @@ impl DesktopApp {
                         callout(pal().danger, IconName::CircleAlert)
                             .mt_0()
                             .child(div().flex_1().min_w_0().child(format!("出错：{e}")))
-                            .child(copy_error(&format!("assistant-{i}"), e, cx)),
+                            .child(copy_error(&format!("assistant-{}", w.timeline.stable(i)), e, cx)),
                     );
                 } else if stop_reason.as_deref() == Some("aborted") {
                     col = col.child(
@@ -730,14 +776,32 @@ impl DesktopApp {
                         .child(rule()),
                 );
                 if let (true, Some(text)) = (open, summary) {
+                    let cp_key = format!("cp-{}", w.timeline.stable(i));
                     col = col.child(
                         div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
                             .px_4()
                             .py_3()
                             .r_input()
                             .bg(rgb(pal().panel))
                             .text_label()
                             .text_color(rgb(pal().muted))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_meta()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(pal().faint))
+                                            .child("压缩摘要"),
+                                    )
+                                    .child(copy_text_button(&cp_key, "复制摘要", text, cx)),
+                            )
                             .child(clip(text, 8000)),
                     );
                 }
@@ -772,7 +836,7 @@ impl DesktopApp {
                     _ => pal().ok,
                 };
                 div()
-                    .id(SharedString::from(format!("cost-{i}")))
+                    .id(SharedString::from(format!("cost-{}", w.timeline.stable(i))))
                     .flex()
                     .items_center()
                     .gap_1p5()
@@ -992,21 +1056,28 @@ impl DesktopApp {
             &t.result_text
         };
         let failed = t.status == ToolStatus::Error;
-        let (args_label, args) = match t.args.get("command").and_then(|v| v.as_str()) {
-            Some(command) => ("命令", format!("$ {command}")),
-            None => ("参数", t.args_text.clone()),
-        };
-        card = card
-            .child(tool_section(args_label, None).child(code_text(clip(&args, 4000), pal().muted)));
-        let mut long_body = is_long_block(&args, 12, 600);
+        let (args_label, args_el, args_raw, args_long) =
+            render_args_preview(&t.name, &t.args, &t.args_text, 4000, 120);
+        let copy_args = (!args_raw.is_empty()).then(|| {
+            copy_text_button(&format!("args-{}", t.id), "复制", &args_raw, cx).into_any_element()
+        });
+        card = card.child(tool_section(args_label, copy_args).child(args_el));
+        let mut long_body = args_long;
         if let Some(index) = t.detail {
             if let Some(entry) = w.detail(index) {
                 long_body |= is_long_block(&entry.text, 12, 600);
             }
-            let copy = failed
-                .then(|| w.detail(index).filter(|e| !e.text.is_empty()))
-                .flatten()
-                .map(|entry| copy_error(&t.id, &entry.text, cx).into_any_element());
+            let copy = w
+                .detail(index)
+                .filter(|e| !e.text.is_empty())
+                .map(|entry| {
+                    if failed {
+                        copy_error(&t.id, &entry.text, cx).into_any_element()
+                    } else {
+                        copy_text_button(&format!("detail-{}", t.id), "复制", &entry.text, cx)
+                            .into_any_element()
+                    }
+                });
             card = card.child(
                 tool_section(if failed { "错误" } else { "结果" }, copy)
                     .child(self.render_detail(w, index, cx)),
@@ -1014,8 +1085,14 @@ impl DesktopApp {
         }
         if !output.is_empty() {
             long_body |= is_long_block(output, 12, 600);
-            let copy = (failed && t.detail.is_none())
-                .then(|| copy_error(&t.id, output, cx).into_any_element());
+            let copy = t.detail.is_none().then(|| {
+                if failed {
+                    copy_error(&t.id, output, cx).into_any_element()
+                } else {
+                    copy_text_button(&format!("out-{}", t.id), "复制", output, cx)
+                        .into_any_element()
+                }
+            });
             card = card.child(
                 tool_section(if failed { "错误" } else { "输出" }, copy).child(code_text(
                     clip(output, 12000),
@@ -1237,23 +1314,194 @@ fn render_thinking(
                 .text_color(rgb(pal().muted))
                 .line_height(relative(1.55))
                 .child(clip(text, 20000));
+            let mut footer = div().flex().items_center().gap_2();
+            if !text.trim().is_empty() {
+                footer = footer.child(copy_text_button(&format!("{key}-copy"), "复制思考", text, cx));
+            }
             if long {
                 let k2 = key.clone();
                 let collapse_id = format!("{key}-collapse");
-                body = body.child(
-                    div().flex().child(
-                        ghost(SharedString::from(collapse_id), "收起思考")
-                            .child(icon_sm(IconName::ChevronUp))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle(row_ix, &k2, default_open);
-                                this.notify(Dirty::THREAD, cx);
-                            })),
-                    ),
+                footer = footer.child(
+                    ghost(SharedString::from(collapse_id), "收起思考")
+                        .child(icon_sm(IconName::ChevronUp))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle(row_ix, &k2, default_open);
+                            this.notify(Dirty::THREAD, cx);
+                        })),
                 );
+            }
+            if !text.trim().is_empty() || long {
+                body = body.child(footer);
             }
             d.child(body)
         })
         .into_any_element()
+}
+
+fn copy_text_button(
+    key: &str,
+    label: &'static str,
+    text: &str,
+    cx: &mut Context<DesktopApp>,
+) -> impl IntoElement {
+    let text = text.to_owned();
+    ghost(SharedString::from(format!("copy-txt-{key}")), label)
+        .flex_none()
+        .on_click(cx.listener(move |app, _, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            app.flash("已复制", cx);
+        }))
+}
+
+/// Renders structured previews for `bash`/`powershell`, `edit` (inline diff),
+/// and `write` (file content) so both expanded tool cards and approval cards
+/// stay scannable without dumping escaped JSON.
+pub(super) fn render_args_preview(
+    tool_name: &str,
+    args: &serde_json::Value,
+    fallback_text: &str,
+    max_chars: usize,
+    max_diff_lines: usize,
+) -> (&'static str, AnyElement, String, bool) {
+    if let Some(command) = args.get("command").and_then(|v| v.as_str()) {
+        let shown = format!("$ {command}");
+        let long = is_long_block(&shown, 12, 600);
+        return (
+            "命令",
+            code_text(clip(&shown, max_chars), pal().muted).into_any_element(),
+            command.to_string(),
+            long,
+        );
+    }
+    if tool_name == "edit" {
+        let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+        let mut hunks: Vec<(&str, &str)> = Vec::new();
+        if let Some(edits) = args.get("edits").and_then(|v| v.as_array()) {
+            for e in edits {
+                let old = e.get("oldText").and_then(|v| v.as_str()).unwrap_or("");
+                let new = e.get("newText").and_then(|v| v.as_str()).unwrap_or("");
+                if !old.is_empty() || !new.is_empty() {
+                    hunks.push((old, new));
+                }
+            }
+        } else if args.get("oldText").is_some() || args.get("newText").is_some() {
+            let old = args.get("oldText").and_then(|v| v.as_str()).unwrap_or("");
+            let new = args.get("newText").and_then(|v| v.as_str()).unwrap_or("");
+            hunks.push((old, new));
+        }
+        if !hunks.is_empty() {
+            let (add_fg, add_bg, del_fg, del_bg) = if is_dark() {
+                (
+                    crate::theme::SYS_GREEN,
+                    tint(crate::theme::SYS_GREEN, 0x22),
+                    pal().danger,
+                    tint(pal().danger, 0x26),
+                )
+            } else {
+                (0x166534, tint(0x16a34a, 0x16), pal().danger, tint(pal().danger, 0x14))
+            };
+            let mut col = div().flex().flex_col().gap_0p5().mono().text_label();
+            if !path.is_empty() {
+                col = col.child(
+                    div()
+                        .pb_1()
+                        .text_meta()
+                        .text_color(rgb(pal().muted))
+                        .child(path.to_string()),
+                );
+            }
+            let mut rendered = 0usize;
+            let mut omitted = 0usize;
+            let mut raw = String::new();
+            if !path.is_empty() {
+                raw.push_str(path);
+                raw.push('\n');
+            }
+            for (h_ix, (old, new)) in hunks.iter().enumerate() {
+                if h_ix > 0 {
+                    raw.push_str("---\n");
+                    if rendered < max_diff_lines {
+                        col = col.child(
+                            div()
+                                .my_0p5()
+                                .h(px(1.))
+                                .bg(hairline()),
+                        );
+                    }
+                }
+                for line in old.lines() {
+                    raw.push_str("- ");
+                    raw.push_str(line);
+                    raw.push('\n');
+                    if rendered < max_diff_lines {
+                        col = col.child(
+                            div()
+                                .px_1p5()
+                                .rounded_sm()
+                                .bg(del_bg)
+                                .text_color(rgb(del_fg))
+                                .child(format!("- {line}")),
+                        );
+                        rendered += 1;
+                    } else {
+                        omitted += 1;
+                    }
+                }
+                for line in new.lines() {
+                    raw.push_str("+ ");
+                    raw.push_str(line);
+                    raw.push('\n');
+                    if rendered < max_diff_lines {
+                        col = col.child(
+                            div()
+                                .px_1p5()
+                                .rounded_sm()
+                                .bg(add_bg)
+                                .text_color(rgb(add_fg))
+                                .child(format!("+ {line}")),
+                        );
+                        rendered += 1;
+                    } else {
+                        omitted += 1;
+                    }
+                }
+            }
+            if omitted > 0 {
+                col = col.child(
+                    div()
+                        .pt_1()
+                        .text_meta()
+                        .text_color(rgb(pal().faint))
+                        .child(format!("… 还有 {omitted} 行变更")),
+                );
+            }
+            return ("更改", col.into_any_element(), raw, rendered > 12 || omitted > 0);
+        }
+    }
+    if tool_name == "write"
+        && let Some(content) = args.get("content").and_then(|v| v.as_str())
+    {
+        let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+        let mut col = div().flex().flex_col().gap_1().mono().text_label();
+        if !path.is_empty() {
+            col = col.child(
+                div()
+                    .text_meta()
+                    .text_color(rgb(pal().muted))
+                    .child(format!("{path} · {} 行", content.lines().count())),
+            );
+        }
+        col = col.child(div().text_color(rgb(pal().text)).child(clip(content, max_chars)));
+        let long = is_long_block(content, 12, 600);
+        return ("写入", col.into_any_element(), content.to_string(), long);
+    }
+    let long = is_long_block(fallback_text, 12, 600);
+    (
+        "参数",
+        code_text(clip(fallback_text, max_chars), pal().muted).into_any_element(),
+        fallback_text.to_string(),
+        long,
+    )
 }
 
 fn copy_button(

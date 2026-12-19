@@ -26,11 +26,21 @@ use gpui_kit::*;
 
 fn main() {
     let mut gopi_args: Vec<String> = std::env::args().skip(1).collect();
-    let folder = if matches!(gopi_args.as_slice(), [arg] if arg == ".") {
-        gopi_args.clear();
-        Some(std::env::current_dir().expect("读取当前目录失败"))
-    } else {
-        None
+    let folder = match gopi_args.as_slice() {
+        [arg] if arg == "." => {
+            gopi_args.clear();
+            Some(std::env::current_dir().expect("读取当前目录失败"))
+        }
+        [arg] if !arg.starts_with('-') => {
+            let p = std::path::PathBuf::from(arg);
+            if p.is_dir() {
+                gopi_args.clear();
+                Some(std::path::absolute(&p).unwrap_or(p))
+            } else {
+                None
+            }
+        }
+        _ => None,
     };
     let config = std::path::absolute(workspaces::default_path()).expect("解析桌面配置路径失败");
     #[cfg(windows)]

@@ -176,8 +176,10 @@ impl Dirty {
     pub(crate) const SIDEBAR: Self = Self(1 << 1);
     pub(crate) const THREAD: Self = Self(1 << 2);
     pub(crate) const COMPOSER: Self = Self(1 << 3);
-    pub(crate) const ALL: Self =
-        Self(Self::CHROME.0 | Self::SIDEBAR.0 | Self::THREAD.0 | Self::COMPOSER.0);
+    pub(crate) const STATUS: Self = Self(1 << 4);
+    pub(crate) const ALL: Self = Self(
+        Self::CHROME.0 | Self::SIDEBAR.0 | Self::THREAD.0 | Self::COMPOSER.0 | Self::STATUS.0,
+    );
 
     pub(crate) fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
@@ -218,6 +220,7 @@ pub struct DesktopApp {
     pub(crate) sidebar_view: Entity<crate::ui::SidebarView>,
     pub(crate) thread_view: Entity<crate::ui::ThreadView>,
     pub(crate) composer_view: Entity<crate::ui::ComposerView>,
+    pub(crate) status_view: Entity<crate::ui::StatusBarView>,
     pub(crate) indicators: crate::motion::Indicators,
 }
 
@@ -481,7 +484,8 @@ impl DesktopApp {
         let handle = cx.entity();
         let sidebar_view = cx.new(|_| crate::ui::SidebarView::new(handle.clone()));
         let thread_view = cx.new(|_| crate::ui::ThreadView::new(handle.clone()));
-        let composer_view = cx.new(|_| crate::ui::ComposerView::new(handle));
+        let composer_view = cx.new(|_| crate::ui::ComposerView::new(handle.clone()));
+        let status_view = cx.new(|_| crate::ui::StatusBarView::new(handle));
         let mut app = DesktopApp {
             show_archived: false,
             base_font,
@@ -507,10 +511,11 @@ impl DesktopApp {
             sidebar_view,
             thread_view,
             composer_view,
+            status_view,
             indicators: Default::default(),
         };
         for entry in config.workspaces.clone() {
-            app.push_workspace(entry);
+            app.push_workspace(entry, cx);
         }
         app.config = config;
         app.apply_theme_pref(window, cx);
@@ -635,11 +640,12 @@ impl DesktopApp {
         }
     }
 
-    fn push_workspace(&mut self, entry: WorkspaceEntry) -> u64 {
+    fn push_workspace(&mut self, entry: WorkspaceEntry, cx: &Context<Self>) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        self.workspaces
-            .push(Workspace::new(id, entry, &self.config_path));
+        let ws = Workspace::new(id, entry, &self.config_path);
+        ws.timeline.bind_scroll(cx.weak_entity());
+        self.workspaces.push(ws);
         id
     }
 
@@ -937,7 +943,7 @@ impl DesktopApp {
         for (key, open) in entries {
             w.fold_state.insert(key, open);
         }
-        for index in details {
+        for index in details.into_iter().rev().take(16) {
             self.load_detail(index);
         }
     }
@@ -959,6 +965,9 @@ impl DesktopApp {
         }
         if dirty.contains(Dirty::COMPOSER) {
             self.composer_view.update(cx, |_, cx| cx.notify());
+        }
+        if dirty.contains(Dirty::STATUS) {
+            self.status_view.update(cx, |_, cx| cx.notify());
         }
     }
 

@@ -1,8 +1,9 @@
+use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use futures::{
     SinkExt,
@@ -21,7 +22,7 @@ pub enum Incoming {
         error: Option<String>,
     },
     Event(Value),
-    Closed,
+    Closed(Option<String>),
 }
 
 impl Incoming {
@@ -96,8 +97,9 @@ impl RpcClient {
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         let mut stdin = child.stdin.take().expect("piped stdin");
-        let (send, lines) = sync_channel::<Vec<u8>>(32);
+        let (send, lines) = sync_channel::<Vec<u8>>(128);
         let (tx, rx) = channel(128);
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(20)));
         let client = RpcClient {
             stdin: Mutex::new(Some(send)),
             #[cfg(windows)]
@@ -115,14 +117,23 @@ impl RpcClient {
                 }
             })?;
 
+        let tail_reader = stderr_tail.clone();
         std::thread::Builder::new()
             .name("gopi-rpc-stdout".into())
-            .spawn(move || read_stdout(stdout, tx))?;
+            .spawn(move || read_stdout(stdout, tail_reader, tx))?;
         std::thread::Builder::new()
             .name("gopi-rpc-stderr".into())
             .spawn(move || {
                 for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                     eprintln!("[gopi] {line}");
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        let mut ring = stderr_tail.lock().unwrap();
+                        if ring.len() >= 20 {
+                            ring.pop_front();
+                        }
+                        ring.push_back(trimmed.to_string());
+                    }
                 }
             })?;
         Ok((client, rx))
@@ -241,7 +252,11 @@ impl Drop for RpcClient {
     }
 }
 
-fn read_stdout(stdout: impl io::Read, mut tx: Sender<Incoming>) {
+fn read_stdout(
+    stdout: impl io::Read,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    mut tx: Sender<Incoming>,
+) {
     let mut reader = BufReader::new(stdout);
     let mut buf = Vec::new();
     loop {
@@ -261,7 +276,23 @@ fn read_stdout(stdout: impl io::Read, mut tx: Sender<Incoming>) {
             }
         }
     }
-    let _ = futures::executor::block_on(tx.send(Incoming::Closed));
+    let detail = {
+        let ring = stderr_tail.lock().unwrap();
+        let last: Vec<&str> = ring.iter().rev().take(3).map(String::as_str).collect();
+        if last.is_empty() {
+            None
+        } else {
+            let joined = last.into_iter().rev().collect::<Vec<_>>().join(" | ");
+            let mut chars = joined.chars();
+            let clipped: String = chars.by_ref().take(240).collect();
+            Some(if chars.next().is_some() {
+                format!("{clipped}…")
+            } else {
+                clipped
+            })
+        }
+    };
+    let _ = futures::executor::block_on(tx.send(Incoming::Closed(detail)));
 }
 
 #[cfg(test)]
@@ -389,7 +420,7 @@ mod tests {
                             break;
                         }
                     }
-                    Incoming::Closed => panic!("gopi exited early"),
+                    Incoming::Closed(_) => panic!("gopi exited early"),
                 }
             }
         });
@@ -408,7 +439,7 @@ mod tests {
         assert!(client.send("get_state", Value::Null).is_err());
         assert!(matches!(
             futures::executor::block_on(rx.next()),
-            Some(Incoming::Closed)
+            Some(Incoming::Closed(_))
         ));
         drop(client);
         finish_shutdown();

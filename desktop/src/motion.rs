@@ -113,6 +113,13 @@ impl Indicators {
         self.pulse(id.into(), PulseKind::Label(label.into()), cx)
     }
 
+    pub(crate) fn forget_workspace(&self, id: u64) {
+        let pulse_key = SharedString::from(format!("ws-pulse-{id}"));
+        let spin_key = SharedString::from(format!("sessions-loading-{id}"));
+        self.pulses.borrow_mut().remove(&pulse_key);
+        self.spinners.borrow_mut().remove(&spin_key);
+    }
+
     fn pulse(&self, id: SharedString, kind: PulseKind, cx: &mut App) -> AnyElement {
         let mut map = self.pulses.borrow_mut();
         if let Some((cached, entity)) = map.get_mut(&id) {

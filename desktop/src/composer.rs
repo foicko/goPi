@@ -7,6 +7,22 @@ use std::{
 };
 
 const MAX_IMAGE: usize = 12 * 1024 * 1024;
+
+#[derive(Clone)]
+pub struct Thumb(pub std::sync::Arc<gpui_kit::Image>);
+
+impl std::fmt::Debug for Thumb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Thumb(..)")
+    }
+}
+
+impl PartialEq for Thumb {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum Attachment {
     Reference(PathBuf),
@@ -15,6 +31,8 @@ pub enum Attachment {
         name: String,
         mime: String,
         data: std::sync::Arc<str>,
+        #[serde(skip)]
+        thumb: Option<Thumb>,
     },
 }
 impl Attachment {
@@ -34,17 +52,28 @@ impl Attachment {
             return Err("单张图片不能超过 12 MiB".into());
         }
         let format = image::guess_format(bytes).map_err(|_| "无法识别图片格式")?;
-        let (mime, data) = match format {
+        let (mime, data, thumb) = match format {
             image::ImageFormat::Png
             | image::ImageFormat::Jpeg
             | image::ImageFormat::WebP
-            | image::ImageFormat::Gif => (format.to_mime_type(), STANDARD.encode(bytes)),
+            | image::ImageFormat::Gif => {
+                let mime = format.to_mime_type();
+                let thumb = gpui_kit::ImageFormat::from_mime_type(mime)
+                    .map(|f| Thumb(std::sync::Arc::new(gpui_kit::Image::from_bytes(f, bytes.to_vec()))));
+                (mime, STANDARD.encode(bytes), thumb)
+            }
             image::ImageFormat::Bmp => {
                 let img = image::load_from_memory(bytes).map_err(|_| "无法读取位图")?;
                 let mut png = io::Cursor::new(Vec::new());
                 img.write_to(&mut png, image::ImageFormat::Png)
                     .map_err(|_| "无法转换位图")?;
-                ("image/png", STANDARD.encode(png.into_inner()))
+                let png_bytes = png.into_inner();
+                let encoded = STANDARD.encode(&png_bytes);
+                let thumb = Some(Thumb(std::sync::Arc::new(gpui_kit::Image::from_bytes(
+                    gpui_kit::ImageFormat::Png,
+                    png_bytes,
+                ))));
+                ("image/png", encoded, thumb)
             }
             _ => return Err("暂不支持这个图片格式".into()),
         };
@@ -52,6 +81,7 @@ impl Attachment {
             name,
             mime: mime.into(),
             data: data.into(),
+            thumb,
         })
     }
     pub fn from_path(path: PathBuf) -> Result<Self, String> {
@@ -112,10 +142,18 @@ impl Draft {
             .into_iter()
             .flatten()
             .enumerate()
-            .map(|(i, img)| Attachment::Picture {
-                name: format!("原图 {}", i + 1),
-                mime: img["mimeType"].as_str().unwrap_or_default().into(),
-                data: img["data"].as_str().unwrap_or_default().into(),
+            .map(|(i, img)| {
+                let mime = img["mimeType"].as_str().unwrap_or_default();
+                let data = img["data"].as_str().unwrap_or_default();
+                let thumb = gpui_kit::ImageFormat::from_mime_type(mime)
+                    .and_then(|f| STANDARD.decode(data).ok().map(|b| (f, b)))
+                    .map(|(f, b)| Thumb(std::sync::Arc::new(gpui_kit::Image::from_bytes(f, b))));
+                Attachment::Picture {
+                    name: format!("原图 {}", i + 1),
+                    mime: mime.into(),
+                    data: data.into(),
+                    thumb,
+                }
             })
             .collect();
         Self {
@@ -439,19 +477,23 @@ impl Composer {
             command,
         };
         if word.starts_with('/') {
+            const MAX_CMD: usize = 24;
             BUILTINS
                 .iter()
                 .copied()
                 .chain(self.commands.iter().map(|(a, b)| (a.as_str(), b.as_str())))
-                .filter(|(name, _)| name.to_lowercase().contains(&needle))
-                .take(6)
+                .filter(|(name, _)| {
+                    let lower = name.to_lowercase();
+                    lower.contains(&needle) || fuzzy_subsequence(&lower, &needle)
+                })
+                .take(MAX_CMD)
                 .map(|(name, hint)| make(format!("/{name}"), hint.to_string(), true))
                 .collect()
         } else {
             let Some(index) = self.index.as_ref() else {
                 return vec![];
             };
-            const MAX: usize = 6;
+            const MAX: usize = 12;
             if needle.is_empty() {
                 return index
                     .paths
@@ -463,6 +505,7 @@ impl Composer {
             let mut prefix_hits = Vec::with_capacity(MAX);
             let mut name_hits = Vec::with_capacity(MAX);
             let mut path_hits = Vec::with_capacity(MAX);
+            let mut fuzzy_hits = Vec::with_capacity(MAX);
             for (path, lower) in index.paths.iter().zip(index.lower.iter()) {
                 let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
                 if base.starts_with(&needle) {
@@ -474,19 +517,41 @@ impl Composer {
                     if name_hits.len() < MAX {
                         name_hits.push(path);
                     }
-                } else if path_hits.len() < MAX && lower.contains(&needle) {
-                    path_hits.push(path);
+                } else if lower.contains(&needle) {
+                    if path_hits.len() < MAX {
+                        path_hits.push(path);
+                    }
+                } else if fuzzy_hits.len() < MAX && fuzzy_subsequence(lower, &needle) {
+                    fuzzy_hits.push(path);
                 }
             }
             prefix_hits
                 .into_iter()
                 .chain(name_hits)
                 .chain(path_hits)
+                .chain(fuzzy_hits)
                 .take(MAX)
                 .map(|p| make(p.clone(), String::new(), false))
                 .collect()
         }
     }
+}
+
+fn fuzzy_subsequence(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let mut chars = needle.chars();
+    let mut want = chars.next().unwrap();
+    for c in haystack.chars() {
+        if c == want {
+            match chars.next() {
+                Some(next) => want = next,
+                None => return true,
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -576,6 +641,7 @@ mod tests {
             name: "a".into(),
             mime: "image/png".into(),
             data: "x".repeat(9 * 1024 * 1024).into(),
+            thumb: None,
         };
         c.add(f.clone()).unwrap();
         c.recover(Draft {
@@ -669,5 +735,24 @@ mod tests {
         }
         fs::remove_dir(root.join("target")).unwrap();
         fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn fuzzy_file_and_wider_command_suggestions() {
+        let mut c = Composer {
+            index: Some(crate::file_index::FileIndex::fixture_many(&[
+                "desktop/src/ui/thread.rs",
+                "desktop/src/ui/sidebar.rs",
+            ])),
+            ..Default::default()
+        };
+        assert_eq!(
+            c.suggestions("@uithr", 6)[0].value,
+            "desktop/src/ui/thread.rs"
+        );
+        for i in 0..8 {
+            c.commands.push((format!("skill:s{i}"), "desc".into()));
+        }
+        assert!(c.suggestions("/", 1).len() > 6);
     }
 }

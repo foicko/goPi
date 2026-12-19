@@ -449,6 +449,25 @@ impl Render for ComposerView {
     }
 }
 
+/// Thin subview for the running phase/elapsed/retry strip so the 650 ms
+/// elapsed-time tick does not re-render the entire conversation list.
+pub(crate) struct StatusBarView {
+    app: Entity<DesktopApp>,
+}
+
+impl StatusBarView {
+    pub(crate) fn new(app: Entity<DesktopApp>) -> Self {
+        Self { app }
+    }
+}
+
+impl Render for StatusBarView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.app
+            .update(cx, |app, cx| app.render_status_bar_pane(window, cx))
+    }
+}
+
 impl Render for DesktopApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_input(window, cx);
@@ -854,6 +873,18 @@ impl DesktopApp {
         }
         let layout = self.chat_layout(window);
         self.render_thread(layout, cx)
+    }
+
+    pub(crate) fn render_status_bar_pane(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.current_ws().is_none() {
+            return div().into_any_element();
+        }
+        let layout = self.chat_layout(window);
+        self.render_status_bar(layout, cx)
     }
 
     pub(crate) fn render_composer_pane(

@@ -343,7 +343,12 @@ impl DesktopApp {
             return;
         }
         match reply {
-            SettingsReply::Load => self.settings.data = Some(data),
+            SettingsReply::Load => {
+                if let Some(load_err) = data["loadError"].as_str().filter(|s| !s.is_empty()) {
+                    self.settings.error = Some(load_err.to_string());
+                }
+                self.settings.data = Some(data);
+            }
             SettingsReply::Prompts => unreachable!(),
             SettingsReply::Defaults => {
                 self.settings.data = Some(data);
@@ -587,6 +592,8 @@ impl DesktopApp {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.settings.tab = t;
                         this.settings.notice = None;
+                        this.settings.error = None;
+                        this.settings.confirm_delete = None;
                         cx.notify();
                     })),
             );

@@ -56,7 +56,7 @@ impl DesktopApp {
         match rec {
             Incoming::Event(ev) => return self.handle_event(id, ev, cx),
             response @ Incoming::Response { .. } => return self.handle_response(id, response, cx),
-            Incoming::Closed => {
+            Incoming::Closed(stderr) => {
                 w.restore_target();
                 w.client = None;
                 w.disconnect();
@@ -64,9 +64,19 @@ impl DesktopApp {
                 w.timeline.event(&w.view, "agent_settled");
                 w.stopping = false;
                 if w.status != Status::Missing {
-                    w.status = Status::Failed("gopi 意外退出".into());
+                    let msg = match stderr {
+                        Some(detail) if !detail.is_empty() => format!("gopi 意外退出：{detail}"),
+                        _ => "gopi 意外退出".into(),
+                    };
+                    w.status = Status::Failed(msg);
                 }
-                self.exiting = None;
+                if let Some(window) = self.exiting
+                    && !self.workspaces.iter().any(Workspace::preparing_close)
+                {
+                    cx.defer(move |cx| {
+                        let _ = window.update(cx, |_, window, _| window.remove_window());
+                    });
+                }
             }
         }
         self.resume_open(id, cx);

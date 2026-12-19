@@ -56,3 +56,9 @@ cargo +stable-x86_64-pc-windows-msvc test --release --manifest-path desktop/Carg
 ```
 
 Web UI、交互教程和学习资料已在 2026-12-11 移出主线，保存在标签 `archive/web-and-tutorials`。
+
+## Contributors
+
+- [foicko](https://github.com/foicko)
+- Gemini Neon
+- GPT Astra

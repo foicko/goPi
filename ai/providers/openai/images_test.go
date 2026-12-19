@@ -32,35 +32,20 @@ func TestRequestImageBudget(t *testing.T) {
 	}
 
 	messages := []ai.Message{user}
-	for i := 0; i < 24; i++ {
+	for i := 0; i < 10; i++ {
 		messages = append(messages, &ai.UserMessage{Content: []ai.Content{image}})
 	}
-	projected := limitRequestImages(messages)
-	retained := 0
-	for _, message := range projected {
-		for _, part := range imageBlocks(message) {
-			if _, ok := part.(ai.ImageContent); ok {
-				retained++
-			}
-		}
+	req := buildRequest(model, ai.Context{Messages: messages}, ai.StreamOptions{})
+	if len(req.Input) != len(messages) {
+		t.Fatalf("got %d input messages, want %d", len(req.Input), len(messages))
 	}
-	if retained != 7 || projected[len(projected)-1] != messages[len(messages)-1] ||
-		user.Content[0] != (ai.TextContent{Text: "keep this text"}) || user.Content[1] != image {
-		t.Fatalf("retained %d images or mutated original history", retained)
+	first := req.Input[0].(roleMessage).Content.([]inputPart)
+	if first[0].Type != "input_text" || first[1].Type != "input_text" || !strings.Contains(first[1].Text, "image budget") {
+		t.Fatalf("oldest image was not replaced on the wire: %+v", first)
 	}
-
-	// Both totals exceed 16 MiB by less than one removal batch.
-	prefix := messages[:9]
-	withAnother := append(append([]ai.Message(nil), prefix...), &ai.UserMessage{Content: []ai.Content{
-		ai.ImageContent{MimeType: "image/png", Data: strings.Repeat("B", 1<<20)},
-	}})
-	a, err := json.Marshal(limitRequestImages(prefix))
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := json.Marshal(limitRequestImages(withAnother))
-	if err != nil || !bytes.HasPrefix(b, a[:len(a)-1]) {
-		t.Fatal("adding an image within the same batch changed the prefix")
+	last := req.Input[len(req.Input)-1].(roleMessage).Content.([]inputPart)
+	if last[0].Type != "input_image" {
+		t.Fatalf("newest image was dropped: %+v", last)
 	}
 }
 

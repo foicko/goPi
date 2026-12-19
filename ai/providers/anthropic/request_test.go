@@ -181,3 +181,31 @@ func TestHistoryFromOpenAIResponses(t *testing.T) {
 		t.Fatalf("tool_use and tool_result ids should both be normalized: %s", got)
 	}
 }
+
+func TestBuildRequestImageBudget(t *testing.T) {
+	image := ai.ImageContent{MimeType: "image/png", Data: strings.Repeat("A", 2<<20)}
+	msgs := []ai.Message{
+		&ai.UserMessage{Content: []ai.Content{ai.TextContent{Text: "inspect"}}},
+		&ai.AssistantMessage{
+			API: ai.APIAnthropicMessages, Provider: "anthropic", Model: testModel.ID, StopReason: ai.StopReasonToolUse,
+			Content: []ai.Content{ai.ToolCall{ID: "toolu_1", Name: "read", Arguments: json.RawMessage(`{"path":"1.png"}`)}},
+		},
+		&ai.ToolResultMessage{ToolCallID: "toolu_1", ToolName: "read", Content: []ai.Content{ai.TextContent{Text: "Read image"}, image}},
+	}
+	for range 9 {
+		msgs = append(msgs, &ai.UserMessage{Content: []ai.Content{image}})
+	}
+	req := buildRequest(testModel, ai.Context{Messages: msgs}, ai.StreamOptions{})
+	tr := req.Messages[2].Content[0].(*toolResultBlock)
+	if len(tr.Content) != 2 {
+		t.Fatalf("expected text + omitted image placeholder, got %d blocks", len(tr.Content))
+	}
+	tb, ok := tr.Content[1].(*textBlock)
+	if !ok || !strings.Contains(tb.Text, "image budget") {
+		t.Fatalf("oldest tool image was not replaced: %#v", tr.Content[1])
+	}
+	last := req.Messages[len(req.Messages)-1].Content[0]
+	if _, ok := last.(*imageBlock); !ok {
+		t.Fatalf("newest image was dropped: %#v", last)
+	}
+}

@@ -1,4 +1,4 @@
-package openai
+package images
 
 import (
 	"slices"
@@ -11,7 +11,7 @@ const (
 	imageRemovalBatch  = 4 << 20
 )
 
-func imageBlocks(message ai.Message) []ai.Content {
+func contentBlocks(message ai.Message) []ai.Content {
 	switch m := message.(type) {
 	case *ai.UserMessage:
 		return m.Content
@@ -22,12 +22,12 @@ func imageBlocks(message ai.Message) []ai.Content {
 	}
 }
 
-// Drop the oldest occurrences in batches so small additions can reuse the
-// request prefix. Copy only affected messages; the transcript still has every image.
-func limitRequestImages(messages []ai.Message) []ai.Message {
+// Limit drops the oldest image occurrences in batches so small additions can
+// reuse the request prefix. Only affected messages are copied; the transcript keeps every image.
+func Limit(messages []ai.Message) []ai.Message {
 	total := 0
 	for _, message := range messages {
-		for _, block := range imageBlocks(message) {
+		for _, block := range contentBlocks(message) {
 			if image, ok := block.(ai.ImageContent); ok {
 				total += len(image.Data)
 			}
@@ -40,7 +40,7 @@ func limitRequestImages(messages []ai.Message) []ai.Message {
 	remove := (excess + imageRemovalBatch - 1) / imageRemovalBatch * imageRemovalBatch
 	result := slices.Clone(messages)
 	for mi, message := range messages {
-		content := imageBlocks(message)
+		content := contentBlocks(message)
 		var replaced []ai.Content
 		for i, block := range content {
 			if remove <= 0 {

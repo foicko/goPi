@@ -16,6 +16,9 @@ func TestIsContextOverflow(t *testing.T) {
 		want   bool
 	}{
 		{errMsg("HTTP 400 invalid_request_error: prompt is too long: 213462 tokens > 200000 maximum"), 0, true},
+		{errMsg("HTTP 400 invalid_request_error: Input exceeds the model context window. Compact the history and try again."), 0, true},
+		{errMsg("Input exceeds the model's context window"), 0, true},
+		{errMsg("Your input exceeds the context window of this model"), 0, true},
 		{errMsg("HTTP 413 request_too_large: Request exceeds the maximum size"), 0, true},
 		{errMsg("This model's maximum context length is 131072 tokens"), 0, true},
 		{errMsg("ThrottlingException: Too many tokens, please wait. rate limit"), 0, false},

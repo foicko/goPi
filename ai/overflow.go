@@ -9,8 +9,8 @@ var overflowPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)prompt (?:is )?too long`), // Anthropic、z.ai
 	regexp.MustCompile(`(?i)prompt exceeds max length`),
 	regexp.MustCompile(`(?i)request_too_large`),
-	regexp.MustCompile(`(?i)input is too long for requested model`), // Amazon Bedrock
-	regexp.MustCompile(`(?i)exceeds the context window`),            // OpenAI
+	regexp.MustCompile(`(?i)input is too long for requested model`),          // Amazon Bedrock
+	regexp.MustCompile(`(?i)exceeds (?:the )?(?:model'?s? )?context window`), // OpenAI / compatible proxies
 	regexp.MustCompile(`(?i)exceeds (?:the )?(?:model'?s )?maximum context length(?: of [\d,]+ tokens?|\s*\([\d,]+\))`),
 	regexp.MustCompile(`(?i)context window exceeded`),                                                        // LiteLLM
 	regexp.MustCompile(`(?i)input token count.*exceeds the maximum`),                                         // Google Gemini

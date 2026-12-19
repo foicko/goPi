@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"gopi/ai"
+	"gopi/ai/providers/internal/images"
 )
 
 const defaultMaxTokens = 16384
@@ -103,7 +104,7 @@ func buildRequest(model ai.Model, c ai.Context, opts ai.StreamOptions) *request 
 		Model:     model.ID,
 		MaxTokens: firstPositive(opts.MaxTokens, model.MaxTokens, defaultMaxTokens),
 		Stream:    true,
-		Messages:  convertMessages(ai.TransformMessages(c.Messages, model, normalizeToolCallID)),
+		Messages:  convertMessages(images.Limit(ai.TransformMessages(c.Messages, model, normalizeToolCallID))),
 	}
 
 	if c.SystemPrompt != "" {

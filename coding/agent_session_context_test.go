@@ -72,7 +72,11 @@ func TestAgentSessionCompactsOverThreshold(t *testing.T) {
 }
 
 func TestAgentSessionOverflowCompactsAndRetries(t *testing.T) {
-	for _, msg := range []string{"HTTP 400 invalid_request_error: prompt is too long: 213462 tokens > 200000 maximum", "OpenAI Responses HTTP 413: request too large (1000000 bytes)"} {
+	for _, msg := range []string{
+		"HTTP 400 invalid_request_error: prompt is too long: 213462 tokens > 200000 maximum",
+		"HTTP 400 invalid_request_error: Input exceeds the model context window. Compact the history and try again.",
+		"OpenAI Responses HTTP 413: request too large (1000000 bytes)",
+	} {
 		t.Run(msg, func(t *testing.T) { testOverflowRecovery(t, msg) })
 	}
 }

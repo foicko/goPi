@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"gopi/ai"
+	"gopi/ai/providers/internal/images"
 )
 
 const minOutputTokens = 16
@@ -112,7 +113,7 @@ func convertMessages(model ai.Model, c ai.Context) []any {
 		items = append(items, roleMessage{Role: role, Content: c.SystemPrompt})
 	}
 
-	msgs := limitRequestImages(ai.TransformMessages(c.Messages, model, normalizeToolCallID(model)))
+	msgs := images.Limit(ai.TransformMessages(c.Messages, model, normalizeToolCallID(model)))
 	msgIndex := 0
 	for _, msg := range msgs {
 		switch m := msg.(type) {

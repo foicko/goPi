@@ -1,4 +1,4 @@
-[Setup]
+﻿[Setup]
 #ifdef Smoke
 AppId=goPi.QA.{#Smoke}
 #else
@@ -24,6 +24,10 @@ WizardStyle=modern
 CloseApplications=yes
 RestartApplications=no
 ChangesAssociations=yes
+ChangesEnvironment=yes
+DisableWelcomePage=no
+WizardSizePercent=115
+WizardImageBackColor=$F8F8F7
 
 [Files]
 Source: "{#Stage}\gopi-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -32,8 +36,11 @@ Source: "{#Stage}\gopi.exe"; DestDir: "{app}"; Flags: ignoreversion
 #ifndef Smoke
 [Icons]
 Name: "{userprograms}\goPi"; Filename: "{app}\gopi-desktop.exe"; WorkingDir: "{app}"
-Name: "{userdesktop}\goPi"; Filename: "{app}\gopi-desktop.exe"; WorkingDir: "{app}"
+Name: "{userdesktop}\goPi (安装版)"; Tasks: desktopicon; Filename: "{app}\gopi-desktop.exe"; WorkingDir: "{app}"
 
 [Run]
-Filename: "{app}\gopi-desktop.exe"; Description: "Launch goPi"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\gopi-desktop.exe"; Description: "启动 goPi"; Flags: nowait postinstall skipifsilent
 #endif
+
+#include "zh.iss"
+#include "integration.iss"

@@ -32,16 +32,26 @@ foreach ($line in Get-Content "$root\dist\SHA256SUMS.txt") {
 & $Compiler /Q "/DSmoke=$id" "/DVersion=$version" "/DStage=$stage" "/O$qa" "$PSScriptRoot\setup.iss"
 if ($LASTEXITCODE) { throw 'QA installer failed to build' }
 $uninstaller="$dest\unins000.exe"
+$key="HKCU:\Software\goPi-QA-$id"
+New-Item "$key\Environment" -Force | Out-Null
+Set-ItemProperty "$key\Environment" -Name Path -Value 'C:\first;C:\second'
 try {
-    Invoke-SetupTest $setup "/DIR=""$dest"" /LOG=""$qa\install.log"""
+    Invoke-SetupTest $setup "/TASKS=addpath,contextmenu /DIR=""$dest"" /LOG=""$qa\install.log"""
     Test-Payload $dest
     Set-Content "$dest\keep.txt" 'user file'
-    Invoke-SetupTest $setup "/DIR=""$dest"" /LOG=""$qa\upgrade.log"""
+    Invoke-SetupTest $setup "/TASKS=addpath,contextmenu /DIR=""$dest"" /LOG=""$qa\upgrade.log"""
     Test-Payload $dest
+    if ((Get-ItemPropertyValue "$key\Environment" Path) -ne "$dest;C:\first;C:\second") { throw ("PATH mismatch: " + (Get-ItemPropertyValue "$key\Environment" Path)) }
+    foreach ($dir in 'Directory','Directory\Background') {
+        $cmd = (Get-Item "$key\Classes\$dir\shell\goPi.Desktop\command").GetValue('')
+        if (!$cmd.StartsWith("""$dest\gopi-desktop.exe"" ")) { throw 'Invalid menu' }
+    }
 } finally {
     if (Test-Path $uninstaller) { Invoke-SetupTest $uninstaller "/LOG=""$qa\uninstall.log""" }
 }
 if ((Test-Path "$dest\gopi.exe") -or (Test-Path "$dest\gopi-desktop.exe") -or (Get-Content "$dest\keep.txt") -ne 'user file') {
     throw 'Uninstall verification failed'
 }
+if ((Get-ItemPropertyValue "$key\Environment" Path) -ne 'C:\first;C:\second' -or (Test-Path "$key\Classes\Directory\shell\goPi.Desktop")) { throw 'Shell cleanup failed' }
+if ($id -match '^[a-f0-9]{32}$') { Remove-Item -LiteralPath $key -Recurse -Force }
 "PASS portable, install, reinstall, uninstall, retained user file. Logs: $qa"

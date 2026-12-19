@@ -15,8 +15,6 @@ use gpui_kit::*;
 
 use crate::scale::{DOT, icon_sm};
 
-const LOOP_FPS: f32 = 20.;
-
 struct SpinnerView {
     id: SharedString,
     color: u32,
@@ -28,9 +26,7 @@ impl Render for SpinnerView {
             .text_color(rgb(self.color))
             .with_animation(
                 self.id.clone(),
-                Animation::new(Duration::from_millis(900))
-                    .repeat()
-                    .with_max_fps(LOOP_FPS),
+                Animation::new(Duration::from_millis(900)).repeat(),
                 |icon, t| icon.transform(Transformation::rotate(percentage(t))),
             )
     }
@@ -57,7 +53,6 @@ impl Render for PulseView {
             self.id.clone(),
             Animation::new(Duration::from_millis(1500))
                 .repeat()
-                .with_max_fps(LOOP_FPS)
                 .with_easing(pulsating_between(0.35, 1.)),
             |el, t| el.opacity(t),
         )

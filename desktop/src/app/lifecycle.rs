@@ -84,8 +84,10 @@ impl DesktopApp {
                 }
             };
 
-            // Pace high-frequency streaming deltas to ~60 fps while keeping the first token and control events immediate.
-            const FRAME_BUDGET: Duration = Duration::from_millis(16);
+            // Pace high-frequency streaming deltas up to ~240 fps for high-refresh
+            // displays (GPUI's vsync naturally caps lower-refresh screens) while
+            // keeping the first token and control events immediate.
+            const FRAME_BUDGET: Duration = Duration::from_millis(4);
             let mut last_notify = Instant::now() - FRAME_BUDGET;
             while let Some(first) = rx.next().await {
                 let first_is_delta = is_stream_delta(&first);

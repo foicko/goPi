@@ -46,7 +46,7 @@ impl DesktopApp {
                 if app.current == Some(id)
                     && app.ws(id).is_some_and(|w| w.opening_path().is_some())
                 {
-                    cx.notify();
+                    app.notify(Dirty::CHROME | Dirty::SIDEBAR, cx);
                 }
             });
         })

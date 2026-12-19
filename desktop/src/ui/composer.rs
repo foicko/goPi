@@ -215,7 +215,7 @@ impl DesktopApp {
                 .tooltip(|window, cx| Tooltip::new("停止  Esc").build(window, cx))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.abort();
-                    cx.notify();
+                    this.notify(Dirty::ALL, cx);
                 }))
         };
         let can_send = ready && !empty;
@@ -265,7 +265,7 @@ impl DesktopApp {
                         .when(self.menu == Some(Menu::Add), |b| b.selected(true))
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.menu = (app.menu != Some(Menu::Add)).then_some(Menu::Add);
-                            cx.notify();
+                            app.notify(Dirty::COMPOSER, cx);
                         })),
                 )
             })
@@ -305,7 +305,7 @@ impl DesktopApp {
                     .min_w_0()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.menu = (this.menu != Some(Menu::Model)).then_some(Menu::Model);
-                        cx.notify();
+                        this.notify(Dirty::COMPOSER, cx);
                     })),
             )
             .child(div().flex_1().min_w_2())
@@ -318,7 +318,7 @@ impl DesktopApp {
                         .gap_1p5()
                         .text_meta()
                         .text_color(rgb(pal().faint))
-                        .child(motion::spinner("composer-busy", pal().faint))
+                        .child(self.indicators.spinner("composer-busy", pal().faint, cx))
                         .when(!compact, |d| d.child(text)),
                 )
             })
@@ -349,7 +349,7 @@ impl DesktopApp {
                 })
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.menu = (this.menu != Some(Menu::Approval)).then_some(Menu::Approval);
-                    cx.notify();
+                    this.notify(Dirty::COMPOSER, cx);
                 })),
             )
             .child(
@@ -402,7 +402,7 @@ impl DesktopApp {
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.menu = (this.menu != Some(Menu::Context)).then_some(Menu::Context);
-                        cx.notify();
+                        this.notify(Dirty::COMPOSER, cx);
                     })),
             )
             .when(running && !empty, |d| d.child(div().ml_1().child(stop(cx))))
@@ -683,7 +683,7 @@ impl DesktopApp {
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.answer_question(&call, Some(&answer));
-                        cx.notify();
+                        this.notify(Dirty::ALL, cx);
                     })),
             );
         }
@@ -744,7 +744,7 @@ impl DesktopApp {
                             .px_3()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.answer_question(&skip, None);
-                                cx.notify();
+                                this.notify(Dirty::ALL, cx);
                             })),
                     ),
             )
@@ -822,21 +822,21 @@ impl DesktopApp {
                             .px_3()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.approve(&c, "deny");
-                                cx.notify();
+                                this.notify(Dirty::ALL, cx);
                             })),
                     )
                     .child(
                         outline(SharedString::from(format!("al-{b}")), "本会话允许此工具")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.approve(&b, "always");
-                                cx.notify();
+                                this.notify(Dirty::ALL, cx);
                             })),
                     )
                     .child(
                         primary(SharedString::from(format!("ok-{a}")), "允许一次").on_click(
                             cx.listener(move |this, _, _, cx| {
                                 this.approve(&a, "once");
-                                cx.notify();
+                                this.notify(Dirty::ALL, cx);
                             }),
                         ),
                     ),
@@ -859,7 +859,7 @@ impl DesktopApp {
                         .on_click(cx.listener(move |app, _, _, cx| {
                             app.menu = None;
                             app.choose_files(id, cx);
-                            cx.notify();
+                            app.notify(Dirty::COMPOSER, cx);
                         })),
                 );
                 for (label, value, icon) in [
@@ -940,7 +940,7 @@ impl DesktopApp {
                             })
                             .on_click(cx.listener(move |app, _, _, cx| {
                                 app.set_session_approval(mode);
-                                cx.notify();
+                                app.notify(Dirty::THREAD | Dirty::COMPOSER, cx);
                             })),
                     );
                 }
@@ -985,7 +985,7 @@ impl DesktopApp {
                                     this.set_model(&p, &id);
                                     this.menu = None;
                                 }
-                                cx.notify();
+                                this.notify(Dirty::COMPOSER, cx);
                             })),
                     );
                 }
@@ -1047,7 +1047,7 @@ impl DesktopApp {
                                 .child(thinking_label(level))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.set_thinking(level);
-                                    cx.notify();
+                                    this.notify(Dirty::COMPOSER, cx);
                                 })),
                         );
                     }
@@ -1244,7 +1244,7 @@ impl DesktopApp {
                             .child(outline("compact", "立即压缩").on_click(cx.listener(
                                 |this, _, _, cx| {
                                     this.compact();
-                                    cx.notify();
+                                    this.notify(Dirty::ALL, cx);
                                 },
                             ))),
                     ),

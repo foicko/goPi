@@ -58,7 +58,7 @@ impl DesktopApp {
                         for (ty, fields, kind) in queued {
                             app.send(id, &ty, fields, kind);
                         }
-                        cx.notify();
+                        app.notify(Dirty::ALL, cx);
                         true
                     });
                     if !matches!(attached, Ok(true)) {
@@ -77,7 +77,7 @@ impl DesktopApp {
                             w.status = Status::Failed(format!(
                                 "启动 gopi 失败：{e}（请检查配套后端或 GOPI_BIN）"
                             ));
-                            cx.notify();
+                            app.notify(Dirty::ALL, cx);
                         }
                     });
                     return;
@@ -108,8 +108,11 @@ impl DesktopApp {
                         app.handle(id, generation, rec, cx);
                     }
                     let phase_changed = app.ws(id).and_then(Workspace::phase) != phase_before;
-                    if app.current == Some(id) || !all_deltas || phase_changed {
-                        cx.notify();
+                    if app.current == Some(id) && all_deltas && !phase_changed {
+                        app.notify(Dirty::THREAD, cx);
+                        true
+                    } else if app.current == Some(id) || !all_deltas || phase_changed {
+                        app.notify(Dirty::ALL, cx);
                         true
                     } else {
                         false
@@ -133,7 +136,7 @@ impl DesktopApp {
         if let Some(w) = self.ws_mut(id) {
             w.error = Some(format!("已暂停关闭：{error}"));
         }
-        cx.notify();
+        self.notify(Dirty::ALL, cx);
     }
 
     fn flush_drafts(&mut self, cx: &mut Context<Self>) -> bool {
@@ -247,7 +250,7 @@ impl DesktopApp {
                     .timer(Duration::from_secs(60))
                     .await;
                 let alive = this.update(cx, |app, cx| {
-                    cx.notify();
+                    app.notify(Dirty::SIDEBAR, cx);
                     let Some(limit) = app.config.idle_limit() else {
                         return;
                     };
@@ -328,7 +331,7 @@ impl DesktopApp {
             None => self.push_workspace(WorkspaceEntry::new(path)),
         };
         self.select(id, cx);
-        cx.notify();
+        self.notify(Dirty::ALL, cx);
     }
 
     pub fn remove_workspace(&mut self, id: u64, cx: &mut Context<Self>) {

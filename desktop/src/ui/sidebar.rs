@@ -10,7 +10,7 @@ impl DesktopApp {
             });
         });
         self.save_config();
-        cx.notify();
+        self.notify(Dirty::ALL, cx);
     }
 
     pub(super) fn render_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -35,7 +35,7 @@ impl DesktopApp {
         .on_click(cx.listener(|app, _, _, cx| {
             app.config.sidebar_collapsed = !app.config.sidebar_collapsed;
             app.save_config();
-            cx.notify();
+            app.notify(Dirty::ALL, cx);
         }));
         if collapsed {
             return div()
@@ -56,7 +56,7 @@ impl DesktopApp {
                         nav_button("rail-new", IconName::SquarePen, "新建会话  Ctrl+N").on_click(
                             cx.listener(move |app, _, _, cx| {
                                 app.new_session(id, cx);
-                                cx.notify();
+                                app.notify(Dirty::ALL, cx);
                             }),
                         ),
                     )
@@ -70,7 +70,7 @@ impl DesktopApp {
                     nav_button("rail-settings", IconName::Settings, "设置").on_click(cx.listener(
                         |app, _, _, cx| {
                             app.open_settings(cx);
-                            cx.notify();
+                            app.notify(Dirty::ALL, cx);
                         },
                     )),
                 )
@@ -148,7 +148,7 @@ impl DesktopApp {
                     .child(kbd("Ctrl N"))
                     .on_click(cx.listener(move |app, _, _, cx| {
                         app.new_session(id, cx);
-                        cx.notify();
+                        app.notify(Dirty::ALL, cx);
                     }))
             });
         div()
@@ -195,7 +195,7 @@ impl DesktopApp {
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.show_archived = !app.show_archived;
                             app.rename = None;
-                            cx.notify();
+                            app.notify(Dirty::SIDEBAR, cx);
                         })),
                     )
                     .child(
@@ -245,7 +245,7 @@ impl DesktopApp {
                             .child("设置")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_settings(cx);
-                                cx.notify();
+                                this.notify(Dirty::ALL, cx);
                             })),
                     ),
             )
@@ -337,7 +337,7 @@ impl DesktopApp {
                 .when(is_current, |b| b.text_color(rgb(pal().accent)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.toggle_expanded(id, cx);
-                    cx.notify();
+                    this.notify(Dirty::SIDEBAR, cx);
                 })),
             )
             .child(
@@ -355,7 +355,11 @@ impl DesktopApp {
                     .child(div().truncate().child(w.entry.name.clone()))
                     .when_some(status, |d, (color, _)| {
                         if color == pal().accent {
-                            d.child(motion::pulse("ws-pulse", status_dot(color)))
+                            d.child(self.indicators.pulse_dot(
+                                SharedString::from(format!("ws-pulse-{id}")),
+                                color,
+                                cx,
+                            ))
                         } else {
                             d.child(status_dot(color))
                         }
@@ -363,7 +367,7 @@ impl DesktopApp {
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select(id, cx);
-                        cx.notify();
+                        this.notify(Dirty::ALL, cx);
                     })),
             )
             .child(
@@ -379,7 +383,7 @@ impl DesktopApp {
                             icon_button("new-session", IconName::Plus, "在此工作区新建会话")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.new_session(id, cx);
-                                    cx.notify();
+                                    this.notify(Dirty::ALL, cx);
                                 })),
                         )
                     })
@@ -412,7 +416,11 @@ impl DesktopApp {
                         .py_1()
                         .text_label()
                         .text_color(rgb(pal().muted))
-                        .child(motion::spinner("sessions-loading", pal().faint))
+                        .child(self.indicators.spinner(
+                            SharedString::from(format!("sessions-loading-{id}")),
+                            pal().faint,
+                            cx,
+                        ))
                         .child("正在加载会话…"),
                 );
             } else if visible.is_empty() && !query.is_empty() {
@@ -502,7 +510,7 @@ impl DesktopApp {
                                     app.config.pinned_sessions.insert(p.clone());
                                 }
                                 app.save_config();
-                                cx.notify();
+                                app.notify(Dirty::SIDEBAR, cx);
                             });
                         },
                     ),
@@ -531,7 +539,7 @@ impl DesktopApp {
                                     });
                                 }
                             });
-                            cx.notify();
+                            app.notify(Dirty::SIDEBAR, cx);
                         });
                     }))
                     .item(
@@ -566,7 +574,7 @@ impl DesktopApp {
                     )
             });
         let trailing: Option<AnyElement> = if show_opening {
-            Some(motion::spinner("row-opening", pal().faint).into_any_element())
+            Some(self.indicators.spinner("row-opening", pal().faint, cx))
         } else if !running && session.modified > 0 {
             Some(
                 div()
@@ -614,7 +622,11 @@ impl DesktopApp {
                         let dot = if workspace.view.approval_pending() {
                             status_ring().into_any_element()
                         } else {
-                            motion::pulse("row-pulse", status_dot(pal().accent)).into_any_element()
+                            self.indicators.pulse_dot(
+                                SharedString::from(format!("row-pulse-{ws}")),
+                                pal().accent,
+                                cx,
+                            )
                         };
                         d.child(dot).child(
                             div()
@@ -665,7 +677,7 @@ impl DesktopApp {
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_session(ws, open_path.clone(), cx);
-                        cx.notify();
+                        this.notify(Dirty::ALL, cx);
                     })),
             )
             .child(
@@ -742,7 +754,7 @@ impl DesktopApp {
                                 app.delete_session(*id, session_id, cx)
                             }
                         }
-                        cx.notify();
+                        app.notify(Dirty::ALL, cx);
                     });
                     true
                 })

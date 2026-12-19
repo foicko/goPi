@@ -167,6 +167,30 @@ pub enum Menu {
     Approval,
 }
 
+/// Regions of the window that can be invalidated independently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Dirty(u8);
+
+impl Dirty {
+    pub(crate) const CHROME: Self = Self(1 << 0);
+    pub(crate) const SIDEBAR: Self = Self(1 << 1);
+    pub(crate) const THREAD: Self = Self(1 << 2);
+    pub(crate) const COMPOSER: Self = Self(1 << 3);
+    pub(crate) const ALL: Self =
+        Self(Self::CHROME.0 | Self::SIDEBAR.0 | Self::THREAD.0 | Self::COMPOSER.0);
+
+    pub(crate) fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+}
+
+impl std::ops::BitOr for Dirty {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
 pub struct DesktopApp {
     pub show_archived: bool,
     base_font: Pixels,
@@ -190,6 +214,11 @@ pub struct DesktopApp {
     pub config_error: Option<String>,
     pub view: View,
     pub settings: crate::settings::SettingsState,
+
+    pub(crate) sidebar_view: Entity<crate::ui::SidebarView>,
+    pub(crate) thread_view: Entity<crate::ui::ThreadView>,
+    pub(crate) composer_view: Entity<crate::ui::ComposerView>,
+    pub(crate) indicators: crate::motion::Indicators,
 }
 
 pub fn now_ms() -> u64 {
@@ -413,9 +442,9 @@ impl DesktopApp {
             ),
         };
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索会话  Ctrl+K"));
-        cx.subscribe(&search, |_, _, ev: &InputEvent, cx| {
+        cx.subscribe(&search, |this, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
-                cx.notify();
+                this.notify(Dirty::SIDEBAR, cx);
             }
         })
         .detach();
@@ -449,6 +478,10 @@ impl DesktopApp {
         })
         .detach();
         let base_font = gpui_kit::component::theme::Theme::global(cx).font_size;
+        let handle = cx.entity();
+        let sidebar_view = cx.new(|_| crate::ui::SidebarView::new(handle.clone()));
+        let thread_view = cx.new(|_| crate::ui::ThreadView::new(handle.clone()));
+        let composer_view = cx.new(|_| crate::ui::ComposerView::new(handle));
         let mut app = DesktopApp {
             show_archived: false,
             base_font,
@@ -471,6 +504,10 @@ impl DesktopApp {
             config_error: load_error,
             view: View::Chat,
             settings: Default::default(),
+            sidebar_view,
+            thread_view,
+            composer_view,
+            indicators: Default::default(),
         };
         for entry in config.workspaces.clone() {
             app.push_workspace(entry);
@@ -583,7 +620,7 @@ impl DesktopApp {
                             this.index_files(id, cx);
                         }
                     }
-                    cx.notify();
+                    this.notify(Dirty::COMPOSER, cx);
                 }
                 _ => {}
             },
@@ -635,7 +672,7 @@ impl DesktopApp {
                 w.timeline.forget_markdown();
             }
         }
-        cx.notify();
+        self.notify(Dirty::ALL, cx);
     }
 
     pub(crate) fn set_theme(
@@ -719,7 +756,7 @@ impl DesktopApp {
                 Pending::Plain,
             );
             input.update(cx, |s, cx| s.set_value("", window, cx));
-            cx.notify();
+            self.notify(Dirty::ALL, cx);
             return;
         }
         let running = w.view.running;
@@ -734,7 +771,7 @@ impl DesktopApp {
         if let Some(w) = self.ws(id) {
             w.timeline.list.set_follow_mode(FollowMode::Tail);
         }
-        cx.notify();
+        self.notify(Dirty::ALL, cx);
     }
 
     pub fn abort(&mut self) {
@@ -907,16 +944,34 @@ impl DesktopApp {
 }
 
 impl DesktopApp {
+    /// Invalidates only the selected window regions so local updates (streaming
+    /// deltas, typing, popovers, sidebar filtering) do not re-render unaffected
+    /// panes.
+    pub(crate) fn notify(&self, dirty: Dirty, cx: &mut Context<Self>) {
+        if dirty.contains(Dirty::CHROME) {
+            cx.notify();
+        }
+        if dirty.contains(Dirty::SIDEBAR) {
+            self.sidebar_view.update(cx, |_, cx| cx.notify());
+        }
+        if dirty.contains(Dirty::THREAD) {
+            self.thread_view.update(cx, |_, cx| cx.notify());
+        }
+        if dirty.contains(Dirty::COMPOSER) {
+            self.composer_view.update(cx, |_, cx| cx.notify());
+        }
+    }
+
     pub fn flash(&mut self, text: &str, cx: &mut Context<Self>) {
         self.feedback = Some(text.to_owned());
         self.feedback_timer = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(2)).await;
             let _ = this.update(cx, |app, cx| {
                 app.feedback = None;
-                cx.notify();
+                app.notify(Dirty::CHROME, cx);
             });
         }));
-        cx.notify();
+        self.notify(Dirty::CHROME, cx);
     }
 }
 
@@ -960,7 +1015,7 @@ impl DesktopApp {
         for w in &self.workspaces {
             w.timeline.list.remeasure();
         }
-        cx.notify();
+        self.notify(Dirty::ALL, cx);
         cx.refresh_windows();
     }
 
@@ -974,7 +1029,7 @@ impl DesktopApp {
         {
             self.workspaces.swap(i, j);
             self.save_config();
-            cx.notify();
+            self.notify(Dirty::SIDEBAR, cx);
         }
     }
 }

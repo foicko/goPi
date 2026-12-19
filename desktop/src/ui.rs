@@ -11,9 +11,8 @@ use gpui_kit::component::{Icon, Sizable, TitleBar, WindowExt};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::app::{DesktopApp, Menu, SessionInfo, Status, View, Workspace};
+use crate::app::{DesktopApp, Dirty, Menu, SessionInfo, Status, View, Workspace};
 use crate::line_field::{self, Surface};
-use crate::motion;
 use crate::scale::{
     CONTROL, CONTROL_SM, DOT, LOGO, MONO, ROW, TextScale as _, icon_button, icon_md, icon_sm,
     nav_button,
@@ -394,6 +393,62 @@ fn clip(s: &str, max: usize) -> String {
     format!("{}\n…（还有 {rest} 个字符）", &s[..cut])
 }
 
+/// Thin subview for the left workspace/session sidebar so streaming deltas,
+/// typing, and popovers do not re-render it.
+pub(crate) struct SidebarView {
+    app: Entity<DesktopApp>,
+}
+
+impl SidebarView {
+    pub(crate) fn new(app: Entity<DesktopApp>) -> Self {
+        Self { app }
+    }
+}
+
+impl Render for SidebarView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.app.update(cx, |app, cx| app.render_sidebar(cx))
+    }
+}
+
+/// Thin subview for the conversation timeline so typing, popovers, and sidebar
+/// filtering do not re-render it.
+pub(crate) struct ThreadView {
+    app: Entity<DesktopApp>,
+}
+
+impl ThreadView {
+    pub(crate) fn new(app: Entity<DesktopApp>) -> Self {
+        Self { app }
+    }
+}
+
+impl Render for ThreadView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.app
+            .update(cx, |app, cx| app.render_thread_pane(window, cx))
+    }
+}
+
+/// Thin subview for the bottom composer and its popovers so streaming deltas
+/// and sidebar updates do not re-render it.
+pub(crate) struct ComposerView {
+    app: Entity<DesktopApp>,
+}
+
+impl ComposerView {
+    pub(crate) fn new(app: Entity<DesktopApp>) -> Self {
+        Self { app }
+    }
+}
+
+impl Render for ComposerView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.app
+            .update(cx, |app, cx| app.render_composer_pane(window, cx))
+    }
+}
+
 impl Render for DesktopApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_input(window, cx);
@@ -439,7 +494,7 @@ impl Render for DesktopApp {
                     .min_h_0()
                     .flex()
                     .when(self.view == View::Chat, |d| {
-                        d.child(self.render_sidebar(cx))
+                        d.child(self.sidebar_view.clone())
                     })
                     .child(main),
             )
@@ -566,7 +621,7 @@ impl DesktopApp {
                         } else if waiting {
                             d.child(status_ring())
                         } else {
-                            d.child(motion::pulse("title-pulse", status_dot(pal().accent)))
+                            d.child(self.indicators.pulse_dot("title-pulse", pal().accent, cx))
                         }
                     })
                     .child(state)
@@ -771,13 +826,9 @@ impl DesktopApp {
             .into_any_element()
     }
 
-    fn render_main(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(w) = self.current_ws() else {
-            return self.render_first_run(window, cx);
-        };
-        let id = w.id;
+    fn chat_layout(&self, window: &Window) -> ChatLayout {
         let sidebar = self.left_width(self.config.sidebar_collapsed);
-        let layout = ChatLayout {
+        ChatLayout {
             max_width: self
                 .metrics
                 .column
@@ -790,7 +841,40 @@ impl DesktopApp {
             } else {
                 (f32::from(window.viewport_size().height) - 520.).clamp(0., 300.)
             },
+        }
+    }
+
+    pub(crate) fn render_thread_pane(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.current_ws().is_none() {
+            return div().into_any_element();
+        }
+        let layout = self.chat_layout(window);
+        self.render_thread(layout, cx)
+    }
+
+    pub(crate) fn render_composer_pane(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.current_ws().is_none() {
+            return div().into_any_element();
+        }
+        self.ensure_input(window, cx);
+        let layout = self.chat_layout(window);
+        self.render_composer(layout, window, cx)
+    }
+
+    fn render_main(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(w) = self.current_ws() else {
+            return self.render_first_run(window, cx);
         };
+        let id = w.id;
+        let layout = self.chat_layout(window);
         let mut banners = layout.column().flex().flex_col();
         if w.slow_open() {
             banners = banners.child(
@@ -806,7 +890,7 @@ impl DesktopApp {
                             move |this, _, _, cx| {
                                 if this.ws(id).is_some_and(|w| w.slow_open()) {
                                     this.restart(id, cx);
-                                    cx.notify();
+                                    this.notify(Dirty::ALL, cx);
                                 }
                             },
                         )),
@@ -823,14 +907,14 @@ impl DesktopApp {
                 .find(|s| s.path == path)
                 .map(|s| clip(&s.title, 48))
                 .unwrap_or_default();
-            let opening = |key: &'static str| {
+            let opening = |key: &'static str, cx: &mut Context<Self>| {
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
                     .text_label()
                     .text_color(rgb(pal().muted))
-                    .child(motion::spinner(key, pal().muted))
+                    .child(self.indicators.spinner(key, pal().muted, cx))
                     .child(
                         div()
                             .min_w_0()
@@ -839,6 +923,7 @@ impl DesktopApp {
                     )
             };
             if w.view.items.is_empty() && (w.show_open_hint() || w.slow_open()) {
+                let spinner = w.show_open_hint().then(|| opening("open-spinner-empty", cx));
                 return div()
                     .flex_1()
                     .h_full()
@@ -849,15 +934,13 @@ impl DesktopApp {
                     .items_center()
                     .justify_center()
                     .gap_2()
-                    .when(w.show_open_hint(), |d| {
-                        d.child(opening("open-spinner-empty"))
-                    })
+                    .children(spinner)
                     .child(banners)
                     .into_any_element();
             }
             if w.show_open_hint() {
                 banners = banners.child(
-                    opening("open-spinner")
+                    opening("open-spinner", cx)
                         .mt_2()
                         .px_3()
                         .py_1p5()
@@ -898,7 +981,7 @@ impl DesktopApp {
                     .child(primary("restart", "重启").on_click(cx.listener(
                         move |this, _, _, cx| {
                             this.restart(id, cx);
-                            cx.notify();
+                            this.notify(Dirty::ALL, cx);
                         },
                     ))),
             );
@@ -920,7 +1003,7 @@ impl DesktopApp {
                             d.child(ghost("retry-open", "重试打开").on_click(cx.listener(
                                 move |app, _, _, cx| {
                                     app.open_session(id, path.clone(), cx);
-                                    cx.notify();
+                                    app.notify(Dirty::ALL, cx);
                                 },
                             )))
                         })
@@ -931,7 +1014,7 @@ impl DesktopApp {
                                     w.error = None;
                                     w.dismiss_open_error();
                                 }
-                                cx.notify();
+                                this.notify(Dirty::CHROME, cx);
                             }),
                         )),
                 );
@@ -953,12 +1036,12 @@ impl DesktopApp {
                                 if let Some(w) = this.ws_mut(id) {
                                     if let Err(e) = w.composer.restore() {
                                         w.error = Some(e);
-                                        cx.notify();
+                                        this.notify(Dirty::CHROME, cx);
                                         return;
                                     }
                                     this.sync_editor(window, cx);
                                 }
-                                cx.notify();
+                                this.notify(Dirty::CHROME | Dirty::COMPOSER, cx);
                             },
                         )),
                     ),
@@ -973,11 +1056,9 @@ impl DesktopApp {
                 .flex_col()
                 .min_w_0()
                 .child(banners)
-                .child(self.render_composer(layout, window, cx))
+                .child(self.composer_view.clone())
                 .into_any_element();
         }
-        let thread = self.render_thread(layout, cx);
-        let composer = self.render_composer(layout, window, cx);
         div()
             .flex_1()
             .h_full()
@@ -986,8 +1067,8 @@ impl DesktopApp {
             .flex_col()
             .min_w_0()
             .child(banners)
-            .child(thread)
-            .child(composer)
+            .child(self.thread_view.clone())
+            .child(self.composer_view.clone())
             .into_any_element()
     }
 }

@@ -119,6 +119,6 @@ impl DesktopApp {
         }
         fields["sessionId"] = json!(sid);
         self.send(id, "manage_session", fields, kind);
-        cx.notify();
+        self.notify(Dirty::ALL, cx);
     }
 }

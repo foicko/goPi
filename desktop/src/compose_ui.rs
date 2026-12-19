@@ -1,5 +1,5 @@
 use crate::{
-    app::{DesktopApp, Menu, Pending, View, Workspace},
+    app::{DesktopApp, Dirty, Menu, Pending, View, Workspace},
     composer::{self, Attachment, Suggestion},
     state::Item,
 };
@@ -17,17 +17,24 @@ impl DesktopApp {
                 if this
                     .update(cx, |app, cx| {
                         app.persist_config(false);
-                        let mut redraw = false;
+                        let mut chrome = false;
+                        let mut thread = false;
                         for w in &mut app.workspaces {
                             if let Err(err) = w.composer.autosave() {
                                 w.error = Some(format!("草稿保存失败：{err}"));
-                                redraw = true;
+                                chrome = true;
                             }
-                            redraw |=
-                                (w.view.running || w.slow_open()) && Some(w.id) == app.current;
+                            if Some(w.id) == app.current {
+                                chrome |= w.slow_open();
+                                thread |= w.view.running;
+                            }
                         }
-                        if redraw {
-                            cx.notify();
+                        if chrome && thread {
+                            app.notify(Dirty::CHROME | Dirty::THREAD, cx);
+                        } else if chrome {
+                            app.notify(Dirty::CHROME, cx);
+                        } else if thread {
+                            app.notify(Dirty::THREAD, cx);
                         }
                     })
                     .is_err()
@@ -57,7 +64,7 @@ impl DesktopApp {
                     w.composer.index = Some(paths);
                     w.composer.checked_at = Some(std::time::Instant::now());
                     w.composer.scanning = false;
-                    cx.notify();
+                    app.notify(Dirty::COMPOSER, cx);
                 }
             });
         })
@@ -92,12 +99,12 @@ impl DesktopApp {
                             w.error = Some(e);
                         }
                     }
-                    cx.notify();
+                    app.notify(Dirty::CHROME | Dirty::COMPOSER, cx);
                 }
             });
         })
         .detach();
-        cx.notify();
+        self.notify(Dirty::COMPOSER, cx);
     }
     pub(crate) fn attach_paths(&mut self, id: u64, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         self.attach(id, vec![], paths, cx)
@@ -121,7 +128,7 @@ impl DesktopApp {
         {
             if let Some(w) = self.ws_mut(id) {
                 let _ = w.composer.add(Attachment::Paste(text.to_string()));
-                cx.notify();
+                self.notify(Dirty::COMPOSER, cx);
             }
             return true;
         }
@@ -136,7 +143,7 @@ impl DesktopApp {
                 s.set_value(text, window, cx);
                 s.focus(window, cx);
             });
-            cx.notify();
+            self.notify(Dirty::COMPOSER, cx);
         }
     }
     pub(crate) fn edit_message(&mut self, entry_id: Option<&str>, ts: i64, cx: &mut Context<Self>) {
@@ -150,7 +157,7 @@ impl DesktopApp {
                 json!({"entryId":entry_id,"editTimestamp":ts}),
                 Pending::Edit,
             );
-            cx.notify();
+            self.notify(Dirty::ALL, cx);
         }
     }
     pub(crate) fn pick(&mut self, s: Suggestion, window: &mut Window, cx: &mut Context<Self>) {
@@ -230,7 +237,7 @@ impl DesktopApp {
                     "/stop" => self.abort(),
                     _ => {}
                 }
-                cx.notify();
+                self.notify(Dirty::ALL, cx);
                 return;
             }
         }
@@ -265,7 +272,7 @@ impl DesktopApp {
                 } else {
                     self.view = View::Chat;
                 }
-                cx.notify();
+                self.notify(Dirty::ALL, cx);
                 return true;
             }
             return false;
@@ -275,12 +282,12 @@ impl DesktopApp {
         {
             if plain && key == "escape" {
                 self.rename = None;
-                cx.notify();
+                self.notify(Dirty::SIDEBAR, cx);
                 return true;
             }
             if plain && key == "enter" && input.focus_handle(cx).is_focused(window) {
                 self.session_action(id, &sid, Some(input.read(cx).value().to_string()), cx);
-                cx.notify();
+                self.notify(Dirty::SIDEBAR, cx);
                 return true;
             }
         }
@@ -305,11 +312,11 @@ impl DesktopApp {
                     {
                         w.composer.dismissed = true;
                     }
-                    cx.notify();
+                    self.notify(Dirty::COMPOSER, cx);
                     return true;
                 }
                 if self.menu.take().is_some() {
-                    cx.notify();
+                    self.notify(Dirty::COMPOSER, cx);
                     return true;
                 }
                 if expanded {
@@ -318,11 +325,11 @@ impl DesktopApp {
                 }
                 if running {
                     self.abort();
-                    cx.notify();
+                    self.notify(Dirty::ALL, cx);
                     return true;
                 }
             } else if self.menu.take().is_some() {
-                cx.notify();
+                self.notify(Dirty::COMPOSER, cx);
                 return true;
             }
             return false;
@@ -338,7 +345,7 @@ impl DesktopApp {
                 .is_some_and(|(input, _)| input.focus_handle(cx).is_focused(window))
         {
             self.cycle_approval();
-            cx.notify();
+            self.notify(Dirty::THREAD | Dirty::COMPOSER, cx);
             return true;
         }
         if !keystroke.modifiers.control {
@@ -348,7 +355,7 @@ impl DesktopApp {
             if key == "b" {
                 self.config.sidebar_collapsed = !self.config.sidebar_collapsed;
                 self.save_config();
-                cx.notify();
+                self.notify(Dirty::ALL, cx);
             } else {
                 self.focus_search(window, cx);
             }
@@ -367,7 +374,7 @@ impl DesktopApp {
             ("enter", true) => self.expand_editor(window, cx),
             _ => return false,
         }
-        cx.notify();
+        self.notify(Dirty::ALL, cx);
         true
     }
     pub(crate) fn expand_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -383,7 +390,7 @@ impl DesktopApp {
                 s.set_auto_grow(1, if big { 100 } else { 8 }, cx);
                 s.focus(window, cx)
             });
-            cx.notify();
+            self.notify(Dirty::ALL, cx);
         }
     }
     pub(crate) fn composer_key(
@@ -466,7 +473,7 @@ impl DesktopApp {
         }
         cx.stop_propagation();
         window.prevent_default();
-        cx.notify();
+        self.notify(Dirty::COMPOSER, cx);
     }
     pub(crate) fn choose_files(&mut self, id: u64, cx: &mut Context<Self>) {
         let key = self.ws(id).map(|w| w.composer.session.clone());
@@ -545,6 +552,6 @@ impl DesktopApp {
         {
             w.composer.change().files.remove(index);
         }
-        cx.notify();
+        self.notify(Dirty::COMPOSER, cx);
     }
 }

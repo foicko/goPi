@@ -563,7 +563,7 @@ impl DesktopApp {
                 .mb_2()
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.view = View::Chat;
-                    cx.notify();
+                    this.notify(crate::app::Dirty::ALL, cx);
                 })),
             );
         for t in Tab::ALL {

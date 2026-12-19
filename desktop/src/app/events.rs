@@ -418,7 +418,7 @@ impl DesktopApp {
                                     if let Some(row) = w.timeline.row_for_detail(&w.view, index) {
                                         w.timeline.list.remeasure_items(row..row + 1);
                                     }
-                                    cx.notify();
+                                    app.notify(Dirty::THREAD, cx);
                                 }
                             });
                         })
@@ -468,7 +468,7 @@ impl DesktopApp {
                         }
                     }
                 }
-                cx.notify();
+                app.notify(Dirty::CHROME, cx);
             });
         })
         .detach();

@@ -54,7 +54,7 @@ impl DesktopApp {
                     })
                     .map(|d| {
                         if loading {
-                            d.child(motion::spinner("history-spinner", pal().muted))
+                            d.child(self.indicators.spinner("history-spinner", pal().muted, cx))
                                 .child("正在加载…")
                         } else {
                             d.child(icon_sm(IconName::ArrowUp))
@@ -63,7 +63,7 @@ impl DesktopApp {
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.load_older_history();
-                        cx.notify();
+                        this.notify(Dirty::THREAD, cx);
                     })),
             );
         }
@@ -80,7 +80,7 @@ impl DesktopApp {
                 MouseButton::Left,
                 cx.listener(|app, _, _, cx| {
                     if app.menu.take().is_some() {
-                        cx.notify();
+                        app.notify(Dirty::COMPOSER, cx);
                     }
                 }),
             );
@@ -157,7 +157,7 @@ impl DesktopApp {
                     if w.view.retry.is_some() {
                         d.child(status_dot(pal().warn))
                     } else {
-                        d.child(motion::spinner("phase-spinner", pal().accent))
+                        d.child(self.indicators.spinner("phase-spinner", pal().accent, cx))
                     }
                 })
                 .child(div().min_w_0().truncate().child(label));
@@ -193,9 +193,9 @@ impl DesktopApp {
                         .hover(|s| s.border_color(rgb(pal().focus)))
                         .child(icon_sm(IconName::ArrowDown))
                         .child("回到最新")
-                        .on_click(cx.listener(move |_, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             state.set_follow_mode(FollowMode::Tail);
-                            cx.notify();
+                            this.notify(Dirty::THREAD, cx);
                         })),
                 )
         });
@@ -392,7 +392,7 @@ impl DesktopApp {
                     .child(disclosure(open).text_color(rgb(pal().faint)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle(row_ix, &k, false);
-                        cx.notify();
+                        this.notify(Dirty::THREAD, cx);
                     })),
             );
             if open && !children.is_empty() {
@@ -408,7 +408,7 @@ impl DesktopApp {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_folds(row_ix, entries.clone(), load_details.clone());
-                        cx.notify();
+                        this.notify(Dirty::THREAD, cx);
                     })),
                 );
             }
@@ -537,7 +537,15 @@ impl DesktopApp {
                         }
                         Block::Thinking { text, done: true } if text.trim().is_empty() => continue,
                         Block::Thinking { text, done } => {
-                            render_thinking(w, row_ix, thinking_key(w, i, j), text, *done, cx)
+                            render_thinking(
+                                &self.indicators,
+                                w,
+                                row_ix,
+                                thinking_key(w, i, j),
+                                text,
+                                *done,
+                                cx,
+                            )
                         }
                         Block::Tool { tool_call_id } => match w.view.tools.get(tool_call_id) {
                             Some(t) => self.render_tool(w, row_ix, t, grouped, cx),
@@ -636,7 +644,7 @@ impl DesktopApp {
                         .child(disclosure(open))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.toggle(row_ix, &k, false);
-                            cx.notify();
+                            this.notify(Dirty::THREAD, cx);
                         })),
                     );
                 }
@@ -709,7 +717,7 @@ impl DesktopApp {
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.toggle(row_ix, &k, false);
-                            cx.notify();
+                            this.notify(Dirty::THREAD, cx);
                         }));
                 }
                 let mut col = div().flex().flex_col().gap_2().child(
@@ -819,10 +827,7 @@ impl DesktopApp {
                     .gap_2()
                     .text_label()
                     .text_color(rgb(pal().muted))
-                    .child(motion::spinner(
-                        SharedString::from(format!("detail-spinner-{index}")),
-                        pal().muted,
-                    ))
+                    .child(self.indicators.spinner("detail-spinner", pal().muted, cx))
                     .child("正在加载内容…"),
             );
         } else {
@@ -830,7 +835,7 @@ impl DesktopApp {
                 ghost(SharedString::from(format!("detail-{index}")), "加载内容").on_click(
                     cx.listener(move |this, _, _, cx| {
                         this.load_detail(index);
-                        cx.notify();
+                        this.notify(Dirty::THREAD, cx);
                     }),
                 ),
             ));
@@ -883,7 +888,7 @@ impl DesktopApp {
                     "等待审批"
                 })
                 .into_any_element(),
-            ToolStatus::Running => motion::spinner("tool-spinner", pal().accent).into_any_element(),
+            ToolStatus::Running => self.indicators.spinner("tool-spinner", pal().accent, cx),
             ToolStatus::Success if t.background.is_some() => div()
                 .flex()
                 .items_center()
@@ -975,7 +980,7 @@ impl DesktopApp {
                     .child(disclosure(open).text_color(rgb(pal().faint)).flex_none())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_tool(row_ix, &k, default_open, detail_index);
-                        cx.notify();
+                        this.notify(Dirty::THREAD, cx);
                     })),
             );
         if !open {
@@ -1035,7 +1040,7 @@ impl DesktopApp {
                             .child(icon_sm(IconName::ChevronUp))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.toggle_tool(row_ix, &k2, default_open, detail_index);
-                                cx.notify();
+                                this.notify(Dirty::THREAD, cx);
                             })),
                     ),
             );
@@ -1158,6 +1163,7 @@ fn is_long_block(text: &str, max_lines: usize, max_chars: usize) -> bool {
 }
 
 fn render_thinking(
+    indicators: &crate::motion::Indicators,
     w: &Workspace,
     row_ix: usize,
     key: String,
@@ -1172,11 +1178,7 @@ fn render_thinking(
     let label = if done {
         div().flex_none().child("思考过程").into_any_element()
     } else {
-        motion::pulse(
-            SharedString::from(format!("{key}-pulse")),
-            div().flex_none().child("思考中…"),
-        )
-        .into_any_element()
+        indicators.pulse_label("thinking-pulse", "思考中…", cx)
     };
     let long = open && is_long_block(text, 8, 360);
     div()
@@ -1218,7 +1220,7 @@ fn render_thinking(
                     .child(disclosure(open).flex_none().text_color(rgb(pal().faint)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle(row_ix, &k, default_open);
-                        cx.notify();
+                        this.notify(Dirty::THREAD, cx);
                     })),
             ),
         )
@@ -1244,7 +1246,7 @@ fn render_thinking(
                             .child(icon_sm(IconName::ChevronUp))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.toggle(row_ix, &k2, default_open);
-                                cx.notify();
+                                this.notify(Dirty::THREAD, cx);
                             })),
                     ),
                 );

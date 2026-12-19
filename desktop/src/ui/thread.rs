@@ -1,3 +1,4 @@
+use crate::workspaces::ThinkingMode;
 mod terminal;
 use super::*;
 
@@ -366,7 +367,7 @@ impl DesktopApp {
                 w.timeline.stable(*first),
                 range.start
             );
-            let open = w.is_item_open(&key, false);
+            let mut default_group = false;
             let active = summary.starts_with("正在");
             let duration = row.duration_ms(&w.view);
             let mut children = Vec::new();
@@ -380,7 +381,11 @@ impl DesktopApp {
                     match &blocks[j] {
                         Block::Thinking { text, done } if !(*done && text.trim().is_empty()) => {
                             let ck = thinking_key(w, *i, j);
-                            if !w.is_item_open(&ck, thinking_default_open(*done)) {
+                            default_group |= self.config.thinking_mode != ThinkingMode::Compact;
+                            if !w.is_item_open(
+                                &ck,
+                                self.config.thinking_mode != ThinkingMode::Compact,
+                            ) {
                                 any_closed = true;
                             }
                             children.push(ck);
@@ -401,7 +406,10 @@ impl DesktopApp {
                     }
                 }
             }
+            default_group |= children.iter().any(|k| w.fold_state.get(k) == Some(&true));
+            let open = w.is_item_open(&key, default_group);
             let k = key.clone();
+            let arrow = fold_arrow(w, &key, open);
             let mut header = div().flex().items_center().gap_1().child(
                 div()
                     .id(SharedString::from(key))
@@ -433,9 +441,9 @@ impl DesktopApp {
                                 .child(format!("· {}", fmt_ms(duration))),
                         )
                     })
-                    .child(disclosure(open).text_color(rgb(pal().faint)))
+                    .child(arrow)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle(row_ix, &k, false);
+                        this.toggle(row_ix, &k, default_group);
                         this.notify(Dirty::THREAD, cx);
                     })),
             );
@@ -596,6 +604,8 @@ impl DesktopApp {
                             w,
                             row_ix,
                             thinking_key(w, i, j),
+                            self.config.thinking_mode,
+                            w.timeline.thinking_ms(i, j),
                             text,
                             *done,
                             cx,
@@ -1063,7 +1073,7 @@ impl DesktopApp {
                         )
                     })
                     .child(div().flex_none().flex().items_center().child(status))
-                    .child(disclosure(open).text_color(rgb(pal().faint)).flex_none())
+                    .child(fold_arrow(w, &key, open))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_tool(row_ix, &k, default_open, detail_index);
                         this.notify(Dirty::THREAD, cx);
@@ -1205,16 +1215,37 @@ fn tool_icon(name: &str) -> IconName {
     }
 }
 
+// Only user gestures animate. Remounting a virtual row must not replay a transition.
+fn fold_arrow(w: &Workspace, key: &str, open: bool) -> AnyElement {
+    let duration = std::time::Duration::from_millis(140);
+    if let Some((last, at)) = &w.last_fold
+        && last == key
+        && at.elapsed() < duration
+    {
+        return icon_sm(IconName::ChevronRight)
+            .text_color(rgb(pal().faint))
+            .flex_none()
+            .with_animation(
+                SharedString::from(format!("fold-{key}-{open}")),
+                Animation::new(duration),
+                move |icon, t| {
+                    let angle = if open { t } else { 1. - t };
+                    icon.transform(Transformation::rotate(percentage(angle * 0.25)))
+                },
+            )
+            .into_any_element();
+    }
+    disclosure(open)
+        .flex_none()
+        .text_color(rgb(pal().faint))
+        .into_any_element()
+}
 fn thinking_key(w: &Workspace, item_ix: usize, block_ix: usize) -> String {
     format!("th-{}-{}-{block_ix}", w.id, w.timeline.stable(item_ix))
 }
 
 fn tool_key(w: &Workspace, tool_id: &str) -> String {
     format!("tool-{}-{tool_id}", w.id)
-}
-
-fn thinking_default_open(_done: bool) -> bool {
-    false
 }
 
 fn tool_default_open(status: ToolStatus) -> bool {
@@ -1253,11 +1284,13 @@ fn render_thinking(
     w: &Workspace,
     row_ix: usize,
     key: String,
+    mode: ThinkingMode,
+    elapsed: Option<u64>,
     text: &str,
     done: bool,
     cx: &mut Context<DesktopApp>,
 ) -> AnyElement {
-    let default_open = thinking_default_open(done);
+    let default_open = mode != ThinkingMode::Compact;
     let open = w.is_item_open(&key, default_open);
     let k = key.clone();
     let preview = (!open && done).then(|| thinking_preview(text)).flatten();
@@ -1294,6 +1327,15 @@ fn render_thinking(
                             .text_color(rgb(if done { pal().faint } else { pal().accent })),
                     )
                     .child(label)
+                    .when_some(elapsed, |d, ms| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .coord()
+                                .text_color(rgb(pal().faint))
+                                .child(format!("{} 秒", ms / 1000)),
+                        )
+                    })
                     .when_some(preview, |d, snippet| {
                         d.child(
                             div()
@@ -1303,7 +1345,7 @@ fn render_thinking(
                                 .child(snippet),
                         )
                     })
-                    .child(disclosure(open).flex_none().text_color(rgb(pal().faint)))
+                    .child(fold_arrow(w, &key, open))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle(row_ix, &k, default_open);
                         this.notify(Dirty::THREAD, cx);
@@ -1322,7 +1364,14 @@ fn render_thinking(
                 .text_label()
                 .text_color(rgb(pal().muted))
                 .line_height(relative(1.55))
-                .child(clip(text, 20000));
+                .child(
+                    div()
+                        .id(SharedString::from(format!("thinking-body-{key}")))
+                        .when(mode == ThinkingMode::Live, |d| {
+                            d.max_h(rems(10.)).overflow_y_scroll()
+                        })
+                        .child(text.to_owned()),
+                );
             let mut footer = div().flex().items_center().gap_2();
             if !text.trim().is_empty() {
                 footer = footer.child(copy_text_button(

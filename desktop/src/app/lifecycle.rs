@@ -286,6 +286,26 @@ impl DesktopApp {
     pub(super) fn start_idle_timer(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                if this
+                    .update(cx, |app, cx| {
+                        if app.view == View::Chat
+                            && app
+                                .current_ws()
+                                .is_some_and(|w| w.view.streaming == Some("thinking"))
+                        {
+                            app.notify(Dirty::THREAD, cx);
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            loop {
                 cx.background_executor()
                     .timer(Duration::from_secs(60))
                     .await;

@@ -83,6 +83,7 @@ impl DesktopApp {
     }
 
     fn handle_event(&mut self, id: u64, ev: Value, cx: &mut Context<Self>) {
+        let auto_thinking = self.config.thinking_mode != crate::workspaces::ThinkingMode::Compact;
         let is_current = self.current == Some(id);
         let background = !self.window_active || !is_current || self.view != View::Chat;
         let Some(w) = self.ws_mut(id) else { return };
@@ -99,7 +100,9 @@ impl DesktopApp {
                 w.saved_threads.truncate(24);
             }
         }
-        w.view.apply(&ev, now_ms());
+        let now = now_ms();
+        w.view.apply(&ev, now);
+        w.timeline.track_thinking(&w.view, &ev, now);
         if notify
             && let Some(settled) = &w.view.last_settled
             && !settled.aborted
@@ -139,7 +142,10 @@ impl DesktopApp {
                 actions: vec![],
             });
         }
-        if !w.timeline.delta(&w.view, &ev, id, &w.fold_state, false) {
+        if !w
+            .timeline
+            .delta(&w.view, &ev, id, &w.fold_state, auto_thinking)
+        {
             w.timeline.flush_deltas();
             w.timeline.event(&w.view, &ty);
         }

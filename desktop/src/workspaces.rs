@@ -60,6 +60,17 @@ pub struct DesktopConfig {
     /// "light", "dark" or "system"; missing means light.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
+    #[serde(default)]
+    pub thinking_mode: ThinkingMode,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThinkingMode {
+    #[default]
+    Compact,
+    Live,
+    Full,
 }
 
 pub fn user_config_dir() -> Option<PathBuf> {
@@ -232,5 +243,23 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::{DesktopConfig, ThinkingMode};
+    #[test]
+    fn defaults_and_roundtrip() {
+        let mut cfg: DesktopConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.thinking_mode, ThinkingMode::Compact);
+        for mode in [ThinkingMode::Live, ThinkingMode::Full] {
+            cfg.thinking_mode = mode;
+            assert_eq!(
+                serde_json::from_value::<DesktopConfig>(serde_json::to_value(&cfg).unwrap())
+                    .unwrap(),
+                cfg
+            );
+        }
     }
 }

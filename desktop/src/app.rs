@@ -124,6 +124,7 @@ pub struct Workspace {
     pub details: VecDeque<DetailEntry>,
     /// Explicit open/closed overrides keyed by stable timeline item id.
     pub fold_state: HashMap<String, bool>,
+    pub last_fold: Option<(String, std::time::Instant)>,
     saved_threads: std::collections::VecDeque<(String, HashMap<String, bool>, Option<ListOffset>)>,
 
     pub id: u64,
@@ -247,6 +248,7 @@ impl Workspace {
             composer: Composer::new(config, entry.path.clone()),
             details: VecDeque::new(),
             fold_state: HashMap::new(),
+            last_fold: None,
             saved_threads: Default::default(),
             id,
             entry,
@@ -923,6 +925,7 @@ impl DesktopApp {
         let Some(w) = self.ws_mut(id) else { return };
         w.timeline.anchor_fold(row);
         let next = !w.is_item_open(key, default);
+        w.last_fold = Some((key.to_owned(), std::time::Instant::now()));
         w.fold_state.insert(key.to_string(), next);
     }
 
@@ -931,6 +934,7 @@ impl DesktopApp {
         let Some(w) = self.ws_mut(id) else { return };
         w.timeline.anchor_fold(row);
         let next = !w.is_item_open(key, default);
+        w.last_fold = Some((key.to_owned(), std::time::Instant::now()));
         w.fold_state.insert(key.to_string(), next);
         if next && let Some(index) = detail {
             self.load_detail(index);

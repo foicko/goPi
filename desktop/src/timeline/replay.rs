@@ -54,3 +54,15 @@ fn long_output_only_remeasures_expanded_commands_once_per_batch() {
     t.anchor_fold(0);
     assert!(!t.list.is_following_tail());
 }
+
+#[test]
+fn elapsed_thinking_freezes_at_end() {
+    let mut t = Timeline::default();
+    let v = SessionView::default();
+    for (at, kind) in [(100, "thinking_start"), (2350, "thinking_end")] {
+        t.track_thinking(&v,&json!({"type":"message_update","assistantMessageEvent":{"type":kind,"contentIndex":2}}),at);
+    }
+    assert_eq!(t.thinking_ms(0, 2), Some(2250));
+    t.track_thinking(&v, &json!({"type":"session_loaded"}), 3500);
+    assert_eq!(t.thinking_ms(0, 2), None);
+}

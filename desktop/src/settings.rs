@@ -1355,6 +1355,19 @@ impl DesktopApp {
                     "浅色：StyleKit「量化线场」风格，纸面底色、衬线标题与竖线线场。"
                 }),
         );
+        use crate::workspaces::ThinkingMode::*;
+        let mut modes=segments();
+        for (mode,label) in [(Compact,"紧凑"),(Live,"实时"),(Full,"完整")] {
+            modes=modes.child(segment(SharedString::from(format!("thinking-{mode:?}")),label,self.config.thinking_mode==mode)
+                .on_click(cx.listener(move |this,_,_,cx|{
+                    this.config.thinking_mode=mode;
+                    for w in &this.workspaces {w.timeline.list.remeasure();}
+                    this.save_config();
+                    cx.notify();
+                })));
+        }
+        let thinking=section("思考显示").child(div().flex().child(modes))
+            .child(div().text_label().text_color(rgb(pal().muted)).child("紧凑模式显示摘要，实时模式限制正文高度，完整模式展开全文。手动收展优先。"));
         let startup = section("启动").child(switch_row(
             "回到上次的会话",
             "启动时打开上次用的工作区和会话；关掉则打开一个新会话。",
@@ -1395,6 +1408,7 @@ impl DesktopApp {
             .flex_col()
             .gap_6()
             .child(appearance)
+            .child(thinking)
             .child(startup)
             .child(about)
             .into_any_element()

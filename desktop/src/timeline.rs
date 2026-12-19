@@ -19,6 +19,7 @@ pub struct Timeline {
     pub rows: Vec<Row>,
     base: i64,
     pending_rows: Vec<usize>,
+    thinking: std::collections::HashMap<(i64, usize), (u64, Option<u64>)>,
     cache: RefCell<VecDeque<CachedBlock>>,
     scroll_edges: Rc<Cell<(bool, bool)>>,
 }
@@ -31,6 +32,7 @@ impl Default for Timeline {
             rows: vec![],
             base: 0,
             pending_rows: vec![],
+            thinking: Default::default(),
             cache: RefCell::default(),
             scroll_edges: Rc::new(Cell::new((true, true))),
         }
@@ -95,6 +97,36 @@ impl Timeline {
         }
         self.list.splice(0..0, older.len());
         self.rows.splice(0..0, older);
+    }
+    pub fn track_thinking(&mut self, view: &SessionView, ev: &serde_json::Value, now: u64) {
+        let e = &ev["assistantMessageEvent"];
+        let key = (
+            self.stable(view.items.len().saturating_sub(1)),
+            e["contentIndex"].as_u64().unwrap_or(0) as usize,
+        );
+        match ev["type"].as_str() {
+            Some("session_loaded") => self.thinking.clear(),
+            Some("message_update") if e["type"] == "thinking_start" => {
+                self.thinking.insert(key, (now, None));
+            }
+            Some("message_update") if e["type"] == "thinking_end" => {
+                if let Some((_, end)) = self.thinking.get_mut(&key) {
+                    *end = Some(now);
+                }
+            }
+            Some("message_end" | "agent_settled") => {
+                for (_, end) in self.thinking.values_mut() {
+                    end.get_or_insert(now);
+                }
+            }
+            _ => {}
+        }
+    }
+    pub fn thinking_ms(&self, i: usize, j: usize) -> Option<u64> {
+        self.thinking.get(&(self.stable(i), j)).map(|(start, end)| {
+            end.unwrap_or_else(crate::app::now_ms)
+                .saturating_sub(*start)
+        })
     }
     pub fn anchor_fold(&self, row: usize) {
         let top = self.list.logical_scroll_top();
@@ -162,7 +194,7 @@ impl Timeline {
                     range.start
                 ))
                 .copied()
-                .unwrap_or(auto_thinking)
+                .unwrap_or(true)
             {
                 return true;
             }
@@ -310,7 +342,10 @@ mod tests {
         let mut timeline = Timeline::default();
         timeline.event(&view, "session_loaded");
         assert_eq!(timeline.rows.len(), 3);
-        assert_eq!(timeline.rows[0].summary(&view).unwrap(), "读取文件 1 次 · 调用工具 1 次");
+        assert_eq!(
+            timeline.rows[0].summary(&view).unwrap(),
+            "读取文件 1 次 · 调用工具 1 次"
+        );
         assert_eq!(timeline.rows[1].parts, vec![(2, 0..1)]);
         assert!(!timeline.rows[1].activity);
         assert_eq!(timeline.rows[2].parts.len(), 2);

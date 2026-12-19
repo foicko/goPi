@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -15,6 +14,7 @@ import (
 
 	"gopi/agent"
 	"gopi/ai"
+	"gopi/internal/storage"
 	"gopi/tools/env"
 	"gopi/tools/shell"
 )
@@ -199,7 +199,11 @@ func formatShellOutput(ctx context.Context, e env.Env, cfg shellToolConfig, res 
 }
 
 func saveFullOutput(ctx context.Context, e env.Env, cfg shellToolConfig, output string) string {
-	p := filepath.Join(os.TempDir(), fmt.Sprintf("%s-%d.log", cfg.tempFilePrefix, time.Now().UnixNano()))
+	dir, err := storage.LogDir()
+	if err != nil {
+		return "(unavailable)"
+	}
+	p := filepath.Join(dir, fmt.Sprintf("%s-%d.log", cfg.tempFilePrefix, time.Now().UnixNano()))
 	if err := e.WriteFile(ctx, p, []byte(output)); err != nil {
 		return "(unavailable)"
 	}

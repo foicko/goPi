@@ -19,6 +19,7 @@ import (
 
 	"gopi/ai"
 	"gopi/internal/filelock"
+	"gopi/internal/storage"
 )
 
 var ErrChanged = errors.New("session changed in another process; reopen it before continuing")
@@ -960,11 +961,11 @@ func savePartial(path string, data []byte, offset int64) error {
 }
 
 func DefaultRoot() (string, error) {
-	base, err := os.UserConfigDir()
+	base, err := storage.Root()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(base, "gopi", "sessions"), nil
+	return filepath.Join(base, "sessions"), nil
 }
 
 func DefaultDir(root, cwd string) string {

@@ -1,14 +1,13 @@
 package main
 
 import (
-	"os"
-	"path/filepath"
 	"strings"
 
 	"gopi/agent"
 	"gopi/ai"
 	"gopi/coding"
 	"gopi/config"
+	"gopi/internal/storage"
 	"gopi/session"
 	"gopi/tools"
 )
@@ -100,10 +99,8 @@ func toolList(c options) []string {
 }
 
 func agentDir() string {
-	if base, err := os.UserConfigDir(); err == nil {
-		return filepath.Join(base, "gopi")
-	}
-	return ""
+	dir, _ := storage.Root()
+	return dir
 }
 
 func sessionChoice(store *config.Store, sm *session.Manager) config.Choice {

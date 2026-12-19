@@ -1,5 +1,5 @@
 #Requires -Version 7.2
-param([string]$Compiler = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe")
+param([switch]$PortableOnly,[string]$Compiler = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe")
 $ErrorActionPreference='Stop'
 $root = (Resolve-Path "$PSScriptRoot\..\..").Path
 $id = [guid]::NewGuid().ToString('N')
@@ -13,9 +13,9 @@ function Invoke-SetupTest($file,$options) {
     $proc=Start-Process -FilePath $file -ArgumentList "/VERYSILENT /SP- /NORESTART /SUPPRESSMSGBOXES $options" -WindowStyle Hidden -Wait -PassThru
     if ($proc.ExitCode) { throw "Installer returned $($proc.ExitCode)" }
 }
-function Test-Payload($path) {
+function Test-Payload($path,$source = $stage) {
     foreach ($name in 'gopi.exe','gopi-desktop.exe') {
-        if ((Get-FileHash "$stage\$name").Hash -ne (Get-FileHash "$path\$name").Hash) { throw "$name mismatch" }
+        if ((Get-FileHash "$source\$name").Hash -ne (Get-FileHash "$path\$name").Hash) { throw "$name mismatch" }
     }
     $reported = & "$path\gopi.exe" -version
     if ($reported -notlike "gopi $version *") { throw "Version mismatch: $reported" }
@@ -24,11 +24,13 @@ function Test-Payload($path) {
 New-Item -ItemType Directory -Path $qa | Out-Null
 Expand-Archive -LiteralPath $zip -DestinationPath "$qa\zip"
 if ((Get-ChildItem "$qa\zip" -Force).Count -ne 2) { throw 'Unexpected ZIP contents' }
-Test-Payload "$qa\zip"
+Test-Payload "$qa\zip" "$root\desktop\target\portable-stage"
 foreach ($line in Get-Content "$root\dist\SHA256SUMS.txt") {
     $hash,$name = $line -split '  ',2
     if ((Get-FileHash "$root\dist\$name").Hash -ne $hash) { throw "Invalid $name" }
 }
+& "$PSScriptRoot\test-portable.ps1" -Folder "$qa\zip"
+if ($PortableOnly) { return }
 # Isolate uninstall records and shell integration from any existing user installation.
 & $Compiler /Q "/DSmoke=$id" "/DVersion=$version" "/DStage=$stage" "/O$qa" "$PSScriptRoot\setup.iss"
 if ($LASTEXITCODE) { throw 'QA installer failed to build' }

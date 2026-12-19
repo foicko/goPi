@@ -1,6 +1,22 @@
 # Windows x64 发布
 
-安装版和便携版含同一对程序。安装版默认写入当前用户的 `%LOCALAPPDATA%\Programs\goPi`。便携版解压到独立目录，双击 `gopi-desktop.exe`，保留同目录的 `gopi.exe`。两版沿用 `%APPDATA%\gopi` 的设置和会话，卸载保留个人数据。便携版免安装，数据不会随 ZIP 迁移。
+安装版默认装入 `%LOCALAPPDATA%\Programs\goPi`，数据保存在 `%APPDATA%\gopi`，卸载保留个人数据。
+
+## 便携版
+
+将 ZIP 完整解压到可写目录后双击 `gopi-desktop.exe`。保留配套的 `gopi.exe`。两个程序都已编入便携模式，不依赖启动脚本、盘符或当前工作目录。便携版不读取安装版的设置和历史，不使用 `GOPI_DESKTOP_CONFIG` 或 `GOPI_BIN` 重定向，也不会自动导入旧版数据。两版可以同时运行。
+
+首次使用后，文件按需生成在两个程序旁边的 `data` 中。
+
+| 位置 | 内容 |
+| --- | --- |
+| `desktop.json`、`desktop.drafts/` | 窗口偏好、工作区、置顶、上次会话、草稿及附件 |
+| `settings.json` | 模型服务商、密钥、审批偏好 |
+| `sessions/` | 会话记录、分支、索引和锁文件 |
+| `skills/`、`prompts/`、`system-prompts/`、`SYSTEM.md`、`APPEND_SYSTEM.md` | 便携版个人技能、模板和系统提示词 |
+| `logs/` | 超出界面显示限制的命令输出 |
+
+升级时关闭便携版，用新 ZIP 中的两个程序一起替换旧程序，保留 data。迁移时复制两个程序及整个 data，里面可能有 API 密钥和私人对话，勿将用过的目录直接分发。外部工作区、引用的文件及项目级规则仍属于原项目，项目路径变化后需重新选择工作区。普通命令和第三方程序仍使用系统环境。便携版的 `-settings` 和 `-session-dir` 相对路径以 data 为基准，目录外路径会被拒绝。
 
 ## 本地打包
 
@@ -10,6 +26,8 @@
 ./packaging/windows/build.ps1
 ./packaging/windows/test.ps1
 ```
+
+仅生成便携版时，两个脚本均传 `-PortableOnly`，无需 Inno Setup，并保留已有安装程序。便携版使用 Rust feature `portable` 与 Go build tag `gopi_portable`，普通安装版不启用这两个选项。
 
 如需自定义编译器位置，两个脚本都接受 `-Compiler` 指向 ISCC.exe。正式构建默认运行 Go 和 Rust 测试，开发时可传 `-SkipTests`。版本唯一来源是 desktop/Cargo.toml 的 package.version。升级版本后同步 desktop/Cargo.lock 中的包版本。dist 内生成安装程序、免安装 ZIP 和 SHA256SUMS.txt。脚本仅打包白名单程序，测试在 desktop/target 下的随机目录保留日志，并使用独立的 AppId、模拟 PATH 和右键菜单注册表项。
 

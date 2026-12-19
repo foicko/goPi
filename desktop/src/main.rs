@@ -55,6 +55,25 @@ fn main() {
     #[cfg(not(windows))]
     let mut requests =
         futures::stream::empty::<(Option<std::path::PathBuf>, std::sync::mpsc::Sender<bool>)>();
+    #[cfg(all(feature = "portable", windows))]
+    if let Err(e) = prepare_portable(config.parent().expect("缺少便携版目录")) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
+        let msg: Vec<u16> = format!(
+            "请完整解压到可写目录，保留配套的 gopi.exe。\n{}\n{e}\0",
+            config.display()
+        )
+        .encode_utf16()
+        .collect();
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                msg.as_ptr(),
+                windows_sys::core::w!("goPi 便携版"),
+                MB_ICONERROR,
+            );
+        }
+        return;
+    }
     let started = std::time::Instant::now();
     gpui_kit::application()
         .with_quit_mode(QuitMode::Explicit)
@@ -122,4 +141,17 @@ fn main() {
             .detach();
             cx.activate(true);
         });
+}
+
+#[cfg(all(feature = "portable", windows))]
+fn prepare_portable(root: &std::path::Path) -> std::io::Result<()> {
+    std::fs::File::open(rpc::gopi_bin())?;
+    std::fs::create_dir_all(root)?;
+    use std::os::windows::fs::MetadataExt;
+    if std::fs::symlink_metadata(root)?.file_attributes() & 0x400 != 0 {
+        return Err(std::io::Error::other("data 不能是链接目录"));
+    }
+    let probe = root.join(format!(".write-{}", std::process::id()));
+    drop(std::fs::File::create_new(&probe)?);
+    std::fs::remove_file(probe)
 }

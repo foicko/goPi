@@ -15,6 +15,7 @@ import (
 
 	"gopi/ai"
 	"gopi/internal/filelock"
+	"gopi/internal/storage"
 )
 
 type Settings struct {
@@ -142,11 +143,11 @@ type Store struct {
 }
 
 func DefaultPath() (string, error) {
-	dir, err := os.UserConfigDir()
+	dir, err := storage.Root()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(dir, "gopi", "settings.json"), nil
+	return filepath.Join(dir, "settings.json"), nil
 }
 
 func Load(path string, ov Overrides) (*Store, error) {

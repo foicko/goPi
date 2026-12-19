@@ -53,6 +53,11 @@ pub struct RpcClient {
 }
 
 pub fn gopi_bin() -> PathBuf {
+    if cfg!(all(feature = "portable", not(test))) {
+        return std::env::current_exe()
+            .expect("无法定位便携程序")
+            .with_file_name("gopi.exe");
+    }
     if let Some(bin) = std::env::var_os("GOPI_BIN") {
         return PathBuf::from(bin);
     }
@@ -84,6 +89,9 @@ impl RpcClient {
             .arg(cwd)
             .args(extra)
             .current_dir(cwd);
+        if cfg!(all(feature = "portable", not(test))) {
+            cmd.arg("-require-portable");
+        }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

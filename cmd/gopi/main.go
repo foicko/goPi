@@ -16,6 +16,7 @@ import (
 
 	"gopi/ai"
 	"gopi/config"
+	"gopi/internal/storage"
 	"gopi/tools"
 )
 
@@ -94,6 +95,7 @@ func run() int {
 	flag.BoolVar(&c.demo, "demo", false, "用内置的假模型演示（不联网，不需要 API key）")
 	var rpc bool
 	flag.BoolVar(&rpc, "rpc", false, "RPC 模式（pi 的 --mode rpc）：从 stdin 读 JSONL 命令，往 stdout 写回应和事件，供桌面端、IDE 插件等宿主程序驱动")
+	requirePortable := flag.Bool("require-portable", false, "要求便携版后端")
 	flag.Parse()
 
 	if showVersion {
@@ -104,6 +106,26 @@ func run() int {
 		fmt.Fprintln(os.Stderr, "gopi: 用法：gopi [目录] 打开桌面端，gopi -rpc 启动 JSONL 子进程")
 		flag.PrintDefaults()
 		return 2
+	}
+	if *requirePortable && !storage.Portable {
+		fmt.Fprintln(os.Stderr, "需要同版本的便携版 gopi.exe")
+		return 2
+	}
+	if storage.Portable {
+		root, err := storage.Root()
+		if err == nil {
+			err = os.MkdirAll(root, 0700)
+		}
+		if err == nil {
+			c.settingsPath, err = storage.Local(root, c.settingsPath)
+		}
+		if err == nil {
+			c.sessionDir, err = storage.Local(root, c.sessionDir)
+		}
+		if err != nil || c.settingsPath == "" {
+			fmt.Fprintln(os.Stderr, "便携版数据目录错误", err)
+			return 2
+		}
 	}
 	if c.maxTokens < 0 {
 		fmt.Fprintf(os.Stderr, "gopi: -max-tokens 不能为负数（%d）\n", c.maxTokens)

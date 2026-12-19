@@ -16,6 +16,8 @@ import (
 	"unicode/utf8"
 
 	"golang.org/x/text/encoding/simplifiedchinese"
+
+	"gopi/internal/storage"
 )
 
 type Kind string
@@ -397,7 +399,11 @@ func (c *collector) Write(p []byte) (int, error) {
 	if !c.capped && len(c.raw)+len(p) > c.max {
 		c.capped = true
 		if c.spillPrefix != "" && c.total+len(p) <= maxSpillBytes {
-			c.spill, c.spillErr = os.CreateTemp("", c.spillPrefix+"-*.log")
+			var dir string
+			dir, c.spillErr = storage.LogDir()
+			if c.spillErr == nil {
+				c.spill, c.spillErr = os.CreateTemp(dir, c.spillPrefix+"-*.log")
+			}
 			if c.spillErr == nil {
 				_, c.spillErr = c.spill.Write(c.raw)
 			}

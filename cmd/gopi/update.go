@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"gopi/internal/storage"
 )
 
 // Set only by the release build. Never accept an update source from a workspace.
@@ -109,7 +111,7 @@ func runUpdate(mode string) error {
 		return nil
 	}
 	page := "https://github.com/" + releaseRepo + "/releases/tag/" + r.Tag
-	if mode == "-check-update" || releaseSigner == "" {
+	if storage.Portable || mode == "-check-update" || releaseSigner == "" {
 		updateNotice(mode, "发现新版本 "+r.Tag+"，请从发布页手动下载。\n"+page)
 		return nil
 	}

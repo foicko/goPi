@@ -87,6 +87,12 @@ pub fn user_config_dir() -> Option<PathBuf> {
 }
 
 pub fn default_path() -> PathBuf {
+    if cfg!(feature = "portable") {
+        return std::env::current_exe()
+            .expect("无法定位便携程序")
+            .with_file_name("data")
+            .join("desktop.json");
+    }
     if let Some(p) = std::env::var_os("GOPI_DESKTOP_CONFIG") {
         return PathBuf::from(p);
     }
@@ -110,10 +116,44 @@ impl DesktopConfig {
         }
     }
 
+    // Keep session references relocatable. Workspace paths refer to user projects,
+    // not the portable installation. Never follow a stale absolute session path.
+    fn map_sessions(&mut self, root: &Path, loading: bool) {
+        let map = |s: &str| -> Option<String> {
+            let path = Path::new(s);
+            let relative = path.strip_prefix(root).unwrap_or(path);
+            if !relative.starts_with("sessions")
+                || !relative
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+            {
+                return None;
+            }
+            let result = if loading {
+                root.join(relative)
+            } else {
+                relative.to_owned()
+            };
+            Some(result.to_string_lossy().into_owned())
+        };
+        if let Some(last) = self.last.as_mut() {
+            last.session = last.session.as_deref().and_then(map);
+        }
+        self.pinned_sessions = self.pinned_sessions.iter().filter_map(|p| map(p)).collect();
+    }
+
     pub fn load(path: &Path) -> io::Result<DesktopConfig> {
         match std::fs::read(path) {
-            Ok(b) => serde_json::from_slice(&b)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+            Ok(b) => {
+                let mut cfg: Self = serde_json::from_slice(&b)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                if cfg!(feature = "portable")
+                    && let Some(root) = path.parent()
+                {
+                    cfg.map_sessions(root, true);
+                }
+                Ok(cfg)
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(DesktopConfig::default()),
             Err(e) => Err(e),
         }
@@ -124,7 +164,17 @@ impl DesktopConfig {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        let mut portable;
+        let config = if cfg!(feature = "portable")
+            && let Some(root) = path.parent()
+        {
+            portable = self.clone();
+            portable.map_sessions(root, false);
+            &portable
+        } else {
+            self
+        };
+        std::fs::write(&tmp, serde_json::to_vec_pretty(config)?)?;
         std::fs::rename(&tmp, path)
     }
 }
@@ -187,6 +237,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn portable_session_references_follow_the_folder() {
+        let a = Path::new("old/data");
+        let b = Path::new("new/data");
+        let mut c = DesktopConfig::default();
+        let p = a
+            .join("sessions/proj/one.jsonl")
+            .to_string_lossy()
+            .into_owned();
+        c.last = Some(Last {
+            workspace: "project".into(),
+            session: Some(p.clone()),
+        });
+        c.pinned_sessions.extend([
+            p,
+            "sessions/../../other.jsonl".into(),
+            "unrelated/file".into(),
+        ]);
+        c.map_sessions(a, false);
+        c.map_sessions(b, true);
+        let expected = b
+            .join("sessions/proj/one.jsonl")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(c.last.unwrap().session, Some(expected.clone()));
+        assert_eq!(c.pinned_sessions, [expected].into());
+    }
+    #[test]
     fn config_coalesces_and_flushes_latest_on_exit() {
         let root = std::env::temp_dir().join(format!("gopi-config-writer-{}", std::process::id()));
         let path = root.join("desktop.json");
@@ -229,7 +306,7 @@ mod tests {
         c.font_delta = 3;
         c.last = Some(Last {
             workspace: PathBuf::from("/x/blog"),
-            session: Some("s.jsonl".into()),
+            session: Some(dir.join("sessions/s.jsonl").to_string_lossy().into_owned()),
         });
         c.save(&file).unwrap();
         assert_eq!(DesktopConfig::load(&file).unwrap(), c);

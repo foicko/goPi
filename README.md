@@ -12,7 +12,7 @@ goPi 是用 Go 重写的 [Pi 编码 agent](https://github.com/badlogic/pi-mono)�
 
 ## 安装与运行
 
-Windows 用户可以运行安装包，或解压便携包后启动 `gopi-desktop.exe`。两版共享当前用户的设置与会话。构建、签名和升级流程见 [Windows 发布说明](packaging/README.md)。
+Windows 用户可以运行安装包，或解压便携包后启动 `gopi-desktop.exe`。便携版的数据独立保存在程序旁的 `data` 目录，迁移时请关闭程序并复制整个文件夹。构建、签名和升级流程见 [Windows 发布说明](packaging/README.md)。
 
 需要 Go 1.27；桌面端另需 Rust ≥ 1.100（MSVC 工具链）。
 

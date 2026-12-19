@@ -12,6 +12,7 @@ import (
 	"gopi/ai"
 	"gopi/coding"
 	"gopi/config"
+	"gopi/internal/storage"
 	"gopi/protocol"
 	"gopi/rpc"
 	"gopi/session"
@@ -76,6 +77,13 @@ func (h *rpcHost) NewSession() (coding.Runtime, error) {
 func (h *rpcHost) SwitchSession(path string) (coding.Runtime, error) {
 	if h.dir == "" {
 		return nil, errors.New("sessions are not saved in this run (-no-session or -demo), so there is nothing to switch to")
+	}
+	if storage.Portable {
+		local, err := storage.Local(h.dir, path)
+		if err != nil {
+			return nil, err
+		}
+		path = local
 	}
 	open := session.OpenForWorkspace
 	if h.c.pagedHistory {

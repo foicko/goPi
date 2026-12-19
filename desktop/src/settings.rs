@@ -1395,7 +1395,7 @@ impl DesktopApp {
         let about = section("关于")
             .child(row(
                 "版本",
-                format!("goPi 桌面端 {}", env!("CARGO_PKG_VERSION")),
+                format!("goPi {} {}", if cfg!(feature = "portable") {"便携版"} else {"桌面端"}, env!("CARGO_PKG_VERSION")),
             ))
             .child(div().flex().child(ghost("check-update", "检查更新").on_click(
                 cx.listener(|this, _, _, cx| {

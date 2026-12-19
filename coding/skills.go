@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"gopi/internal/storage"
 )
 
 const (
@@ -33,6 +35,16 @@ func SkillDirs(cwd, agentDir string) []string {
 		dirs = append(dirs, filepath.Join(agentDir, "skills"))
 	}
 	if home, err := os.UserHomeDir(); err == nil {
+		if storage.Portable {
+			user := filepath.Join(home, ".agents", "skills")
+			filtered := dirs[:0]
+			for _, dir := range dirs {
+				if !strings.EqualFold(filepath.Clean(dir), user) {
+					filtered = append(filtered, dir)
+				}
+			}
+			return filtered
+		}
 		user := filepath.Join(home, ".agents", "skills")
 		if !slicesContainsPath(dirs, user) {
 			dirs = append(dirs, user)

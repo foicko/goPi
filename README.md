@@ -1,6 +1,6 @@
 # goPi
 
-goPi 是用 Go 重写的 [Pi 编码 agent](https://github.com/badlogic/pi-mono)（`pi-mono`），核心循环沿用 pi 的设计。界面是 `desktop/` 里的原生桌面端（Rust + GPUI），每个工作区文件夹对应一个 `gopi -rpc` 子进程。介绍视频：[docs/goPi-intro.mp4](docs/goPi-intro.mp4)。
+goPi 是用 Go 重写的 [Pi 编码 agent](https://github.com/badlogic/pi-mono)（`pi-mono`），核心循环沿用 pi 的设计。界面是 `desktop/` 里的原生桌面端（Rust + GPUI），每个工作区文件夹对应一个 `gopi -rpc` 子进程。宣传视频：[docs/goPi-promo.mp4](docs/goPi-promo.mp4)。
 
 ## 能做什么
 

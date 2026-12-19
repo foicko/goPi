@@ -139,7 +139,10 @@ impl DesktopApp {
                 actions: vec![],
             });
         }
-        w.timeline.event(&w.view, &ty);
+        if !w.timeline.delta(&w.view, &ev, id, &w.fold_state, false) {
+            w.timeline.flush_deltas();
+            w.timeline.event(&w.view, &ty);
+        }
         if matches!(ty.as_str(), "session_loaded" | "agent_settled") {
             w.stopping = false;
         }

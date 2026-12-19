@@ -18,6 +18,7 @@ pub struct Timeline {
     pub list: ListState,
     pub rows: Vec<Row>,
     base: i64,
+    pending_rows: Vec<usize>,
     cache: RefCell<VecDeque<CachedBlock>>,
     scroll_edges: Rc<Cell<(bool, bool)>>,
 }
@@ -29,6 +30,7 @@ impl Default for Timeline {
             list,
             rows: vec![],
             base: 0,
+            pending_rows: vec![],
             cache: RefCell::default(),
             scroll_edges: Rc::new(Cell::new((true, true))),
         }
@@ -93,6 +95,91 @@ impl Timeline {
         }
         self.list.splice(0..0, older.len());
         self.rows.splice(0..0, older);
+    }
+    pub fn anchor_fold(&self, row: usize) {
+        let top = self.list.logical_scroll_top();
+        self.list.pause_following_tail();
+        self.list.remeasure_items(row..row + 1);
+        self.list.scroll_to(top);
+    }
+    // Content-only events never change the projection. Defer measuring until the batch ends.
+    pub fn delta(
+        &mut self,
+        view: &SessionView,
+        ev: &serde_json::Value,
+        id: u64,
+        folds: &std::collections::HashMap<String, bool>,
+        auto_thinking: bool,
+    ) -> bool {
+        let event = &ev["assistantMessageEvent"];
+        let last = view.items.len().saturating_sub(1);
+        let j = event["contentIndex"].as_u64().unwrap_or(0) as usize;
+        let (row, detail) = if ev["type"] == "tool_execution_update" {
+            let tool = ev["toolCallId"].as_str().unwrap_or_default();
+            if !folds
+                .get(&format!("tool-{id}-{tool}"))
+                .copied()
+                .unwrap_or(false)
+            {
+                return true;
+            }
+            let index=self.rows.iter().rposition(|r| r.parts.iter().any(|(i,range)| matches!(&view.items[*i], Item::Assistant{blocks,..} if blocks[range.clone()].iter().any(|b|matches!(b,Block::Tool{tool_call_id} if tool_call_id==tool)))));
+            (index, true)
+        } else if ev["type"] == "message_update"
+            && matches!(
+                event["type"].as_str(),
+                Some("text_delta" | "thinking_delta")
+            )
+        {
+            let thinking = event["type"] == "thinking_delta";
+            if thinking
+                && !folds
+                    .get(&format!("th-{id}-{}-{j}", self.stable(last)))
+                    .copied()
+                    .unwrap_or(auto_thinking)
+            {
+                return true;
+            }
+            (
+                self.rows.iter().rposition(|r| {
+                    r.parts
+                        .iter()
+                        .any(|(i, range)| *i == last && range.contains(&j))
+                }),
+                thinking,
+            )
+        } else {
+            return false;
+        };
+        let Some(ix) = row else { return false };
+        let r = &self.rows[ix];
+        if detail && r.summary(view).is_some() {
+            let (i, range) = &r.parts[0];
+            if !folds
+                .get(&format!(
+                    "activity-{id}-{}-{}",
+                    self.stable(*i),
+                    range.start
+                ))
+                .copied()
+                .unwrap_or(auto_thinking)
+            {
+                return true;
+            }
+        }
+        if !self.pending_rows.contains(&ix) {
+            self.pending_rows.push(ix)
+        }
+        true
+    }
+    pub fn flush_deltas(&mut self) -> bool {
+        let dirty = !self.pending_rows.is_empty();
+        for ix in self.pending_rows.drain(..) {
+            if ix < self.rows.len() {
+                self.list.remeasure_items(ix..ix + 1);
+            }
+        }
+        dirty
     }
     pub fn event(&mut self, view: &SessionView, ty: &str) {
         if ty == "session_loaded" {
@@ -341,7 +428,7 @@ mod tests {
         timeline.event(&view, "message_start");
         assert_eq!(timeline.list.item_count(), 1048); // empty start has no layout
         view.apply(&json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_start","contentIndex":0}}),101);
-        timeline.event(&view,"message_update");
+        timeline.event(&view, "message_update");
         assert_eq!(timeline.list.item_count(), 1049);
         assert_eq!(timeline.list.logical_scroll_top().item_ix, 548);
     }

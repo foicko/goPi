@@ -3,10 +3,7 @@ fn is_stream_delta(rec: &Incoming) -> bool {
     matches!(
         rec,
         Incoming::Event(ev)
-            if matches!(
-                ev["type"].as_str(),
-                Some("message_update" | "tool_execution_update")
-            )
+            if ev["type"]=="tool_execution_update" || (ev["type"]=="message_update" && matches!(ev["assistantMessageEvent"]["type"].as_str(), Some("text_delta"|"thinking_delta")))
     )
 }
 
@@ -87,8 +84,8 @@ impl DesktopApp {
             // Pace high-frequency streaming deltas up to ~240 fps for short blocks
             // and back off to 20 ms for long Markdown blocks (>4 KB) to avoid
             // quadratic re-parsing on the UI thread.
-            const FAST_BUDGET: Duration = Duration::from_millis(4);
-            const LARGE_BUDGET: Duration = Duration::from_millis(20);
+            const FAST_BUDGET: Duration = Duration::from_millis(16);
+            const LARGE_BUDGET: Duration = Duration::from_millis(33);
             let mut budget = FAST_BUDGET;
             let mut last_notify = Instant::now() - FAST_BUDGET;
             while let Some(first) = rx.next().await {
@@ -113,6 +110,7 @@ impl DesktopApp {
                     for rec in batch {
                         app.handle(id, generation, rec, cx);
                     }
+                    let visible_delta = app.ws_mut(id).is_some_and(|w|w.timeline.flush_deltas());
                     let phase_changed = app.ws(id).and_then(Workspace::phase) != phase_before;
                     let large_active = app.ws(id).is_some_and(|w| {
                         matches!(
@@ -124,6 +122,7 @@ impl DesktopApp {
                     let next_budget = if large_active { LARGE_BUDGET } else { FAST_BUDGET };
                     if app.current == Some(id) {
                         if all_deltas && !phase_changed {
+                            if !visible_delta {return (false,next_budget);}
                             app.notify(Dirty::THREAD, cx);
                         } else {
                             app.notify(Dirty::ALL, cx);
@@ -187,9 +186,7 @@ impl DesktopApp {
         }
         // Force-close after a bounded timeout so a wedged child cannot trap window exit.
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_secs(4))
-                .await;
+            cx.background_executor().timer(Duration::from_secs(4)).await;
             let _ = this.update(cx, |app, cx| {
                 if let Some(win) = app.exiting.take() {
                     cx.defer(move |cx| {

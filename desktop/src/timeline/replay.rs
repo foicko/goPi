@@ -33,3 +33,24 @@ fn command_churn() {
     assert_eq!(contractions, 0);
     assert_eq!(timeline.rows.len(), 1);
 }
+
+#[test]
+fn long_output_only_remeasures_expanded_commands_once_per_batch() {
+    let mut v = SessionView::default();
+    let mut t = Timeline::default();
+    v.apply(&json!({"type":"session_loaded","messages":[{"role":"assistant","content":[{"type":"toolCall","name":"bash","id":"a","arguments":{}}]}]}),1);
+    t.event(&v, "session_loaded");
+    let e = json!({"type":"tool_execution_update","toolCallId":"a","partialResult":{"content":[{"type":"text","text":"line\n".repeat(10000)}]}});
+    v.apply(&e, 2);
+    assert!(t.delta(&v, &e, 1, &Default::default(), false));
+    assert!(!t.flush_deltas());
+    let open = std::collections::HashMap::from([("tool-1-a".into(), true)]);
+    for _ in 0..100 {
+        assert!(t.delta(&v, &e, 1, &open, false));
+    }
+    assert_eq!(t.pending_rows, vec![0]);
+    assert!(t.flush_deltas());
+    assert_eq!(v.tools["a"].partial_text.lines().count(), 10000);
+    t.anchor_fold(0);
+    assert!(!t.list.is_following_tail());
+}

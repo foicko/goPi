@@ -921,7 +921,7 @@ impl DesktopApp {
     pub fn toggle(&mut self, row: usize, key: &str, default: bool) {
         let Some(id) = self.current else { return };
         let Some(w) = self.ws_mut(id) else { return };
-        w.timeline.list.remeasure_items(row..row + 1);
+        w.timeline.anchor_fold(row);
         let next = !w.is_item_open(key, default);
         w.fold_state.insert(key.to_string(), next);
     }
@@ -929,7 +929,7 @@ impl DesktopApp {
     pub fn toggle_tool(&mut self, row: usize, key: &str, default: bool, detail: Option<u64>) {
         let Some(id) = self.current else { return };
         let Some(w) = self.ws_mut(id) else { return };
-        w.timeline.list.remeasure_items(row..row + 1);
+        w.timeline.anchor_fold(row);
         let next = !w.is_item_open(key, default);
         w.fold_state.insert(key.to_string(), next);
         if next && let Some(index) = detail {
@@ -940,7 +940,7 @@ impl DesktopApp {
     pub fn set_folds(&mut self, row: usize, entries: Vec<(String, bool)>, details: Vec<u64>) {
         let Some(id) = self.current else { return };
         let Some(w) = self.ws_mut(id) else { return };
-        w.timeline.list.remeasure_items(row..row + 1);
+        w.timeline.anchor_fold(row);
         for (key, open) in entries {
             w.fold_state.insert(key, open);
         }

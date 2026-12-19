@@ -1,9 +1,15 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use futures::StreamExt;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::{Map, Value, json};
 
-use crate::app::{DesktopApp, Pending, Status, View, Workspace};
+use crate::app::{DesktopApp, Dirty, Pending, Status, View, Workspace};
+use crate::rpc::{Incoming, RpcClient, gopi_bin};
 use crate::scale::{CONTROL_SM, ROW, TextScale as _};
 use crate::theme::{
     LIGHT_GREY, Preference, Shape as _, hairline, is_dark, pal, segment_track_bg,
@@ -62,6 +68,63 @@ pub enum SettingsReply {
 }
 
 #[derive(Default)]
+pub(crate) struct SettingsBackend {
+    client: Option<Arc<RpcClient>>,
+    spawning: bool,
+    generation: u64,
+    pending: HashMap<String, SettingsReply>,
+    queued: Vec<(String, Value, SettingsReply)>,
+}
+
+impl SettingsBackend {
+    pub(crate) fn is_active(&self) -> bool {
+        self.client.is_some() || self.spawning
+    }
+
+    fn discovering(&self, editor: EntityId) -> bool {
+        self.pending
+            .values()
+            .any(|reply| matches!(reply, SettingsReply::Discovered(id) if *id == editor))
+            || self
+                .queued
+                .iter()
+                .any(|(_, _, reply)| matches!(reply, SettingsReply::Discovered(id) if *id == editor))
+    }
+
+    fn close(&mut self) {
+        self.generation += 1;
+        self.spawning = false;
+        self.pending.clear();
+        self.queued.clear();
+        if let Some(client) = self.client.take() {
+            client.close();
+        }
+    }
+
+    fn close_if_idle(&mut self) {
+        if self.pending.is_empty() && self.queued.is_empty() {
+            self.close();
+        }
+    }
+}
+
+fn standalone_settings_cwd() -> PathBuf {
+    let dir = std::env::temp_dir();
+    if dir.is_dir() {
+        return dir;
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn standalone_settings_args(gopi_args: &[String]) -> Vec<String> {
+    let mut args = Vec::with_capacity(gopi_args.len() + 2);
+    args.push("-no-session".to_string());
+    args.push("-no-context-files".to_string());
+    args.extend(gopi_args.iter().cloned());
+    args
+}
+
+#[derive(Default)]
 pub struct SettingsState {
     pub tab: Tab,
     pub data: Option<Value>,
@@ -70,6 +133,13 @@ pub struct SettingsState {
     pub notice: Option<String>,
     pub editor: Option<Editor>,
     pub confirm_delete: Option<String>,
+    pub(crate) backend: SettingsBackend,
+}
+
+impl SettingsState {
+    pub(crate) fn close_backend(&mut self) {
+        self.backend.close();
+    }
 }
 
 pub struct Editor {
@@ -272,19 +342,171 @@ impl DesktopApp {
             .map(|w| w.id)
     }
 
-    fn send_settings(&mut self, ty: &str, fields: Value, reply: SettingsReply) -> bool {
-        let Some(id) = self.settings_ws() else {
-            let starting = self.workspaces.iter().any(|w| w.status == Status::Starting);
-            self.settings.error = if starting {
-                None
-            } else {
-                Some("请先添加或打开一个可用的工作区，再读取模型和对话设置。".into())
-            };
+    fn send_settings(
+        &mut self,
+        ty: &str,
+        fields: Value,
+        reply: SettingsReply,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(id) = self.settings_ws() {
+            self.settings.backend.close_if_idle();
+            self.settings.error = None;
+            self.send(id, ty, fields, Pending::Settings(reply));
+            return true;
+        }
+        let starting = self.workspaces.iter().any(|w| w.status == Status::Starting);
+        if starting && !self.settings.backend.is_active() {
+            self.settings.error = None;
             return false;
-        };
+        }
+        self.send_standalone_settings(ty, fields, reply, cx)
+    }
+
+    fn send_standalone_settings(
+        &mut self,
+        ty: &str,
+        fields: Value,
+        reply: SettingsReply,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.exiting() {
+            return false;
+        }
         self.settings.error = None;
-        self.send(id, ty, fields, Pending::Settings(reply));
+        if let Some(client) = self.settings.backend.client.clone() {
+            match client.send(ty, fields) {
+                Ok(cmd_id) => {
+                    self.settings.backend.pending.insert(cmd_id, reply);
+                    return true;
+                }
+                Err(e) => {
+                    self.settings.error = Some(format!("{ty}：{e}"));
+                    return false;
+                }
+            }
+        }
+        self.settings
+            .backend
+            .queued
+            .push((ty.to_owned(), fields, reply));
+        if !self.settings.backend.spawning {
+            self.start_settings_backend(cx);
+        }
         true
+    }
+
+    fn start_settings_backend(&mut self, cx: &mut Context<Self>) {
+        if self.exiting() || self.settings.backend.spawning || self.settings.backend.client.is_some()
+        {
+            return;
+        }
+        self.settings.backend.spawning = true;
+        self.settings.backend.generation += 1;
+        let generation = self.settings.backend.generation;
+        let bin = gopi_bin();
+        let cwd = standalone_settings_cwd();
+        let args = standalone_settings_args(&self.gopi_args);
+        let spawned = cx.background_executor().spawn(async move {
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            RpcClient::spawn(&bin, &cwd, &arg_refs)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = spawned.await;
+            let mut rx = match result {
+                Ok((client, rx)) => {
+                    let attached = this.update(cx, |app, cx| {
+                        if app.exiting() || app.settings.backend.generation != generation {
+                            client.close();
+                            return false;
+                        }
+                        app.settings.backend.spawning = false;
+                        let client = Arc::new(client);
+                        app.settings.backend.client = Some(client.clone());
+                        let queued = std::mem::take(&mut app.settings.backend.queued);
+                        for (ty, fields, reply) in queued {
+                            match client.send(&ty, fields) {
+                                Ok(cmd_id) => {
+                                    app.settings.backend.pending.insert(cmd_id, reply);
+                                }
+                                Err(e) => {
+                                    app.settings.error = Some(format!("{ty}：{e}"));
+                                }
+                            }
+                        }
+                        app.notify(Dirty::CHROME, cx);
+                        true
+                    });
+                    if !matches!(attached, Ok(true)) {
+                        return;
+                    }
+                    rx
+                }
+                Err(e) => {
+                    let _ = this.update(cx, |app, cx| {
+                        if app.settings.backend.generation == generation {
+                            app.settings.backend.spawning = false;
+                            app.settings.backend.queued.clear();
+                            app.settings.error = Some(format!(
+                                "启动 gopi 失败：{e}（请检查配套后端或 GOPI_BIN）"
+                            ));
+                            app.notify(Dirty::CHROME, cx);
+                        }
+                    });
+                    return;
+                }
+            };
+
+            while let Some(rec) = rx.next().await {
+                let keep_going = this.update(cx, |app, cx| {
+                    if app.settings.backend.generation != generation {
+                        return false;
+                    }
+                    match rec {
+                        Incoming::Response {
+                            id,
+                            success,
+                            data,
+                            error,
+                            ..
+                        } => {
+                            if let Some(reply) =
+                                id.and_then(|c| app.settings.backend.pending.remove(&c))
+                            {
+                                app.on_settings_reply(reply, success, data, error);
+                                app.notify(Dirty::CHROME, cx);
+                            }
+                            true
+                        }
+                        Incoming::Event(_) => true,
+                        Incoming::Closed(stderr) => {
+                            let had_pending = !app.settings.backend.pending.is_empty();
+                            app.settings.backend.client = None;
+                            app.settings.backend.spawning = false;
+                            app.settings.backend.pending.clear();
+                            app.settings.backend.queued.clear();
+                            if had_pending
+                                || (app.view == View::Settings && app.settings.data.is_none())
+                            {
+                                let msg = match stderr {
+                                    Some(detail) if !detail.is_empty() => {
+                                        format!("gopi 意外退出：{detail}")
+                                    }
+                                    _ => "gopi 意外退出".into(),
+                                };
+                                app.settings.error = Some(msg);
+                                app.notify(Dirty::CHROME, cx);
+                            }
+                            false
+                        }
+                    }
+                });
+                if !matches!(keep_going, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn open_settings(&mut self, cx: &mut Context<Self>) {
@@ -296,12 +518,17 @@ impl DesktopApp {
         {
             self.start(id, cx);
         }
-        self.load_settings();
+        self.load_settings(cx);
     }
 
-    pub fn load_settings(&mut self) {
-        if self.send_settings("get_settings", Value::Null, SettingsReply::Load) {
-            self.send_settings("list_system_prompts", Value::Null, SettingsReply::Prompts);
+    pub fn load_settings(&mut self, cx: &mut Context<Self>) {
+        if self.send_settings("get_settings", Value::Null, SettingsReply::Load, cx) {
+            self.send_settings(
+                "list_system_prompts",
+                Value::Null,
+                SettingsReply::Prompts,
+                cx,
+            );
         }
     }
 
@@ -376,12 +603,13 @@ impl DesktopApp {
         }
     }
 
-    fn set_defaults(&mut self, defaults: Value) {
+    fn set_defaults(&mut self, defaults: Value, cx: &mut Context<Self>) {
         self.settings.notice = None;
         self.send_settings(
             "set_defaults",
             json!({ "defaults": defaults }),
             SettingsReply::Defaults,
+            cx,
         );
     }
 
@@ -484,13 +712,14 @@ impl DesktopApp {
             "put_provider",
             json!({ "providerId": id, "providerUpdate": update }),
             SettingsReply::Saved,
+            cx,
         );
     }
 
     fn discovering(&self, ed: &Editor) -> bool {
-        self.workspaces
-            .iter()
-            .any(|w| w.discovering(ed.id_input.entity_id()))
+        let target = ed.id_input.entity_id();
+        self.workspaces.iter().any(|w| w.discovering(target))
+            || self.settings.backend.discovering(target)
     }
 
     fn discover(&mut self, cx: &mut Context<Self>) {
@@ -508,15 +737,21 @@ impl DesktopApp {
             "apiKey": ed.api_key.read(cx).value().trim(),
         });
         self.settings.notice = None;
-        self.send_settings("discover_models", fields, SettingsReply::Discovered(editor));
+        self.send_settings(
+            "discover_models",
+            fields,
+            SettingsReply::Discovered(editor),
+            cx,
+        );
     }
 
-    fn delete_provider(&mut self, id: String) {
+    fn delete_provider(&mut self, id: String, cx: &mut Context<Self>) {
         if self.settings.confirm_delete.as_deref() == Some(id.as_str()) {
             self.send_settings(
                 "delete_provider",
                 json!({ "providerId": id }),
                 SettingsReply::Deleted,
+                cx,
             );
         } else {
             self.settings.confirm_delete = Some(id);
@@ -567,7 +802,7 @@ impl DesktopApp {
                 .px_3()
                 .mb_2()
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.view = View::Chat;
+                    this.leave_settings();
                     this.notify(crate::app::Dirty::ALL, cx);
                 })),
             );
@@ -594,6 +829,9 @@ impl DesktopApp {
                         this.settings.notice = None;
                         this.settings.error = None;
                         this.settings.confirm_delete = None;
+                        if matches!(t, Tab::Providers | Tab::Chat) && this.settings.data.is_none() {
+                            this.load_settings(cx);
+                        }
                         cx.notify();
                     })),
             );
@@ -844,7 +1082,7 @@ impl DesktopApp {
                             .when(confirming, |d| d.text_color(rgb(pal().danger)))
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
-                                    this.delete_provider(del_id.clone());
+                                    this.delete_provider(del_id.clone(), cx);
                                     cx.notify();
                                 },
                             )),
@@ -1165,11 +1403,12 @@ impl DesktopApp {
                                     )),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_defaults(json!({ "systemPrompt": pick }));
+                                this.set_defaults(json!({ "systemPrompt": pick }), cx);
                                 this.send_settings(
                                     "list_system_prompts",
                                     Value::Null,
                                     SettingsReply::Prompts,
+                                    cx,
                                 );
                                 cx.notify();
                             })),
@@ -1201,7 +1440,7 @@ impl DesktopApp {
                     d.text_color(rgb(pal().warn))
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_defaults(json!({ "approvalMode": mode }));
+                    this.set_defaults(json!({ "approvalMode": mode }), cx);
                     cx.notify();
                 })),
             );
@@ -1220,7 +1459,7 @@ impl DesktopApp {
                 "自动压缩",
                 "上下文接近窗口上限时自动总结较早的对话。",
                 switch("sw-compaction", compaction).on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_defaults(json!({ "autoCompaction": !compaction }));
+                    this.set_defaults(json!({ "autoCompaction": !compaction }), cx);
                     cx.notify();
                 })),
             ))
@@ -1228,7 +1467,7 @@ impl DesktopApp {
                 "自动生成会话标题",
                 "第一轮对话后用当前模型生成一个简短标题（一次很小的额外请求）；手动改过的标题不会被覆盖。",
                 switch("sw-titles", titles).on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_defaults(json!({ "sessionTitles": !titles }));
+                    this.set_defaults(json!({ "sessionTitles": !titles }), cx);
                     cx.notify();
                 })),
             ))
@@ -1236,7 +1475,7 @@ impl DesktopApp {
                 "自动重试",
                 "服务商临时出错（过载、限流、网络）时等一会儿自动重试，最多 3 次。",
                 switch("sw-retry", retry).on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_defaults(json!({ "autoRetry": !retry }));
+                    this.set_defaults(json!({ "autoRetry": !retry }), cx);
                     cx.notify();
                 })),
             ));
@@ -1382,7 +1621,7 @@ impl DesktopApp {
             .data
             .as_ref()
             .and_then(|d| d["path"].as_str())
-            .unwrap_or("（打开一个工作区后显示）")
+            .unwrap_or("（正在读取…）")
             .to_string();
         let row = |k: &'static str, v: String| {
             div()
@@ -1433,8 +1672,12 @@ impl DesktopApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{model_input_types, model_supports_images};
-    use serde_json::json;
+    use super::{
+        model_input_types, model_supports_images, standalone_settings_args, standalone_settings_cwd,
+    };
+    use crate::rpc::{Incoming, RpcClient, finish_shutdown, gopi_bin};
+    use futures::StreamExt;
+    use serde_json::{Value, json};
 
     #[test]
     fn model_image_input_defaults_to_enabled() {
@@ -1449,5 +1692,97 @@ mod tests {
         ));
         assert_eq!(model_input_types(true), json!(["text", "image"]));
         assert_eq!(model_input_types(false), json!(["text"]));
+    }
+
+    #[test]
+    fn standalone_settings_backend_reads_and_writes_without_workspace() {
+        let dir = std::env::temp_dir().join(format!(
+            "gopi-standalone-settings-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings_file = dir.join("settings.json");
+        let extra = vec![
+            "-settings".to_string(),
+            settings_file.to_string_lossy().into_owned(),
+        ];
+        let args = standalone_settings_args(&extra);
+        assert_eq!(&args[..2], &["-no-session", "-no-context-files"]);
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (client, mut rx) =
+            RpcClient::spawn(&gopi_bin(), &standalone_settings_cwd(), &arg_refs).unwrap();
+
+        async fn next_response(
+            rx: &mut futures::channel::mpsc::Receiver<Incoming>,
+            want_id: String,
+        ) -> Value {
+            while let Some(rec) = rx.next().await {
+                if let Incoming::Response {
+                    id,
+                    command,
+                    success,
+                    data,
+                    error,
+                } = rec
+                    && id.as_deref() == Some(want_id.as_str())
+                {
+                    assert!(success, "{command}: {error:?}");
+                    return data;
+                }
+            }
+            panic!("settings backend closed before replying to {want_id}");
+        }
+
+        futures::executor::block_on(async {
+
+            let id = client.send("get_settings", Value::Null).unwrap();
+            let data = next_response(&mut rx, id).await;
+            assert!(data["providers"].is_array());
+
+            let id = client.send("list_system_prompts", Value::Null).unwrap();
+            let prompts = next_response(&mut rx, id).await;
+            assert!(prompts["presets"].is_array());
+
+            let id = client
+                .send(
+                    "put_provider",
+                    json!({
+                        "providerId": "demo-provider",
+                        "providerUpdate": {
+                            "name": "Demo Provider",
+                            "api": "openai-responses",
+                            "baseUrl": "https://api.example.com",
+                            "apiKey": "sk-test-key",
+                            "models": [{"id": "demo-model", "reasoning": true, "input": ["text", "image"]}]
+                        }
+                    }),
+                )
+                .unwrap();
+            let saved = next_response(&mut rx, id).await;
+            assert!(
+                saved["providers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p["id"] == "demo-provider")
+            );
+
+            let id = client
+                .send(
+                    "set_defaults",
+                    json!({ "defaults": { "approvalMode": "auto_edit", "autoRetry": false } }),
+                )
+                .unwrap();
+            let updated = next_response(&mut rx, id).await;
+            assert_eq!(updated["approvalMode"], "auto_edit");
+            assert_eq!(updated["autoRetry"], false);
+        });
+
+        client.close();
+        drop(client);
+        finish_shutdown();
+        assert!(settings_file.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

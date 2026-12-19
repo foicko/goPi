@@ -211,7 +211,7 @@ pub struct DesktopApp {
     pub workspaces: Vec<Workspace>,
     pub current: Option<u64>,
     next_id: u64,
-    gopi_args: Vec<String>,
+    pub(crate) gopi_args: Vec<String>,
 
     pub menu: Option<Menu>,
     pub config_error: Option<String>,
@@ -662,6 +662,11 @@ impl DesktopApp {
 
     pub fn current_ws(&self) -> Option<&Workspace> {
         self.current.and_then(|id| self.ws(id))
+    }
+
+    pub(crate) fn leave_settings(&mut self) {
+        self.view = View::Chat;
+        self.settings.close_backend();
     }
 
     pub fn config_path(&self) -> &std::path::Path {

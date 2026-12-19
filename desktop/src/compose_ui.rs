@@ -280,7 +280,7 @@ impl DesktopApp {
                 } else if self.settings.confirm_delete.take().is_some() {
                     // Cancel inline provider delete confirmation first.
                 } else {
-                    self.view = View::Chat;
+                    self.leave_settings();
                 }
                 self.notify(Dirty::ALL, cx);
                 return true;

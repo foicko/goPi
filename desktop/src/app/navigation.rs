@@ -56,7 +56,7 @@ impl DesktopApp {
     pub fn select(&mut self, id: u64, cx: &mut Context<Self>) {
         self.rename = None;
         self.current = Some(id);
-        self.view = View::Chat;
+        self.leave_settings();
         self.menu = None;
         if let Some(w) = self.ws_mut(id) {
             w.expanded = true;

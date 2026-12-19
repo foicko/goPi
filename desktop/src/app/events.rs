@@ -196,8 +196,11 @@ impl DesktopApp {
                 if !switching && !self.resume_open(id, cx) {
                     self.refresh_loaded(id);
                 }
-                if starting && self.view == View::Settings && self.settings.data.is_none() {
-                    self.load_settings();
+                if starting
+                    && self.view == View::Settings
+                    && (self.settings.data.is_none() || self.settings.backend.is_active())
+                {
+                    self.load_settings(cx);
                 }
                 if smoke_prompt && let Ok(text) = std::env::var("GOPI_DESKTOP_PROMPT") {
                     self.send(id, "prompt", json!({ "message": text }), Pending::Plain);

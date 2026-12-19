@@ -71,9 +71,13 @@ impl DesktopApp {
                         {
                             w.spawning = false;
                             w.disconnect();
-                            w.status = Status::Failed(format!(
+                            let msg = format!(
                                 "启动 gopi 失败：{e}（请检查配套后端或 GOPI_BIN）"
-                            ));
+                            );
+                            w.status = Status::Failed(msg.clone());
+                            if app.view == View::Settings && app.settings.data.is_none() {
+                                app.settings.error = Some(msg);
+                            }
                             app.notify(Dirty::ALL, cx);
                         }
                     });
@@ -157,7 +161,7 @@ impl DesktopApp {
     pub(super) fn close_failed(&mut self, id: u64, error: String, cx: &mut Context<Self>) {
         if self.exiting.take().is_some() {
             self.current = Some(id);
-            self.view = View::Chat;
+            self.leave_settings();
         }
         if let Some(w) = self.ws_mut(id) {
             w.error = Some(format!("已暂停关闭：{error}"));
@@ -254,6 +258,7 @@ impl DesktopApp {
 
     pub fn shutdown(&mut self) {
         self.persist_config(true);
+        self.settings.close_backend();
         for w in &mut self.workspaces {
             w.closing = true;
             w.spawning = false;

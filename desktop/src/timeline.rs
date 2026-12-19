@@ -541,3 +541,6 @@ mod tests {
         assert_eq!(timeline.rows[0].duration_ms(&view), 2000);
     }
 }
+
+#[cfg(test)]
+mod replay;

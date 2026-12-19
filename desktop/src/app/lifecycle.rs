@@ -3,7 +3,7 @@ fn is_stream_delta(rec: &Incoming) -> bool {
     matches!(
         rec,
         Incoming::Event(ev)
-            if ev["type"]=="tool_execution_update" || (ev["type"]=="message_update" && matches!(ev["assistantMessageEvent"]["type"].as_str(), Some("text_delta"|"thinking_delta")))
+            if ev["type"]=="tool_execution_update" || (ev["type"]=="message_update" && matches!(ev["assistantMessageEvent"]["type"].as_str(), Some("text_delta"|"thinking_delta"|"toolcall_delta")))
     )
 }
 
@@ -119,7 +119,8 @@ impl DesktopApp {
                                 if blocks.last().is_some_and(|b| matches!(b, crate::state::Block::Text { text, .. } if text.len() > 4096))
                         )
                     });
-                    let next_budget = if large_active { LARGE_BUDGET } else { FAST_BUDGET };
+                    let slow_stream=app.ws(id).is_some_and(|w|w.view.active_tools>0 || matches!(w.view.streaming,Some("thinking"|"tool")));
+                    let next_budget = if large_active || slow_stream { LARGE_BUDGET } else { FAST_BUDGET };
                     if app.current == Some(id) {
                         if all_deltas && !phase_changed {
                             if !visible_delta {return (false,next_budget);}

@@ -433,7 +433,7 @@ impl DesktopApp {
                             .into_any_element()
                     })
                     .child(div().min_w_0().truncate().child(summary))
-                    .when(duration > 0, |d| {
+                    .when(!active && duration > 0, |d| {
                         d.child(
                             div()
                                 .coord()
@@ -1293,7 +1293,9 @@ fn render_thinking(
     let default_open = mode != ThinkingMode::Compact;
     let open = w.is_item_open(&key, default_open);
     let k = key.clone();
-    let preview = (!open && done).then(|| thinking_preview(text)).flatten();
+    let preview = (!open && done && mode != ThinkingMode::Compact)
+        .then(|| thinking_preview(text))
+        .flatten();
     let label = if done {
         div().flex_none().child("已思考").into_any_element()
     } else {
@@ -1333,7 +1335,11 @@ fn render_thinking(
                                 .flex_none()
                                 .coord()
                                 .text_color(rgb(pal().faint))
-                                .child(format!("{} 秒", ms / 1000)),
+                                .child(if ms < 1000 {
+                                    "不足 1 秒".to_string()
+                                } else {
+                                    format!("{} 秒", ms / 1000)
+                                }),
                         )
                     })
                     .when_some(preview, |d, snippet| {

@@ -146,8 +146,19 @@ impl Timeline {
         let event = &ev["assistantMessageEvent"];
         let last = view.items.len().saturating_sub(1);
         let j = event["contentIndex"].as_u64().unwrap_or(0) as usize;
-        let (row, detail) = if ev["type"] == "tool_execution_update" {
-            let tool = ev["toolCallId"].as_str().unwrap_or_default();
+        let args_delta = ev["type"] == "message_update" && event["type"] == "toolcall_delta";
+        let (row, detail) = if ev["type"] == "tool_execution_update" || args_delta {
+            let tool = if args_delta {
+                let Some(Item::Assistant { blocks, .. }) = view.items.last() else {
+                    return false;
+                };
+                let Some(Block::Tool { tool_call_id }) = blocks.get(j) else {
+                    return false;
+                };
+                tool_call_id.as_str()
+            } else {
+                ev["toolCallId"].as_str().unwrap_or_default()
+            };
             if !folds
                 .get(&format!("tool-{id}-{tool}"))
                 .copied()
@@ -155,7 +166,16 @@ impl Timeline {
             {
                 return true;
             }
-            let index=self.rows.iter().rposition(|r| r.parts.iter().any(|(i,range)| matches!(&view.items[*i], Item::Assistant{blocks,..} if blocks[range.clone()].iter().any(|b|matches!(b,Block::Tool{tool_call_id} if tool_call_id==tool)))));
+            let index = self.rows.iter().rposition(|r| {
+                r.parts.iter().rev().any(|(i, range)| {
+                    let Item::Assistant { blocks, .. } = &view.items[*i] else {
+                        return false;
+                    };
+                    blocks[range.clone()]
+                        .iter()
+                        .any(|b| matches!(b,Block::Tool{tool_call_id} if tool_call_id==tool))
+                })
+            });
             (index, true)
         } else if ev["type"] == "message_update"
             && matches!(
@@ -230,10 +250,11 @@ impl Timeline {
             .last()
             .map_or(0, |r| r.parts.last().unwrap().0 + 1);
         if start > 0
-            && start == view.items.len()
+            && (start == view.items.len() || ty == "agent_settled")
             && matches!(
                 ty,
                 "message_update"
+                    | "agent_settled"
                     | "message_end"
                     | "tool_execution_end"
                     | "tool_execution_start"

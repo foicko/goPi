@@ -19,6 +19,7 @@ pub struct Timeline {
     pub rows: Vec<Row>,
     base: i64,
     cache: RefCell<VecDeque<CachedBlock>>,
+    scroll_edges: Rc<Cell<(bool, bool)>>,
 }
 impl Default for Timeline {
     fn default() -> Self {
@@ -29,6 +30,7 @@ impl Default for Timeline {
             rows: vec![],
             base: 0,
             cache: RefCell::default(),
+            scroll_edges: Rc::new(Cell::new((true, true))),
         }
     }
 }
@@ -174,12 +176,16 @@ fn append_rows(result: &mut Vec<Row>, view: &SessionView, range: Range<usize>) {
 
 impl Timeline {
     pub fn bind_scroll(&self, owner: WeakEntity<crate::app::DesktopApp>) {
-        let list = self.list.clone();
-        let edges = Rc::new(Cell::new((true, true)));
-        self.list.set_scroll_handler(move |_, _, cx| {
-            let next = (list.logical_scroll_top().item_ix <= 2, list.is_following_tail());
+        let edges = self.scroll_edges.clone();
+        // GPUI holds a mutable borrow on ListState while invoking scroll_handler,
+        // so read scroll state exclusively from `ev` and defer entity notifications.
+        self.list.set_scroll_handler(move |ev, _, cx| {
+            let next = (ev.visible_range.start <= 2, ev.is_following_tail);
             if edges.replace(next) != next {
-                let _ = owner.update(cx, |app, cx| app.notify(crate::app::Dirty::THREAD, cx));
+                let owner = owner.clone();
+                cx.defer(move |cx| {
+                    let _ = owner.update(cx, |app, cx| app.notify(crate::app::Dirty::THREAD, cx));
+                });
             }
         });
     }
@@ -229,6 +235,7 @@ impl Timeline {
             self.rows.clear();
             self.base = 0;
             self.cache.borrow_mut().clear();
+            self.scroll_edges.set((true, true));
             append_rows(&mut self.rows, view, 0..view.items.len());
             self.list.reset(self.rows.len());
             self.list.set_follow_mode(FollowMode::Tail);

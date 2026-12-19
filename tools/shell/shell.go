@@ -81,6 +81,26 @@ func Default() (Shell, error) {
 	return defaultShell, defaultErr
 }
 
+func commandEnv(base, extra []string) []string {
+	env := make([]string, 0, len(base)+len(extra)+2)
+	env = append(env, base...)
+	env = append(env, extra...)
+	if runtime.GOOS == "windows" {
+		env = setEnvDefault(env, "PYTHONUTF8", "1")
+		env = setEnvDefault(env, "PYTHONIOENCODING", "utf-8")
+	}
+	return env
+}
+
+func setEnvDefault(env []string, key, value string) []string {
+	for _, entry := range env {
+		if k, _, ok := strings.Cut(entry, "="); ok && strings.EqualFold(k, key) {
+			return env
+		}
+	}
+	return append(env, key+"="+value)
+}
+
 func canStartShell(sh Shell) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -199,7 +219,7 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	argv := sh.argv(req.Command)
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = req.Dir
-	cmd.Env = append(os.Environ(), req.Env...)
+	cmd.Env = commandEnv(os.Environ(), req.Env)
 	cmd.WaitDelay = waitDelay
 	setProcAttr(cmd)
 

@@ -12,6 +12,7 @@ import (
 	"gopi/tools/shell"
 	"os"
 	"path/filepath"
+	"runtime"
 )
 
 func TestBuildSystemPrompt(t *testing.T) {
@@ -42,6 +43,9 @@ Additional tools may be available.
 <cwd>
 C:/work/proj
 </cwd>`
+	if runtime.GOOS == "windows" {
+		want = strings.Replace(want, "<cwd>", "<shell_env>\n"+windowsShellInstructions+"\n</shell_env>\n\n<cwd>", 1)
+	}
 	if got != want {
 		t.Errorf("system prompt:\n%s\n\nwant:\n%s", got, want)
 	}
@@ -61,6 +65,9 @@ func TestSessionHistoryInstructionsSurviveCustomPrompt(t *testing.T) {
 	if !strings.HasPrefix(got, "Custom preset.") ||
 		!strings.Contains(got, "<session_history>\n"+sessionMessageLookupInstructions+"\n</session_history>") {
 		t.Fatalf("custom prompt lost the history lookup instructions: %s", got)
+	}
+	if runtime.GOOS == "windows" && !strings.Contains(got, "<shell_env>\n"+windowsShellInstructions+"\n</shell_env>") {
+		t.Fatalf("custom prompt lost the Windows shell note: %s", got)
 	}
 }
 

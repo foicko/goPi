@@ -1,6 +1,7 @@
 package coding
 
 import (
+	"runtime"
 	"slices"
 	"strings"
 )
@@ -29,6 +30,8 @@ const preamble = "You are a coding assistant running inside goPi, a coding agent
 const sessionMessageLookupInstructions = `In a compaction summary, [msg:ID] points to an original message still stored in this session, including tool logs.
 When the user asks to verify an exact value, quote, or error detail and the summary lacks sufficient evidence, call read_session_message with the relevant ID before answering. This read-only tool opens the saved record without rerunning commands or changing files.
 If an earlier answer said a detail was unavailable or a log was truncated, check the cited original before repeating that claim. The original may still contain material left out of the summary. If the lookup fails or the original lacks the detail, say what you could not verify.`
+
+const windowsShellInstructions = `On Windows, pass Windows paths (C:/... or C:\...) to native tools such as Edge, Node, and Python instead of Git Bash paths (/c/...) or <(...) process substitution. For headless browser --screenshot and --user-data-dir, always use absolute Windows paths. Use encoding="utf-8" for Python text files; if a module is missing or pip is blocked, prefer uv run --with <pkg>.`
 
 type section struct {
 	name    string
@@ -91,6 +94,9 @@ func buildSystemPromptSections(o SystemPromptOptions) []section {
 	}
 	if o.SessionMessageLookup {
 		sections = append(sections, section{"session_history", sessionMessageLookupInstructions})
+	}
+	if runtime.GOOS == "windows" && (slices.Contains(selected, "bash") || slices.Contains(selected, "powershell")) {
+		sections = append(sections, section{"shell_env", windowsShellInstructions})
 	}
 	sections = append(sections, section{"cwd", strings.ReplaceAll(o.Cwd, `\`, "/")})
 	return sections

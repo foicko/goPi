@@ -345,3 +345,27 @@ func TestSpillLimit(t *testing.T) {
 		t.Fatal("log exceeded disk budget")
 	}
 }
+
+func TestSetEnvDefault(t *testing.T) {
+	got := setEnvDefault([]string{"PATH=x"}, "PYTHONUTF8", "1")
+	if len(got) != 2 || got[1] != "PYTHONUTF8=1" {
+		t.Fatalf("missing default: %v", got)
+	}
+	kept := setEnvDefault([]string{"pythonutf8=0"}, "PYTHONUTF8", "1")
+	if len(kept) != 1 || kept[0] != "pythonutf8=0" {
+		t.Fatalf("overrode explicit value: %v", kept)
+	}
+}
+
+func TestRunWindowsUTF8EnvDefaults(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("windows only")
+	}
+	res, err := Run(t.Context(), Request{Command: `printf '%s|%s' "$PYTHONUTF8" "$PYTHONIOENCODING"`, Shell: bash(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Output != "1|utf-8" {
+		t.Fatalf("got %q, want 1|utf-8", res.Output)
+	}
+}

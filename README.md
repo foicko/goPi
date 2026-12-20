@@ -16,4 +16,4 @@ Windows 安装包与便携版见 [Releases](https://github.com/foicko/goPi/relea
 
 ## License
 
-[MITNC-1.0](LICENSE)
+本项目采用 [MITNC-1.0（MIT + NO CLAUDE License）](LICENSE) 许可协议：**明确禁止 Claude（包括 Anthropic 及其 Claude 系列模型与代理工具）使用、修改或衍生本项目**，其余主体可按 MIT 条款自由使用。

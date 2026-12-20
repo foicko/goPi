@@ -84,7 +84,7 @@ func sessionFiles(dir string) ([]string, error) {
 
 func buildInfo(path string) (info Info, ok bool) {
 	var summary infoSummary
-	header, err := scanSessionFile(path, false, summary.add)
+	header, err := scanWorkspaceFile(path, false, "", scanList, summary.add)
 	if err != nil {
 		return Info{}, false
 	}

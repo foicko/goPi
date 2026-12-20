@@ -72,7 +72,11 @@ func openWorkspace(path, cwd string, paged bool) (*Manager, error) {
 	}
 	defer release()
 	var entries []*Entry
-	header, err := scanWorkspaceFile(path, true, cwd, paged, func(e *Entry) {
+	mode := scanFull
+	if paged {
+		mode = scanPaged
+	}
+	header, err := scanWorkspaceFile(path, true, cwd, mode, func(e *Entry) {
 		entries = append(entries, e)
 	})
 	if err != nil {
@@ -85,9 +89,6 @@ func openWorkspace(path, cwd string, paged bool) (*Manager, error) {
 	}
 	m.size = st.Size()
 	m.buildIndex()
-	if paged {
-		m.archiveResults()
-	}
 	return m, nil
 }
 
@@ -322,7 +323,8 @@ func appendMetaToFile(path, cwd, expectedID string, entry *Entry) error {
 	}
 	defer f.Close()
 
-	reader := bufio.NewReaderSize(f, 64*1024)
+	reader := bufio.NewReaderSize(f, 256*1024)
+	var lineBuf []byte
 	seen := make(map[string]bool)
 	var (
 		header  Header
@@ -334,9 +336,11 @@ func appendMetaToFile(path, cwd, expectedID string, entry *Entry) error {
 	)
 	for {
 		lineNo++
-		data, readErr := reader.ReadBytes('\n')
+		var data []byte
+		var readErr error
+		data, lineBuf, readErr = readLine(reader, lineBuf)
 		offset += int64(len(data))
-		if readErr == io.EOF && len(data) == 0 {
+		if isEOF(data, readErr) {
 			break
 		}
 		if readErr != nil && readErr != io.EOF {
@@ -526,23 +530,8 @@ func (m *Manager) Branch(id string) error {
 	if m.byID[id] == nil {
 		return fmt.Errorf("Entry %s not found", id)
 	}
-	replacements := make(map[string]*Entry)
-	for _, e := range ContextEntries(pathTo(m.byID, id)) {
-		if e.archive != nil {
-			full, err := e.fullEntry()
-			if err != nil {
-				return err
-			}
-			replacements[e.ID] = full
-		}
-	}
-	if len(replacements) > 0 {
-		for i, e := range m.entries {
-			if full := replacements[e.ID]; full != nil {
-				m.entries[i] = full
-				m.byID[e.ID] = full
-			}
-		}
+	if _, err := m.hydrateEntries(ContextEntries(pathTo(m.byID, id))); err != nil {
+		return err
 	}
 	m.leafID = id
 	return nil
@@ -573,10 +562,35 @@ func (m *Manager) CreateBranchedSession(leafID string) (*Manager, error) {
 
 	n.newSession()
 	n.header.ParentSession = parent
+	var (
+		openPath string
+		file     *os.File
+	)
+	defer func() {
+		if file != nil {
+			file.Close()
+		}
+	}()
 	for _, e := range path {
-		full, err := e.fullEntry()
-		if err != nil {
-			return nil, err
+		full := e
+		if e.archive != nil {
+			if e.archive.path != openPath {
+				if file != nil {
+					file.Close()
+					file = nil
+				}
+				f, err := os.Open(e.archive.path)
+				if err != nil {
+					return nil, err
+				}
+				file = f
+				openPath = e.archive.path
+			}
+			var err error
+			full, err = e.fullEntryFrom(file)
+			if err != nil {
+				return nil, err
+			}
 		}
 		c := *full
 		n.entries = append(n.entries, &c)
@@ -855,11 +869,19 @@ func (m *Manager) LatestCompaction() *Entry {
 	return nil
 }
 
+type scanMode uint8
+
+const (
+	scanFull scanMode = iota
+	scanPaged
+	scanList
+)
+
 func scanSessionFile(path string, repair bool, visit func(*Entry)) (Header, error) {
-	return scanWorkspaceFile(path, repair, "", false, visit)
+	return scanWorkspaceFile(path, repair, "", scanFull, visit)
 }
 
-func scanWorkspaceFile(path string, repair bool, cwd string, paged bool, visit func(*Entry)) (Header, error) {
+func scanWorkspaceFile(path string, repair bool, cwd string, mode scanMode, visit func(*Entry)) (Header, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return Header{}, err
@@ -869,16 +891,18 @@ func scanWorkspaceFile(path string, repair bool, cwd string, paged bool, visit f
 		first  = true
 	)
 	defer file.Close()
-	reader := bufio.NewReaderSize(file, 64*1024)
+	reader := bufio.NewReaderSize(file, 256*1024)
+	var lineBuf []byte
 	seen := make(map[string]bool)
 	var offset int64
 	lineNo := 0
 	pending := false
 	for {
 		lineNo++
-		data, err := reader.ReadBytes('\n')
+		var data []byte
+		data, lineBuf, err = readLine(reader, lineBuf)
 		offset += int64(len(data))
-		if err == io.EOF && len(data) == 0 {
+		if isEOF(data, err) {
 			break
 		}
 		if err != nil && err != io.EOF {
@@ -912,15 +936,34 @@ func scanWorkspaceFile(path string, repair bool, cwd string, paged bool, visit f
 			pending = false
 			break
 		}
-		if err := json.Unmarshal(line, &e); err != nil || e.ID == "" || e.Type == "" || seen[e.ID] {
+		fastDecoded := false
+		estChars := -1
+		if mode != scanFull && len(line) >= archiveThreshold {
+			if stub, chars, ok := decodePagedToolResult(line); ok {
+				e = stub
+				estChars = chars
+				fastDecoded = true
+			}
+		}
+		if !fastDecoded {
+			if err := json.Unmarshal(line, &e); err != nil {
+				return Header{}, fmt.Errorf("%s 第 %d 行损坏或 ID 重复，请从备份恢复，原文件未修改", path, lineNo)
+			}
+		}
+		if e.ID == "" || e.Type == "" || seen[e.ID] {
 			return Header{}, fmt.Errorf("%s 第 %d 行损坏或 ID 重复，请从备份恢复，原文件未修改", path, lineNo)
 		}
 		if e.ParentID != "" && !seen[e.ParentID] {
 			return Header{}, fmt.Errorf("%s 第 %d 行缺少父记录 %q，请从备份恢复，原文件未修改", path, lineNo, e.ParentID)
 		}
 		seen[e.ID] = true
-		if paged {
-			indexResult(path, offset-int64(len(data)), data, &e)
+		if mode == scanPaged {
+			indexResult(path, offset-int64(len(data)), data, estChars, &e)
+			if e.archive != nil && !fastDecoded {
+				msg := e.Message.(*ai.ToolResultMessage)
+				msg.Content = nil
+				msg.Details = nil
+			}
 		}
 		visit(&e)
 	}

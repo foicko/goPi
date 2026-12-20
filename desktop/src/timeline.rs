@@ -10,14 +10,18 @@ use std::{
 };
 
 struct CachedBlock {
+    session: u64,
     key: (i64, usize),
     state: Entity<TextViewState>,
     revision: u64,
+    text_hash: u64,
+    text_len: usize,
 }
 pub struct Timeline {
     pub list: ListState,
     pub rows: Vec<Row>,
     base: i64,
+    session_key: u64,
     pending_rows: Vec<usize>,
     thinking: std::collections::HashMap<(i64, usize), (u64, Option<u64>)>,
     cache: RefCell<VecDeque<CachedBlock>>,
@@ -31,12 +35,19 @@ impl Default for Timeline {
             list,
             rows: vec![],
             base: 0,
+            session_key: 0,
             pending_rows: vec![],
             thinking: Default::default(),
             cache: RefCell::default(),
             scroll_edges: Rc::new(Cell::new((true, true))),
         }
     }
+}
+
+fn fnv1a(s: &str) -> u64 {
+    s.bytes().fold(0xcbf29ce484222325u64, |hash, b| {
+        (hash ^ u64::from(b)).wrapping_mul(0x100000001b3)
+    })
 }
 
 mod projection;
@@ -237,7 +248,11 @@ impl Timeline {
         if ty == "session_loaded" {
             self.rows.clear();
             self.base = 0;
-            self.cache.borrow_mut().clear();
+            self.session_key = if view.session_id.is_empty() {
+                view.history_id
+            } else {
+                fnv1a(&view.session_id)
+            };
             self.scroll_edges.set((true, true));
             append_rows(&mut self.rows, view, 0..view.items.len());
             self.list.reset(self.rows.len());
@@ -308,27 +323,38 @@ impl Timeline {
         revision: u64,
         cx: &mut App,
     ) -> AnyElement {
+        let session = self.session_key;
         let key = (self.stable(i), j);
+        let text_hash = fnv1a(text);
+        let text_len = text.len();
         let mut cache = self.cache.borrow_mut();
-        let block = if let Some(index) = cache.iter().position(|b| b.key == key) {
+        let block = if let Some(index) = cache
+            .iter()
+            .position(|b| b.session == session && b.key == key)
+        {
             let mut b = cache.remove(index).unwrap();
-            if b.revision != revision {
+            if b.revision != revision || b.text_len != text_len || b.text_hash != text_hash {
                 b.state.update(cx, |state, cx| state.set_text(text, cx));
                 b.revision = revision;
+                b.text_hash = text_hash;
+                b.text_len = text_len;
             }
             b
         } else {
             CachedBlock {
+                session,
                 key,
                 state: cx.new(|cx| TextViewState::markdown(text, cx)),
                 revision,
+                text_hash,
+                text_len,
             }
         };
         let element = TextView::new(&block.state)
             .code_block_actions(move |code, _, _| {
                 let offset = code.span.as_ref().map_or(0, |span| span.start);
                 gpui_kit::component::clipboard::Clipboard::new(SharedString::from(format!(
-                    "code-{}-{}-{offset}",
+                    "code-{session}-{}-{}-{offset}",
                     key.0, key.1
                 )))
                 .with_size(Size::Small)

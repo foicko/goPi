@@ -174,6 +174,22 @@ func TestInitialSessionResumesOnlyPersistedWorkspace(t *testing.T) {
 	if len(open().Session().Transcript()) != 0 {
 		t.Fatal("no-session resumed saved history")
 	}
+
+	// Direct -session opens the requested session immediately and falls back to
+	// a new session if the file is missing or unreadable.
+	opts.noSession = false
+	opts.continueLast = false
+	opts.pagedHistory = true
+	opts.sessionPath = s.Session().File()
+	direct := open()
+	if direct.Session().ID() != s.Session().ID() || len(direct.Session().Transcript()) != 2 {
+		t.Fatalf("direct -session did not open target: id=%s len=%d", direct.Session().ID(), len(direct.Session().Transcript()))
+	}
+	opts.sessionPath = filepath.Join(opts.sessionDir, "missing.jsonl")
+	fallback := open()
+	if fallback.Session().ID() == s.Session().ID() || len(fallback.Session().Transcript()) != 0 {
+		t.Fatalf("missing -session did not fall back to new session: id=%s", fallback.Session().ID())
+	}
 }
 
 func TestDiscoveryCredentialsStayAtConfiguredEndpoint(t *testing.T) {

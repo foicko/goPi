@@ -13,6 +13,11 @@ import (
 )
 
 func (h *rpcHost) initialSession() (coding.Runtime, error) {
+	if h.c.sessionPath != "" && h.dir != "" {
+		if r, err := h.SwitchSession(h.c.sessionPath); err == nil {
+			return r, nil
+		}
+	}
 	if h.c.continueLast && h.dir != "" {
 		if path := session.FindMostRecent(h.dir, h.c.cwd); path != "" {
 			return h.SwitchSession(path)
@@ -45,10 +50,27 @@ func (h *rpcHost) runner(sm *session.Manager) (coding.Runtime, error) {
 	}
 	load := func() coding.Resources {
 		opts := resources
-		opts.SystemPromptPreset = h.Store.SystemPrompt()
-		return coding.LoadResources(c.cwd, dir, opts)
+		preset := h.Store.SystemPrompt()
+		opts.SystemPromptPreset = preset
+		r := coding.LoadResources(c.cwd, dir, opts)
+		h.mu.Lock()
+		copied := r
+		h.cachedRes = &copied
+		h.cachedPreset = preset
+		h.mu.Unlock()
+		return r
 	}
-	loaded := load()
+	preset := h.Store.SystemPrompt()
+	h.mu.Lock()
+	var loaded coding.Resources
+	hasCached := h.cachedRes != nil && h.cachedPreset == preset
+	if hasCached {
+		loaded = *h.cachedRes
+	}
+	h.mu.Unlock()
+	if !hasCached {
+		loaded = load()
+	}
 	opts := coding.Options{
 		Cwd:                c.cwd,
 		Tools:              toolList(c),

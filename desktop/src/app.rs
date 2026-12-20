@@ -232,6 +232,14 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn same_session_path(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
 impl Workspace {
     fn new(id: u64, entry: WorkspaceEntry, config: &std::path::Path) -> Self {
         let status = if entry.path.is_dir() {
@@ -384,10 +392,17 @@ impl Workspace {
     }
 
     fn matches_path(&self, path: &str) -> bool {
-        self.sessions.iter().find(|s| s.path == path).map_or_else(
-            || self.session_file.as_deref() == Some(path),
-            |s| self.is_open(s),
-        )
+        self.sessions
+            .iter()
+            .find(|s| same_session_path(&s.path, path))
+            .map_or_else(
+                || {
+                    self.session_file
+                        .as_deref()
+                        .is_some_and(|f| same_session_path(f, path))
+                },
+                |s| self.is_open(s),
+            )
     }
 
     fn preparing_close(&self) -> bool {

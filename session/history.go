@@ -1,9 +1,9 @@
 package session
 
 import (
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"hash/crc32"
 	"os"
 
 	"gopi/ai"
@@ -78,12 +78,24 @@ func historyEntries(path []*Entry) []HistoryEntry {
 	return history
 }
 
+var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
+
 // Verify the original line before serving lazy details from a file that may have changed.
 type archivedResult struct {
-	path   string
-	offset int64
-	size   int
-	digest [32]byte
+	path     string
+	offset   int64
+	size     int
+	crc32c   uint32
+	estChars int
+}
+
+// ArchivedChars reports the estimated content character count for a deferred
+// toolResult entry without reading its payload from disk.
+func (e *Entry) ArchivedChars() (int, bool) {
+	if e == nil || e.archive == nil {
+		return 0, false
+	}
+	return e.archive.estChars, true
 }
 
 func (e *Entry) fullEntry() (*Entry, error) {
@@ -96,15 +108,23 @@ func (e *Entry) fullEntry() (*Entry, error) {
 		return nil, err
 	}
 	defer f.Close()
+	return e.fullEntryFrom(f)
+}
+
+func (e *Entry) fullEntryFrom(f *os.File) (*Entry, error) {
+	ref := e.archive
+	if ref == nil {
+		return e, nil
+	}
 	b := make([]byte, ref.size)
-	if _, err = f.ReadAt(b, ref.offset); err != nil {
+	if _, err := f.ReadAt(b, ref.offset); err != nil {
 		return nil, err
 	}
-	if sha256.Sum256(b) != ref.digest {
+	if crc32.Checksum(b, crc32cTable) != ref.crc32c {
 		return nil, fmt.Errorf("历史记录 %s 已变更，请重新打开会话", e.ID)
 	}
 	var full Entry
-	if err = json.Unmarshal(b, &full); err != nil {
+	if err := json.Unmarshal(b, &full); err != nil {
 		return nil, err
 	}
 	return &full, nil
@@ -121,29 +141,83 @@ func (e HistoryEntry) FullMessage() (ai.Message, error) {
 	return full.Message, nil
 }
 
-func (m *Manager) archiveResults() {
-	path := pathTo(m.byID, m.leafID)
-	live := map[*Entry]bool{}
-	for _, e := range ContextEntries(path) {
-		live[e] = true
+// hydrateEntries loads any archived entries in targets using a single open file
+// handle and replaces them in the manager's entry slice and index.
+func (m *Manager) hydrateEntries(targets []*Entry) (bool, error) {
+	type pending struct {
+		id  string
+		ref *archivedResult
+		src *Entry
 	}
-	for _, e := range m.entries {
-		if e.archive == nil {
-			continue
+	var list []pending
+	for _, e := range targets {
+		if e.archive != nil {
+			list = append(list, pending{id: e.ID, ref: e.archive, src: e})
 		}
-		if live[e] {
-			e.archive = nil
-			continue
-		}
-		msg := e.Message.(*ai.ToolResultMessage)
-		msg.Content = nil
-		msg.Details = nil
 	}
+	if len(list) == 0 {
+		return false, nil
+	}
+	replacements := make(map[string]*Entry, len(list))
+	var (
+		openPath string
+		file     *os.File
+	)
+	defer func() {
+		if file != nil {
+			file.Close()
+		}
+	}()
+	for _, item := range list {
+		if item.ref.path != openPath {
+			if file != nil {
+				file.Close()
+				file = nil
+			}
+			f, err := os.Open(item.ref.path)
+			if err != nil {
+				return false, err
+			}
+			file = f
+			openPath = item.ref.path
+		}
+		full, err := item.src.fullEntryFrom(file)
+		if err != nil {
+			return false, err
+		}
+		replacements[item.id] = full
+	}
+	for i, e := range m.entries {
+		if full := replacements[e.ID]; full != nil {
+			m.entries[i] = full
+			m.byID[e.ID] = full
+		}
+	}
+	return true, nil
 }
 
-func indexResult(path string, offset int64, data []byte, e *Entry) {
-	if _, ok := e.Message.(*ai.ToolResultMessage); ok && len(data) >= 32<<10 {
-		e.archive = &archivedResult{path, offset, len(data), sha256.Sum256(data)}
+// HydrateContext loads any deferred tool results on the active model context
+// branch. It is called lazily before running a model turn or compaction.
+func (m *Manager) HydrateContext() (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.hydrateEntries(ContextEntries(pathTo(m.byID, m.leafID)))
+}
+
+func indexResult(path string, offset int64, data []byte, estChars int, e *Entry) {
+	if tr, ok := e.Message.(*ai.ToolResultMessage); ok && len(data) >= archiveThreshold {
+		if estChars < 0 {
+			estChars = 0
+			for _, c := range tr.Content {
+				switch c := c.(type) {
+				case ai.TextContent:
+					estChars += len(c.Text)
+				case ai.ImageContent:
+					estChars += estimatedImageChars
+				}
+			}
+		}
+		e.archive = &archivedResult{path, offset, len(data), crc32.Checksum(data, crc32cTable), estChars}
 	}
 }
 
@@ -151,10 +225,35 @@ func indexResult(path string, offset int64, data []byte, e *Entry) {
 func (m *Manager) FullTranscript() ([]ai.Message, error) {
 	path := m.GetBranch("")
 	messages := make([]ai.Message, 0, len(path))
+	var (
+		openPath string
+		file     *os.File
+	)
+	defer func() {
+		if file != nil {
+			file.Close()
+		}
+	}()
 	for _, e := range path {
-		full, err := e.fullEntry()
-		if err != nil {
-			return nil, err
+		full := e
+		if e.archive != nil {
+			if e.archive.path != openPath {
+				if file != nil {
+					file.Close()
+					file = nil
+				}
+				f, err := os.Open(e.archive.path)
+				if err != nil {
+					return nil, err
+				}
+				file = f
+				openPath = e.archive.path
+			}
+			var err error
+			full, err = e.fullEntryFrom(file)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if msg := EntryMessage(full); msg != nil {
 			messages = append(messages, msg)

@@ -1573,11 +1573,18 @@ pub(super) fn render_args_preview(
         let long = is_long_block(content, 12, 600);
         return ("写入", col.into_any_element(), content.to_string(), long);
     }
-    let long = is_long_block(fallback_text, 12, 600);
+    let formatted;
+    let fallback = if fallback_text.is_empty() && !args.is_null() {
+        formatted = serde_json::to_string_pretty(args).unwrap_or_default();
+        formatted.as_str()
+    } else {
+        fallback_text
+    };
+    let long = is_long_block(fallback, 12, 600);
     (
         "参数",
-        code_text(clip(fallback_text, max_chars), pal().muted).into_any_element(),
-        fallback_text.to_string(),
+        code_text(clip(fallback, max_chars), pal().muted).into_any_element(),
+        fallback.to_string(),
         long,
     )
 }

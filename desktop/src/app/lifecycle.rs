@@ -12,7 +12,7 @@ impl DesktopApp {
         if self.exiting.is_some() {
             return;
         }
-        let args: Vec<String> = self.gopi_args.clone();
+        let mut args: Vec<String> = self.gopi_args.clone();
         let Some(w) = self.ws_mut(id) else { return };
         if w.client.is_some() || w.spawning {
             return;
@@ -20,6 +20,16 @@ impl DesktopApp {
         if !w.entry.path.is_dir() {
             w.status = Status::Missing;
             return;
+        }
+        let skip_initial_session = args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "-demo" | "--demo" | "-no-session" | "--no-session" | "-session" | "--session"
+            )
+        });
+        if !skip_initial_session && let Some(path) = w.navigation.queued() {
+            args.push("-session".into());
+            args.push(path.to_owned());
         }
         w.spawning = true;
         w.status = Status::Starting;

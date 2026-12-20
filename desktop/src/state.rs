@@ -111,6 +111,7 @@ pub struct Settled {
 
 #[derive(Clone, Debug, Default)]
 pub struct SessionView {
+    pub session_id: String,
     pub history_id: u64,
     pub before: u64,
     pub items: Vec<Item>,
@@ -164,10 +165,6 @@ pub fn text_of(content: &Value) -> String {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-fn pretty(v: &Value) -> String {
-    serde_json::to_string_pretty(v).unwrap_or_default()
 }
 
 fn seconds(ms: u64) -> String {
@@ -484,6 +481,7 @@ impl SessionView {
         match ev["type"].as_str().unwrap_or("") {
             "session_loaded" => {
                 *self = SessionView::default();
+                self.session_id = s(ev, "sessionId");
                 self.history_id = u(ev, "historyId");
                 self.before = u(ev, "before");
                 self.load_messages(&ev["messages"], &ev["taskDurations"]);
@@ -860,11 +858,11 @@ impl ToolView {
     }
 
     fn set_args(&mut self, args: &Value) {
-        if self.args == *args && !self.args_text.is_empty() {
+        if self.args == *args {
             return;
         }
         self.args = args.clone();
-        self.args_text = pretty(&self.args);
+        self.args_text.clear();
     }
 }
 

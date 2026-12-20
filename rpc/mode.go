@@ -365,11 +365,14 @@ func (m *mode) handle(ctx context.Context, cmd Command) (resp Response, ok bool)
 		if m.host == nil {
 			return fail(id, t, errNoHost), true
 		}
-		list, err := m.listSessions(ctx)
-		if err != nil {
-			return fail(id, t, err), true
-		}
-		return success(id, t, map[string]any{"sessions": nonNil(list)}), true
+		m.later(func() Response {
+			list, err := m.listSessions(ctx)
+			if err != nil {
+				return fail(id, t, err)
+			}
+			return success(id, t, map[string]any{"sessions": nonNil(list)})
+		})
+		return Response{}, false
 	case "delete_session":
 		return m.deleteSession(ctx, id, t, cmd.SessionID), true
 	}

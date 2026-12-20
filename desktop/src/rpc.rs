@@ -265,7 +265,7 @@ fn read_stdout(
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     mut tx: Sender<Incoming>,
 ) {
-    let mut reader = BufReader::new(stdout);
+    let mut reader = BufReader::with_capacity(64 * 1024, stdout);
     let mut buf = Vec::new();
     loop {
         buf.clear();

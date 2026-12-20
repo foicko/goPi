@@ -213,3 +213,66 @@ func TestTemplateHugeLength(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestAgentSessionHydratesPagedContextOnRun(t *testing.T) {
+	dir, cwd := t.TempDir(), t.TempDir()
+	sm, err := session.Create(cwd, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	large := strings.Repeat("payload-", 6000)
+	if _, err := sm.AppendMessage(&ai.UserMessage{Content: []ai.Content{ai.TextContent{Text: "check"}}, Timestamp: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sm.AppendMessage(&ai.AssistantMessage{
+		Content:    []ai.Content{ai.ToolCall{ID: "tc1", Name: "read", Arguments: []byte(`{"path":"a"}`)}},
+		StopReason: ai.StopReasonToolUse,
+		Timestamp:  2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sm.AppendMessage(&ai.ToolResultMessage{
+		ToolCallID: "tc1",
+		ToolName:   "read",
+		Content:    []ai.Content{ai.TextContent{Text: large}},
+		Timestamp:  3,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sm.AppendMessage(&ai.AssistantMessage{
+		Content:    []ai.Content{ai.TextContent{Text: "seen"}},
+		Usage:      ai.Usage{Input: 100, Output: 10, TotalTokens: 110},
+		StopReason: ai.StopReasonStop,
+		Timestamp:  4,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	paged, err := session.OpenPaged(sm.File(), cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := faux.New(faux.Reply(faux.Message(faux.Text("ok"))))
+	s := newTestSession(t, p, paged, ai.RetryPolicy{})
+	// Before Run, the large tool result stays deferred.
+	if tr := s.Agent().State().Messages[2].(*ai.ToolResultMessage); len(tr.Content) != 0 {
+		t.Fatalf("expected deferred tool result before Run, got %d blocks", len(tr.Content))
+	}
+	var seenToolContent string
+	if err := s.Run(t.Context(), prompt("follow up"), protocol.RunIO{
+		OnModelRequest: func(_ ai.Model, conv ai.Context, _ ai.StreamOptions) {
+			for _, msg := range conv.Messages {
+				if tr, ok := msg.(*ai.ToolResultMessage); ok && len(tr.Content) > 0 {
+					if tc, ok := tr.Content[0].(ai.TextContent); ok {
+						seenToolContent = tc.Text
+					}
+				}
+			}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if seenToolContent != large {
+		t.Fatalf("provider saw tool content len=%d, want %d", len(seenToolContent), len(large))
+	}
+}

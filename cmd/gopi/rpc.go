@@ -16,6 +16,7 @@ import (
 	"gopi/protocol"
 	"gopi/rpc"
 	"gopi/session"
+	"gopi/tools/shell"
 )
 
 func rpcMode(ctx context.Context, c options, store *config.Store) int {
@@ -34,6 +35,10 @@ func rpcMode(ctx context.Context, c options, store *config.Store) int {
 		fmt.Fprintln(os.Stderr, "gopi:", err)
 		return 1
 	}
+	// Warm up shell detection concurrently with session loading so Windows
+	// bash probing overlaps with opening a large initial session.
+	go func() { _, _ = shell.Default() }()
+
 	host := &rpcHost{c: c, Store: store, dir: dir}
 	runner, err := host.initialSession()
 	if err != nil {
@@ -59,6 +64,8 @@ type rpcHost struct {
 
 	mu           sync.Mutex
 	demoApproval string
+	cachedRes    *coding.Resources
+	cachedPreset string
 }
 
 var _ rpc.Host = (*rpcHost)(nil)

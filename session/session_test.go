@@ -335,11 +335,21 @@ func TestPagedToolOutputRestoration(t *testing.T) {
 	active := must(sm.AppendMessage(result("new")))
 	must(sm.AppendCompaction("summary", kept, 50000, nil, nil))
 	paged := must(OpenPaged(sm.File(), cwd))
-	if paged.Entry(archived).archive == nil || paged.Entry(active).archive != nil {
-		t.Fatal("unexpected deferred set")
+	if paged.Entry(archived).archive == nil || paged.Entry(active).archive == nil {
+		t.Fatal("expected large tool results to stay deferred on OpenPaged")
 	}
 	if got := paged.Entry(archived).Message.(*ai.ToolResultMessage); len(got.Content) != 0 {
 		t.Fatal("retained historical payload")
+	}
+	if got := paged.Entry(active).Message.(*ai.ToolResultMessage); len(got.Content) != 0 {
+		t.Fatal("eagerly loaded active payload before hydration")
+	}
+	hydrated, err := paged.HydrateContext()
+	if err != nil || !hydrated {
+		t.Fatalf("HydrateContext() = %v, %v; want true, nil", hydrated, err)
+	}
+	if paged.Entry(archived).archive == nil || paged.Entry(active).archive != nil {
+		t.Fatal("unexpected deferred set after HydrateContext")
 	}
 	check := func(msg ai.Message) {
 		t.Helper()
@@ -348,6 +358,9 @@ func TestPagedToolOutputRestoration(t *testing.T) {
 		}
 	}
 	check(paged.Entry(active).Message)
+	if hydrated, err := paged.HydrateContext(); err != nil || hydrated {
+		t.Fatalf("second HydrateContext() = %v, %v; want false, nil", hydrated, err)
+	}
 	check(must(paged.ReadBranchMessage(archived)))
 	check(must(paged.FullTranscript())[1])
 	snapshot := paged.HistoryEntries()[1]
@@ -399,5 +412,58 @@ func TestAppendMetaToFileAndPersistedInfo(t *testing.T) {
 	}
 	if reopened.SessionName() != "line1 line2" || !reopened.Archived() {
 		t.Fatalf("unexpected metadata: name=%q archived=%v", reopened.SessionName(), reopened.Archived())
+	}
+}
+
+func TestFastScanMatchesFullOpenOnLargeEscapedPayloads(t *testing.T) {
+	dir, cwd := t.TempDir(), t.TempDir()
+	sm := must(Create(cwd, dir))
+	must(sm.AppendMessage(user("inspect escaped payloads", 1000)))
+	escaped := strings.Repeat(`quote:\" slash:\\ nested:{"a":[1,2,"]}"]} `+"\n", 1500)
+	tr := &ai.ToolResultMessage{
+		ToolCallID: `call-"1"`,
+		ToolName:   "bash",
+		Content:    []ai.Content{ai.TextContent{Text: escaped}},
+		Details:    json.RawMessage(`{"meta":"a\"b\\","arr":[true,false,null,-1.5e2]}`),
+		IsError:    true,
+		Timestamp:  2000,
+	}
+	id := must(sm.AppendMessage(tr))
+	a := assistant("done", 3000)
+	a.Usage = ai.Usage{Input: 100, Output: 50, TotalTokens: 150}
+	must(sm.AppendMessage(a))
+
+	paged := must(OpenPaged(sm.File(), cwd))
+	got := paged.Entry(id).Message.(*ai.ToolResultMessage)
+	if got.ToolCallID != tr.ToolCallID || got.ToolName != tr.ToolName || !got.IsError || got.Timestamp != tr.Timestamp {
+		t.Fatalf("stub mismatch: %+v", got)
+	}
+	if paged.Entry(id).archive == nil || len(got.Content) != 0 {
+		t.Fatalf("expected deferred payload on OpenPaged")
+	}
+	full, err := paged.ReadBranchMessage(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if full.(*ai.ToolResultMessage).Content[0].(ai.TextContent).Text != escaped {
+		t.Fatal("restored content mismatch")
+	}
+
+	// Trailing large tool result stays deferred while exposing estimated chars for token accounting.
+	tailID := must(sm.AppendMessage(&ai.ToolResultMessage{
+		ToolCallID: "call-tail",
+		ToolName:   "read",
+		Content:    []ai.Content{ai.ImageContent{Data: strings.Repeat("A", 40000), MimeType: "image/png"}},
+		Timestamp:  4000,
+	}))
+	paged2 := must(OpenPaged(sm.File(), cwd))
+	if paged2.Entry(tailID).archive == nil {
+		t.Fatal("expected trailing large tool result to remain deferred")
+	}
+	if chars, ok := paged2.Entry(tailID).ArchivedChars(); !ok || chars != estimatedImageChars {
+		t.Fatalf("ArchivedChars() = %d, %v; want %d, true", chars, ok, estimatedImageChars)
+	}
+	if paged2.Entry(id).archive == nil {
+		t.Fatal("expected earlier tool result before last usage assistant to remain deferred")
 	}
 }

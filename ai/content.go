@@ -73,44 +73,44 @@ func (c ToolCall) MarshalJSON() ([]byte, error) {
 	}{"toolCall", p})
 }
 
-func decodeContent(raw json.RawMessage) (Content, error) {
-	var head struct {
-		Type string `json:"type"`
-	}
-	if err := json.Unmarshal(raw, &head); err != nil {
-		return nil, fmt.Errorf("decode content block: %w", err)
-	}
-	switch head.Type {
+type rawContent struct {
+	Type              string          `json:"type"`
+	Text              string          `json:"text"`
+	TextSignature     string          `json:"textSignature"`
+	Thinking          string          `json:"thinking"`
+	ThinkingSignature string          `json:"thinkingSignature"`
+	Redacted          bool            `json:"redacted"`
+	Data              string          `json:"data"`
+	MimeType          string          `json:"mimeType"`
+	ID                string          `json:"id"`
+	Name              string          `json:"name"`
+	Arguments         json.RawMessage `json:"arguments"`
+	ArgumentsError    string          `json:"argumentsError"`
+}
+
+func (rc rawContent) toContent() (Content, error) {
+	switch rc.Type {
 	case "text":
-		var c TextContent
-		err := json.Unmarshal(raw, &c)
-		return c, err
+		return TextContent{Text: rc.Text, TextSignature: rc.TextSignature}, nil
 	case "thinking":
-		var c ThinkingContent
-		err := json.Unmarshal(raw, &c)
-		return c, err
+		return ThinkingContent{Thinking: rc.Thinking, ThinkingSignature: rc.ThinkingSignature, Redacted: rc.Redacted}, nil
 	case "image":
-		var c ImageContent
-		err := json.Unmarshal(raw, &c)
-		return c, err
+		return ImageContent{Data: rc.Data, MimeType: rc.MimeType}, nil
 	case "toolCall":
-		var c ToolCall
-		if err := json.Unmarshal(raw, &c); err != nil {
-			return nil, err
+		args := rc.Arguments
+		if len(args) == 0 || string(args) == "null" {
+			args = json.RawMessage("{}")
 		}
-		if len(c.Arguments) == 0 || string(c.Arguments) == "null" {
-			c.Arguments = json.RawMessage("{}")
-		}
-		return c, nil
+		return ToolCall{ID: rc.ID, Name: rc.Name, Arguments: args, ArgumentsError: rc.ArgumentsError}, nil
 	default:
-		return nil, fmt.Errorf("unknown content block type %q", head.Type)
+		return nil, fmt.Errorf("unknown content block type %q", rc.Type)
 	}
 }
 
-func decodeContentList(raws []json.RawMessage, owner string, allowed func(Content) bool) ([]Content, error) {
+func convertRawContentList(raws []rawContent, owner string, allowed func(Content) bool) ([]Content, error) {
 	out := make([]Content, 0, len(raws))
-	for i, raw := range raws {
-		c, err := decodeContent(raw)
+	for i, rc := range raws {
+		c, err := rc.toContent()
 		if err != nil {
 			return nil, fmt.Errorf("%s content[%d]: %w", owner, i, err)
 		}

@@ -113,6 +113,38 @@ func (m UserMessage) MarshalJSON() ([]byte, error) {
 	}{RoleUser, p})
 }
 
+func decodeUserContent(raw json.RawMessage) ([]Content, error) {
+	trimmed := bytes.TrimSpace(raw)
+	switch {
+	case len(trimmed) == 0 || string(trimmed) == "null":
+		return []Content{}, nil
+	case trimmed[0] == '"':
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return nil, err
+		}
+		return []Content{TextContent{Text: s}}, nil
+	default:
+		var raws []rawContent
+		if err := json.Unmarshal(trimmed, &raws); err != nil {
+			return nil, fmt.Errorf("user content: %w", err)
+		}
+		return convertRawContentList(raws, "user", isTextOrImage)
+	}
+}
+
+func decodeArrayContent(raw json.RawMessage, owner string, allowed func(Content) bool) ([]Content, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return []Content{}, nil
+	}
+	var raws []rawContent
+	if err := json.Unmarshal(trimmed, &raws); err != nil {
+		return nil, fmt.Errorf("%s content: %w", owner, err)
+	}
+	return convertRawContentList(raws, owner, allowed)
+}
+
 func (m *UserMessage) UnmarshalJSON(b []byte) error {
 	type plain UserMessage
 	var w struct {
@@ -122,28 +154,12 @@ func (m *UserMessage) UnmarshalJSON(b []byte) error {
 	if err := json.Unmarshal(b, &w); err != nil {
 		return err
 	}
-	*m = UserMessage(w.plain)
-	trimmed := bytes.TrimSpace(w.Content)
-	switch {
-	case len(trimmed) == 0 || string(trimmed) == "null":
-		m.Content = []Content{}
-	case trimmed[0] == '"':
-		var s string
-		if err := json.Unmarshal(trimmed, &s); err != nil {
-			return err
-		}
-		m.Content = []Content{TextContent{Text: s}}
-	default:
-		var raws []json.RawMessage
-		if err := json.Unmarshal(trimmed, &raws); err != nil {
-			return fmt.Errorf("user content: %w", err)
-		}
-		content, err := decodeContentList(raws, "user", isTextOrImage)
-		if err != nil {
-			return err
-		}
-		m.Content = content
+	content, err := decodeUserContent(w.Content)
+	if err != nil {
+		return err
 	}
+	*m = UserMessage(w.plain)
+	m.Content = content
 	return nil
 }
 
@@ -163,12 +179,12 @@ func (m *AssistantMessage) UnmarshalJSON(b []byte) error {
 	type plain AssistantMessage
 	var w struct {
 		plain
-		Content []json.RawMessage `json:"content"`
+		Content []rawContent `json:"content"`
 	}
 	if err := json.Unmarshal(b, &w); err != nil {
 		return err
 	}
-	content, err := decodeContentList(w.Content, "assistant", isAssistantBlock)
+	content, err := convertRawContentList(w.Content, "assistant", isAssistantBlock)
 	if err != nil {
 		return err
 	}
@@ -193,12 +209,12 @@ func (m *ToolResultMessage) UnmarshalJSON(b []byte) error {
 	type plain ToolResultMessage
 	var w struct {
 		plain
-		Content []json.RawMessage `json:"content"`
+		Content []rawContent `json:"content"`
 	}
 	if err := json.Unmarshal(b, &w); err != nil {
 		return err
 	}
-	content, err := decodeContentList(w.Content, "toolResult", isTextOrImage)
+	content, err := convertRawContentList(w.Content, "toolResult", isTextOrImage)
 	if err != nil {
 		return err
 	}
@@ -208,25 +224,62 @@ func (m *ToolResultMessage) UnmarshalJSON(b []byte) error {
 }
 
 func DecodeMessage(data []byte) (Message, error) {
-	var head struct {
-		Role string `json:"role"`
+	var raw struct {
+		Role         string          `json:"role"`
+		Content      json.RawMessage `json:"content"`
+		API          string          `json:"api"`
+		Provider     string          `json:"provider"`
+		Model        string          `json:"model"`
+		ResponseID   string          `json:"responseId"`
+		Usage        Usage           `json:"usage"`
+		StopReason   StopReason      `json:"stopReason"`
+		ErrorMessage string          `json:"errorMessage"`
+		ToolCallID   string          `json:"toolCallId"`
+		ToolName     string          `json:"toolName"`
+		Details      json.RawMessage `json:"details"`
+		IsError      bool            `json:"isError"`
+		Timestamp    int64           `json:"timestamp"`
 	}
-	if err := json.Unmarshal(data, &head); err != nil {
+	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, fmt.Errorf("decode message: %w", err)
 	}
-	var m Message
-	switch head.Role {
+	switch raw.Role {
 	case RoleUser:
-		m = &UserMessage{}
+		content, err := decodeUserContent(raw.Content)
+		if err != nil {
+			return nil, fmt.Errorf("decode user message: %w", err)
+		}
+		return &UserMessage{Content: content, Timestamp: raw.Timestamp}, nil
 	case RoleAssistant:
-		m = &AssistantMessage{}
+		content, err := decodeArrayContent(raw.Content, "assistant", isAssistantBlock)
+		if err != nil {
+			return nil, fmt.Errorf("decode assistant message: %w", err)
+		}
+		return &AssistantMessage{
+			Content:      content,
+			API:          raw.API,
+			Provider:     raw.Provider,
+			Model:        raw.Model,
+			ResponseID:   raw.ResponseID,
+			Usage:        raw.Usage,
+			StopReason:   raw.StopReason,
+			ErrorMessage: raw.ErrorMessage,
+			Timestamp:    raw.Timestamp,
+		}, nil
 	case RoleToolResult:
-		m = &ToolResultMessage{}
+		content, err := decodeArrayContent(raw.Content, "toolResult", isTextOrImage)
+		if err != nil {
+			return nil, fmt.Errorf("decode toolResult message: %w", err)
+		}
+		return &ToolResultMessage{
+			ToolCallID: raw.ToolCallID,
+			ToolName:   raw.ToolName,
+			Content:    content,
+			Details:    raw.Details,
+			IsError:    raw.IsError,
+			Timestamp:  raw.Timestamp,
+		}, nil
 	default:
-		return nil, fmt.Errorf("unknown message role %q", head.Role)
+		return nil, fmt.Errorf("unknown message role %q", raw.Role)
 	}
-	if err := json.Unmarshal(data, m); err != nil {
-		return nil, fmt.Errorf("decode %s message: %w", head.Role, err)
-	}
-	return m, nil
 }

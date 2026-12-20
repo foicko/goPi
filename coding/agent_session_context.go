@@ -61,6 +61,9 @@ func (s *AgentSession) Compact(ctx context.Context, customInstructions string, i
 	if err := s.prepareOperation(); err != nil {
 		return err
 	}
+	if err := s.hydrateContext(); err != nil {
+		return err
+	}
 	emit(io, protocol.CompactionStartEvent{Reason: protocol.CompactionManual})
 	path := s.session.GetBranch("")
 	p := compaction.PrepareCompaction(path, s.settings())

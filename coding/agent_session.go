@@ -151,6 +151,17 @@ func (s *AgentSession) prepareOperation() error {
 	return s.flushPending()
 }
 
+func (s *AgentSession) hydrateContext() error {
+	hydrated, err := s.session.HydrateContext()
+	if err != nil {
+		return err
+	}
+	if hydrated {
+		return s.agent.SetMessages(s.session.BuildSessionContext().Messages)
+	}
+	return nil
+}
+
 func (s *AgentSession) flushPending() error {
 	for len(s.unsaved) > 0 {
 		if _, err := s.unsaved[0].appendTo(s.session); err != nil {
@@ -192,6 +203,9 @@ func (s *AgentSession) Run(ctx context.Context, req protocol.RunRequest, io prot
 	s.lastAssistant, s.persistErr = nil, nil
 	s.mu.Unlock()
 	if err := s.prepareOperation(); err != nil {
+		return err
+	}
+	if err := s.hydrateContext(); err != nil {
 		return err
 	}
 	if err := s.recordSettings(); err != nil {

@@ -61,6 +61,13 @@ func EstimateContextTokens(messages []ai.Message) ContextUsageEstimate {
 	return ContextUsageEstimate{Tokens: est, TrailingTokens: est, LastUsageIndex: -1}
 }
 
+func estimateEntryTokens(e *session.Entry, m ai.Message) int {
+	if chars, ok := e.ArchivedChars(); ok {
+		return int(math.Ceil(float64(chars) / 4))
+	}
+	return EstimateTokens(m)
+}
+
 func EstimateSessionContextTokens(path []*session.Entry) ContextUsageEstimate {
 	entries := session.ContextEntries(path)
 	messages := make([]ai.Message, 0, len(entries))
@@ -71,7 +78,7 @@ func EstimateSessionContextTokens(path []*session.Entry) ContextUsageEstimate {
 			owners = append(owners, e)
 		}
 	}
-	est := EstimateContextTokens(messages)
+	est := estimateContextTokens(messages, owners)
 	if est.LastUsageIndex < 0 {
 		return est
 	}
@@ -89,10 +96,30 @@ func EstimateSessionContextTokens(path []*session.Entry) ContextUsageEstimate {
 		return est
 	}
 	tokens := 0
-	for _, m := range messages {
-		tokens += EstimateTokens(m)
+	for i, m := range messages {
+		tokens += estimateEntryTokens(owners[i], m)
 	}
 	return ContextUsageEstimate{Tokens: tokens, TrailingTokens: tokens, LastUsageIndex: -1}
+}
+
+func estimateContextTokens(messages []ai.Message, owners []*session.Entry) ContextUsageEstimate {
+	for i := len(messages) - 1; i >= 0; i-- {
+		u, ok := assistantUsage(messages[i])
+		if !ok {
+			continue
+		}
+		usage := CalculateContextTokens(u)
+		trailing := 0
+		for j := i + 1; j < len(messages); j++ {
+			trailing += estimateEntryTokens(owners[j], messages[j])
+		}
+		return ContextUsageEstimate{Tokens: usage + trailing, UsageTokens: usage, TrailingTokens: trailing, LastUsageIndex: i}
+	}
+	est := 0
+	for i, m := range messages {
+		est += estimateEntryTokens(owners[i], m)
+	}
+	return ContextUsageEstimate{Tokens: est, TrailingTokens: est, LastUsageIndex: -1}
 }
 
 func ShouldCompact(contextTokens, contextWindow int, s Settings) bool {

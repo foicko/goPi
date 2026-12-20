@@ -29,6 +29,7 @@ type options struct {
 	settingsPath    string
 	cwd             string
 	sessionDir      string
+	sessionPath     string
 	noSession       bool
 	continueLast    bool
 	noContextFiles  bool
@@ -82,6 +83,7 @@ func run() int {
 	flag.StringVar(&c.settingsPath, "settings", defaultPath, "设置文件的位置（桌面端的设置页保存到这里）")
 	flag.StringVar(&c.cwd, "cwd", "", "工作目录（默认是当前目录）")
 	flag.StringVar(&c.sessionDir, "session-dir", "", "会话文件放在哪个目录（默认 <用户配置目录>/gopi/sessions/--<工作目录>--）")
+	flag.StringVar(&c.sessionPath, "session", "", "启动时直接打开指定的会话文件")
 	flag.BoolVar(&c.noSession, "no-session", false, "不把对话保存到会话文件")
 	flag.BoolVar(&c.continueLast, "c", false, "接着这个工作目录最近的一个会话说")
 	flag.BoolVar(&c.noContextFiles, "no-context-files", false, "不加载 AGENTS.md / CLAUDE.md 等项目说明文件")

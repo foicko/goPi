@@ -16,4 +16,4 @@ Windows 安装包与便携版见 [Releases](https://github.com/foicko/goPi/relea
 
 ## License
 
-[MIT](LICENSE)
+[MITNC-1.0](LICENSE)

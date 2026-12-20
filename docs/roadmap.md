@@ -1,6 +1,6 @@
 # goPi 现状与取舍
 
-goPi 移植了 pi 的模型层（`packages/ai`）、agent 循环（`packages/agent`）和 coding-agent 的工具、会话、压缩、system prompt 与 RPC 模式，界面换成了原生桌面端。各目录对应的 pi 源码见 `CLAUDE.md` 的对照表。
+goPi 移植了 pi 的模型层（`packages/ai`）、agent 循环（`packages/agent`）和 coding-agent 的工具、会话、压缩、system prompt 与 RPC 模式，界面换成了原生桌面端。
 
 ## goPi 加的（pi 没有）
 
